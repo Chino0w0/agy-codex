@@ -196,13 +196,17 @@ export function canFollowup(run: RunSnapshot, group?: ThreadGroupSummary | null)
     )));
 }
 
+function safeTurnNumber(raw: unknown, fallback: number): number {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 ? raw : fallback;
+}
+
 function renderTurnStrip(group: ThreadGroupSummary | null | undefined, activeRunId: string, readOnly: boolean): string {
   if (!group || group.runs.length <= 1) return "";
   return `<nav class="turn-strip custom-scroll" aria-label="查看对话轮次">${group.runs.map((turn, index) => {
     const active = turn.run_id === activeRunId;
     return `<button type="button" class="turn-pill${active ? " is-active" : ""}" ${readOnly ? "data-hselect" : "data-select-turn"}="${escapeHtml(turn.run_id)}" aria-current="${active ? "true" : "false"}">
       <span class="${statusDotClass(turn.status)}" role="img" aria-label="${escapeHtml(getRunStatusMeta(turn.status).label)}"></span>
-      第 ${turn.turn_index ?? index + 1} 轮${turn.retry_of_run_id ? "<small>重试</small>" : ""}${turn.run_id === group.head_run_id ? "<small>最新</small>" : ""}
+      第 ${escapeHtml(String(safeTurnNumber(turn.turn_index, index + 1)))} 轮${turn.retry_of_run_id ? "<small>重试</small>" : ""}${turn.run_id === group.head_run_id ? "<small>最新</small>" : ""}
     </button>`;
   }).join("")}</nav>`;
 }
@@ -267,7 +271,7 @@ export function renderTraceView(
     ? `<div class="prov-drawer">
         <div>所属大会话: <span class="prov-val">${escapeHtml(run.parent_session_title || run.parent_session_id || "当前会话")}</span></div>
         <div>运行 ID: <code>${escapeHtml(run.run_id)}</code></div>
-        <div>线程组: <code>${escapeHtml(group?.thread_group_id || runThreadId(run))}</code> (第 ${run.turn_index ?? 1} 轮)</div>
+        <div>线程组: <code>${escapeHtml(group?.thread_group_id || runThreadId(run))}</code> (第 ${escapeHtml(String(safeTurnNumber(run.turn_index, 1)))} 轮)</div>
         ${homeMode ? `<div>Codex 存储: <span class="prov-val">${escapeHtml(homeMode)}</span></div>` : ""}
         ${run.persist_fallback_reason ? `<div class="prov-full banner-warn">持久化降级: ${escapeHtml(run.persist_fallback_reason)}</div>` : ""}
         ${run.retry_of_run_id ? `<div>重试自: <code>${escapeHtml(run.retry_of_run_id)}</code></div>` : ""}
@@ -491,7 +495,7 @@ export function renderTraceView(
       ? `<div class="trace-action-note"><span class="trace-muted">当前查看较早轮次。</span><button type="button" class="link-btn" data-select-turn="${escapeHtml(head.run_id)}">切到最新轮继续回复</button></div>` : "";
     const canArchive = !run.closed && !run.expired && (!group || !groupRunning(group));
     const statusDesc = !followupForm && !headHint
-      ? `<span class="trace-muted">${run.persist ? "此轮不可续聊" : `临时会话 (关闭留存 ${st.retentionHours}h)`}</span>` : "";
+      ? `<span class="trace-muted">${run.persist ? "此轮不可续聊" : `临时会话 (关闭留存 ${escapeHtml(String(st.retentionHours))}h)`}</span>` : "";
     footerHtml = `<div class="trace-footer">${followupForm}${headHint}${confirmationHtml}${failureHtml}${statusDesc}
       <div class="trace-footer-actions">${retryButton}${cloneButton}${reviewButton}
         ${canArchive ? `<button type="button" class="btn btn-sm" data-close-run="${escapeHtml(head.run_id)}">归档</button>` : ""}

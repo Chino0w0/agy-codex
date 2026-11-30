@@ -444,6 +444,7 @@ export interface WorkbenchConfig {
     supported_reasoning_levels: string[];
     context_window?: number | null;
   }>;
+  // 配置始终保留全量定义，启停状态独立保存。
   presets: Record<string, PresetEntry>;
   disabled_presets?: string[];
 }
@@ -474,6 +475,7 @@ export interface WorkbenchPayload {
   excluded_models: string[];
   providers: ProviderInfo[];
   mcp_servers?: McpServerInfo[];
+  // 只包含当前启用的生效预设，供 Composer 等调用方使用。
   presets: Record<string, PresetEntry>;
   max_concurrent_runs: number;
   retention_hours?: number;

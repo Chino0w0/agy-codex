@@ -66,6 +66,9 @@ let traceExpandedOverrides = new Map<string, boolean>();
 let promptExpandedIds = new Set<string>();
 let provenanceExpandedIds = new Set<string>();
 const followupDrafts = new Map<string, FollowupDraft>();
+// 响应丢失时复用幂等键，避免服务端重复创建轮次或 Worktree。
+const pendingRetryRequestIds = new Map<string, string>();
+const pendingFollowupRequestIds = new Map<string, { sig: string; requestId: string }>();
 let retrySending = false;
 let pendingWriteRetryRunId: string | null = null;
 let transitionFeedback: TransitionFeedback | null = null;
@@ -1085,8 +1088,7 @@ function getComposerModels() {
 }
 
 function getComposerPresets() {
-  const disabled = new Set(workbenchData?.workbench_config.disabled_presets);
-  return Object.fromEntries(Object.entries(workbenchData?.presets ?? {}).filter(([name]) => !disabled.has(name)));
+  return workbenchData?.presets ?? {};
 }
 
 function openComposer(trigger?: HTMLElement): void {
@@ -1330,16 +1332,25 @@ async function submitFollowup(run: RunSnapshot, draft: FollowupDraft): Promise<v
   const group = getMonitorGroups().find((item) => item.runs.some((turn) => turn.run_id === run.run_id));
   const prompt = draft.prompt.trim();
   if (followupSending || !prompt || activeRunId !== run.run_id || !canFollowup(run, group)) return;
+  const images = draft.images;
+  const sig = JSON.stringify([prompt, images]);
+  const pending = pendingFollowupRequestIds.get(run.run_id);
+  const requestId = pending?.sig === sig ? pending.requestId : createClientRequestId();
+  pendingFollowupRequestIds.set(run.run_id, { sig, requestId });
   followupSending = true;
   transitionFeedback = null;
   render();
   try {
     const res = await app.callServerTool({ name: "send_followup", arguments: {
-      run_id: run.run_id, prompt, request_id: createClientRequestId(),
-      ...(draft.images.length ? { images: draft.images } : {}),
+      run_id: run.run_id, prompt, request_id: requestId,
+      ...(images.length ? { images } : {}),
     } });
     const result = res?.structuredContent as SendFollowupPayload | undefined;
-    if (res?.isError || !result?.ok || !result.run_id) {
+    if (typeof result?.ok === "boolean") pendingFollowupRequestIds.delete(run.run_id);
+    if (result?.ok === false && result.reason_code === "idempotency_conflict") {
+      throw new Error(`${result.error} 请再次点击「原线程回复」。`);
+    }
+    if (res?.isError || result?.ok !== true || !result.run_id) {
       throw new Error(extractToolErrorMessage(res, "服务端未返回新轮次"));
     }
     if (!resourcesActive || viewMode !== "panel") return;
@@ -1366,18 +1377,24 @@ async function submitRetry(runId: string, confirmed: boolean): Promise<void> {
     render();
     return;
   }
+  const requestId = pendingRetryRequestIds.get(runId) ?? createClientRequestId();
+  pendingRetryRequestIds.set(runId, requestId);
   pendingWriteRetryRunId = null;
   transitionFeedback = null;
   retrySending = true;
   render();
   try {
-    const res = await app.callServerTool({ name: "retry_run", arguments: { run_id: runId, request_id: createClientRequestId() } });
+    const res = await app.callServerTool({ name: "retry_run", arguments: { run_id: runId, request_id: requestId } });
     const result = res?.structuredContent as RetryRunPayload | undefined;
+    if (typeof result?.ok === "boolean") pendingRetryRequestIds.delete(runId);
+    if (result?.ok === false && result.reason_code === "idempotency_conflict") {
+      throw new Error(`${result.error} 请再次点击「原参数重试」。`);
+    }
     if (result?.ok === false && result.reason_code === "non_git_write_retry_requires_clone") {
       transitionFeedback = { runId, error: `非 Git 工作目录不能安全地独立重试。${result.error}`, offerClone: true };
       return;
     }
-    if (res?.isError || !result?.ok || !result.run_id) throw new Error(extractToolErrorMessage(res, "服务端未返回重试轮次"));
+    if (res?.isError || result?.ok !== true || !result.run_id) throw new Error(extractToolErrorMessage(res, "服务端未返回重试轮次"));
     if (!resourcesActive || viewMode !== "panel") return;
     focusTransitionRun(result);
     showToast("已按原参数发起重试");
@@ -2863,11 +2880,6 @@ function bindInteractions(): void {
 
   document.getElementById("save-workbench-btn")?.addEventListener("click", async () => {
     if (!workbenchDraft || !beginConfigWrite()) return;
-    const disabledPresets = new Set(workbenchDraft.disabled_presets);
-    // 后端显式 presets 覆盖禁用清单；保存时必须省略已禁用的内置项。
-    const presets = Object.fromEntries(Object.entries(workbenchDraft.presets).filter(
-      ([name]) => !isBuiltinPreset(name) || !disabledPresets.has(name),
-    ));
     savingConfig = true;
     configStatusMsg = null;
     configErrorMsg = null;
@@ -2883,8 +2895,8 @@ function bindInteractions(): void {
           mapping: workbenchDraft.mapping,
           custom_models: workbenchDraft.custom_models,
           excluded_models: workbenchDraft.excluded_models,
-          presets,
-          disabled_presets: [...disabledPresets],
+          presets: workbenchDraft.presets,
+          disabled_presets: workbenchDraft.disabled_presets ?? [],
         },
       });
       const data = res?.structuredContent as (WorkbenchPayload & { saved?: WorkbenchConfig }) | undefined;
@@ -2927,7 +2939,8 @@ function bindInteractions(): void {
   document.querySelectorAll<HTMLInputElement>("[data-preset-enabled]").forEach((input) => {
     input.addEventListener("change", () => {
       const key = input.dataset.presetEnabled;
-      if (!workbenchDraft || !key || !isBuiltinPreset(key) || configWritePending) return;
+      if (!workbenchDraft || !key || configWritePending ||
+          (!isBuiltinPreset(key) && !Object.prototype.hasOwnProperty.call(workbenchDraft.presets, key))) return;
       syncDraftFromDom();
       const disabled = new Set(workbenchDraft.disabled_presets);
       if (input.checked) disabled.delete(key);
@@ -2942,6 +2955,7 @@ function bindInteractions(): void {
       if (!workbenchDraft || !key || isBuiltinPreset(key) || configWritePending) return;
       syncDraftFromDom();
       delete workbenchDraft.presets[key];
+      workbenchDraft.disabled_presets = workbenchDraft.disabled_presets?.filter((name) => name !== key);
       render();
     });
   });
