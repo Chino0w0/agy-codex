@@ -33,6 +33,7 @@ EFFORT_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 EXTRA_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
 PRIVATE_CODEX_HOME_DIRNAME = "codex_home"
+PRIVATE_CODEX_HOME_MARKER = ".agy-codex-private-home.json"
 SIDECAR_READY_FILENAME = "sidecar-ready.json"
 VALID_UI_LAYOUTS = ("mcp-default", "sidecar-capsule")
 _WORKBENCH_CONFIG_FILENAME = "workbench-config.json"
@@ -379,6 +380,54 @@ def _read_json_object(path: Path, *, reject_symlink: bool = False) -> dict[str, 
     return data if isinstance(data, dict) else {}
 
 
+def _private_home_overlaps(private_home: Path, source_home: Path) -> bool:
+    private_resolved, source_resolved = private_home.resolve(), source_home.resolve()
+    return private_resolved.is_relative_to(source_resolved) or source_resolved.is_relative_to(private_resolved)
+
+
+def is_managed_private_codex_home(path: Path) -> bool:
+    try:
+        if _is_link_or_reparse_point(path) or not path.is_dir():
+            return False
+        marker = _read_json_object(path / PRIVATE_CODEX_HOME_MARKER, reject_symlink=True)
+        return _valid_data_receipt({"product": marker.get("plugin"), "schema_version": marker.get("schema"),
+                                    "created_at": marker.get("created_at")}) and marker.get("kind") == "private-codex-home"
+    except OSError:
+        return False
+
+
+def ensure_private_codex_home(data_dir: Path, source_home: Path) -> Path:
+    home = get_private_codex_home(data_dir)
+    if _private_home_overlaps(home, source_home):
+        raise ValueError("Private CODEX_HOME overlaps personal CODEX_HOME.")
+    if _is_link_or_reparse_point(data_dir) or _is_link_or_reparse_point(home):
+        raise ValueError("Private CODEX_HOME must be a non-linked directory.")
+    if _read_json_object(data_dir / DATA_RECEIPT_FILENAME, reject_symlink=True).get("protected_private_codex_home") is True:
+        raise ValueError("Private CODEX_HOME was previously identified as personal and is preserved.")
+    if is_managed_private_codex_home(home):
+        if not os.access(home, os.W_OK):
+            raise ValueError("Private CODEX_HOME is not writable.")
+        return home.resolve()
+    if home.exists() and (not home.is_dir() or any(home.iterdir())):
+        raise ValueError("Private CODEX_HOME is non-empty and lacks a valid ownership receipt.")
+    ensure_data_receipt(data_dir)
+    # 与其他实例串行认领；绝不覆盖非空目录中的未知文件或凭据。
+    with _workbench_config_lock(data_dir):
+        if (_is_link_or_reparse_point(home) or home.resolve().parent != data_dir.resolve()
+                or _private_home_overlaps(home, source_home)):
+            raise ValueError("Private CODEX_HOME is linked or overlaps personal CODEX_HOME.")
+        home.mkdir(mode=0o700, exist_ok=True)
+        if not is_managed_private_codex_home(home):
+            if any(home.iterdir()):
+                raise ValueError("Private CODEX_HOME is non-empty and lacks a valid ownership receipt.")
+            marker = {"plugin": "agy-codex", "schema": 1, "kind": "private-codex-home",
+                      "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
+            atomic_write_text(home / PRIVATE_CODEX_HOME_MARKER, json.dumps(marker) + "\n")
+        if not os.access(home, os.W_OK):
+            raise ValueError("Private CODEX_HOME is not writable.")
+    return home.resolve()
+
+
 def check_sidecar_ready(
     data_dir: Path, *, now: float | None = None, pid_alive_fn: Callable[[int], bool] | None = None
 ) -> dict[str, Any]:
@@ -487,6 +536,10 @@ def _assert_claimable_data_dir(
     if not data_dir.is_dir():
         raise ValueError(f"Data path is not a directory: {data_dir}")
     entries = {item.name for item in data_dir.iterdir()} - set(ignore_entries)
+    private = data_dir / PRIVATE_CODEX_HOME_DIRNAME
+    if (private.name in entries and not _is_link_or_reparse_point(private) and private.is_dir()
+            and (not any(private.iterdir()) or is_managed_private_codex_home(private))):
+        entries.discard(private.name)
     if not entries:
         return
     default_dir = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
@@ -809,11 +862,11 @@ def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
 
     disabled = raw.get("disabled_presets")
     if isinstance(disabled, list):
-        cfg["disabled_presets"] = [name for name in disabled if isinstance(name, str)]
+        cfg["disabled_presets"] = list(dict.fromkeys(
+            name for value in disabled if (name := _clean_optional_str(value)) and EFFORT_RE.fullmatch(name)
+        ))
     merged_presets = cfg["presets"]
     # 老配置缺少新内置项时增量补齐；显式提供的预设仍优先于内置项。
-    for name in cfg["disabled_presets"]:
-        merged_presets.pop(name, None)
     raw_presets = raw.get("presets")
     if isinstance(raw_presets, dict):
         for name, pval in raw_presets.items():
@@ -837,6 +890,12 @@ def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
             }
 
     return cfg
+
+
+def active_presets(wb_cfg: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Return dispatchable presets without discarding disabled definitions."""
+    disabled = set(wb_cfg.get("disabled_presets") or ())
+    return {name: value for name, value in (wb_cfg.get("presets") or {}).items() if name not in disabled}
 
 
 def _validate_workbench_types(raw: Any) -> None:
@@ -916,7 +975,6 @@ def _save_workbench_config(payload: dict[str, Any], data_dir: Path) -> dict[str,
     if merged.get("_config_error"):
         raise ValueError("Workbench config is damaged or unreadable; repair it before saving.")
 
-    previous_disabled = set(merged["disabled_presets"])
     for bool_key in _WORKBENCH_TOGGLES:
         if bool_key in payload:
             merged[bool_key] = payload[bool_key]
@@ -927,12 +985,6 @@ def _save_workbench_config(payload: dict[str, Any], data_dir: Path) -> dict[str,
     for key in ("excluded_models", "custom_models", "presets", "disabled_presets"):
         if key in payload:
             merged[key] = payload[key]
-    if "disabled_presets" in payload and "presets" not in payload:
-        # 单独保存禁用名单时，移除本次新禁用的内置项，避免已物化的预设把它加回。
-        for name in set(payload["disabled_presets"]) - previous_disabled:
-            if name in DEFAULT_PRESETS:
-                merged["presets"].pop(name, None)
-
     raw_mapping = merged["mapping"]
     for field_key, label in (
         ("extra_whitelist_keys", "extra whitelist key"),
@@ -1298,7 +1350,7 @@ def discover_models_and_config(
         "excluded_models": wb_cfg.get("excluded_models", []),
         "providers": providers,
         "mcp_servers": mcp_servers,
-        "presets": wb_cfg.get("presets", {}),
+        "presets": active_presets(wb_cfg),
         "max_concurrent_runs": (wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5),
         "catalog_mode": (wb_cfg.get("mapping") or {}).get("catalog_mode", "auto"),
         "catalog_path": src_meta["catalog_path"],
@@ -1370,7 +1422,7 @@ def resolve_effective_run_config(
     warnings.extend(src_meta["warnings"])
     models_by_slug = {m["slug"]: m for m in all_models}
 
-    presets = wb_cfg.get("presets") or {}
+    presets = active_presets(wb_cfg)
     preset_name = _clean_optional_str(preset)
     preset_obj: dict[str, Any] = {}
     if preset_name:
@@ -1581,6 +1633,8 @@ def can_use_private_codex_home(
     env: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
     """Check private persistence eligibility without copying or linking personal auth.json."""
+    if _private_home_overlaps(get_private_codex_home(data_dir), source_codex_home):
+        return False, "Private CODEX_HOME overlaps personal CODEX_HOME."
     auth = check_active_provider_auth(source_codex_home, data_dir, cfg=cfg, env=env)
     source = auth["source"]
     if source == "auth.json":

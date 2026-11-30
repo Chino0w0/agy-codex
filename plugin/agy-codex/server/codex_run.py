@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ctypes
 import json
 import logging
+import ntpath
 import os
 import platform
 import re
@@ -21,7 +23,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -433,6 +435,11 @@ def create_isolated_worktree(
             f"Cannot create worktree for {base_repo}: repository has no commits (HEAD missing)."
         )
 
+    common = run_git(base_repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=5)
+    if common.returncode != 0 or not common.stdout.strip():
+        raise ValueError(f"Cannot identify the Git repository at {base_repo}.")
+    git_common_dir = str(Path(common.stdout.strip()).resolve())
+
     slug = name.strip() if name else run_id
     if not slug or not re.fullmatch(r"[A-Za-z0-9._-]+", slug):
         raise ValueError(
@@ -474,6 +481,7 @@ def create_isolated_worktree(
         "path": str(wt_path),
         "branch": branch,
         "base_repo": str(base_repo),
+        "git_common_dir": git_common_dir,
         "cleanup_command": cleanup_cmd,
     }
 
@@ -758,60 +766,154 @@ def probe_cli_capabilities(codex_bin: str, *, env: Mapping[str, str] | None = No
         return {**cached, "flags": list(cached["flags"]), "resume_flags": list(cached["resume_flags"])}
 
 
-def validate_image_attachments(
-    images: list[str] | None, cwd: Path, add_dir: list[str] | None = None,
-) -> list[dict[str, Any]]:
+def _check_image_path_syntax(path: str, label: str) -> None:
+    if not isinstance(path, str) or not path.strip() or "\0" in path:
+        raise ValueError(f"{label} must be a local file path.")
+    windows_path = path.replace(chr(92), "/")
+    if windows_path.startswith(("//", "/??/")):
+        raise ValueError(f"{label} must not be a UNC/network or Windows device path.")
+    if (":" in re.sub(r"^[A-Za-z]:/", "", windows_path) or re.search(
+        r"(?:^|/)(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:[. :/]|$)", windows_path, re.I,
+    )):
+        raise ValueError(f"{label} must be a local file path, not a Windows device or ADS path.")
+
+
+def _windows_drive_is_remote(drive: str) -> bool:
+    if os.name != "nt" or not drive:
+        return False
+    drive_type = ctypes.windll.kernel32.GetDriveTypeW
+    drive_type.argtypes = (wintypes.LPCWSTR,)
+    drive_type.restype = wintypes.UINT
+    return drive_type(drive + "/") == 4  # DRIVE_REMOTE
+
+
+def check_image_inputs(images: list[str] | None, cwd: Path | str, add_dir: list[str] | None = None) -> None:
     if images is None:
-        return []
+        return
     if not isinstance(images, list) or len(images) > 4:
         raise ValueError("images must be a list of at most 4 local image paths.")
+    if images:
+        labeled = [(image, f"Image {index}") for index, image in enumerate(images, 1)]
+        labeled.extend((root, "Image authorization root") for root in (str(cwd), *(add_dir or ())))
+        for path, label in labeled:
+            _check_image_path_syntax(path, label)
+        # 盘符映射不是 UNC 字符串，不通过 resolve/open 探测它是否为远程盘。
+        drives = {drive.upper() for path, _ in labeled if (drive := ntpath.splitdrive(path)[0])}
+        if any(_windows_drive_is_remote(drive) for drive in drives):
+            raise ValueError("Image attachments must not use a mapped network drive.")
+
+
+def _open_local_image(path: Path, flags: int) -> int:
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        return os.open(path, flags)
+    # 相对目录 FD 逐级打开，拒绝校验后被替换的上级符号链接。
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(path.anchor, directory_flags)
+    try:
+        for name in path.parts[1:-1]:
+            child = os.open(name, directory_flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(path.name, flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def _image_fd_matches_path(fd: int, path: Path, info: os.stat_result, opened_at: os.stat_result) -> bool:
+    if os.name != "nt":
+        return os.path.samestat(info, opened_at)
+    import msvcrt
+
+    # Windows 无 O_NOFOLLOW/dir_fd；以现有句柄的最终路径核对真实打开的文件。
+    get_final_path = ctypes.windll.kernel32.GetFinalPathNameByHandleW
+    get_final_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    get_final_path.restype = wintypes.DWORD
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = get_final_path(msvcrt.get_osfhandle(fd), buffer, len(buffer), 0)
+    if not 0 < length < len(buffer):
+        return False
+    return Path(buffer.value.removeprefix(chr(92) * 2 + "?" + chr(92))) == path
+
+
+def validate_image_attachments(
+    images: list[str] | None, cwd: Path, add_dir: list[str] | None = None, staging_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    check_image_inputs(images, cwd, add_dir)
     if not images:
         return []
+    if staging_dir is not None:
+        _check_image_path_syntax(str(staging_dir), "Image staging directory")
+        staging_dir = staging_dir.absolute()
+        if _windows_drive_is_remote(staging_dir.drive):
+            raise ValueError("Image staging directory must not use a mapped network drive.")
+        if "," in str(staging_dir):
+            raise ValueError("Image staging directory must not contain commas.")
     roots = [cwd.resolve(), *((cwd / path).resolve() for path in add_dir or [])]
     limit = 10 * 1024 * 1024
     total = 0
     metadata = []
     for index, image in enumerate(images, 1):
         label = f"Image {index}"
-        if (not isinstance(image, str) or not image.strip() or "\0" in image
-                or re.match(r"(?:https?://|data:|file:)", image, re.I)):
-            raise ValueError(f"{label} must be a local file path.")
-        windows_path = image.replace(chr(92), "/")
-        if (windows_path.startswith(("//?/", "//./", "/??/"))
-                or ":" in re.sub(r"^[A-Za-z]:", "", windows_path)
-                or re.search(
-                    r"(?:^|/)(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:[. :/]|$)",
-                    windows_path, re.I,
-                )):
-            raise ValueError(f"{label} must not be a Windows device path.")
         try:
             path = (cwd / image).resolve(strict=True)
             if not any(path.is_relative_to(root) for root in roots):
                 raise ValueError(f"{label} is outside the authorized working directories.")
-            if not path.is_file():
-                raise ValueError(f"{label} must be a readable regular file.")
             flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
             flags |= getattr(os, "O_NOFOLLOW", 0)
-            with os.fdopen(os.open(path, flags), "rb") as stream:
+            with os.fdopen(_open_local_image(path, flags), "rb", buffering=0) as stream:
                 info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError(f"{label} must be a readable regular file.")
-                size = info.st_size
-                if size > limit:
-                    raise ValueError(f"{label} exceeds 10 MiB.")
-                total += size
-                if total > 2 * limit:
-                    raise ValueError("Image attachments exceed 20 MiB in total.")
-                header = stream.read(8)
+                opened_at = path.lstat()
+                if (not stat.S_ISREG(info.st_mode) or not stat.S_ISREG(opened_at.st_mode)
+                        or getattr(opened_at, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        or not _image_fd_matches_path(stream.fileno(), path, info, opened_at)
+                        or path.resolve(strict=True) != path):
+                    raise ValueError(f"{label} must be a readable regular file in an authorized directory.")
+                quota = min(limit, 2 * limit - total)
+                limit_error = (f"{label} exceeds 10 MiB." if quota == limit
+                               else "Image attachments exceed 20 MiB in total.")
+                if info.st_size > quota:
+                    raise ValueError(limit_error)
+                header = stream.read(min(8, quota + 1))
+                if len(header) > quota:
+                    raise ValueError(limit_error)
+                if header == b"\x89PNG\r\n\x1a\n":
+                    mime, ext = "image/png", ".png"
+                elif header.startswith(b"\xff\xd8\xff"):
+                    mime, ext = "image/jpeg", ".jpg"
+                else:
+                    raise ValueError(f"{label} is not a PNG or JPEG file.")
+                staged = staging_dir / f"img_{index:02d}{ext}" if staging_dir is not None else None
+                tmp = None
+                size = len(header)
+                try:
+                    with ExitStack() as output:
+                        sink = None
+                        if staged is not None:
+                            staging_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                            if codex_catalog._is_link_or_reparse_point(staging_dir):
+                                raise ValueError("Image staging directory must not be linked.")
+                            sink = output.enter_context(tempfile.NamedTemporaryFile(dir=staging_dir, delete=False))
+                            tmp = Path(sink.name)
+                            sink.write(header)
+                        # 只转存已验证打开的 FD；多读一字节仅用于拒绝 fstat 后增长的文件。
+                        while chunk := stream.read(min(64 * 1024, quota - size + 1)):
+                            size += len(chunk)
+                            if size > quota:
+                                raise ValueError(limit_error)
+                            if sink is not None:
+                                sink.write(chunk)
+                    if tmp is not None:
+                        os.replace(tmp, staged)
+                finally:
+                    if tmp is not None:
+                        tmp.unlink(missing_ok=True)
         except (OSError, RuntimeError) as exc:
-            raise ValueError(f"{label} must be a readable regular file.") from exc
-        if header == b"\x89PNG\r\n\x1a\n":
-            mime = "image/png"
-        elif header.startswith(b"\xff\xd8\xff"):
-            mime = "image/jpeg"
-        else:
-            raise ValueError(f"{label} is not a PNG or JPEG file.")
-        metadata.append({"path": str(path), "name": path.name, "size": size, "mime": mime})
+            raise ValueError(f"{label} could not be read or staged as a regular file.") from exc
+        total += size
+        attachment = {"path": str(path), "name": path.name, "size": size, "mime": mime}
+        if staged is not None:
+            attachment["staged_path"] = str(staged)
+        metadata.append(attachment)
     return metadata
 
 
@@ -870,9 +972,12 @@ def build_codex_command(
     quiet: bool = True,
     resolved_config: dict[str, Any] | None = None,
     images: list[str] | None = None,
+    staging_dir: Path | None = None,
+    resume_last: bool = False,
     resume_session_id: str | None = None,
 ) -> LaunchPlan:
     """Build full Codex CLI command and resolution metadata consistently for CLI, MCP, and preview."""
+    check_image_inputs(images, cwd, add_dir if allow_extra_dirs else None)
     chome = get_codex_home(codex_home)
     ddir = get_plugin_data_dir(data_dir)
 
@@ -882,7 +987,10 @@ def build_codex_command(
         allow_ephemeral = allow_thread_source = False
     # 附件根目录与 CLI 授权目录使用相同的相对路径口径。
     extra_dirs = [str((cwd / path).resolve()) for path in add_dir or []] if allow_extra_dirs else []
-    attachments = validate_image_attachments(images, cwd, extra_dirs)
+    attachments = validate_image_attachments(images, cwd, extra_dirs, staging_dir)
+    image_args = [item.get("staged_path", item["path"]) for item in attachments]
+    if any("," in path for path in image_args):
+        raise ValueError("Image paths with commas must be staged before invoking Codex.")
     resolved_cfg = resolved_config if resolved_config is not None else codex_catalog.resolve_effective_run_config(
         chome,
         ddir,
@@ -932,7 +1040,7 @@ def build_codex_command(
 
     cmd = _codex_launcher(codex_bin)
     if os.name == "nt" and Path(cmd[0]).suffix.lower() in (".cmd", ".bat"):
-        if any(re.search(r"[%!&|<>^\r\n]", attachment["path"]) for attachment in attachments):
+        if any(re.search(r"[%!&|<>^\r\n]", path) for path in image_args):
             raise ValueError("Image paths with shell metacharacters require the native Codex launcher on Windows.")
     if allow_search and search:
         cmd.append("--search")
@@ -998,6 +1106,10 @@ def build_codex_command(
         )
         cmd.extend(["-c", f"developer_instructions={codex_catalog.to_toml_literal(dev_inst)}"])
 
+    raw_overrides = [cmd[index + 1] for index, arg in enumerate(cmd[:-1]) if arg == "-c"]
+    meta["raw_overrides_digest"] = hashlib.sha256(
+        json.dumps(raw_overrides, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    ).hexdigest()
     if capability_warning:
         meta["warnings"].append(capability_warning)
     cmd.extend(["-s", sandbox])
@@ -1015,11 +1127,15 @@ def build_codex_command(
     if allow_json:
         cmd.append("--json")
     cmd.extend(["-o", str(output_file)])
-    if resume_session_id:
+    if resume_session_id or resume_last:
         cmd.append("resume")
-    for image in attachments:
-        cmd.extend(["-i", image["path"]])
-    if resume_session_id:
+    if resume_last:
+        cmd.append("--last")
+    for path in image_args:
+        cmd.extend(["-i", path])
+    if resume_last:
+        cmd.append("-")
+    elif resume_session_id:
         cmd.extend([resume_session_id, "-"])
     elif subcommand == "exec":
         cmd.append("-")
@@ -1810,6 +1926,7 @@ def main() -> int:
         metavar="NAME",
         help="Run inside an isolated Git worktree.",
     )
+    p_exec.add_argument("-i", "--image", action="append", help="Attach a local PNG or JPEG.")
     p_exec.add_argument("--prompt", default=None, help="Task prompt.")
     p_exec.add_argument("--prompt-file", default=None, help="File containing the task prompt.")
 
@@ -1817,6 +1934,7 @@ def main() -> int:
     add_shared_options(p_resume, default_mode=None)
     p_resume.add_argument("session_id", nargs="?", default=None, help="Session ID to resume.")
     p_resume.add_argument("--last", action="store_true", help="Resume the most recent session.")
+    p_resume.add_argument("-i", "--image", action="append", help="Attach a local PNG or JPEG.")
     p_resume.add_argument("--prompt", default=None, help="Follow-up instructions.")
     p_resume.add_argument("--prompt-file", default=None, help="File containing follow-up instructions.")
 
@@ -1872,9 +1990,22 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
+    images = getattr(args, "image", None)
+    check_image_inputs(images, args.cwd, args.add_dir)
+    with ExitStack() as cleanup:
+        staging_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="agy-codex-images-"))) if images else None
+        return _run_cli_task(args, images, staging_dir)
+
+
+def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_dir: Path | None) -> int:
     codex_bin = find_codex_bin()
     codex_home = get_codex_home()
     data_dir = get_plugin_data_dir()
+    resolved = codex_catalog.resolve_effective_run_config(
+        codex_home, data_dir, cli_model=args.model, cli_provider=args.provider, cli_effort=args.effort,
+        preset=args.preset, cli_mode="read-only" if args.subcommand == "review" else args.mode,
+        cli_config_mode=args.config_mode,
+    )
     initial_cwd = Path(args.cwd).expanduser().resolve()
     if not initial_cwd.is_dir():
         raise ValueError(f"Working directory does not exist: {initial_cwd}")
@@ -1919,6 +2050,7 @@ def main() -> int:
             allow_json=True,
             check_git=not wants_worktree,
             quiet=args.quiet,
+            resolved_config=resolved, images=images, staging_dir=staging_dir,
         )
         has_prompt = True
     elif args.subcommand == "resume":
@@ -1948,10 +2080,9 @@ def main() -> int:
             allow_json=True,
             check_git=True,
             quiet=args.quiet,
+            resolved_config=resolved, images=images, staging_dir=staging_dir, resume_last=args.last,
             resume_session_id=None if args.last else args.session_id,
         )
-        if args.last:
-            cmd.extend(["resume", "--last", "-"])
         has_prompt = True
     elif args.subcommand == "review":
         cmd, meta = build_codex_command(
@@ -1976,7 +2107,7 @@ def main() -> int:
             allow_search=False,
             allow_json=False,
             check_git=False,
-            quiet=args.quiet,
+            quiet=args.quiet, resolved_config=resolved,
         )
         cmd.append("review")
         if args.uncommitted:
@@ -1991,6 +2122,15 @@ def main() -> int:
             has_prompt = True
     else:
         raise ValueError(f"Unsupported subcommand: {args.subcommand}")
+
+    runtime_codex_home = codex_home
+    if args.persist and (resolved["wb_cfg"].get("mapping") or {}).get("subagent_storage_mode") != "shared":
+        if meta["effective"]["config_mode"] != "isolated":
+            raise ValueError("Cannot use --persist: private CODEX_HOME requires config_mode='isolated'.")
+        usable, reason = codex_catalog.can_use_private_codex_home(codex_home, data_dir, cfg=resolved, env=os.environ)
+        if not usable:
+            raise ValueError(f"Cannot use --persist: {reason}")
+        runtime_codex_home = codex_catalog.ensure_private_codex_home(data_dir, codex_home)
 
     run_dir.mkdir(parents=True, exist_ok=False)
     if wants_worktree:
@@ -2039,7 +2179,7 @@ def main() -> int:
         data_dir=data_dir,
         stdin_prompt=prompt_text if has_prompt else None,
         raw=args.raw or args.subcommand == "review",
-        cwd=cwd, codex_home=codex_home, worktree=worktree_info,
+        cwd=cwd, codex_home=runtime_codex_home, worktree=worktree_info,
     )
     summary["config_mode"] = eff.get("config_mode")
     summary["provider"] = eff.get("provider")

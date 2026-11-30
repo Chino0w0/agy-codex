@@ -250,6 +250,7 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse(any(item["path"].startswith("sidecars/") for item in receipt["files"]))
 
     def test_sidecar_capsule_uses_default_data_root_without_override(self) -> None:
+        self.env.pop("AGY_CODEX_DATA_DIR")
         self._assert_ok(self._run(
             "install.py", "--plugins-dir", str(self.plugins_dir), "--codex-home", str(self.codex_home),
             "--skip-doctor", "--ui-layout", "sidecar-capsule",
@@ -257,6 +258,14 @@ class TestInstaller(unittest.TestCase):
         data = self.home / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
         self._assert_sidecar(Path(sys.executable), data)
         self.assertTrue(codex_catalog.is_valid_data_receipt(data))
+
+    def test_sidecar_capsule_uses_environment_data_root_without_cli_override(self) -> None:
+        self._assert_ok(self._run(
+            "install.py", "--plugins-dir", str(self.plugins_dir), "--codex-home", str(self.codex_home),
+            "--skip-doctor", "--ui-layout", "sidecar-capsule",
+        ))
+        self._assert_sidecar(Path(sys.executable), self.data_dir)
+        self.assertTrue(codex_catalog.is_valid_data_receipt(self.data_dir))
 
     def test_commit_sha_receipt_prefers_explicit_value(self) -> None:
         receipt = self.installed / ".agy-codex-install.json"
@@ -590,8 +599,9 @@ class TestInstaller(unittest.TestCase):
         names = ("sidecar-ready.json", "thread-groups.json", ".thread-groups.lock")
         for name in names:
             (self.data_dir / name).touch()
-        private = self.data_dir / "codex_home" / "sessions"
-        private.mkdir(parents=True)
+        home = codex_catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
+        private = home / "sessions"
+        private.mkdir()
         (private / "session.jsonl").touch()
         user = self.codex_home / "config.toml"
         user.write_bytes(b"user Codex configuration")
@@ -602,6 +612,19 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse(self.data_dir.exists())
         self.assertEqual(user.read_bytes(), b"user Codex configuration")
 
+    def test_second_uninstall_preserves_unmarked_private_named_directory(self) -> None:
+        self._assert_ok(self._install())
+        unmarked = self.data_dir / "codex_home"
+        unmarked.mkdir()
+        private_data = unmarked / "history.jsonl"
+        private_data.write_bytes(b"personal history")
+        self._assert_ok(self._uninstall("--keep-data"))
+        self.env.pop("CODEX_HOME")
+        result = self._uninstall()
+        self._assert_ok(result)
+        self.assertIn("without a valid private ownership receipt", result.stdout)
+        self.assertEqual(private_data.read_bytes(), b"personal history")
+
     def test_uninstall_preserves_explicit_user_codex_home_under_plugin_data(self) -> None:
         personal = self.data_dir / "codex_home"
         self._assert_ok(self._install("--codex-home", str(personal)))
@@ -610,6 +633,19 @@ class TestInstaller(unittest.TestCase):
         self._assert_ok(self._uninstall())
         self.assertEqual(user_config.read_bytes(), b"user config must remain")
         self.assertFalse(self.installed.exists())
+
+    def test_keep_data_remembers_personal_use_of_previously_managed_private_home(self) -> None:
+        self._assert_ok(self._install())
+        private = codex_catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
+        personal = private / "nested-personal-home"
+        self._assert_ok(self._install("--codex-home", str(personal)))
+        (personal / "auth.json").write_bytes(b"personal credential")
+        self._assert_ok(self._uninstall("--keep-data"))
+        self.env.pop("CODEX_HOME")
+        result = self._uninstall()
+        self._assert_ok(result)
+        self.assertIn("previously identified as personal", result.stdout)
+        self.assertEqual((personal / "auth.json").read_bytes(), b"personal credential")
 
     def test_uninstall_cleans_update_artifacts_but_preserves_nonempty_jobs(self) -> None:
         self._assert_ok(self._install())
