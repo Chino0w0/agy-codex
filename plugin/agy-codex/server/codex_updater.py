@@ -6,6 +6,7 @@ import hashlib
 import html
 import http.client
 import json
+import math
 import os
 import re
 import stat
@@ -25,6 +26,7 @@ from typing import Any, Callable, Iterator
 
 DEFAULT_REPO = "Chino0w0/agy-codex"
 DEFAULT_CHECK_TTL_SEC = 12 * 3600
+FAILED_CHECK_BACKOFF_SEC = 300
 STALE_LOCK_SEC = 180
 MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024
 ALLOWED_DOWNLOAD_HOSTS = frozenset({
@@ -35,6 +37,8 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset({
 _CHECK_FILE = "update-check.json"
 _STATE_FILE = "update-state.json"
 _LOCK_FILE = "update.lock"
+_INSTALL_RECEIPT = ".agy-codex-install.json"
+_FAILURE_KEYS = ("last_failed_check_at", "last_error")
 _CHANNELS = ("auto", "release", "main")
 _ACTIVE = frozenset({"checking", "downloading", "verifying", "installing"})
 _PHASE_MESSAGES = {
@@ -109,14 +113,30 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
             temp.unlink(missing_ok=True)
 
 
+def _is_link_or_reparse_point(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def read_local_install_info(plugin_root: Path) -> dict[str, Any]:
+    linked_root = _is_link_or_reparse_point(plugin_root)
     plugin_root = plugin_root.resolve()
     metadata = _read_json(plugin_root / "plugin.json")
-    receipt_path = plugin_root / ".agy-codex-install.json"
-    receipt = _read_json(receipt_path)
+    receipt_path = plugin_root / _INSTALL_RECEIPT
+    receipt = _read_json(receipt_path) if not _is_link_or_reparse_point(receipt_path) and receipt_path.is_file() else {}
+    if receipt.get("product") != "agy-codex" and receipt.get("name") != "agy-codex":
+        receipt = {}
+    source_root = plugin_root.parent.parent
     reason = None
-    if (plugin_root.parent.parent / ".git").exists() and not receipt_path.is_file():
+    if plugin_root.parent.name == "plugin" and ((source_root / ".git").exists() or (source_root / "install.py").is_file()):
         reason = _DEV_REASON
+    elif linked_root or plugin_root.name != "agy-codex" or not receipt:
+        reason = "目标不是带有效安装收据的 agy-codex 目录，请使用安装脚本"
     elif not plugin_root.parent.is_dir() or not os.access(plugin_root.parent, os.W_OK | os.X_OK):
         reason = "插件安装目录不可写，请检查目录权限或手动安装更新"
     commit = str(receipt.get("commitSha") or "")
@@ -297,35 +317,41 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
         return roots.pop()
 
 
-def _release_checksum(release: dict[str, Any], repo: str, tag: str, fetcher: Fetcher | None) -> str | None:
-    # 不能用校验文件自身或其他构建产物的 digest 校验源码 ZIP。
-    basename = repo.rsplit("/", 1)[1]
-    names = {f"{basename}-{tag}.zip", f"{basename}-{tag.lstrip('vV')}.zip"}
-    assets = release.get("assets")
-    if not isinstance(assets, list):
-        return None
+def _release_package(release: dict[str, Any], tag: str, version: str, fetcher: Fetcher | None
+                     ) -> tuple[str | None, str | None]:
+    raw_assets = release.get("assets")
+    if not isinstance(raw_assets, list):
+        return None, None
+    assets = [_as_object(item) for item in raw_assets]
+    for name in (f"agy-codex-{tag}.zip", f"agy-codex-{version}.zip"):
+        for asset in assets:
+            url = asset.get("browser_download_url")
+            if asset.get("name") == name and isinstance(url, str) and url:
+                _validate_download_url(url)
+                return url, _release_checksum(asset, assets, name, fetcher)
+    # 源码 ZIP 与打包产物不是同一文件，回退时不继承资产摘要。
+    return None, None
+
+
+def _release_checksum(asset: dict[str, Any], assets: list[dict[str, Any]], name: str,
+                      fetcher: Fetcher | None) -> str | None:
     digests = set()
-    for item in map(_as_object, assets):
-        name = item.get("name", "")
-        if not isinstance(name, str):
+    value = asset.get("digest")
+    if isinstance(value, str) and value.startswith("sha256:"):
+        digest = value.removeprefix("sha256:")
+        if not _SHA256.fullmatch(digest):
+            raise ValueError("GitHub Release 提供的 SHA-256 摘要无效")
+        digests.add(digest.lower())
+    for sidecar in assets:
+        url = sidecar.get("browser_download_url")
+        if sidecar.get("name") != name + ".sha256" or not isinstance(url, str) or not url:
             continue
-        digest = None
-        if name.endswith(".sha256") and name.removesuffix(".sha256") in names:
-            status, content, _ = _request(str(item.get("browser_download_url") or ""), fetcher)
-            _require_success(status)
-            fields = content.decode("utf-8-sig").strip().split(maxsplit=1)
-            if len(fields) == 1 or (len(fields) == 2 and fields[1].lstrip("*") == name.removesuffix(".sha256")):
-                digest = fields[0]
-            if not digest or not _SHA256.fullmatch(digest):
-                raise ValueError("GitHub Release 提供的 SHA-256 校验文件无效")
-        elif name in names:
-            value = item.get("digest")
-            if isinstance(value, str) and value.startswith("sha256:"):
-                digest = value.removeprefix("sha256:")
-                if not _SHA256.fullmatch(digest):
-                    raise ValueError("GitHub Release 提供的 SHA-256 摘要无效")
-        if digest:
-            digests.add(digest.lower())
+        status, content, _ = _request(url, fetcher)
+        _require_success(status)
+        fields = content.decode("utf-8-sig").strip().split(maxsplit=1)
+        if not fields or not _SHA256.fullmatch(fields[0]) or (len(fields) == 2 and fields[1].lstrip("*") != name):
+            raise ValueError("GitHub Release 提供的 SHA-256 校验文件无效")
+        digests.add(fields[0].lower())
     if len(digests) > 1:
         raise ValueError("GitHub Release 提供了互相冲突的 SHA-256 摘要")
     return next(iter(digests), None)
@@ -374,12 +400,16 @@ def _remote_update(repo: str, channel: str, fetcher: Fetcher | None) -> tuple[di
                 return _remote_main_from_atom(repo, fetcher)
             except Exception:
                 _require_success(status)
+        if status == 404 and channel == "release":
+            raise ValueError("GitHub 未找到最新 Release (HTTP 404)；release 通道不会回退到 main")
         if status != 404:
             _require_success(status)
             release = _as_object(json.loads(raw))
             tag = str(release.get("tag_name") or "")
             _version_key(tag)
             version = tag[1:] if tag.startswith(("v", "V")) else tag
+            asset_url, checksum = _release_package(release, tag, version, fetcher)
+            source_url = f"{archive_url}/refs/tags/{urllib.parse.quote(tag, safe='')}"
             return {
                 "channel": "release",
                 "remote_version": version,
@@ -387,7 +417,7 @@ def _remote_update(repo: str, channel: str, fetcher: Fetcher | None) -> tuple[di
                 "release_url": release.get("html_url"),
                 "notes": str(release.get("body") or "")[:1200],
                 "published_at": release.get("published_at"),
-            }, f"{archive_url}/refs/tags/{urllib.parse.quote(tag, safe='')}", _release_checksum(release, repo, tag, fetcher)
+            }, asset_url or source_url, checksum
 
     status, raw, _ = _request(f"{api_url}/commits/main", fetcher)
     if status in (403, 429):
@@ -421,12 +451,13 @@ def _validate_channel(channel: str) -> None:
 
 
 def _check_for_updates(plugin_root: Path, data_dir: Path, *, force: bool, channel: str,
-                       dismiss_version: str | None, fetcher: Fetcher | None
+                       dismiss_version: str | None, fetcher: Fetcher | None, respect_auto_check: bool = False,
                        ) -> tuple[dict[str, Any], str | None, str | None]:
     _validate_channel(channel)
     local = read_local_install_info(plugin_root)
     repo = parse_github_repo(local)
     cache_path = data_dir / _CHECK_FILE
+    state_path = data_dir / _STATE_FILE
     cache = _read_json(cache_path)
     now = time.time()
     context = {name: local[name] for name in (
@@ -437,6 +468,7 @@ def _check_for_updates(plugin_root: Path, data_dir: Path, *, force: bool, channe
         "remote_commit": None, "remote_short_commit": None, "latest_id": None, "update_available": False,
         "dismissed_version": cache.get("dismissed_version"), "is_dismissed": False, "release_url": None,
         "notes": "", "published_at": None, "checked_at": None, "from_cache": False, "error": None,
+        "comparable": True,
     }
     if dismiss_version is not None:
         with _lock_transition(data_dir):
@@ -445,6 +477,20 @@ def _check_for_updates(plugin_root: Path, data_dir: Path, *, force: bool, channe
             result.update(is_dismissed=bool(dismiss_version and dismiss_version == result["latest_id"]))
             _write_json(cache_path, result)
         return {**result, **context, "from_cache": bool(cache)}, None, None
+
+    if not force and respect_auto_check:
+        mapping = _as_object(_read_json(data_dir / "workbench-config.json").get("mapping"))
+        if mapping.get("auto_check_updates") is False:
+            return {**result, "skipped": True, "auto_check_disabled": True}, None, None
+
+    if not force:
+        state = _read_json(state_path)
+        failed_at = state.get("last_failed_check_at")
+        if isinstance(failed_at, (int, float)) and 0 <= now - failed_at < FAILED_CHECK_BACKOFF_SEC:
+            return {
+                **result, "ok": False, "from_cache": True, "checked_at": failed_at,
+                "error": state.get("last_error"), "backoff_remaining_sec": math.ceil(FAILED_CHECK_BACKOFF_SEC - (now - failed_at)),
+            }, None, None
 
     checked_at = cache.get("checked_at")
     cached_req_channel = cache.get("requested_channel") or cache.get("channel")
@@ -464,21 +510,38 @@ def _check_for_updates(plugin_root: Path, data_dir: Path, *, force: bool, channe
         result.update(remote, update_available=version_delta > 0 or bool(
             version_delta == 0 and remote_commit and current_commit and current_commit != remote_commit
         ))
+        if remote["channel"] == "main" and version_delta == 0 and not current_commit:
+            result.update(
+                comparable=False, comparison_reason="本地安装未记录提交 SHA，无法比较同版本的 main 更新；请手动安装以记录提交。",
+            )
         # 请求可能在忽略操作之前开始，保存时以最新的忽略记录为准。
         with _lock_transition(data_dir):
             result["dismissed_version"] = _read_json(cache_path).get("dismissed_version")
             result["is_dismissed"] = bool(result["dismissed_version"] and result["dismissed_version"] == result["latest_id"])
             _write_json(cache_path, result)
+            state = _read_json(state_path)
+            if any(key in state for key in _FAILURE_KEYS):
+                _write_json(state_path, {key: value for key, value in state.items() if key not in _FAILURE_KEYS})
         return result, zip_url, checksum
     except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
         result.update(ok=False, error=f"检查更新失败: {exc}", update_available=False)
+        try:
+            with _lock_transition(data_dir):
+                state = _read_json(state_path)
+                state.update(last_failed_check_at=time.time(), last_error=result["error"])
+                _write_json(state_path, state)
+        except OSError:
+            # 缓存不可写时仍向调用者返回原始检查失败原因。
+            pass
         return result, None, None
 
 
 def check_for_updates(plugin_root: Path, data_dir: Path, *, force: bool = False, channel: str = "auto",
-                      dismiss_version: str | None = None, fetcher: Fetcher | None = None) -> dict[str, Any]:
+                      dismiss_version: str | None = None, fetcher: Fetcher | None = None,
+                      respect_auto_check: bool = False) -> dict[str, Any]:
     result, _, _ = _check_for_updates(
         plugin_root, data_dir, force=force, channel=channel, dismiss_version=dismiss_version, fetcher=fetcher,
+        respect_auto_check=respect_auto_check,
     )
     return result
 
@@ -615,13 +678,18 @@ def start_plugin_update(
     fetcher: Fetcher | None = None, sync: bool = False,
 ) -> dict[str, Any]:
     _validate_channel(channel)
-    plugin_root, data_dir = plugin_root.resolve(), data_dir.resolve()
+    data_dir = data_dir.resolve()
     initial = _status_payload(plugin_root, data_dir, {})
-    if not initial["can_self_update"] and plugins_dir_override is None:
+    if not initial["can_self_update"]:
         return _with_phase(initial, "failed", error=initial["self_update_blocked_reason"])
+    plugin_root = plugin_root.resolve()
     target_plugins = (plugins_dir_override if plugins_dir_override is not None else plugin_root.parent).resolve()
+    target_plugin = target_plugins / "agy-codex"
+    target_info = read_local_install_info(target_plugin)
+    if not target_info["can_self_update"]:
+        return _with_phase(initial, "failed", error=target_info["self_update_blocked_reason"])
     target_home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
-    if data_dir.is_relative_to(target_plugins / "agy-codex"):
+    if data_dir.is_relative_to(target_plugin):
         return _with_phase(initial, "failed", error="更新数据目录不能位于目标插件目录内")
 
     lock = data_dir / _LOCK_FILE
@@ -632,6 +700,7 @@ def start_plugin_update(
         previous, live = _read_state_and_recover(data_dir)
         if live:
             return _status_payload(plugin_root, data_dir, previous)
+        state.update({key: previous[key] for key in _FAILURE_KEYS if key in previous})
         try:
             with lock.open("x", encoding="utf-8") as writer:
                 json.dump({"pid": os.getpid(), "job_id": job_id}, writer)
@@ -650,7 +719,7 @@ def start_plugin_update(
             if not owns_lock():
                 raise RuntimeError(_INTERRUPTED)
             lock.touch()
-            state = _with_phase({**state, **fields}, phase, error=error, message=message)
+            state = _with_phase({**_read_json(state_path), **fields}, phase, error=error, message=message)
             _write_json(state_path, state)
 
     def release() -> None:
@@ -693,6 +762,9 @@ def start_plugin_update(
                 if compare_versions(str(manifest.get("version") or ""), version) != 0:
                     raise ValueError("更新包清单版本与 GitHub 版本不一致")
                 advance("installing")
+                target_info = read_local_install_info(target_plugin)
+                if not target_info["can_self_update"]:
+                    raise ValueError(target_info["self_update_blocked_reason"])
                 _plugin_install(source, target_plugins, target_home, data_dir, commit)
             cache_path = data_dir / _CHECK_FILE
             with _lock_transition(data_dir):

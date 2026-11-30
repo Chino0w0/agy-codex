@@ -4,7 +4,7 @@
 Installs:
 1. The `agy-codex` plugin bundle (`plugin.json`, `mcp_config.json`, `assets/`, `rules/`,
    `skills/`, `server/`) into `$ANTIGRAVITY_PLUGINS_DIR/agy-codex`.
-2. The lightweight `worker.config.toml` into `$CODEX_HOME/worker.config.toml` (unless present).
+2. The lightweight `worker.config.toml` into `$CODEX_HOME/worker.config.toml` (preserving user edits).
 3. Runs `codex_run.py doctor` unless `--skip-doctor` is passed.
 """
 
@@ -24,6 +24,10 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+
+INSTALL_RECEIPT_FILENAME = ".agy-codex-install.json"
+DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
 
 
 def parse_args() -> argparse.Namespace:
@@ -46,12 +50,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--data-dir",
         default=None,
-        help="Override plugin data directory for doctor check.",
+        help="Override the plugin data directory for doctor and record it in the install receipt.",
     )
     parser.add_argument(
         "--skip-doctor",
         action="store_true",
         help="Skip running `codex_run.py doctor` after installation.",
+    )
+    parser.add_argument("--python", metavar="PATH", help="Bind the plugin to this Python 3.11+ interpreter.")
+    parser.add_argument(
+        "--rebind-python", action="store_true", help="Only change the Python binding of an installed plugin.",
     )
     parser.add_argument("--commit-sha", default=None, help="Record the source commit in the install receipt.")
     return parser.parse_args()
@@ -121,6 +129,23 @@ def _is_link_or_reparse_point(path: Path) -> bool:
     )
 
 
+def _read_object(path: Path) -> dict[str, Any]:
+    if _is_link_or_reparse_point(path) or not path.is_file():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _read_install_receipt(target: Path) -> dict[str, Any]:
+    receipt = _read_object(target / INSTALL_RECEIPT_FILENAME)
+    if receipt.get("product") == "agy-codex" or receipt.get("name") == "agy-codex":
+        return receipt
+    return {}
+
+
 def _validate_plugin_target(target: Path, source: Path) -> None:
     if _is_link_or_reparse_point(target):
         raise ValueError(f"Refusing to install over a symlink or reparse point: {target}")
@@ -133,38 +158,46 @@ def _validate_plugin_target(target: Path, source: Path) -> None:
         raise ValueError(f"Plugin destination is not a directory: {target}")
     if not any(target.iterdir()):
         return
-    receipt = target / ".agy-codex-install.json"
-    if not _is_link_or_reparse_point(receipt) and receipt.is_file():
+    if _read_install_receipt(target) or _read_object(target / "plugin.json").get("name") == "agy-codex":
         return
-    meta = target / "plugin.json"
-    if not _is_link_or_reparse_point(meta) and meta.is_file():
-        try:
-            metadata = json.loads(meta.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            pass
-        else:
-            if isinstance(metadata, dict) and metadata.get("name") == "agy-codex":
-                return
     raise ValueError(f"Refusing to replace a non-empty directory not marked as Agy Codex: {target}")
 
 
-def _rewrite_hook_commands(node: Any, py_cmd: str, script: Path) -> Any:
-    prefix = "python3 server/routing_hook.py "
+def _hook_prefix(py_cmd: str, script: Path) -> str:
+    if os.name == "nt":
+        return f'"{py_cmd}" "{script}" '
+    return shlex.join((py_cmd, str(script))) + " "
+
+
+def _rewrite_hook_commands(node: Any, old_prefix: str, new_prefix: str) -> Any:
     if isinstance(node, dict):
-        result = {}
-        for key, value in node.items():
-            if key == "command" and isinstance(value, str) and value.startswith(prefix):
-                event = value[len(prefix):].strip()
-                if os.name == "nt":
-                    result[key] = f'"{py_cmd}" "{script}" {subprocess.list2cmdline([event])}'
-                else:
-                    result[key] = shlex.join((py_cmd, str(script), event))
-            else:
-                result[key] = _rewrite_hook_commands(value, py_cmd, script)
-        return result
+        return {
+            key: new_prefix + value[len(old_prefix):]
+            if key == "command" and isinstance(value, str) and value.startswith(old_prefix)
+            else _rewrite_hook_commands(value, old_prefix, new_prefix)
+            for key, value in node.items()
+        }
     if isinstance(node, list):
-        return [_rewrite_hook_commands(item, py_cmd, script) for item in node]
+        return [_rewrite_hook_commands(item, old_prefix, new_prefix) for item in node]
     return node
+
+
+def _select_python(explicit_path: str | None) -> str:
+    if explicit_path is None:
+        return sys.executable
+    # 保留虚拟环境解释器所在路径，不能解析符号链接后跳过 pyvenv.cfg。
+    command = os.path.abspath(Path(explicit_path).expanduser())
+    try:
+        result = subprocess.run(
+            [command, "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"Could not run Python interpreter {command}: {exc}") from exc
+    if result.returncode:
+        raise ValueError(f"Python 3.11+ is required; interpreter check failed: {command}")
+    return command
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -176,14 +209,17 @@ def _write_json(path: Path, payload: Any) -> None:
 
 
 def _build_plugin(
-    repo_root: Path, src_plugin: Path, stage: Path, target_plugin: Path, *, commit_sha: str | None = None
+    repo_root: Path, src_plugin: Path, stage: Path, target_plugin: Path, *, py_cmd: str,
+    profile_meta: dict[str, Any], codex_home: Path | None, data_dir: Path | None, commit_sha: str | None,
 ) -> None:
     plugin_meta = json.loads((src_plugin / "plugin.json").read_text(encoding="utf-8"))
     shutil.copy2(src_plugin / "plugin.json", stage / "plugin.json")
 
-    py_cmd = sys.executable
     mcp_cfg = json.loads((src_plugin / "mcp_config.json").read_text(encoding="utf-8"))
-    mcp_cfg["mcpServers"]["codex"]["command"] = py_cmd
+    codex_server = mcp_cfg["mcpServers"]["codex"]
+    codex_server["command"] = py_cmd
+    if codex_home is not None:
+        codex_server.setdefault("env", {})["CODEX_HOME"] = str(codex_home)
     _write_json(stage / "mcp_config.json", mcp_cfg)
 
     receipt_files = [
@@ -195,7 +231,9 @@ def _build_plugin(
     if src_hooks.is_file():
         hooks_cfg = json.loads(src_hooks.read_text(encoding="utf-8"))
         script = target_plugin / "server" / "routing_hook.py"
-        _write_json(stage / "hooks.json", _rewrite_hook_commands(hooks_cfg, py_cmd, script))
+        _write_json(stage / "hooks.json", _rewrite_hook_commands(
+            hooks_cfg, "python3 server/routing_hook.py ", _hook_prefix(py_cmd, script),
+        ))
         receipt_files.append({"path": "hooks.json", "sha256": sha256_file(stage / "hooks.json")})
 
     for sub in ("assets", "rules", "skills", "server"):
@@ -208,15 +246,22 @@ def _build_plugin(
         make_executable(stage / "server" / script_name)
 
     receipt = {
+        "product": "agy-codex",
         "name": plugin_meta.get("name", "agy-codex"),
         "version": plugin_meta.get("version", "1.0.0"),
         "installedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "sourceRoot": str(repo_root),
+        "pythonExecutable": py_cmd,
+        "profileMeta": profile_meta,
         "files": receipt_files,
     }
     if commit_sha:
         receipt["commitSha"] = commit_sha
-    _write_json(stage / ".agy-codex-install.json", receipt)
+    if codex_home is not None:
+        receipt["codexHome"] = str(codex_home)
+    if data_dir is not None:
+        receipt["dataDir"] = str(data_dir)
+    _write_json(stage / INSTALL_RECEIPT_FILENAME, receipt)
 
 
 def _clean_temp_tree(path: Path) -> None:
@@ -234,19 +279,13 @@ def _clean_temp_tree(path: Path) -> None:
 
 def _sync_staged_in_place(stage: Path, target_plugin: Path) -> None:
     """Atomically sync verified staged files into an in-use target folder (e.g. Windows CWD lock)."""
-    old_managed: set[str] = set()
-    old_receipt_path = target_plugin / ".agy-codex-install.json"
-    if old_receipt_path.is_file():
-        try:
-            old_data = json.loads(old_receipt_path.read_text(encoding="utf-8"))
-            for item in old_data.get("files") or []:
-                if isinstance(item, dict) and isinstance(item.get("path"), str):
-                    old_managed.add(item["path"])
-        except Exception:
-            pass
-
+    old_files = _read_install_receipt(target_plugin).get("files")
+    old_managed = {
+        item["path"] for item in old_files if isinstance(item, dict) and isinstance(item.get("path"), str)
+    } if isinstance(old_files, list) else set()
+    old_receipt_path = target_plugin / INSTALL_RECEIPT_FILENAME
     new_managed: set[str] = set()
-    staged_receipt = stage / ".agy-codex-install.json"
+    staged_receipt = stage / INSTALL_RECEIPT_FILENAME
     for root, _, files in os.walk(stage):
         rel_root = Path(root).relative_to(stage)
         dst_dir = target_plugin / rel_root
@@ -290,7 +329,11 @@ def _sync_staged_in_place(stage: Path, target_plugin: Path) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
-def install_plugin(repo_root: Path, plugins_dir: Path, *, commit_sha: str | None = None) -> Path:
+def install_plugin(
+    repo_root: Path, plugins_dir: Path, *, commit_sha: str | None = None, py_cmd: str | None = None,
+    target_profile: Path | None = None, force: bool = False, codex_home: Path | None = None,
+    data_dir: Path | None = None,
+) -> Path:
     src_plugin = (repo_root / "plugin" / "agy-codex").resolve()
     plugins_dir = plugins_dir.resolve()
     target_plugin = plugins_dir / "agy-codex"
@@ -308,12 +351,28 @@ def install_plugin(repo_root: Path, plugins_dir: Path, *, commit_sha: str | None
 
     plugins_dir.mkdir(parents=True, exist_ok=True)
     stage_prefix = ".agy-codex-stage-"
-    stage = Path(tempfile.mkdtemp(prefix=f"{stage_prefix}{os.getpid()}-", dir=plugins_dir.parent))
+    stage = Path(tempfile.mkdtemp(prefix=f"{stage_prefix}{os.getpid()}-", dir=plugins_dir))
     backup = stage.with_name(".agy-codex-backup-" + stage.name.removeprefix(stage_prefix))
+    profile_path = target_profile or _codex_home() / "worker.config.toml"
+    profile_meta: dict[str, Any] = {"path": str(profile_path), "managed": False}
+    staged_profile = None
+    original_profile_hash = None
     try:
+        if target_profile is not None:
+            staged_profile, original_profile_hash = _stage_profile(
+                repo_root / "profiles" / "worker.config.toml", target_profile,
+                _read_install_receipt(target_plugin).get("profileMeta"), force=force,
+            )
+            if staged_profile is not None:
+                profile_meta.update(managed=True, sha256=sha256_file(staged_profile))
         source_commit = commit_sha if commit_sha is not None else _detect_git_commit(repo_root)
-        _build_plugin(repo_root, src_plugin, stage, target_plugin, commit_sha=source_commit)
+        _build_plugin(
+            repo_root, src_plugin, stage, target_plugin, py_cmd=py_cmd or sys.executable,
+            profile_meta=profile_meta, codex_home=codex_home, data_dir=data_dir, commit_sha=source_commit,
+        )
         _validate_plugin_target(target_plugin, src_plugin)
+        if staged_profile is not None:
+            _check_profile_unchanged(profile_path, original_profile_hash, force=force)
         # 暂存全部完成后才移动旧版本；切换失败时恢复原安装。
         had_old_plugin = target_plugin.exists()
         synced_in_place = False
@@ -331,23 +390,32 @@ def install_plugin(repo_root: Path, plugins_dir: Path, *, commit_sha: str | None
                     synced_in_place = True
                 else:
                     raise
-        if not synced_in_place:
-            try:
+        switched = False
+        try:
+            if not synced_in_place:
                 os.replace(stage, target_plugin)
-            except OSError:
-                if had_old_plugin:
-                    try:
+                switched = True
+            if staged_profile is not None:
+                _check_profile_unchanged(profile_path, original_profile_hash, force=force)
+                os.replace(staged_profile, profile_path)
+        except (OSError, ValueError):
+            if not synced_in_place:
+                try:
+                    if switched:
+                        os.replace(target_plugin, stage)
+                    if had_old_plugin:
                         if os.path.lexists(target_plugin):
                             raise FileExistsError(f"Plugin destination is already occupied: {target_plugin}")
                         os.replace(backup, target_plugin)
-                    except OSError as exc:
-                        raise OSError(
-                            f"Plugin switch and rollback failed; old installation retained at {backup}: {exc}"
-                        ) from exc
-                raise
-            if had_old_plugin:
-                _clean_temp_tree(backup)
+                except OSError as exc:
+                    recovery = f"; check backup at {backup}" if had_old_plugin else ""
+                    raise OSError(f"Install rollback failed{recovery}: {exc}") from exc
+            raise
+        if had_old_plugin and not synced_in_place:
+            _clean_temp_tree(backup)
     finally:
+        if staged_profile is not None:
+            staged_profile.unlink(missing_ok=True)
         if stage.exists():
             _clean_temp_tree(stage)
     return target_plugin / "server" / "codex_run.py"
@@ -360,30 +428,117 @@ def _validate_profile_target(target: Path) -> None:
         raise ValueError(f"Worker profile destination must be a regular file, not a directory or special file: {target}")
 
 
-def _install_profile(source: Path, target: Path, *, force: bool) -> None:
+def _stage_profile(source: Path, target: Path, old_meta: Any, *, force: bool) -> tuple[Path | None, str | None]:
     _validate_profile_target(target)
     exists = target.is_file()
-    if exists and not force:
-        _safe_print(f"  -> Skipped: {target} already exists (re-run with --force to overwrite).")
-        return
-
+    if exists and not os.access(target, os.W_OK):
+        raise PermissionError(f"Worker profile is not writable: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
+    if not os.access(target.parent, os.W_OK | os.X_OK):
+        raise PermissionError(f"Worker profile directory is not writable: {target.parent}")
+
+    original_hash = None
+    if exists and not force:
+        if not isinstance(old_meta, dict) or old_meta.get("managed") is not True:
+            return None, None
+        original_hash = sha256_file(target)
+        if original_hash != old_meta.get("sha256"):
+            return None, None
+
+    # 在插件切换前实际创建同目录暂存文件，提前发现权限和写入错误。
     fd, name = tempfile.mkstemp(prefix=f".{target.name}-", dir=target.parent)
     temp = Path(name)
     try:
         os.close(fd)
         shutil.copy2(source, temp)
-        _validate_profile_target(target)
-        if target.is_file() and not force:
-            _safe_print(f"  -> Skipped: {target} already exists (re-run with --force to overwrite).")
-            return
-        os.replace(temp, target)
-        _safe_print(f"  -> Installed {target}")
-    finally:
+    except OSError:
         temp.unlink(missing_ok=True)
+        raise
+    return temp, original_hash
+
+
+def _check_profile_unchanged(target: Path, original_hash: str | None, *, force: bool) -> None:
+    _validate_profile_target(target)
+    if not force and (sha256_file(target) if target.is_file() else None) != original_hash:
+        raise ValueError(f"Worker profile changed during installation; retry to preserve your edits: {target}")
+
+
+def _codex_home(explicit_path: str | None = None) -> Path:
+    return Path(explicit_path or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
+
+
+def _ensure_data_receipt(path: Path) -> None:
+    marker = path / DATA_RECEIPT_FILENAME
+    if not _is_link_or_reparse_point(path):
+        if _read_object(marker).get("product") == "agy-codex":
+            return
+        if not path.exists() or (path.is_dir() and not any(path.iterdir())):
+            path.mkdir(parents=True, exist_ok=True)
+            try:
+                with marker.open("x", encoding="utf-8", newline="\n") as stream:
+                    json.dump({"product": "agy-codex"}, stream)
+                    stream.write("\n")
+                return
+            except FileExistsError:
+                if _read_object(marker).get("product") == "agy-codex":
+                    return
+    _safe_print(f"Warning: Data directory is not empty or not owned by Agy Codex; no receipt written: {path}", error=True)
+
+
+def _rebind_python(target: Path, source: Path, py_cmd: str) -> None:
+    _validate_plugin_target(target, source)
+    receipt = _read_install_receipt(target)
+    if not receipt:
+        raise ValueError(f"A valid Agy Codex installation receipt is required to rebind Python: {target}")
+    files = receipt.get("files")
+    entries = [item for item in files if isinstance(item, dict)] if isinstance(files, list) else []
+    names = ("mcp_config.json", "hooks.json")
+    if any(sum(item.get("path") == name for item in entries) != 1 for name in names):
+        raise ValueError("The installation receipt must list mcp_config.json and hooks.json exactly once.")
+
+    mcp_cfg, hooks_cfg = (_read_object(target / name) for name in names)
+    servers = mcp_cfg.get("mcpServers")
+    codex = servers.get("codex") if isinstance(servers, dict) else None
+    old_cmd = codex.get("command") if isinstance(codex, dict) else None
+    if not isinstance(old_cmd, str) or not old_cmd or not hooks_cfg:
+        raise ValueError("The installed MCP or hook configuration is missing, invalid, or a link.")
+    script = target / "server" / "routing_hook.py"
+    new_prefix = _hook_prefix(py_cmd, script)
+    codex["command"] = py_cmd
+    old_python = receipt.get("pythonExecutable") or old_cmd
+    if not isinstance(old_python, str):
+        raise ValueError("The Python path in the installation receipt is invalid.")
+    hooks_cfg = _rewrite_hook_commands(hooks_cfg, _hook_prefix(old_python, script), new_prefix)
+    hooks_cfg = _rewrite_hook_commands(hooks_cfg, "python3 server/routing_hook.py ", new_prefix)
+
+    with tempfile.TemporaryDirectory(prefix=".agy-codex-rebind-", dir=target.parent) as stage_name:
+        stage = Path(stage_name)
+        payloads = dict(zip(names, (mcp_cfg, hooks_cfg)))
+        for item in entries:
+            name = item.get("path")
+            if name in names:
+                _write_json(stage / name, payloads[name])
+                item["sha256"] = sha256_file(stage / name)
+        receipt["pythonExecutable"] = py_cmd
+        _write_json(stage / INSTALL_RECEIPT_FILENAME, receipt)
+        # 先准备全部替换文件与备份，再提交，收据最后替换。
+        replaced = []
+        try:
+            for name in (*names, INSTALL_RECEIPT_FILENAME):
+                shutil.copy2(target / name, stage / (name + ".old"))
+            for name in (*names, INSTALL_RECEIPT_FILENAME):
+                os.replace(stage / name, target / name)
+                replaced.append(name)
+        except OSError:
+            for name in reversed(replaced):
+                os.replace(stage / (name + ".old"), target / name)
+            raise
 
 
 def main() -> int:
+    if sys.version_info < (3, 11):
+        _safe_print("Error: Python 3.11+ is required.", error=True)
+        return 1
     args = parse_args()
     repo_root = Path(__file__).resolve().parent
 
@@ -391,19 +546,29 @@ def main() -> int:
         args.plugins_dir
         or os.environ.get("ANTIGRAVITY_PLUGINS_DIR")
         or (Path.home() / ".gemini" / "config" / "plugins")
-    ).expanduser()
-    codex_home = Path(
-        args.codex_home or os.environ.get("CODEX_HOME") or (Path.home() / ".codex")
-    ).expanduser()
+    ).expanduser().resolve()
+    py_cmd = _select_python(args.python)
+    target_plugin = plugins_dir / "agy-codex"
+    if args.rebind_python:
+        _rebind_python(target_plugin, (repo_root / "plugin" / "agy-codex").resolve(), py_cmd)
+        _safe_print(f"Rebound Agy Codex to {py_cmd}")
+        return 0
 
-    total_steps = 2 + (0 if args.skip_doctor else 1)
-    step = 1
+    codex_home = _codex_home(args.codex_home)
+    data_path = Path(args.data_dir).expanduser().absolute() if args.data_dir is not None else None
+    data_dir = data_path.resolve() if data_path is not None else None
     target_profile = codex_home / "worker.config.toml"
-    _validate_profile_target(target_profile)
+    total_steps = 2 + (0 if args.skip_doctor else 1)
 
-    _safe_print(f"[{step}/{total_steps}] Installing Agy Codex plugin to {plugins_dir / 'agy-codex'}")
-    codex_run_path = install_plugin(repo_root, plugins_dir, commit_sha=args.commit_sha)
-    step += 1
+    _safe_print(f"[1/{total_steps}] Installing Agy Codex plugin to {target_plugin}")
+    _safe_print(f"[2/{total_steps}] Checking Codex worker profile at {target_profile}")
+    codex_run_path = install_plugin(
+        repo_root, plugins_dir, commit_sha=args.commit_sha, py_cmd=py_cmd,
+        target_profile=target_profile, force=args.force,
+        codex_home=codex_home if args.codex_home is not None else None, data_dir=data_dir,
+    )
+    if data_path is not None:
+        _ensure_data_receipt(data_path)
 
     legacy_plugin = plugins_dir / "codex-in-anti"
     if legacy_plugin.is_dir():
@@ -412,21 +577,17 @@ def main() -> int:
             "you may remove it manually if migrating)."
         )
 
-    _safe_print(f"[{step}/{total_steps}] Installing Codex worker profile to {target_profile}")
-    _install_profile(repo_root / "profiles" / "worker.config.toml", target_profile, force=args.force)
-    step += 1
-
     if args.skip_doctor:
         _safe_print("Done! (Skipped doctor check.)")
         return 0
 
-    _safe_print(f"[{step}/{total_steps}] Running `codex_run.py doctor`")
+    _safe_print(f"[3/{total_steps}] Running `codex_run.py doctor`")
     env = os.environ.copy()
     env["CODEX_HOME"] = str(codex_home)
     env["PYTHONIOENCODING"] = f"{sys.stdout.encoding or 'utf-8'}:replace"
-    if args.data_dir:
-        env["AGY_CODEX_DATA_DIR"] = str(Path(args.data_dir).expanduser())
-    proc = subprocess.run([sys.executable, str(codex_run_path), "doctor"], env=env)
+    if data_dir is not None:
+        env["AGY_CODEX_DATA_DIR"] = str(data_dir)
+    proc = subprocess.run([py_cmd, str(codex_run_path), "doctor"], env=env)
     return proc.returncode
 
 

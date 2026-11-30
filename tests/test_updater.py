@@ -45,6 +45,8 @@ class TestUpdater(unittest.TestCase):
         self.data.mkdir()
         self.metadata = {"name": "agy-codex", "version": "1.5.0", "repository": f"https://github.com/{self.repo}"}
         self.write_json(self.plugin / "plugin.json", self.metadata)
+        self.receipt = self.plugin / ".agy-codex-install.json"
+        self.write_json(self.receipt, {"product": "agy-codex"})
         env = mock.patch.dict(os.environ, {"AGY_CODEX_UPDATE_REPO": ""})
         env.start()
         self.addCleanup(env.stop)
@@ -114,8 +116,10 @@ class TestUpdater(unittest.TestCase):
         self.assertTrue(unknown["ok"])
         self.assertEqual(unknown["channel"], "main")
         self.assertFalse(unknown["update_available"])
+        self.assertFalse(unknown["comparable"])
+        self.assertIn("SHA", unknown["comparison_reason"])
         self.assertEqual(fetch.call_args_list, [mock.call(url) for url in (self.latest_url, self.commit_url, self.manifest_url)])
-        self.write_json(self.plugin / ".agy-codex-install.json", {"commitSha": "a" * 40})
+        self.write_json(self.receipt, {"name": "agy-codex", "commitSha": "a" * 40})
         fallback = updater.check_for_updates(self.plugin, self.data, fetcher=fetch)
         self.assertTrue(fallback["update_available"])
         self.assertEqual(fallback["remote_commit"], self.commit)
@@ -137,6 +141,51 @@ class TestUpdater(unittest.TestCase):
             self.assertTrue(result["error"])
         with self.assertRaises(ValueError):
             updater.check_for_updates(self.plugin, self.data, channel="nightly")
+
+    def test_explicit_release_404_does_not_contact_main(self) -> None:
+        fetch = self.fetcher({self.latest_url: (404, {})})
+        result = updater.check_for_updates(self.plugin, self.data, channel="release", fetcher=fetch)
+        self.assertFalse(result["ok"])
+        self.assertIn("404", result["error"])
+        self.assertIn("release", result["error"])
+        fetch.assert_called_once_with(self.latest_url)
+
+    def test_failed_check_backoff_is_persisted_and_bypassed_by_force(self) -> None:
+        fetch = mock.Mock(side_effect=TimeoutError("offline"))
+        state_path = self.data / "update-state.json"
+        self.write_json(state_path, {"status": "completed", "existing": True})
+        with mock.patch.object(updater.time, "time", return_value=1000) as clock:
+            failed = updater.check_for_updates(self.plugin, self.data, fetcher=fetch)
+            state = json.loads(state_path.read_bytes())
+            self.assertEqual(state, {"status": "completed", "existing": True,
+                                     "last_failed_check_at": 1000, "last_error": failed["error"]})
+            clock.return_value = 1299.5
+            cached = updater.check_for_updates(self.plugin, self.data, fetcher=fetch)
+            self.assertFalse(cached["ok"])
+            self.assertTrue(cached["from_cache"])
+            self.assertEqual(cached["error"], failed["error"])
+            self.assertEqual(cached["backoff_remaining_sec"], 1)
+            fetch.assert_called_once()
+            forced = updater.check_for_updates(self.plugin, self.data, force=True, fetcher=fetch)
+            self.assertFalse(forced["from_cache"])
+            self.assertEqual(fetch.call_count, 2)
+            clock.return_value += 300
+            recovery = self.fetcher({self.latest_url: (200, {"tag_name": "v1.6.0"})})
+            self.assertTrue(updater.check_for_updates(self.plugin, self.data, fetcher=recovery)["ok"])
+            recovery.assert_called_once_with(self.latest_url)
+        self.assertEqual(json.loads(state_path.read_bytes()), {"status": "completed", "existing": True})
+
+    def test_auto_check_opt_out_does_not_block_manual_or_forced_check(self) -> None:
+        self.write_json(self.data / "workbench-config.json", {"mapping": {"auto_check_updates": False}})
+        fetch = self.fetcher({self.latest_url: (200, {"tag_name": "v1.6.0"})})
+        result = updater.check_for_updates(self.plugin, self.data, respect_auto_check=True, fetcher=fetch)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["skipped"])
+        self.assertTrue(result["auto_check_disabled"])
+        fetch.assert_not_called()
+        self.assertTrue(updater.check_for_updates(self.plugin, self.data, fetcher=fetch)["ok"])
+        self.assertTrue(updater.check_for_updates(self.plugin, self.data, force=True, respect_auto_check=True, fetcher=fetch)["ok"])
+        self.assertEqual(fetch.call_count, 2)
 
     def test_api_rate_limit_falls_back_to_main_atom_feed(self) -> None:
         atom_url = f"https://github.com/{self.repo}/commits/main.atom"
@@ -238,11 +287,14 @@ class TestUpdater(unittest.TestCase):
         dev_plugin.mkdir(parents=True)
         (repo / ".git").write_text("gitdir: ../worktree", encoding="utf-8")
         self.write_json(dev_plugin / "plugin.json", self.metadata)
+        self.write_json(dev_plugin / self.receipt.name, {"product": "agy-codex"})
         local = updater.read_local_install_info(dev_plugin)
         self.assertFalse(local["can_self_update"])
         self.assertIn("git pull", local["self_update_blocked_reason"])
         fetch = mock.Mock()
-        result = updater.start_plugin_update(dev_plugin, self.data, fetcher=fetch, sync=True)
+        result = updater.start_plugin_update(
+            dev_plugin, self.data, plugins_dir_override=self.plugin.parent, fetcher=fetch, sync=True,
+        )
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"], local["self_update_blocked_reason"])
         fetch.assert_not_called()
@@ -325,13 +377,64 @@ class TestUpdater(unittest.TestCase):
         self.assertFalse((self.data / "update.lock").exists())
         self.assertEqual(list((self.data / "update-jobs").iterdir()), [])
 
-    def test_release_checksum_mismatch_stops_before_install(self) -> None:
+    def test_unmanaged_target_rejected_before_network_or_install(self) -> None:
+        override = self.root / "override"
+        unrelated = override / "agy-codex"
+        unrelated.mkdir(parents=True)
+        self.write_json(unrelated / "plugin.json", self.metadata)
+        self.write_json(unrelated / self.receipt.name, {"product": "other"})
+        fetch = mock.Mock()
+        result = updater.start_plugin_update(self.plugin, self.data, plugins_dir_override=override, fetcher=fetch, sync=True)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("收据", result["error"])
+        self.receipt.write_text("not JSON", encoding="utf-8")
+        self.assertFalse(updater.read_local_install_info(self.plugin)["can_self_update"])
+        wrong_name = self.plugin.with_name("other")
+        wrong_name.mkdir()
+        self.write_json(wrong_name / self.receipt.name, {"product": "agy-codex"})
+        self.assertFalse(updater.read_local_install_info(wrong_name)["can_self_update"])
+        fetch.assert_not_called()
+        self.assertFalse((self.data / "update.lock").exists())
+
+    def test_release_prefers_matching_asset_and_ignores_other_asset_digests(self) -> None:
+        tag, version = "v1.6.0", "1.6.0"
+        archive = self.make_archive(version)
+        archive_name = f"agy-codex-{tag}.zip"
+        zip_url = f"https://github.com/{self.repo}/releases/download/{tag}/{archive_name}"
+        alternate_name = f"agy-codex-{version}.zip"
+        release = {"tag_name": tag, "assets": [
+            {"name": alternate_name, "browser_download_url": zip_url + "-alt", "digest": "sha256:" + "1" * 64},
+            {"name": alternate_name + ".sha256", "browser_download_url": zip_url + "-alt.sha256"},
+            {"name": archive_name, "browser_download_url": zip_url, "digest": "sha256:" + hashlib.sha256(archive).hexdigest()},
+        ]}
+        fetch = self.fetcher({self.latest_url: (200, release), zip_url: (200, archive)})
+        result = updater.start_plugin_update(self.plugin, self.data, channel="release", codex_home=self.root / "codex",
+                                             fetcher=fetch, sync=True)
+        self.assertEqual(result["status"], "completed", result["error"])
+        fetch.assert_has_calls([mock.call(self.latest_url), mock.call(zip_url)])
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_release_falls_back_to_source_zip_without_unrelated_checksum(self) -> None:
         tag = "v1.6.0"
-        archive_name = f"example-plugin-{tag}.zip"
-        sha_url = f"https://github.com/{self.repo}/releases/download/{tag}/{archive_name}.sha256"
-        zip_url = f"https://codeload.github.com/{self.repo}/zip/refs/tags/{tag}"
+        archive_name = f"agy-codex-{tag}.zip"
         release = {"tag_name": tag, "assets": [
             {"name": archive_name, "digest": "sha256:" + "0" * 64},
+            {"name": archive_name + ".sha256", "browser_download_url": "https://github.com/checksum"},
+        ]}
+        fetch = self.fetcher({self.latest_url: (200, release)})
+        remote, url, digest = updater._remote_update(self.repo, "release", fetch)
+        self.assertEqual(remote["remote_version"], "1.6.0")
+        self.assertEqual(url, f"https://codeload.github.com/{self.repo}/zip/refs/tags/{tag}")
+        self.assertIsNone(digest)
+        fetch.assert_called_once_with(self.latest_url)
+
+    def test_release_checksum_mismatch_stops_before_install(self) -> None:
+        tag = "v1.6.0"
+        archive_name = f"agy-codex-{tag}.zip"
+        sha_url = f"https://github.com/{self.repo}/releases/download/{tag}/{archive_name}.sha256"
+        zip_url = f"https://github.com/{self.repo}/releases/download/{tag}/{archive_name}"
+        release = {"tag_name": tag, "assets": [
+            {"name": archive_name, "browser_download_url": zip_url, "digest": "sha256:" + "0" * 64},
             {"name": archive_name + ".sha256", "browser_download_url": sha_url, "digest": "sha256:" + "1" * 64},
         ]}
         fetch = self.fetcher({self.latest_url: (200, release), zip_url: (200, self.make_archive("1.6.0")),

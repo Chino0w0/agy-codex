@@ -12,10 +12,12 @@ import sys
 import tempfile
 import time
 import unittest
+import venv
 from pathlib import Path
 from unittest import mock
 
 import install as installer
+import uninstall as uninstaller
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -100,6 +102,7 @@ class TestInstaller(unittest.TestCase):
         existing_worker.write_text('# custom user worker\nmodel = "pinned"\n', encoding="utf-8")
         config = self.codex_home / "config.toml"
         config.write_text('model = "pinned"\n', encoding="utf-8")
+        self._assert_ok(self._install())
         user_cfg = self.data_dir / "workbench-config.json"
         user_cfg.write_text('{"defaults": {"effort": "xhigh"}}\n', encoding="utf-8")
 
@@ -111,6 +114,7 @@ class TestInstaller(unittest.TestCase):
             self.assertTrue((self.installed / name).is_file(), name)
         self.assertFalse((self.installed / "ui-src").exists())
         self.assertIn("custom user worker", existing_worker.read_text(encoding="utf-8"))
+        self.assertEqual(self._receipt()["profileMeta"], {"path": str(existing_worker), "managed": False})
 
         self._assert_ok(self._uninstall("--keep-data"))
         self.assertFalse(self.installed.exists())
@@ -120,6 +124,84 @@ class TestInstaller(unittest.TestCase):
         self._assert_ok(self._uninstall())
         self.assertFalse(self.data_dir.exists())
         self.assertTrue(config.is_file())
+
+    def _receipt(self) -> dict:
+        return json.loads((self.installed / installer.INSTALL_RECEIPT_FILENAME).read_text(encoding="utf-8"))
+
+    def test_python_version_rejected_before_argument_handling(self) -> None:
+        for module in (installer, uninstaller):
+            with (self.subTest(module=module.__name__), mock.patch.object(module.sys, "version_info", (3, 10)),
+                  mock.patch.object(module, "parse_args") as parse, mock.patch.object(module, "_safe_print") as output):
+                self.assertEqual(module.main(), 1)
+                parse.assert_not_called()
+                output.assert_called_once_with("Error: Python 3.11+ is required.", error=True)
+
+    def test_explicit_python_is_validated_before_writing(self) -> None:
+        exe = self.root / "not-a-python"
+        args = ["install.py", "--plugins-dir", str(self.root / "missing"), "--python", str(exe)]
+        invalid = subprocess.CompletedProcess([], 1)
+        with mock.patch.object(sys, "argv", args), mock.patch.object(installer.subprocess, "run", return_value=invalid):
+            with self.assertRaisesRegex(ValueError, r"Python 3\.11\+"):
+                installer.main()
+        self.assertFalse((self.root / "missing").exists())
+
+    def test_profile_receipt_refreshes_only_untouched_managed_profiles(self) -> None:
+        self.data_dir.rmdir()
+        self._assert_ok(self._install("--python", sys.executable))
+        worker = self.codex_home / "worker.config.toml"
+        receipt = self._receipt()
+        self.assertEqual(receipt["product"], "agy-codex")
+        self.assertEqual(receipt["pythonExecutable"], sys.executable)
+        self.assertEqual(receipt["dataDir"], str(self.data_dir))
+        self.assertEqual(receipt["codexHome"], str(self.codex_home))
+        self.assertEqual(json.loads((self.data_dir / installer.DATA_RECEIPT_FILENAME).read_bytes())["product"], "agy-codex")
+        mcp_cfg = json.loads((self.installed / "mcp_config.json").read_bytes())
+        self.assertEqual(mcp_cfg["mcpServers"]["codex"]["env"]["CODEX_HOME"], str(self.codex_home))
+        self.assertEqual(receipt["profileMeta"], {"path": str(worker), "sha256": installer.sha256_file(worker), "managed": True})
+        template = self.repo / "profiles" / "worker.config.toml"
+        template.write_bytes(b"# new template\n")
+        self._assert_ok(self._install())
+        self.assertEqual(worker.read_bytes(), template.read_bytes())
+        self.assertEqual(self._receipt()["profileMeta"]["sha256"], installer.sha256_file(template))
+        worker.write_bytes(b"# manual edit\n")
+        self._assert_ok(self._install())
+        self.assertEqual(self._receipt()["profileMeta"], {"path": str(worker), "managed": False})
+        worker.write_bytes(template.read_bytes())
+        template.write_bytes(b"# third template\n")
+        self._assert_ok(self._install())
+        self.assertEqual(worker.read_bytes(), b"# new template\n")
+        self.assertIs(self._receipt()["profileMeta"]["managed"], False)
+
+    def test_rebind_refreshes_only_python_binding_and_receipt_hashes(self) -> None:
+        self._assert_ok(self._install())
+        old = self._receipt()
+        env_root = self.root / "Python binding"
+        venv.create(env_root, with_pip=False)
+        py = env_root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        before = {path.relative_to(self.installed).as_posix(): path.read_bytes()
+                  for path in self.installed.rglob("*") if path.is_file()}
+        source_profile = self.repo / "profiles" / "worker.config.toml"
+        source_profile.write_bytes(b"# not for rebind\n")
+        self._assert_ok(self._install("--rebind-python", "--python", str(py), "--force"))
+        worker = self.codex_home / "worker.config.toml"
+        self.assertNotEqual(worker.read_bytes(), source_profile.read_bytes())
+        receipt = self._receipt()
+        self.assertEqual(receipt["pythonExecutable"], str(py))
+        old["pythonExecutable"] = str(py)
+        for entry in old["files"]:
+            name = entry["path"]
+            if name in {"mcp_config.json", "hooks.json"}:
+                entry["sha256"] = installer.sha256_file(self.installed / name)
+            else:
+                self.assertEqual((self.installed / name).read_bytes(), before[name])
+        self.assertEqual(receipt, old)
+        hooks = json.loads((self.installed / "hooks.json").read_bytes())["agy-codex-router"]
+        prefix = installer._hook_prefix(str(py), self.installed / "server" / "routing_hook.py")
+        self.assertEqual(hooks["SessionStart"][0]["command"], prefix + "SessionStart")
+        self.assertEqual(hooks["PreToolUse"][0]["hooks"][0]["command"], prefix + "PreToolUse")
+        cfg = json.loads((self.installed / "mcp_config.json").read_bytes())["mcpServers"]["codex"]
+        self.assertEqual(cfg["command"], str(py))
+        self.assertEqual(cfg["env"]["CODEX_HOME"], str(self.codex_home))
 
     def test_commit_sha_receipt_prefers_explicit_value(self) -> None:
         receipt = self.installed / ".agy-codex-install.json"
@@ -151,7 +233,7 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse(stale_file.exists())
         self._assert_ok(self._install("--force"))
         self.assertEqual(existing_worker.read_bytes(), (self.repo / "profiles/worker.config.toml").read_bytes())
-        self.assertEqual(list(self.home.glob(".agy-codex-*")), [])
+        self.assertEqual(list(self.plugins_dir.glob(".agy-codex-*")), [])
 
     def test_force_refuses_symlink_worker_profile(self) -> None:
         target = self.root / "target.toml"
@@ -189,6 +271,33 @@ class TestInstaller(unittest.TestCase):
         self._assert_refused(self._uninstall(), "not marked as Agy Codex")
         self.assertEqual(json.loads(metadata.read_text(encoding="utf-8"))["name"], "other-plugin")
         self.assertTrue(marker.is_file())
+
+    def test_invalid_install_receipt_cannot_authorize_install_or_uninstall(self) -> None:
+        self.installed.mkdir()
+        receipt = self.installed / installer.INSTALL_RECEIPT_FILENAME
+        sentinel = self.installed / "user.txt"
+        sentinel.touch()
+        for invalid in ('{}', '[]', '{"product": "other"}', 'not JSON'):
+            with self.subTest(invalid=invalid):
+                receipt.write_text(invalid, encoding="utf-8")
+                self._assert_refused(self._install(), "not marked as Agy Codex")
+                self._assert_refused(self._uninstall("--keep-data"), "not marked as Agy Codex")
+                self.assertTrue(sentinel.is_file())
+
+    def test_profile_writability_is_checked_before_switch(self) -> None:
+        self._assert_ok(self._install())
+        worker = self.codex_home / "worker.config.toml"
+        before = (self.installed / installer.INSTALL_RECEIPT_FILENAME).read_bytes()
+        access = os.access
+        for blocked in (worker, worker.parent):
+            with (self.subTest(blocked=blocked),
+                  mock.patch.object(installer.os, "access", side_effect=lambda p, m: p != blocked and access(p, m)),
+                  mock.patch.object(installer.os, "replace") as replace):
+                with self.assertRaisesRegex(PermissionError, "not writable"):
+                    installer.install_plugin(self.repo, self.plugins_dir, target_profile=worker)
+                replace.assert_not_called()
+            self.assertEqual((self.installed / installer.INSTALL_RECEIPT_FILENAME).read_bytes(), before)
+            self.assertEqual(list(self.plugins_dir.glob(".agy-codex-*")), [])
 
     def test_accepts_legacy_install_with_plugin_manifest(self) -> None:
         self.installed.mkdir()
@@ -239,7 +348,7 @@ class TestInstaller(unittest.TestCase):
         self._assert_refused(self._install(), "Installation failed")
         self.assertEqual((self.installed / "hooks.json").read_bytes(), old_hooks)
         self.assertEqual((self.installed / ".agy-codex-install.json").read_bytes(), old_receipt)
-        self.assertEqual(list(self.home.glob(".agy-codex-*")), [])
+        self.assertEqual(list(self.plugins_dir.glob(".agy-codex-*")), [])
 
     def test_failed_switch_restores_old_install(self) -> None:
         self._assert_ok(self._install())
@@ -248,9 +357,12 @@ class TestInstaller(unittest.TestCase):
         replace = os.replace
 
         def fail_switch(source: Path, target: Path) -> None:
+            if source == self.installed:
+                self.assertEqual(target.parent, self.plugins_dir)
+                self.assertTrue(target.name.startswith(".agy-codex-backup-"))
             if source.name.startswith(".agy-codex-stage-"):
                 self.assertFalse(self.installed.exists())
-                self.assertEqual(source.parent, self.plugins_dir.parent)
+                self.assertEqual(source.parent, self.plugins_dir)
                 self.assertTrue((source / ".agy-codex-install.json").is_file())
                 raise OSError("simulated switch failure")
             replace(source, target)
@@ -259,16 +371,16 @@ class TestInstaller(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "simulated switch failure"):
                 installer.install_plugin(self.repo, self.plugins_dir)
         self.assertTrue(sentinel.is_file())
-        self.assertEqual(list(self.home.glob(".agy-codex-*")), [])
+        self.assertEqual(list(self.plugins_dir.glob(".agy-codex-*")), [])
 
     def test_unicode_paths_and_absolute_hook_commands(self) -> None:
         self.plugins_dir = self.home / "Plugin 安装"
         self.codex_home = self.home / "Codex 安装"
         self.data_dir = self.root / "Data 安装"
         self.data_dir.mkdir()
-        (self.data_dir / "workbench-config.json").write_text('{"enabled": false}', encoding="utf-8")
         self.installed = self.plugins_dir / "agy-codex"
         self._assert_ok(self._install(io_encoding="ascii"))
+        (self.data_dir / "workbench-config.json").write_text('{"enabled": false}', encoding="utf-8")
 
         server = json.loads((self.installed / "mcp_config.json").read_text(encoding="utf-8"))
         py_cmd = server["mcpServers"]["codex"]["command"]
@@ -346,10 +458,20 @@ class TestInstaller(unittest.TestCase):
                 self.assertTrue((self.installed / ".agy-codex-install.json").is_file())
 
     def test_uninstall_rejects_unmarked_nonempty_custom_data(self) -> None:
-        self._assert_ok(self._install())
+        self.data_dir = self.data_dir / "agy-codex"
+        (self.data_dir / "runs").mkdir(parents=True)
         unrelated = self.data_dir / "unrelated.txt"
         unrelated.touch()
-        self._assert_refused(self._uninstall(), "not marked as Agy Codex")
+        marker = self.data_dir / installer.DATA_RECEIPT_FILENAME
+        result = self._install()
+        self._assert_ok(result)
+        self.assertIn("no receipt written", result.stderr)
+        self.assertFalse(marker.exists())
+        for invalid in ('{}', '[]', '{"name": "agy-codex"}', 'not JSON'):
+            marker.write_text(invalid, encoding="utf-8")
+            self._assert_ok(self._install())
+            self.assertEqual(marker.read_text(encoding="utf-8"), invalid)
+            self._assert_refused(self._uninstall(), "not marked as Agy Codex")
         self.assertTrue(unrelated.is_file())
         self.assertTrue(self.installed.is_dir())
 
@@ -374,6 +496,13 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse(managed_file.exists())
         self.assertEqual(uncommitted.read_text(encoding="utf-8"), "keep me")
         self.assertTrue(unrelated.is_file())
+        marker = self.data_dir / installer.DATA_RECEIPT_FILENAME
+        self.assertTrue(marker.is_file())
+        uncommitted.unlink()
+        worktree.rmdir()
+        self._assert_ok(self._uninstall())
+        self.assertFalse(marker.exists())
+        self.assertEqual(list(self.data_dir.iterdir()), [unrelated])
 
     def test_uninstall_removes_empty_worktrees_directory(self) -> None:
         self._assert_ok(self._install())
