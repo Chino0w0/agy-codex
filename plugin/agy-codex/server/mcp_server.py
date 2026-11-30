@@ -2381,15 +2381,15 @@ class RunManager:
     def _reply_locked(self, groups, run_id, prompt, request_id, images, *, model_visible):
         group_id, group = self._group_for_run(groups, run_id)
         fail = lambda reason, error: self._transition_error(run_id, group_id, reason, error)
-        if model_visible and group:
-            if group.get("origin") != "agent":
-                return fail("user_thread_forbidden", "A model cannot reply to a user thread.")
-            scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
-            if scope and group.get("parent_session_id") not in (scope, "unscoped"):
-                return fail("session_scope_mismatch", "The run belongs to a different conversation.")
+        if model_visible and group and group.get("origin") != "agent":
+            return fail("user_thread_forbidden", "A model cannot reply to a user thread.")
         enabled = codex_catalog.load_workbench_config(self.data_dir).get("enabled", True)
         if not enabled and (model_visible or not group or group.get("origin") != "user"):
             return fail("disabled", "Codex subagent dispatch is paused (enabled=false).")
+        if model_visible and group:
+            scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+            if scope and group.get("parent_session_id") not in (scope, "unscoped"):
+                return fail("session_scope_mismatch", "The run belongs to a different conversation.")
         if not group:
             return fail("not_resumable", "The run has no plugin-owned thread group.")
         payload_hash = self._hash_payload(["reply", run_id, prompt, images or []])
@@ -2698,6 +2698,8 @@ class RunManager:
                     grp["title"] = ptitle
 
         sessions = sorted(grouped.values(), key=lambda g: g["latest_started_at"], reverse=True)
+        for sess in sessions:
+            sess["groups"] = self.group_summaries(sess["runs"])
         wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
         retention_hours = int((wb_cfg.get("mapping") or {}).get("retention_hours", 24))
         return {
@@ -3166,6 +3168,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "custom_models": {"type": "array"},
                 "excluded_models": {"type": "array"},
                 "presets": {"type": "object"},
+                "disabled_presets": {"type": "array", "items": {"type": "string"}},
             },
         },
         "_meta": {"ui": {"visibility": ["app"]}},
@@ -3507,6 +3510,7 @@ class McpServer:
                 "active_runs": sum(1 for r in scoped_runs if r.get("status") == "running"),
                 "max_concurrent_runs": int((wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5)),
                 "runs": scoped_runs,
+                "groups": self.manager.group_summaries(scoped_runs),
             })
 
         if name == "check_for_updates":
@@ -3626,6 +3630,7 @@ class McpServer:
             all_disk = self.manager.list_runs(limit=500, include_closed=True)
             closed_24h = sum(1 for r in all_disk if (r.get("closed") or r.get("closed_at")))
             res["runs"] = runs
+            res["groups"] = self.manager.group_summaries(runs)
             res["scope_session_id"] = scope_sid
             res["total_unclosed_runs"] = len(all_unclosed)
             res["other_sessions_runs"] = max(0, len(all_unclosed) - len(runs)) if scope_sid else 0

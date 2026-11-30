@@ -133,10 +133,12 @@ class TestMcpServerAndRunner(unittest.TestCase):
             "CODEX_HOME": os.environ.get("CODEX_HOME"),
             "AGY_CODEX_DATA_DIR": os.environ.get("AGY_CODEX_DATA_DIR"),
             "CODEX_BIN": os.environ.get("CODEX_BIN"),
+            "ANTIGRAVITY_CONVERSATION_ID": os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
         }
         os.environ["CODEX_HOME"] = str(self.codex_home)
         os.environ["AGY_CODEX_DATA_DIR"] = str(self.data_dir)
         os.environ["CODEX_BIN"] = str(self.fake_bin)
+        os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
 
         self.manager = mcp_server.RunManager(data_dir=self.data_dir, codex_home=self.codex_home)
         self.server = mcp_server.McpServer(manager=self.manager)
