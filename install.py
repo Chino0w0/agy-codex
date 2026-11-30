@@ -31,6 +31,8 @@ from typing import Any
 
 INSTALL_RECEIPT_FILENAME = ".agy-codex-install.json"
 DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
+SIDECAR_CONFIG = "sidecars/workbench/sidecar.json"
+UI_LAYOUTS = ("mcp-default", "sidecar-capsule")
 
 
 def parse_args() -> argparse.Namespace:
@@ -59,6 +61,10 @@ def parse_args() -> argparse.Namespace:
         "--skip-doctor",
         action="store_true",
         help="Skip running `codex_run.py doctor` after installation.",
+    )
+    parser.add_argument(
+        "--ui-layout", choices=UI_LAYOUTS, default="mcp-default",
+        help="Install the MCP-only layout (default) or enable the native read-only sidecar capsule.",
     )
     parser.add_argument("--python", metavar="PATH", help="Bind the plugin to this Python 3.11+ interpreter.")
     parser.add_argument(
@@ -214,6 +220,7 @@ def _write_json(path: Path, payload: Any) -> None:
 def _build_plugin(
     repo_root: Path, src_plugin: Path, stage: Path, target_plugin: Path, *, py_cmd: str,
     profile_meta: dict[str, Any], codex_home: Path | None, data_dir: Path | None, commit_sha: str | None,
+    ui_layout: str,
 ) -> dict[str, Any]:
     plugin_meta = json.loads((src_plugin / "plugin.json").read_text(encoding="utf-8"))
     shutil.copy2(src_plugin / "plugin.json", stage / "plugin.json")
@@ -239,11 +246,26 @@ def _build_plugin(
         ))
         receipt_files.append({"path": "hooks.json", "sha256": sha256_file(stage / "hooks.json")})
 
-    for sub in ("assets", "rules", "skills", "server"):
+    subdirs = ("assets", "rules", "skills", "server")
+    if ui_layout == "sidecar-capsule":
+        subdirs += ("sidecars",)
+    for sub in subdirs:
         src_sub = src_plugin / sub
         if src_sub.is_dir():
             for entry in copy_tree_clean(src_sub, stage / sub):
                 receipt_files.append({"path": f"{sub}/{entry['path']}", "sha256": entry["sha256"]})
+
+    if ui_layout == "sidecar-capsule":
+        sidecar_script = Path("server/sidecar_server.py")
+        if not (stage / sidecar_script).is_file():
+            raise FileNotFoundError(f"Missing sidecar server at {src_plugin / sidecar_script}")
+        sidecar_path = stage / SIDECAR_CONFIG
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        sidecar["command"] = py_cmd
+        sidecar["args"] = [str(target_plugin / sidecar_script), "--data-dir", str(data_dir)]
+        _write_json(sidecar_path, sidecar)
+        next(item for item in receipt_files if item["path"] == SIDECAR_CONFIG)["sha256"] = sha256_file(sidecar_path)
+        make_executable(stage / sidecar_script)
 
     for script_name in ("mcp_server.py", "codex_run.py", "routing_hook.py"):
         make_executable(stage / "server" / script_name)
@@ -255,6 +277,7 @@ def _build_plugin(
         "installedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "sourceRoot": str(repo_root),
         "pythonExecutable": py_cmd,
+        "uiLayout": ui_layout,
         "profileMeta": profile_meta,
         "files": receipt_files,
     }
@@ -378,6 +401,17 @@ def _sync_staged_in_place(stage: Path, target_plugin: Path, backup: Path) -> Ite
             keep_backup = True
             raise OSError(f"In-place install rollback failed; check backup at {backup}: {'; '.join(errors)}")
         raise
+    else:
+        if Path(SIDECAR_CONFIG) in old_managed.keys() - new_managed:
+            # 提交后只清理空目录，不移除用户放入的其他文件。
+            sidecars = target_plugin / "sidecars"
+            workbench = sidecars / "workbench"
+            if not _is_link_or_reparse_point(sidecars) and not _is_link_or_reparse_point(workbench):
+                for directory in (workbench, sidecars):
+                    try:
+                        directory.rmdir()
+                    except OSError:
+                        pass
     finally:
         if not keep_backup:
             _clean_temp_tree(backup)
@@ -430,8 +464,10 @@ def _commit_profile_and_receipt(
 def install_plugin(
     repo_root: Path, plugins_dir: Path, *, commit_sha: str | None = None, py_cmd: str | None = None,
     target_profile: Path | None = None, force: bool = False, codex_home: Path | None = None,
-    data_dir: Path | None = None,
+    data_dir: Path | None = None, ui_layout: str = "mcp-default",
 ) -> Path:
+    if ui_layout not in UI_LAYOUTS:
+        raise ValueError(f"Unknown UI layout: {ui_layout}")
     src_plugin = (repo_root / "plugin" / "agy-codex").resolve()
     plugins_dir = plugins_dir.resolve()
     target_plugin = plugins_dir / "agy-codex"
@@ -447,6 +483,8 @@ def install_plugin(
             "Run `npm install && npm run build` inside plugin/agy-codex/ui-src first."
         )
 
+    if ui_layout == "sidecar-capsule" and data_dir is None:
+        data_dir = _default_data_dir()
     if data_dir is not None:
         _ensure_data_receipt(data_dir, src_plugin)
         data_dir = data_dir.resolve()
@@ -469,8 +507,9 @@ def install_plugin(
                 profile_meta.update(managed=True, sha256=sha256_file(staged_profile))
         source_commit = commit_sha if commit_sha is not None else _detect_git_commit(repo_root)
         receipt = _build_plugin(
-            repo_root, src_plugin, stage, target_plugin, py_cmd=py_cmd or sys.executable,
+            repo_root, src_plugin, stage, target_plugin, py_cmd=os.path.abspath(py_cmd or sys.executable),
             profile_meta=profile_meta, codex_home=codex_home, data_dir=data_dir, commit_sha=source_commit,
+            ui_layout=ui_layout,
         )
         _validate_plugin_target(target_plugin, src_plugin)
         if staged_profile is not None:
@@ -570,6 +609,10 @@ def _codex_home(explicit_path: str | None = None) -> Path:
     return Path(explicit_path or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
 
 
+def _default_data_dir() -> Path:
+    return Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+
+
 def _ensure_data_receipt(path: Path, src_plugin: Path) -> None:
     # 使用同一份运行时策略；仅加载本次安装的可信源码，不加载目标目录内的模块。
     catalog = runpy.run_path(str(src_plugin / "server" / "codex_catalog.py"))
@@ -602,12 +645,25 @@ def _rebind_python(target: Path, source: Path, py_cmd: str) -> None:
     hooks_cfg = _rewrite_hook_commands(hooks_cfg, _hook_prefix(old_python, script), new_prefix)
     hooks_cfg = _rewrite_hook_commands(hooks_cfg, "python3 server/routing_hook.py ", new_prefix)
 
+    payloads = dict(zip(names, (mcp_cfg, hooks_cfg)))
+    sidecar_path = target / SIDECAR_CONFIG
+    if any(_is_link_or_reparse_point(path) for path in (sidecar_path.parent.parent, sidecar_path.parent, sidecar_path)):
+        raise ValueError("The installed sidecar configuration must not be a symlink or reparse point.")
+    sidecar_entries = sum(item.get("path") == SIDECAR_CONFIG for item in entries)
+    if os.path.lexists(sidecar_path) or sidecar_entries:
+        sidecar = _read_object(sidecar_path)
+        if not sidecar or sidecar_entries != 1:
+            raise ValueError("Rebinding requires a valid sidecar configuration listed exactly once in the install receipt.")
+        sidecar["command"] = py_cmd
+        payloads[SIDECAR_CONFIG] = sidecar
+        names += (SIDECAR_CONFIG,)
+
     with tempfile.TemporaryDirectory(prefix=".agy-codex-rebind-", dir=target.parent) as stage_name:
         stage = Path(stage_name)
-        payloads = dict(zip(names, (mcp_cfg, hooks_cfg)))
         for item in entries:
             name = item.get("path")
             if name in names:
+                (stage / name).parent.mkdir(parents=True, exist_ok=True)
                 _write_json(stage / name, payloads[name])
                 item["sha256"] = sha256_file(stage / name)
         receipt["pythonExecutable"] = py_cmd
@@ -647,6 +703,8 @@ def main() -> int:
 
     codex_home = _codex_home(args.codex_home)
     data_dir = Path(args.data_dir).expanduser().absolute() if args.data_dir is not None else None
+    if args.ui_layout == "sidecar-capsule" and data_dir is None:
+        data_dir = _default_data_dir()
     target_profile = codex_home / "worker.config.toml"
     total_steps = 2 + (0 if args.skip_doctor else 1)
 
@@ -655,7 +713,7 @@ def main() -> int:
     codex_run_path = install_plugin(
         repo_root, plugins_dir, commit_sha=args.commit_sha, py_cmd=py_cmd,
         target_profile=target_profile, force=args.force,
-        codex_home=codex_home if args.codex_home is not None else None, data_dir=data_dir,
+        codex_home=codex_home if args.codex_home is not None else None, data_dir=data_dir, ui_layout=args.ui_layout,
     )
 
     legacy_plugin = plugins_dir / "codex-in-anti"
