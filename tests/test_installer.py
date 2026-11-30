@@ -54,7 +54,7 @@ class TestInstaller(unittest.TestCase):
             "plugin.json", "hooks.json", "mcp_config.json", "rules/AGENTS.md",
             "skills/codex-dispatch/SKILL.md", "server/routing_hook.py", "server/codex_run.py",
             "server/codex_catalog.py", "server/codex_telemetry.py",
-            "server/sidecar_server.py", "sidecars/workbench/sidecar.json",
+            "server/sidecar_server.py", "server/mcp_server.py", "server/codex_updater.py", "sidecars/workbench/sidecar.json",
         ):
             dest = self.source_plugin / name
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -121,8 +121,7 @@ class TestInstaller(unittest.TestCase):
         ):
             self.assertTrue((self.installed / name).is_file(), name)
         self.assertFalse((self.installed / "ui-src").exists())
-        self.assertFalse((self.installed / "sidecars").exists())
-        self.assertEqual(self._receipt()["uiLayout"], "mcp-default")
+        self._assert_sidecar(Path(sys.executable), self.data_dir)
         self.assertIn("custom user worker", existing_worker.read_text(encoding="utf-8"))
         self.assertEqual(self._receipt()["profileMeta"], {"path": str(existing_worker), "managed": False})
 
@@ -200,7 +199,7 @@ class TestInstaller(unittest.TestCase):
         old["pythonExecutable"] = str(py)
         for entry in old["files"]:
             name = entry["path"]
-            if name in {"mcp_config.json", "hooks.json"}:
+            if name in {"mcp_config.json", "hooks.json", "sidecars/workbench/sidecar.json"}:
                 entry["sha256"] = installer.sha256_file(self.installed / name)
             else:
                 self.assertEqual((self.installed / name).read_bytes(), before[name])
@@ -224,6 +223,8 @@ class TestInstaller(unittest.TestCase):
         self.assertTrue(Path(config["command"]).is_absolute())
         self.assertEqual(config["command"], str(py))
         self.assertEqual(config["args"], [str(script), "--data-dir", str(data.resolve())])
+        args = json.loads((self.installed / "mcp_config.json").read_bytes())["mcpServers"]["codex"]["args"]
+        self.assertEqual(args[args.index("--data-dir") + 1], str(data.resolve()))
         self.assertEqual(
             [item["sha256"] for item in receipt["files"] if item["path"] == relative],
             [hashlib.sha256(payload).hexdigest()],
@@ -234,9 +235,10 @@ class TestInstaller(unittest.TestCase):
 
     def test_sidecar_capsule_layout_switch_rebind_and_receipt_hash(self) -> None:
         self.data_dir = self.root / "Data with spaces"
-        self._assert_ok(self._install())
+        self._assert_ok(self._install("--ui-layout", "mcp-only"))
         self.assertFalse((self.installed / "sidecars").exists())
-        self._assert_ok(self._install("--ui-layout", "sidecar-capsule"))
+        self.assertEqual(self._receipt()["uiLayout"], "mcp-only")
+        self._assert_ok(self._install())
         config = self._assert_sidecar(Path(sys.executable), self.data_dir)
         venv_root = self.root / "Capsule Python"
         venv.create(venv_root, with_pip=False)
@@ -253,7 +255,7 @@ class TestInstaller(unittest.TestCase):
         self.env.pop("AGY_CODEX_DATA_DIR")
         self._assert_ok(self._run(
             "install.py", "--plugins-dir", str(self.plugins_dir), "--codex-home", str(self.codex_home),
-            "--skip-doctor", "--ui-layout", "sidecar-capsule",
+            "--skip-doctor",
         ))
         data = self.home / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
         self._assert_sidecar(Path(sys.executable), data)
@@ -803,7 +805,7 @@ class TestInstaller(unittest.TestCase):
             encoding="utf-8",
         )
         # First uninstall uses --keep-data WITHOUT passing --data-dir or AGY_CODEX_DATA_DIR
-        other_env = {**os.environ, "CODEX_HOME": str(self.codex_home)}
+        other_env = {**self.env, "CODEX_HOME": str(self.codex_home)}
         other_env.pop("AGY_CODEX_DATA_DIR", None)
         proc1 = subprocess.run(
             [sys.executable, str(self.repo / "uninstall.py"), "--plugins-dir", str(self.plugins_dir), "--keep-data"],

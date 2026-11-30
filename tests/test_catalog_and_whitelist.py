@@ -85,6 +85,29 @@ class TestCatalogAndWhitelist(unittest.TestCase):
         self.assertNotIn("model_catalog_json", ov_dict)
         self.assertEqual(meta["warnings"], [])
 
+    def test_custom_catalog_suppresses_cache_by_default_and_stably_orders_models(self) -> None:
+        (self.codex_home / "config.toml").write_text('model = "configured"\nmodel_catalog_json = "catalog.json"\n', encoding="utf-8")
+        for name, slugs in (("catalog.json", ["catalog-1", "catalog-2", "default"]),
+                            ("models_cache.json", ["cached-2", "catalog-2", "cached-1"])):
+            (self.codex_home / name).write_text(json.dumps({"models": [{"slug": slug} for slug in slugs]}), encoding="utf-8")
+        codex_catalog.save_workbench_config({"defaults": {"model": "default"},
+                                             "custom_models": [{"slug": "custom-2"}, {"slug": "custom-1"}]}, self.data_dir)
+
+        def discover():
+            found = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir)
+            self.assertTrue(found["models_cache_loaded"])
+            return [model["slug"] for model in found["models"]]
+
+        expected = ["default", "custom-2", "custom-1", "catalog-1", "catalog-2", "configured"]
+        self.assertEqual(discover(), expected)
+        codex_catalog.save_workbench_config({"mapping": {"include_models_cache": True}}, self.data_dir)
+        self.assertEqual(discover(), [*expected, "cached-2", "cached-1"])
+        with self.assertRaisesRegex(ValueError, "mapping.include_models_cache"):
+            codex_catalog.save_workbench_config({"mapping": {"include_models_cache": "true"}}, self.data_dir)
+        (self.codex_home / "config.toml").write_text('model = "configured"\n', encoding="utf-8")
+        codex_catalog.save_workbench_config({"mapping": {"include_models_cache": False}}, self.data_dir)
+        self.assertEqual(discover(), ["custom-2", "custom-1", "configured", "cached-2", "catalog-2", "cached-1"])
+
     def test_custom_relay_provider_and_secret_redaction(self) -> None:
         (self.codex_home / "config.toml").write_text(
             '\n'.join(
@@ -735,11 +758,11 @@ url = "{endpoint}"
 
     def test_install_receipt_validates_optional_ui_layout(self) -> None:
         path = self.root / ".agy-codex-install.json"
-        for layout in ("mcp-default", "sidecar-capsule", "sidecar", " sidecar-capsule", None, {}, 42):
+        for layout in ("mcp-default", "mcp-only", "sidecar-capsule", "sidecar", " sidecar-capsule", None, {}, 42):
             with self.subTest(layout=layout):
                 receipt = {"product": "agy-codex", "uiLayout": layout}
                 path.write_text(json.dumps(receipt), encoding="utf-8")
-                expected = receipt if layout in ("mcp-default", "sidecar-capsule") else {}
+                expected = receipt if layout in ("mcp-default", "mcp-only", "sidecar-capsule") else {}
                 self.assertEqual(codex_catalog.read_install_receipt(self.root), expected)
 
     def _sidecar_heartbeat(self) -> dict:

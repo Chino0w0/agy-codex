@@ -56,6 +56,8 @@ description: >-
 ## 失败归因与控制纪律（防死循环）
 
 1. 若 `ok=false`、`status="partial"`、`status="blocked"` 或测试未通过，先读取 `error` 与 `log_file` 定位根因（范围不清 / 缺上下文 / 沙箱限制 / 模型能力不足）：
-   - `partial` 表示未完成。审查现有 diff 与剩余项；若 `blocked` 或 `partial` 回传编号裁决单，一次裁决全部编号，用 `reply_codex_task(run_id, prompt, request_id, images?)` 在原线程补齐契约并继续执行。续聊可选传本地 PNG/JPEG 路径，不销毁重起。
+   - `partial` 表示未完成。审查现有 diff 与剩余项；若 `blocked` 或 `partial` 回传编号裁决单，一次裁决全部编号，用 `reply_codex_task(run_id, prompt, request_id, reply_token=..., images?)` 在原线程补齐契约并继续执行。续聊可选传本地 PNG/JPEG 路径，不销毁重起。
    - 同一问题没有新证据或无进展，或临时模式不支持续聊时，由主 Agent 接管，禁止盲目 R3。能确认是执行能力不足且需要更换执行者时，先确保原任务已停止，避免写冲突。
 2. **零盲信验收门禁**：无论 Codex 自报 `status: "done"` 与否，主 Agent 返回前必须核对 `changed_files`、`git diff` 与关键测试输出，由主 Agent 统一整合答复用户。
+
+Use the per-thread `reply_token` from the initial `start_codex_task` for every reply. The same token applies to `start_codex_task(session_id=...)` and is required when host conversation isolation is unavailable. Treat it as a secret: do not put it in prompts, files, or user-facing replies.

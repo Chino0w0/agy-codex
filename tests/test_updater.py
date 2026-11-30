@@ -387,8 +387,8 @@ class TestUpdater(unittest.TestCase):
     def test_plugin_install_preserves_target_layout(self) -> None:
         source = self.root / "source"
         source.mkdir()
-        (source / "install.py").write_text("# Supports --commit-sha and --ui-layout\n", encoding="utf-8")
-        for layout in ("mcp-default", "sidecar-capsule"):
+        (source / "install.py").write_text("# Supports --commit-sha and --ui-layout (including mcp-only)\n", encoding="utf-8")
+        for layout in ("mcp-default", "mcp-only", "sidecar-capsule"):
             self.write_json(self.receipt, {"product": "agy-codex", "uiLayout": layout})
             with mock.patch.object(updater.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
                 updater._plugin_install(source, self.plugin.parent, self.root / "codex-home", self.data, self.commit)

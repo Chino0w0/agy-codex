@@ -5,7 +5,7 @@
   ],
   "restart_policy": "on-failure",
   "display_name": "Agy Codex",
-  "description": "Read-only Agy Codex subagent progress monitor with native in-chat sidecar capsule support.",
+  "description": "Interactive Agy Codex workbench for monitoring and managing runs, browsing history and stats, and configuring models.",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback-only, read-only Agy Codex monitor; only its readiness file is mutable."""
+"""Loopback-only Agy Codex workbench with authenticated app tool access."""
 
 from __future__ import annotations
 
@@ -30,8 +30,29 @@ from typing import Any
 from urllib.parse import parse_qs
 
 
+SERVER_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT = SERVER_DIR.parent
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+import codex_catalog  # noqa: E402
+import codex_updater  # noqa: E402
+import mcp_server  # noqa: E402
+
+SERVER_VERSION = "1.6.1"
+STARTUP_COMMIT = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
+SIDECAR_ALLOWED_TOOLS = frozenset({
+    "open_codex_panel", "list_runs", "get_run_events", "get_history", "get_stats",
+    "get_workbench_config", "save_workbench_config", "toggle_codex_enabled",
+    "toggle_exclude_orchestrator", "toggle_intercept_native_subagents", "preview_resolved_command",
+    "run_doctor", "start_user_task", "send_followup", "retry_run", "get_clone_draft", "close_run",
+    "reopen_run", "cancel_run", "check_for_updates", "start_plugin_update", "get_update_status",
+})
+MAX_TOOL_BODY_BYTES = 256 * 1024
+
 READY_FILENAME = "sidecar-ready.json"
-CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"
+CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; "
+       "img-src 'self' data:; base-uri 'none'; form-action 'self'")
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_ID = 256
 TEXT_FIELDS = {
@@ -247,7 +268,12 @@ def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool
             "turns": turns,
         })
     groups.sort(key=lambda group: (group["turns"][-1]["started_at"] or 0, group["thread_group_id"]), reverse=True)
-    return {"groups": groups, "sessions": [{"id": key, "title": title} for key, title in sorted(sessions.items())]}
+    local = codex_updater.read_local_install_info(PLUGIN_ROOT)
+    return {
+        "groups": groups, "sessions": [{"id": key, "title": title} for key, title in sorted(sessions.items())],
+        "server_version": SERVER_VERSION, "server_commit": STARTUP_COMMIT,
+        "disk_version": local.get("current_version"), "disk_commit": local.get("current_commit"),
+    }
 
 
 def _query(raw: str) -> dict[str, list[str]]:
@@ -277,6 +303,8 @@ class SidecarHTTPServer(ThreadingHTTPServer):
         self.token = token.encode("utf-8", errors="surrogateescape")
         self.session = hmac.new(secrets.token_bytes(32), self.token, hashlib.sha256).hexdigest()
         super().__init__(("127.0.0.1", port), Handler)
+        self.manager = mcp_server.RunManager(data_dir, claim_storage=_ownership_receipt(data_dir) is not None)
+        self.mcp_server = mcp_server.McpServer(self.manager)
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         # 基类会输出异常栈；请求异常不应进入日志。
@@ -322,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
         raise AttributeError(name)
 
     def _method_not_allowed(self) -> None:
-        self._respond(405, b"Method Not Allowed\n", Allow="GET")
+        self._respond(405, b"Method Not Allowed\n", Allow="GET, POST")
 
     def _matches_token(self, value: str | None, *, header: bool = False) -> bool:
         if value is None:
@@ -356,7 +384,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send_error(401)
             else:
-                self._respond(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
+                self._respond(200, _workbench_html().encode("utf-8"), "text/html; charset=utf-8")
         elif not self._authenticated():
             self.send_error(401)
         elif path == "/healthz":
@@ -371,6 +399,66 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(200, data.encode("utf-8"), "application/json; charset=utf-8")
         else:
             self.send_error(404)
+
+
+    def do_POST(self) -> None:
+        if self.requestline.split()[1] != "/api/tool":
+            self._method_not_allowed()
+            return
+        if not self._authenticated():
+            self.send_error(401)
+            return
+        if self.headers.get_all("Origin") != [f"http://127.0.0.1:{self.server.server_port}"]:
+            self.send_error(403)
+            return
+        content_types = self.headers.get_all("Content-Type", [])
+        if len(content_types) != 1 or content_types[0].partition(";")[0].strip().lower() != "application/json":
+            self.send_error(415)
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+            self.send_error(400)
+            return
+        digits = lengths[0].lstrip("0") or "0"
+        if len(digits) > len(str(MAX_TOOL_BODY_BYTES)) or int(digits) > MAX_TOOL_BODY_BYTES:
+            self.send_error(413)
+            return
+        try:
+            length = int(digits)
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("Incomplete body")
+            body = json.loads(raw.decode("utf-8"), parse_constant=codex_catalog._reject_json_constant)
+            if not isinstance(body, dict):
+                raise ValueError("Expected a JSON object")
+        except (OSError, ValueError, RecursionError):
+            self.send_error(400)
+            return
+        tool = body.get("name")
+        if not isinstance(tool, str) or tool not in SIDECAR_ALLOWED_TOOLS:
+            self.send_error(403)
+            return
+        try:
+            arguments = body.get("arguments", {})
+            if not isinstance(arguments, dict):
+                raise ValueError("'arguments' must be an object.")
+            result = self.server.mcp_server._call_tool(tool, arguments)
+        except Exception as exc:
+            error = str(exc)
+            result = {"isError": True, "content": [{"type": "text", "text": error}],
+                      "structuredContent": {"error": error}}
+        self._respond(200, json.dumps(result).encode("ascii"), "application/json; charset=utf-8")
+
+
+def _workbench_html() -> str:
+    try:
+        html = (PLUGIN_ROOT / "assets" / "app.html").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        html = HTML
+    marker = '<meta name="agy-codex-surface" content="sidecar">'
+    if head_end := re.search(r"</head\s*>", html, re.IGNORECASE):
+        return html[:head_end.start()] + marker + "\n" + html[head_end.start():]
+    return marker + "\n" + html
 
 
 HTML = """<!doctype html>
@@ -482,7 +570,7 @@ def _positive_seconds(value: str) -> float:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the read-only Agy Codex sidecar monitor.")
+    parser = argparse.ArgumentParser(description="Run the interactive Agy Codex Sidecar workbench.")
     parser.add_argument("--data-dir", help="Absolute plugin data directory (or AGY_CODEX_DATA_DIR).")
     parser.add_argument("--heartbeat-interval", type=_positive_seconds, default=10)
     parser.add_argument("--heartbeat-ttl", type=_positive_seconds, default=30)
@@ -500,6 +588,8 @@ def main(argv: list[str] | None = None) -> int:
     except OSError:
         print("Agy Codex sidecar: could not bind the host web port on loopback.", file=sys.stderr)
         return 1
+    # The HTTP server holds the credential; don't inherit it in workbench subprocesses.
+    os.environ.pop("ANTIGRAVITY_SIDECAR_UI_TOKEN", None)
     with server:
         stopped = threading.Event()
 
@@ -515,10 +605,13 @@ def main(argv: list[str] | None = None) -> int:
             while not stopped.is_set():
                 server.handle_request()
         finally:
-            heartbeat.close()
-            atexit.unregister(heartbeat.close)
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
+            try:
+                server.manager.shutdown()
+            finally:
+                heartbeat.close()
+                atexit.unregister(heartbeat.close)
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
     return 0
 
 
