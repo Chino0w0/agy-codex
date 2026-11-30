@@ -8,6 +8,7 @@ import http.client
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -25,7 +26,6 @@ SERVER = Path(__file__).resolve().parents[1] / "plugin" / "agy-codex" / "server"
 PORT_ENV = "ANTIGRAVITY_SIDECAR_WEB_PORT"
 TOKEN_ENV = "ANTIGRAVITY_SIDECAR_UI_TOKEN"
 TOKEN = "host-secret+x/y&z"
-COOKIE = "agy_codex_sidecar_session"
 # Windows TerminateProcess 不派发 Python SIGTERM；以 stdin 触发真实 SIGINT 处理器。
 RUN_WITH_INTERRUPT = """
 import _thread, runpy, sys, threading
@@ -47,7 +47,8 @@ class TestSidecar(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.data = Path(temp.name).resolve() / "plugin data"
+        self.root = Path(temp.name).resolve()
+        self.data = self.root / "plugin data"
         self.data.mkdir()
         self.marker = self.data / ".agy-codex-data.json"
         write_json(self.marker, {"product": "agy-codex", "schema_version": 1, "created_at": "2026-01-01T00:00:00Z"})
@@ -133,34 +134,38 @@ class TestSidecar(unittest.TestCase):
             self.assertFalse(handler._matches_token("wrong", header=True))
             self.assertTrue(compare.called)
 
-    def test_auth_cookie_and_security_headers_never_log_credentials(self) -> None:
+    def test_origin_session_auth_and_security_headers_never_log_credentials(self) -> None:
         proc = self._launch()
         bad = "BAD-TOKEN-DO-NOT-LOG"
-        for path, headers in [("/", {}), ("/healthz", {"x-sidecar-token": bad}),
-                              ("/?token=" + bad, {}), ("/api/snapshot?token=" + quote(TOKEN), {})]:
+        for path, headers in [("/healthz", {"x-sidecar-token": bad}), ("/?token=" + bad, {}),
+                              ("/api/snapshot?token=" + quote(TOKEN), {}), ("/api/snapshot", {})]:
             with self.subTest(path=path, headers=headers):
                 self.assertEqual(self._request("GET", path, headers)[0], 401)
         self.assertEqual(self._request("GET", "/healthz", {"x-sidecar-token": TOKEN})[0], 200)
         self.assertEqual(self._request("GET", "/healthz", {"Authorization": "Bearer " + TOKEN})[0], 200)
         code, redirect, body = self._request("GET", "/?token=" + quote(TOKEN, safe=""))
-        self.assertEqual((code, redirect["Location"], body), (302, "/", b""))
-        cookie = redirect["Set-Cookie"]
-        self.assertRegex(cookie, rf"^{COOKIE}=[a-f0-9]{{64}}; HttpOnly; SameSite=Strict; Path=/$")
-        self.assertNotIn(TOKEN, cookie)
-        code, page_headers, page = self._request("GET", "/", {"Cookie": cookie.split(";", 1)[0]})
+        self.assertEqual((code, body), (302, b""))
+        self.assertRegex(redirect["Location"], r"^/#sid=[a-f0-9]{64}$")
+        sid = redirect["Location"].split("=", 1)[1]
+        self.assertNotIn(TOKEN, redirect["Location"])
+        code, page_headers, page = self._request("GET", "/")
         self.assertEqual(code, 200)
         self.assertIn("完整工作台".encode(), page)
         self.assertNotIn(TOKEN.encode(), page)
-        self.assertEqual(self._request("GET", "/", {"Cookie": f"{COOKIE}=" + TOKEN})[0], 401)
-        denied = self._request("GET", "/")[1]
+        self.assertNotIn(sid.encode(), page)
+        self.assertEqual(self._request("GET", "/healthz", {"x-sidecar-token": sid})[0], 200)
+        code, snapshot_headers, body = self._request("GET", "/api/snapshot", {"Authorization": "Bearer " + sid})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["groups"], [])
+        denied = self._request("GET", "/healthz", {"Cookie": f"agy_codex_sidecar_session={sid}"})[1]
         with socket.create_connection(("127.0.0.1", self.port), timeout=2) as conn:
-            conn.sendall(b"GET /\r\n\r\n")
-            raw = conn.makefile("rb")
-            with raw:
+            conn.sendall(b"GET /healthz\r\n\r\n")
+            with conn.makefile("rb") as raw:
                 response = raw.read()
         self.assertIn(b"401 Unauthorized", response)
         self.assertIn(b"Cache-Control: no-store", response)
-        for headers in (redirect, page_headers, denied):
+        for headers in (redirect, page_headers, snapshot_headers, denied):
+            self.assertNotIn("Set-Cookie", headers)
             self.assertEqual(headers["Cache-Control"], "no-store")
             self.assertEqual(headers["Referrer-Policy"], "no-referrer")
             self.assertEqual(headers["Pragma"], "no-cache")
@@ -169,8 +174,94 @@ class TestSidecar(unittest.TestCase):
                              "script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:")
         out, err = self._stop(proc)
         self.assertEqual(proc.returncode, 0, err)
-        for secret in (bad, TOKEN, quote(TOKEN, safe=""), cookie.split(";", 1)[0]):
+        for secret in (bad, TOKEN, quote(TOKEN, safe=""), sid):
             self.assertNotIn(secret, out + err)
+
+    def test_headless_chromium_isolates_session_storage_between_ports_in_same_tab(self) -> None:
+        chrome = next((exe for name in ("chromium", "chromium-browser", "google-chrome", "chrome", "msedge")
+                       if (exe := shutil.which(name))), None)
+        if not chrome and os.name == "nt":
+            chrome = next((str(path) for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
+                           if (base := os.environ.get(env))
+                           for relative in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe")
+                           if (path := Path(base) / relative).is_file()), None)
+        node = shutil.which("node")
+        if not chrome or not node or subprocess.run([node, "-e", "process.exit(typeof WebSocket!=='function'?1:0)"],
+                                                    timeout=5, capture_output=True).returncode:
+            self.skipTest("Chromium and Node with built-in WebSocket are required for browser smoke coverage")
+        origins, sids = [], []
+        for _ in range(2):
+            self._launch()
+            origins.append(f"http://127.0.0.1:{self.port}")
+            _, headers, _ = self._request("GET", "/?token=" + quote(TOKEN, safe=""))
+            self.assertNotIn("Set-Cookie", headers)
+            sids.append(headers["Location"].split("=", 1)[1])
+        self.assertNotEqual(*sids)
+        self.assertEqual(self._request("GET", "/api/snapshot", {"Authorization": "Bearer " + sids[0]})[0], 401)
+        profile = self.root / "chromium-profile"
+        browser = subprocess.Popen([
+            chrome, "--headless", "--disable-gpu", "--disable-background-networking", "--disable-component-update",
+            "--no-first-run", "--no-default-browser-check", "--disable-sync", "--remote-debugging-port=0",
+            f"--user-data-dir={profile}", "about:blank",
+        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self._stop_browser, browser)
+        port_file = profile / "DevToolsActivePort"
+        deadline = time.monotonic() + 10
+        port = None
+        while time.monotonic() < deadline and browser.poll() is None:
+            if port_file.is_file():
+                if lines := port_file.read_text(encoding="utf-8").splitlines():
+                    port = lines[0]
+                    break
+            time.sleep(.05)
+        self.assertIsNotNone(port, f"Chromium did not publish its debugging port: {browser.poll()}")
+        program = r"""
+const [port,a,b,query,sidA,sidB]=process.argv.slice(1);
+(async()=>{
+  const tabs=await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const ws=new WebSocket(tabs.find(tab=>tab.type==='page').webSocketDebuggerUrl);
+  await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
+  let next=0;
+  const pending=new Map();
+  ws.onmessage=({data})=>{const msg=JSON.parse(data);if(pending.has(msg.id))pending.get(msg.id)(msg);};
+  const call=(method,params)=>new Promise((resolve,reject)=>{
+    const id=++next;pending.set(id,msg=>{pending.delete(id);msg.error?reject(msg.error):resolve(msg.result);});
+    ws.send(JSON.stringify({id,method,params}));
+  });
+  async function verify(url,origin,sid,notice){
+    await call('Page.navigate',{url});
+    for(let i=0;i<100;i++){
+      await new Promise(resolve=>setTimeout(resolve,50));
+      const r=await call('Runtime.evaluate',{returnByValue:true,expression:`({origin:location.origin,
+        url:location.href,sid:sessionStorage.getItem('agy_codex_sidecar_sid'),
+        notice:document.querySelector('#notice')?.textContent||''})`});
+      const data=r.result.value;
+      if(data?.origin===origin&&data.url===origin+'/'&&data.sid===sid&&data.notice.includes(notice))return;
+    }
+    throw new Error('Unexpected sessionStorage or snapshot state after navigation');
+  }
+  try{
+    await verify(a+query,a,sidA,'当前范围没有任务');
+    await verify(b+'/',b,null,'认证已失效');
+    await verify(b+query,b,sidB,'当前范围没有任务');
+    await verify(a+'/',a,sidA,'当前范围没有任务');
+    await verify(b+'/',b,sidB,'当前范围没有任务');
+  }finally{ws.close();}
+})().catch(error=>{console.error(error);process.exit(1);});
+"""
+        result = subprocess.run([node, "-e", program, port, *origins, "/?token=" + quote(TOKEN, safe=""), *sids],
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
+
+    @staticmethod
+    def _stop_browser(browser: subprocess.Popen) -> None:
+        if browser.poll() is None:
+            browser.terminate()
+        try:
+            browser.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            browser.kill()
+            browser.wait(timeout=5)
 
     def test_heartbeat_is_refreshed_secret_free_and_owned_by_this_instance(self) -> None:
         proc = self._launch(interval="0.07", ttl="2", use_env=True)

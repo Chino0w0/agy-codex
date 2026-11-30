@@ -24,7 +24,6 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from http import HTTPStatus
-from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -32,7 +31,6 @@ from urllib.parse import parse_qs
 
 
 READY_FILENAME = "sidecar-ready.json"
-SESSION_COOKIE = "agy_codex_sidecar_session"
 CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_ID = 256
@@ -334,35 +332,33 @@ class Handler(BaseHTTPRequestHandler):
         return (hmac.compare_digest(value.encode("latin-1"), self.server.token) or normalized) if header else normalized
 
     def _authenticated(self) -> bool:
-        if self._matches_token(self.headers.get("x-sidecar-token"), header=True):
+        def matches(value: str | None) -> bool:
+            return self._matches_token(value, header=True) or (
+                value is not None and hmac.compare_digest(value.encode("utf-8"), self.server.session.encode("ascii"))
+            )
+
+        if matches(self.headers.get("x-sidecar-token")):
             return True
         scheme, _, bearer = self.headers.get("Authorization", "").partition(" ")
-        if scheme.lower() == "bearer" and self._matches_token(bearer, header=True):
-            return True
-        cookie = SimpleCookie()
-        try:
-            cookie.load(self.headers.get("Cookie", ""))
-        except CookieError:
-            return False
-        session = cookie.get(SESSION_COOKIE)
-        return session is not None and hmac.compare_digest(session.value.encode("utf-8"), self.server.session.encode("ascii"))
+        return scheme.lower() == "bearer" and matches(bearer)
 
     def do_GET(self) -> None:
         # 使用原始 request-target，避免标准库将 // 前缀规范化成合法路由。
         path, _, query = self.requestline.split()[1].partition("?")
-        if path == "/" and query:
-            try:
-                tokens = _query(query).get("token", [])
-            except ValueError:
-                tokens = []
-            if len(tokens) == 1 and self._matches_token(tokens[0]):
-                cookie = f"{SESSION_COOKIE}={self.server.session}; HttpOnly; SameSite=Strict; Path=/"
-                self._respond(302, b"", Location="/", **{"Set-Cookie": cookie})
-                return
-        if not self._authenticated():
+        if path == "/":
+            if query:
+                try:
+                    tokens = _query(query).get("token", [])
+                except ValueError:
+                    tokens = []
+                if len(tokens) == 1 and self._matches_token(tokens[0]):
+                    self._respond(302, b"", Location=f"/#sid={self.server.session}")
+                else:
+                    self.send_error(401)
+            else:
+                self._respond(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
+        elif not self._authenticated():
             self.send_error(401)
-        elif path == "/":
-            self._respond(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/healthz":
             self._respond(200, b"OK\n")
         elif path == "/api/snapshot":
@@ -408,6 +404,14 @@ ol{margin:0 12px 10px;padding:0;list-style:none}li{border-top:1px solid var(--li
 </main>
 <script>
 'use strict';
+const sidKey='agy_codex_sidecar_sid';
+const incoming=/^#sid=([a-f0-9]{64})$/.exec(location.hash);
+let sid=incoming?.[1]||null;
+if(location.hash)history.replaceState(null,'','/');
+try{
+  if(sid)sessionStorage.setItem(sidKey,sid);
+  else sid=sessionStorage.getItem(sidKey);
+}catch(e){/* 受限容器禁用储存时，当前页面仍可用。 */}
 const scope=document.getElementById('scope'), closed=document.getElementById('closed');
 const groups=document.getElementById('groups'), notice=document.getElementById('notice');
 const statusLabels={running:'运行中',queued:'排队中',done:'已完成',failed:'失败',error:'错误',cancelled:'已取消',timeout:'已超时',unknown:'未知'};
@@ -440,7 +444,12 @@ async function refresh(){
   const params=new URLSearchParams({include_closed:closed.checked?'1':'0'});
   if(scope.value)params.set('parent_session_id',scope.value);
   try{
-    const response=await fetch(`api/snapshot?${params}`,{cache:'no-store',credentials:'same-origin'});
+    const headers=sid?{Authorization:`Bearer ${sid}`}:{ };
+    const response=await fetch(`/api/snapshot?${params}`,{cache:'no-store',credentials:'omit',headers});
+    if(response.status===401){
+      if(ticket===generation){groups.replaceChildren();notice.textContent='认证已失效，请从 Antigravity 重新打开';}
+      return;
+    }
     if(!response.ok)throw new Error('snapshot');
     const data=await response.json();if(ticket===generation)render(data);
   }catch(e){if(ticket===generation)notice.textContent='无法读取快照，请刷新或重新打开胶囊。';}

@@ -840,12 +840,14 @@ url = "{endpoint}"
         path.write_text(json.dumps({**legacy, "disabled_presets": ["adversarial-review", "fast"]}), encoding="utf-8")
         for config in (codex_catalog.load_workbench_config(self.data_dir),
                        codex_catalog.save_workbench_config({"enabled": False}, self.data_dir)):
-            self.assertNotIn("adversarial-review", config["presets"])
-            self.assertNotIn("fast", config["presets"])
+            self.assertIn("adversarial-review", config["presets"])
+            self.assertIn("fast", config["presets"])
+            self.assertNotIn("adversarial-review", codex_catalog.active_presets(config))
+            self.assertNotIn("fast", codex_catalog.active_presets(config))
             self.assertIn("audit", config["presets"])
         restored = codex_catalog.save_workbench_config({"disabled_presets": ["debug"]}, self.data_dir)
         self.assertIn("adversarial-review", restored["presets"])
-        self.assertNotIn("debug", restored["presets"])
+        self.assertNotIn("debug", codex_catalog.active_presets(restored))
         explicit = codex_catalog.save_workbench_config(
             {"disabled_presets": ["review"], "presets": {"review": {"label": "Explicit review"}}}, self.data_dir,
         )
@@ -853,6 +855,42 @@ url = "{endpoint}"
         for invalid in ("review", None, [1], ["review", False]):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "disabled_presets"):
                 codex_catalog.save_workbench_config({"disabled_presets": invalid}, self.data_dir)
+
+    def test_disabled_preset_keeps_custom_definition_and_cannot_dispatch(self) -> None:
+        customized = {"model": "sample", "effort": "low", "provider": "gateway"}
+        codex_catalog.save_workbench_config({"presets": {"review": customized}}, self.data_dir)
+        disabled = codex_catalog.save_workbench_config({"disabled_presets": ["review", " review "]}, self.data_dir)
+        self.assertEqual(disabled["disabled_presets"], ["review"])
+        catalog = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir)
+        self.assertNotIn("review", catalog["presets"])
+        self.assertNotIn("review", codex_catalog.active_presets(disabled))
+        self.assertEqual(catalog["workbench_config"]["presets"]["review"], disabled["presets"]["review"])
+        with self.assertRaisesRegex(ValueError, "Unknown preset"):
+            codex_catalog.resolve_effective_run_config(self.codex_home, self.data_dir, preset="review")
+        restored = codex_catalog.save_workbench_config({"disabled_presets": []}, self.data_dir)
+        active = codex_catalog.active_presets(restored)["review"]
+        self.assertEqual({key: active[key] for key in customized}, customized)
+
+    def test_private_home_receipt_does_not_claim_overlapping_or_nonempty_directory(self) -> None:
+        catalog = codex_catalog
+        catalog.ensure_data_receipt(self.data_dir)
+        private = catalog.get_private_codex_home(self.data_dir)
+        for source in (private, private / "personal", self.data_dir):
+            with self.subTest(source=source):
+                expected = "Private CODEX_HOME overlaps personal CODEX_HOME."
+                self.assertEqual(catalog.can_use_private_codex_home(source, self.data_dir), (False, expected))
+                with self.assertRaisesRegex(ValueError, "overlaps"):
+                    catalog.ensure_private_codex_home(self.data_dir, source)
+        private.mkdir()
+        personal = private / "auth.json"
+        personal.write_text("do not claim", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "valid ownership receipt"):
+            catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
+        self.assertFalse(catalog.is_managed_private_codex_home(private))
+        personal.unlink()
+        self.assertEqual(catalog.ensure_private_codex_home(self.data_dir, self.codex_home), private.resolve())
+        self.assertTrue(catalog.is_managed_private_codex_home(private))
+        self.assertEqual(catalog.ensure_private_codex_home(self.data_dir, self.codex_home), private.resolve())
 
     def test_private_codex_home_eligibility_uses_active_provider_and_copies_nothing(self) -> None:
         catalog = codex_catalog

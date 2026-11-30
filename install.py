@@ -702,7 +702,11 @@ def main() -> int:
         return 0
 
     codex_home = _codex_home(args.codex_home)
-    data_dir = Path(args.data_dir).expanduser().absolute() if args.data_dir is not None else None
+    raw_data_dir = args.data_dir
+    if raw_data_dir is None:
+        env_data_dir = os.environ.get("AGY_CODEX_DATA_DIR", "")
+        raw_data_dir = env_data_dir if env_data_dir.strip() else None
+    data_dir = Path(raw_data_dir).expanduser().absolute() if raw_data_dir is not None else None
     if args.ui_layout == "sidecar-capsule" and data_dir is None:
         data_dir = _default_data_dir()
     target_profile = codex_home / "worker.config.toml"
