@@ -1,4 +1,4 @@
-import type { CommandEvent, ErrorEvent, FileChangeEvent, RunSnapshot, TimelineEvent } from "../types";
+import type { CommandEvent, ErrorEvent, FileChangeEvent, RunSnapshot, ThreadGroupSummary, TimelineEvent } from "../types";
 import {
   ICONS,
   buildTimelineBlocks,
@@ -9,11 +9,29 @@ import {
   formatTokensBadge,
   formatTtlRemaining,
   getRunRole,
+  groupHead,
+  groupRunning,
+  MAX_RUN_IMAGES,
+  renderImagePathChips,
+  runThreadId,
   getRunStatusMeta,
   shortFileName,
   statusDotClass,
   summarizeGroup,
 } from "../utils";
+
+export interface FollowupDraft {
+  prompt: string;
+  images: string[];
+  imagesOpen?: boolean;
+  imageInput?: string;
+}
+
+export interface TransitionFeedback {
+  runId: string;
+  error: string;
+  offerClone?: boolean;
+}
 
 export interface TraceViewState {
   timelineEntries: TimelineEvent[];
@@ -23,7 +41,10 @@ export interface TraceViewState {
   traceExpandedOverrides: Map<string, boolean>;
   promptExpandedIds: Set<string>;
   provenanceExpandedIds: Set<string>;
-  composerDrafts: Map<string, string>;
+  followupDrafts: Map<string, FollowupDraft>;
+  retrySending: boolean;
+  pendingWriteRetryRunId: string | null;
+  transitionFeedback: TransitionFeedback | null;
   followupSending: boolean;
   userPinnedToBottom: boolean;
   canSendMessage: boolean;
@@ -33,6 +54,8 @@ export interface TraceViewState {
 
 export interface TraceRenderOptions {
   readOnly?: boolean;
+  inline?: boolean;
+  group?: ThreadGroupSummary | null;
 }
 
 function renderKindTag(kind: string): string {
@@ -165,12 +188,32 @@ export function renderHandoffFlat(run: RunSnapshot): string {
   </div>`;
 }
 
+export function canFollowup(run: RunSnapshot, group?: ThreadGroupSummary | null): boolean {
+  return Boolean(!run.expired && !run.closed && !group?.closed && run.status !== "running" &&
+    run.resumable && run.persist && run.session_id && (!group || (
+      group.head_run_id === run.run_id && !groupRunning(group) &&
+      (run.turn_index == null || run.turn_index >= group.turn_count)
+    )));
+}
+
+function renderTurnStrip(group: ThreadGroupSummary | null | undefined, activeRunId: string, readOnly: boolean): string {
+  if (!group || group.runs.length <= 1) return "";
+  return `<nav class="turn-strip custom-scroll" aria-label="查看对话轮次">${group.runs.map((turn, index) => {
+    const active = turn.run_id === activeRunId;
+    return `<button type="button" class="turn-pill${active ? " is-active" : ""}" ${readOnly ? "data-hselect" : "data-select-turn"}="${escapeHtml(turn.run_id)}" aria-current="${active ? "true" : "false"}">
+      <span class="${statusDotClass(turn.status)}" role="img" aria-label="${escapeHtml(getRunStatusMeta(turn.status).label)}"></span>
+      第 ${turn.turn_index ?? index + 1} 轮${turn.retry_of_run_id ? "<small>重试</small>" : ""}${turn.run_id === group.head_run_id ? "<small>最新</small>" : ""}
+    </button>`;
+  }).join("")}</nav>`;
+}
+
 export function renderTraceView(
   run: RunSnapshot,
   st: TraceViewState,
   opts: TraceRenderOptions = {},
 ): string {
   const readOnly = Boolean(opts.readOnly);
+  const group = opts.group;
   const elapsedSec =
     typeof run.duration_sec === "number"
       ? run.duration_sec
@@ -217,10 +260,19 @@ export function renderTraceView(
   const reqText = `${run.requested?.model || "默认"} / ${run.requested?.effort || "默认"}`;
   const effText = `${run.effective?.model || run.model || "默认"} / ${run.effective?.effort || run.effort || "默认"}`;
 
+  const homeMode = run.codex_home_mode === "private" ? "插件私有目录 (隔离不污染个人 Codex Desktop)"
+    : run.codex_home_mode === "shared" ? "共享个人 Codex 目录"
+      : run.codex_home_mode === "temporary" ? "临时无痕 (--ephemeral)" : run.codex_home_mode;
   const provenanceHtml = provOpen
     ? `<div class="prov-drawer">
         <div>所属大会话: <span class="prov-val">${escapeHtml(run.parent_session_title || run.parent_session_id || "当前会话")}</span></div>
         <div>运行 ID: <code>${escapeHtml(run.run_id)}</code></div>
+        <div>线程组: <code>${escapeHtml(group?.thread_group_id || runThreadId(run))}</code> (第 ${run.turn_index ?? 1} 轮)</div>
+        ${homeMode ? `<div>Codex 存储: <span class="prov-val">${escapeHtml(homeMode)}</span></div>` : ""}
+        ${run.persist_fallback_reason ? `<div class="prov-full banner-warn">持久化降级: ${escapeHtml(run.persist_fallback_reason)}</div>` : ""}
+        ${run.retry_of_run_id ? `<div>重试自: <code>${escapeHtml(run.retry_of_run_id)}</code></div>` : ""}
+        ${run.cloned_from_run_id ? `<div>新建自: <code>${escapeHtml(run.cloned_from_run_id)}</code></div>` : ""}
+        ${run.images?.length ? `<div class="prov-full">图片附件<ul>${run.images.map((image) => `<li>${escapeHtml(image.name)}: <code>${escapeHtml(image.path)}</code></li>`).join("")}</ul></div>` : ""}
         <div>请求参数: <span class="prov-val">${escapeHtml(reqText)}</span></div>
         <div>实际生效: <span class="prov-val">${escapeHtml(effText)}</span></div>
         <div>实测模型: <span class="prov-val">${escapeHtml(observedText)}</span></div>
@@ -300,8 +352,8 @@ export function renderTraceView(
       </div>`
     : "";
 
-  // 只读详情切换时，上一任务的时间线和展开状态不可用于新任务。
-  const timelineMatches = !readOnly || st.timelineRunId === run.run_id;
+  // 任何视图中，上一轮的时间线和展开状态都不能用于新轮。
+  const timelineMatches = st.timelineRunId === run.run_id;
   const events = timelineMatches ? st.timelineEntries : (run.events ?? []).filter((ev) => ev.kind !== "session" && ev.kind !== "turn_done");
   const timelineLoading = !timelineMatches && !Array.isArray(run.events) && !run.expired;
   const expandedCmdIds = timelineMatches ? st.expandedCmdIds : new Set<string>();
@@ -384,7 +436,20 @@ export function renderTraceView(
     ? `<button type="button" class="btn btn-sm" id="send-review-msg-btn">发给主 Agent 复核</button>`
     : "";
 
-  // Footer
+  const runId = escapeHtml(run.run_id);
+  const head = group ? groupHead(group) : run;
+  const retryDisabled = run.expired ? "原冻结契约已过期" : run.status === "running" ? "当前轮正在运行" : st.retrySending ? "正在发起重试" : "";
+  const retryButton = opts.inline ? "" : `<button type="button" class="btn btn-sm" data-retry-run="${runId}"${retryDisabled ? ` disabled title="${retryDisabled}"` : ' title="按冻结参数启动一轮新执行，不续接原 Codex 会话"'}>原参数重试</button>`;
+  const cloneButton = opts.inline ? "" : `<button type="button" class="btn btn-sm" data-clone-run="${runId}"${run.expired ? ' disabled title="原冻结契约已过期"' : ' title="加载冻结参数，编辑后发起独立对话"'}>编辑后新建</button>`;
+  const confirmationHtml = !opts.inline && st.pendingWriteRetryRunId === run.run_id ? `<div class="trace-action-note banner-warn" role="group" aria-label="确认可写重试">
+    <span>可写重试将在 Git 仓库创建新的独立 Worktree 分支，不覆盖旧目录；非 Git 目录请改用「编辑后新建」。</span>
+    <button type="button" class="btn btn-sm btn-primary" data-confirm-retry-run="${runId}"${retryDisabled ? " disabled" : ""}>确认重试</button>
+    <button type="button" class="btn btn-sm" data-cancel-retry-run="${runId}">取消</button>
+  </div>` : "";
+  const failure = st.transitionFeedback?.runId === run.run_id ? st.transitionFeedback : null;
+  const failureHtml = failure ? `<div class="trace-action-note banner-warn" role="alert"><span>${escapeHtml(failure.error)}</span>
+    ${failure.offerClone && !run.expired ? `<button type="button" class="btn btn-sm" data-clone-run="${runId}">改为编辑后新建</button>` : ""}</div>` : "";
+
   let footerHtml = "";
   if (readOnly) {
     const statusDesc = run.expired
@@ -392,49 +457,51 @@ export function renderTraceView(
       : run.closed
         ? `${st.retentionHours} 小时追溯期内的只读归档`
         : "该子 Agent 当前仍在活跃标签栏";
-    const actionBtn =
-      run.closed && !run.expired
-        ? `<button type="button" class="btn btn-primary btn-sm" data-reopen-run="${escapeHtml(run.run_id)}">恢复到活跃标签栏</button>`
-        : !run.closed
-          ? `<button type="button" class="btn btn-sm" data-jump-active="${escapeHtml(run.run_id)}">前往活跃标签</button>`
-          : "";
-    footerHtml = `<div class="trace-footer">
-      <span class="trace-muted">${escapeHtml(statusDesc)}</span>
-      ${actionBtn}
-    </div>`;
+    const actionBtn = run.closed && !run.expired
+      ? `<button type="button" class="btn btn-primary btn-sm" data-reopen-run="${runId}">恢复到活跃标签栏</button>`
+      : !run.closed ? `<button type="button" class="btn btn-sm" data-jump-active="${runId}">前往活跃标签</button>` : "";
+    footerHtml = `<div class="trace-footer"><span class="trace-muted">${escapeHtml(statusDesc)}</span>
+      <div class="trace-footer-actions">${actionBtn}${retryButton}${cloneButton}</div>${confirmationHtml}${failureHtml}</div>`;
   } else if (run.status === "running") {
     footerHtml = `<div class="trace-footer">
       <div class="trace-footer-status">
         <span class="status-dot is-running" aria-hidden="true"></span>
         <span id="running-footer-elapsed">已运行 ${escapeHtml(formatDuration(elapsedSec))}</span>
       </div>
-      <button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${escapeHtml(run.run_id)}">停止</button>
+      <div class="trace-footer-actions">${retryButton}${cloneButton}<button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}">停止</button></div>
+      ${failureHtml}
     </div>`;
-  } else if (run.persist && run.session_id) {
-    const draft = st.composerDrafts.get(run.run_id) || "";
-    const placeholder = run.origin === "user"
-      ? "继续与 Codex 对话 (Enter 发送)..."
-      : "向此长驻子 Agent 发送追问 (persist=true)...";
-    footerHtml = `<form class="trace-footer-form" data-followup-form="${escapeHtml(run.run_id)}">
-      <input type="text" data-followup-input="${escapeHtml(run.run_id)}" value="${escapeHtml(draft)}" aria-label="续聊消息" placeholder="${placeholder}" ${st.followupSending ? "disabled" : ""} />
-      <div class="trace-footer-actions">
-        <button type="submit" class="btn btn-primary btn-sm" ${st.followupSending ? "disabled" : ""}>${st.followupSending ? "发送中..." : "发送"}</button>
-        ${reviewButton}
-        <button type="button" class="btn btn-sm" data-close-run="${escapeHtml(run.run_id)}">归档</button>
-      </div>
-    </form>`;
   } else {
-    footerHtml = `<div class="trace-footer">
-      <span class="trace-muted">用完即销毁 (关闭留存${st.retentionHours}h)</span>
-      <div class="trace-footer-actions">
-        ${reviewButton}
-        <button type="button" class="btn btn-sm" data-close-run="${escapeHtml(run.run_id)}">关闭归档</button>
+    const draft = st.followupDrafts.get(runThreadId(run));
+    const images = draft?.images ?? [];
+    const sending = st.followupSending ? " disabled" : "";
+    const attachDisabled = st.followupSending || images.length >= MAX_RUN_IMAGES ? " disabled" : "";
+    const followupForm = !opts.inline && canFollowup(run, group) ? `<form class="trace-footer-form followup-form" data-followup-form="${runId}">
+      <input id="followup-prompt" type="text" data-followup-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="续聊消息" placeholder="在原 Codex 线程继续回复…"${sending} />
+      <button type="button" id="followup-toggle-images" class="btn btn-sm" aria-expanded="${Boolean(draft?.imagesOpen)}"${sending}>+ 图片${images.length ? ` (${images.length})` : ""}</button>
+      <button type="submit" class="btn btn-primary btn-sm"${sending}>${st.followupSending ? "发送中…" : "原线程回复"}</button>
+      ${draft?.imagesOpen ? `<div class="attachment-field">
+        <div class="image-path-row"><input id="followup-image-input" type="text" spellcheck="false" aria-label="本地图片路径" aria-describedby="followup-image-note" value="${escapeHtml(draft.imageInput ?? "")}"${attachDisabled} />
+        <button type="button" id="followup-add-image" class="btn btn-sm"${attachDisabled}>添加</button></div>
+        <span id="followup-image-note" class="trace-muted">本地 PNG/JPEG 路径将在执行机读取并发送给当前 Provider（最多 ${MAX_RUN_IMAGES} 张）</span>
+        ${renderImagePathChips(images, "followup", st.followupSending)}
+      </div>` : ""}
+    </form>` : "";
+    const headHint = !opts.inline && head.run_id !== run.run_id && canFollowup(head, group)
+      ? `<div class="trace-action-note"><span class="trace-muted">当前查看较早轮次。</span><button type="button" class="link-btn" data-select-turn="${escapeHtml(head.run_id)}">切到最新轮继续回复</button></div>` : "";
+    const canArchive = !run.closed && !run.expired && (!group || !groupRunning(group));
+    const statusDesc = !followupForm && !headHint
+      ? `<span class="trace-muted">${run.persist ? "此轮不可续聊" : `临时会话 (关闭留存 ${st.retentionHours}h)`}</span>` : "";
+    footerHtml = `<div class="trace-footer">${followupForm}${headHint}${confirmationHtml}${failureHtml}${statusDesc}
+      <div class="trace-footer-actions">${retryButton}${cloneButton}${reviewButton}
+        ${canArchive ? `<button type="button" class="btn btn-sm" data-close-run="${escapeHtml(head.run_id)}">归档</button>` : ""}
       </div>
     </div>`;
   }
 
   return `<div class="trace-shell" data-trace-run="${escapeHtml(run.run_id)}" data-trace-mode="${readOnly ? "history" : "monitor"}">
     ${ctxBarHtml}
+    ${renderTurnStrip(group, run.run_id, readOnly)}
     <div class="trace-scroll-wrap">
       <div class="trace-scroll custom-scroll" id="timeline-box">
         ${healthBannerHtml || recentErrorsHtml ? `<div class="trace-alerts">${healthBannerHtml}${recentErrorsHtml}</div>` : ""}

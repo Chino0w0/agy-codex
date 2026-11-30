@@ -1,6 +1,15 @@
 import type { CommandPreviewPayload, UpdateCheckPayload, UpdateStatusPayload, WorkbenchConfig, WorkbenchPayload } from "../types";
 import { escapeHtml, formatNumber, formatTimestamp, renderCodexToggleButton, renderHelpTip } from "../utils";
 
+const BUILTIN_PRESET_LABELS = {
+  explore: "只读探索", coding: "编码实现", frontend: "前端迭代", review: "独立审查",
+  "adversarial-review": "反方审查", debug: "深度排障", fast: "轻量批量",
+} as const;
+export const BUILTIN_PRESET_KEYS = ["explore", "coding", "frontend", "review", "adversarial-review", "debug", "fast"] as const;
+export function isBuiltinPreset(name: string): name is (typeof BUILTIN_PRESET_KEYS)[number] {
+  return BUILTIN_PRESET_KEYS.some((key) => key === name);
+}
+
 export interface PluginUpdateViewState {
   check: UpdateCheckPayload | null;
   status: UpdateStatusPayload | null;
@@ -270,16 +279,16 @@ export function renderModelsView(st: ModelsViewState): string {
         </div>
       </div>
 
+      <div class="field">
+        <label for="cfg-map-storage-mode">Codex 会话存储</label>
+        <select id="cfg-map-storage-mode">
+          <option value="private"${cfg.mapping.subagent_storage_mode !== "shared" ? " selected" : ""}>插件私有目录 (推荐，不污染个人 Codex Desktop)</option>
+          <option value="shared"${cfg.mapping.subagent_storage_mode === "shared" ? " selected" : ""}>共享个人 Codex 目录 (仅显式选择)</option>
+        </select>
+      </div>
       <div class="retention-box">
-        <div class="label-with-tip">
-          <span class="retention-title">临时销毁与 ${retentionHours}h 追溯机制</span>
-          ${renderHelpTip(
-            "ephemeral-ttl",
-            `--ephemeral 与 ${retentionHours}h 归档留存`,
-            "`--ephemeral --thread-source subagent` 保证调用结束后不在本地 Codex Desktop 留下垃圾会话；插件目录会为你留存指定小时数的完整步骤日志，过期后自动清理细节仅留 `stats-ledger.jsonl` 永久统计。",
-          )}
-        </div>
-        <div class="trace-muted">底层启动参数: <code>--ephemeral --thread-source subagent</code> | 关闭后本地日志留存 ${retentionHours} 小时</div>
+        <span class="retention-title">v1.6.0 持久化与 ${retentionHours}h 追溯</span>
+        <div class="trace-muted">委派的只读任务默认使用 <code>--ephemeral</code>；可写任务默认保存在插件私有 <code>CODEX_HOME</code>，支持 <code>reply_codex_task</code> 多轮续接。私有模式不会复制或链接个人 <code>auth.json</code>，也不会向个人 Codex Desktop 写入会话。私有持久化不可用时，默认留存自动降级为临时模式；显式要求 <code>persist=true</code> 时会报错。归档日志保留 ${retentionHours} 小时，过期后仅保留统计与摘要。</div>
       </div>
 
       <details class="advanced-cfg">
@@ -455,32 +464,38 @@ export function renderModelsView(st: ModelsViewState): string {
   </div>`;
 
   // Presets Card
-  const presetsRows = Object.entries(cfg.presets || {})
-    .map(
-      ([pname, p]) => `<tr>
-        <td><code>${escapeHtml(pname)}</code> <span class="trace-muted">${escapeHtml(p.label)}</span></td>
-        <td><input type="text" data-preset-field="model" data-preset-name="${escapeHtml(pname)}" value="${escapeHtml(p.model || "")}" placeholder="继承默认" /></td>
-        <td><input type="text" data-preset-field="provider" data-preset-name="${escapeHtml(pname)}" value="${escapeHtml(p.provider || "")}" placeholder="继承默认" /></td>
+  const disabledPresets = new Set(cfg.disabled_presets);
+  const presetNames = new Set([...Object.keys(cfg.presets || {}), ...BUILTIN_PRESET_KEYS]);
+  const presetsRows = Array.from(presetNames, (pname) => {
+    const p = Object.prototype.hasOwnProperty.call(cfg.presets, pname) ? cfg.presets[pname] : undefined;
+    const builtin = isBuiltinPreset(pname);
+    const disabled = builtin && disabledPresets.has(pname);
+    const fieldDisabled = disabled || !p || st.saving ? " disabled" : "";
+    const label = p?.label || (isBuiltinPreset(pname) ? BUILTIN_PRESET_LABELS[pname] : pname);
+    return `<tr${disabled ? ' class="is-disabled-preset"' : ""}>
+        <td><code>${escapeHtml(pname)}</code> <span class="trace-muted">${escapeHtml(label)}</span>${!p && !disabled ? `<div class="trace-muted">保存后恢复默认</div>` : ""}</td>
+        <td><input type="text" data-preset-field="model" data-preset-name="${escapeHtml(pname)}" value="${escapeHtml(p?.model || "")}" placeholder="继承默认"${fieldDisabled} /></td>
+        <td><input type="text" data-preset-field="provider" data-preset-name="${escapeHtml(pname)}" value="${escapeHtml(p?.provider || "")}" placeholder="继承默认"${fieldDisabled} /></td>
         <td>
-          <select data-preset-field="effort" data-preset-name="${escapeHtml(pname)}">
+          <select data-preset-field="effort" data-preset-name="${escapeHtml(pname)}"${fieldDisabled}>
             <option value="">默认</option>
             ${d.standard_efforts
               .map(
                 (lv) =>
-                  `<option value="${escapeHtml(lv)}"${p.effort === lv ? " selected" : ""}>${escapeHtml(lv)}</option>`,
+                  `<option value="${escapeHtml(lv)}"${p?.effort === lv ? " selected" : ""}>${escapeHtml(lv)}</option>`,
               )
               .join("")}
           </select>
         </td>
         <td>
-          <select data-preset-field="mode" data-preset-name="${escapeHtml(pname)}">
-            <option value="write"${p.mode === "write" ? " selected" : ""}>write</option>
-            <option value="read-only"${p.mode === "read-only" ? " selected" : ""}>read-only</option>
+          <select data-preset-field="mode" data-preset-name="${escapeHtml(pname)}"${fieldDisabled}>
+            <option value="write"${p?.mode === "write" ? " selected" : ""}>write</option>
+            <option value="read-only"${p?.mode === "read-only" ? " selected" : ""}>read-only</option>
           </select>
         </td>
-      </tr>`,
-    )
-    .join("");
+        <td>${builtin ? `<label class="preset-enable"><input type="checkbox" data-preset-enabled="${escapeHtml(pname)}"${disabled ? "" : " checked"}${st.saving ? " disabled" : ""} /> 启用</label>` : `<button type="button" class="btn btn-sm" data-del-preset="${escapeHtml(pname)}"${st.saving ? " disabled" : ""}>删除</button>`}</td>
+      </tr>`;
+  }).join("");
 
   const presetsCardHtml = `<div class="section-card">
     <div class="section-title">
@@ -489,7 +504,7 @@ export function renderModelsView(st: ModelsViewState): string {
     </div>
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr><th>Preset</th><th>模型</th><th>Provider</th><th>Effort</th><th>沙箱</th></tr></thead>
+        <thead><tr><th>Preset</th><th>模型</th><th>Provider</th><th>Effort</th><th>沙箱</th><th>操作</th></tr></thead>
         <tbody>${presetsRows}</tbody>
       </table>
     </div>
