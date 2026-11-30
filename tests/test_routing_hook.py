@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent / "plugin" / "agy-codex"
 SERVER_DIR = PLUGIN_ROOT / "server"
@@ -48,13 +50,14 @@ class TestRoutingHook(unittest.TestCase):
 
         self._old_env = {
             k: os.environ.get(k)
-            for k in ("CODEX_HOME", "AGY_CODEX_DATA_DIR", "PLUGIN_DATA", "CODEX_BIN", "OPENAI_API_KEY")
+            for k in ("CODEX_HOME", "AGY_CODEX_DATA_DIR", "PLUGIN_DATA", "CODEX_BIN", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_WORKER_DATA_DIR")
         }
         os.environ["CODEX_HOME"] = str(self.codex_home)
         os.environ["AGY_CODEX_DATA_DIR"] = str(self.data_dir)
         os.environ["PLUGIN_DATA"] = str(self.data_dir)
         os.environ["CODEX_BIN"] = str(self.fake_bin)
         os.environ.pop("OPENAI_API_KEY", None)
+        os.environ.pop("CODEX_API_KEY", None)
 
     def tearDown(self) -> None:
         for k, v in self._old_env.items():
@@ -177,24 +180,114 @@ class TestRoutingHook(unittest.TestCase):
             routing_hook.codex_run.shutil.which = orig_which  # type: ignore[assignment]
             routing_hook.Path.is_file = orig_is_file  # type: ignore[misc]
 
-    def test_7_orchestrator_config_model_skipped_and_asks_list(self) -> None:
-        (self.codex_home / "config.toml").write_text(
-            'model = "my-orchestrator-model"\nmodel_provider = "gw"\n[model_providers.gw]\nbase_url = "https://gw.example/v1"\n',
-            encoding="utf-8",
-            newline="\n",
+    def _decision_for_args(self, args: object) -> dict[str, object]:
+        return routing_hook.handle_pre_tool_use(
+            {"toolCall": {"name": "invoke_subagent", "args": args}}, self.codex_home, self.data_dir
         )
-        (self.codex_home / "auth.json").unlink()
-        res = routing_hook.handle_pre_tool_use(
-            self._subagent_payload("implementer"), self.codex_home, self.data_dir
-        )
-        self.assertEqual(res["decision"], "deny")
-        self.assertNotIn("my-orchestrator-model", res["reason"])
-        self.assertIn("list_codex_models", res["reason"])
 
-        ss = routing_hook.handle_session_start({}, self.codex_home, self.data_dir)
-        msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertNotIn("my-orchestrator-model", msg)
-        self.assertIn("list_codex_models", msg)
+    def _session_message(self, data_dir: Path | None = None) -> str:
+        result = routing_hook.handle_session_start({}, self.codex_home, data_dir or self.data_dir)
+        return result["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    def test_unselected_provider_auth_fails_open(self) -> None:
+        (self.codex_home / "auth.json").unlink()
+        (self.codex_home / "config.toml").write_text(
+            'model = "default"\nmodel_provider = "selected"\n'
+            '[model_providers.selected]\nbase_url = "https://selected.invalid/v1"\nenv_key = "MISSING"\n'
+            '[model_providers.other]\nbase_url = "https://other.invalid/v1"\nrequires_openai_auth = false\n',
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"CODEX_BIN": str(self.fake_bin)}, clear=True):
+            self.assertEqual(self._decision_for_args({"TypeName": "implementer"}), {"decision": "allow"})
+
+    def test_only_hard_excluded_default_fails_open(self) -> None:
+        config = self.codex_home / "config.toml"
+        for model in ("blocked-model", "my-orchestrator-model"):
+            with self.subTest(model=model):
+                config.write_text(f'model = "{model}"\n', encoding="utf-8")
+                codex_catalog.save_workbench_config({"excluded_models": ["blocked-model"]}, self.data_dir)
+                self.assertEqual(self._decision_for_args({"TypeName": "implementer"}), {"decision": "allow"})
+                message = self._session_message()
+                self.assertIn("均被排除", message)
+                self.assertNotIn(model, message)
+
+    def test_oauth_empty_catalog_redirects_to_account_default(self) -> None:
+        (self.codex_home / "config.toml").write_text('', encoding="utf-8")
+        (self.codex_home / "auth.json").write_text('{"tokens": {"access_token": "oauth-fixture"}}', encoding="utf-8")
+        default_hint = "Codex 账号默认模型（实际身份以运行观测为准）"
+        result = self._decision_for_args({"TypeName": "implementer"})
+        self.assertEqual(result["decision"], "deny")
+        self.assertIn(default_hint, result["reason"])
+        self.assertNotIn("list_codex_models", result["reason"])
+        self.assertIn("[SINGLE-PASS PRECHECK]", result["reason"])
+        message = self._session_message()
+        self.assertIn(default_hint, message)
+        self.assertNotIn("list_codex_models", message)
+        self.assertIn("[SINGLE-PASS PRECHECK]", message)
+
+    def test_nonempty_catalog_without_default_still_offers_model_selection(self) -> None:
+        (self.codex_home / "config.toml").write_text('', encoding="utf-8")
+        (self.codex_home / "models_cache.json").write_text('[{"slug": "available-model"}]', encoding="utf-8")
+        result = self._decision_for_args({"TypeName": "implementer"})
+        self.assertEqual(result["decision"], "deny")
+        self.assertIn("请先调用 `list_codex_models`", result["reason"])
+
+    def test_batch_all_general_redirects_but_ambiguous_or_native_items_fail_open(self) -> None:
+        general = [{"TypeName": "Implementer"}, {"typeName": "research"}, {"type_name": "general"}]
+        for key in ("Subagents", "subagents"):
+            with self.subTest(key=key):
+                result = self._decision_for_args(json.dumps({key: general}))
+                self.assertEqual(result["decision"], "deny")
+                self.assertIn("`implementer`、`research`、`general`", result["reason"])
+        codex_catalog.save_workbench_config(
+            {"mapping": {"native_passthrough_subagents": ["research"]}}, self.data_dir
+        )
+        for entry in (None, "implementer", {}, {"TypeName": ""}, {"TypeName": 42},
+                      {"TypeName": "browser"}, {"TypeName": "image-generator"},
+                      {"TypeName": "flutter_a11y_agent"}, {"TypeName": "research"},
+                      {"TypeName": "unknown-agent"}, {"TypeName": "general", "typeName": "browser"}):
+            with self.subTest(entry=entry):
+                self.assertEqual(self._decision_for_args({"Subagents": [general[0], entry]}), {"decision": "allow"})
+        for args in ({}, {"TypeName": "unknown-agent"}, {"Subagents": []}, {"Subagents": general[0]}):
+            self.assertEqual(self._decision_for_args(args), {"decision": "allow"})
+
+    def test_damaged_config_and_unwritable_data_directory_fail_open(self) -> None:
+        args = {"TypeName": "implementer"}
+        cfg = self.data_dir / "workbench-config.json"
+        damaged = b'{"enabled":"false"}'
+        cfg.write_bytes(damaged)
+        self.assertEqual(self._decision_for_args(args), {"decision": "allow"})
+        self.assertEqual(cfg.read_bytes(), damaged)
+        self.assertIn("配置损坏", self._session_message())
+        readonly_dir = self.root / "workspace-readonly"
+        readonly_dir.mkdir()
+        with mock.patch.object(routing_hook.tempfile, "TemporaryFile", side_effect=PermissionError):
+            res = routing_hook.handle_pre_tool_use(self._subagent_payload(), self.codex_home, readonly_dir)
+            self.assertEqual(res, {"decision": "allow"})
+            self.assertIn("不可写", self._session_message(readonly_dir))
+        not_dir = self.root / "workbench-file"
+        not_dir.touch()
+        self.assertEqual(routing_hook.handle_pre_tool_use(self._subagent_payload(), self.codex_home, not_dir),
+                         {"decision": "allow"})
+
+    def test_main_uses_install_receipt_only_for_missing_environment_paths(self) -> None:
+        receipt = {"codexHome": str(self.root / "receipt-codex"), "dataDir": str(self.root / "receipt-data")}
+        for env, expected_home, expected_data in (
+            ({}, Path(receipt["codexHome"]), Path(receipt["dataDir"])),
+            ({"CODEX_HOME": str(self.codex_home)}, self.codex_home, Path(receipt["dataDir"])),
+            ({"AGY_CODEX_DATA_DIR": str(self.data_dir)}, Path(receipt["codexHome"]), self.data_dir),
+            ({"CODEX_WORKER_DATA_DIR": str(self.data_dir), "CODEX_HOME": " ", "PLUGIN_DATA": " "},
+             Path(receipt["codexHome"]), self.data_dir),
+            ({"PLUGIN_DATA": str(self.data_dir), "AGY_CODEX_DATA_DIR": str(self.root / "ignored")},
+             Path(receipt["codexHome"]), self.data_dir),
+        ):
+            with (self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(codex_catalog, "read_install_receipt", return_value=receipt),
+                  mock.patch.object(routing_hook, "handle_pre_tool_use", return_value={"decision": "allow"}) as handle,
+                  mock.patch.object(routing_hook.sys, "stdin", io.StringIO("{}")),
+                  mock.patch.object(routing_hook.sys, "stdout", io.StringIO())):
+                self.assertEqual(routing_hook.main(["PreToolUse"]), 0)
+                handle.assert_called_once_with({}, expected_home, expected_data)
 
     def test_8_malformed_stdin_fails_open(self) -> None:
         proc = subprocess.run(

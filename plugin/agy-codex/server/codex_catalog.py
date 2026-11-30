@@ -10,9 +10,12 @@ import copy
 import json
 import os
 import re
-import threading
+import stat
 import time
 import uuid
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
@@ -25,8 +28,13 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
 EFFORT_RANK: list[str] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 EFFORT_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 EXTRA_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_CONFIG_LOCK = threading.Lock()
+DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
+_WORKBENCH_CONFIG_FILENAME = "workbench-config.json"
+_WORKBENCH_LOCK_FILENAME = ".workbench-config.lock"
 _TIMEOUT_FIELDS = ("worker_timeout_sec", "idle_timeout_sec")
+_WORKBENCH_TOGGLES = ("enabled", "intercept_native_subagents", "exclude_orchestrator_models")
+_MAPPING_TOGGLES = ("allow_nested_subagents", "auto_check_updates")
+_MAPPING_LISTS = ("extra_whitelist_keys", "forwarded_mcp_servers", "native_passthrough_subagents")
 _RESERVED_EXTRA_KEYS = frozenset({
     "approval_policy", "sandbox_mode", "agents.enabled", "features.multi_agent",
     "features.multi_agent_v2", "developer_instructions", "model", "model_provider",
@@ -39,6 +47,16 @@ def _valid_extra_key(key: str) -> bool:
         for reserved in _RESERVED_EXTRA_KEYS
     )
 
+_SINGLE_PASS_PRECHECK = (
+    "[SINGLE-PASS PRECHECK] Before the first edit, read all whitelisted anchors (`context_files`, reference docs, "
+    "and relevant existing files within scope). If business rules are unclear, prerequisites are missing, or code "
+    "conflicts with the contract, stop writing immediately without guessing, but continue safe read-only checks. "
+    "Submit one complete numbered decision list in `risks`: for each issue give the file location, both sides of "
+    "the conflict, and the decision needed. Return `status: \"blocked\"` if there is no deliverable or "
+    "`status: \"partial\"` if there is an independently verifiable deliverable, then end this run and await "
+    "the parent's consolidated decision."
+)
+
 SUBAGENT_ROLE_PREFIX = (
     "[SUBAGENT ROLE DECLARATION / 子代理身份声明] "
     "You are running as a non-interactive LEAF SUBAGENT (子代理/Worker) invoked by an external parent orchestrator (Antigravity), "
@@ -47,8 +65,8 @@ SUBAGENT_ROLE_PREFIX = (
     "(`spawn_agent`, `multi_agent`), or delegate to child agents DO NOT APPLY to you. "
     "Ignore unrelated global skills, plugins, or workspace-discovery checklists outside the explicit task scope; start executing directly on the requested paths. "
     "Execute this task directly yourself with zero nested subagent spawning. "
-    "Before editing, read any specified `context_files` / reference docs and nearby existing files, strictly adhering to existing project architecture, naming conventions, and business behavior. "
-    "If business rules are unclear, prerequisites are missing, or existing code conflicts with the task contract, do NOT guess or silently alter unspecified interface fields: immediately return `status: \"blocked\"` and list the exact ambiguities in `risks`. "
+    + _SINGLE_PASS_PRECHECK
+    + " "
     "If an optional MCP tool referenced in AGENTS.md (such as desktop or custom MCP tools) is unavailable in this session, "
     "silently use built-in tools without wasting turns searching for missing tools. "
     "On Windows inside a restricted sandbox, if Git Bash or WSL bash.exe fails with signal-pipe or access errors, "
@@ -61,8 +79,8 @@ NESTED_SUBAGENT_PREFIX = (
     "You are running as a non-interactive delegated subagent (子代理/Worker) invoked by an external parent orchestrator (Antigravity), "
     "NOT the root/main agent (根主代理). Nested subagents are explicitly enabled for this run, but only use them when genuinely necessary. "
     "Ignore unrelated global skills, plugins, or workspace-discovery checklists outside the explicit task scope; start executing directly on the requested paths. "
-    "Before editing, read any specified `context_files` / reference docs and nearby existing files, strictly adhering to existing project architecture, naming conventions, and business behavior. "
-    "If business rules are unclear, prerequisites are missing, or existing code conflicts with the task contract, do NOT guess or silently alter unspecified interface fields: immediately return `status: \"blocked\"` and list the exact ambiguities in `risks`. "
+    + _SINGLE_PASS_PRECHECK
+    + " "
     "Keep the final JSON handoff concise (short summary, key file paths, compact verification notes) and finish writing it well before timeout."
 )
 
@@ -82,19 +100,44 @@ NESTED_SUBAGENT_INSTRUCTIONS = (
 )
 
 
+_LEGACY_HANDOFF_END = re.compile(
+    r"Keep the final JSON handoff concise \(short summary, key file paths, compact verification notes\) "
+    r"and finish writing it well before timeout\."
+    r"(?: (?:Execute the bounded task directly and thoroughly within the workspace\. )?"
+    r"Do not ask interactive follow-up questions, and do not modify files outside the requested scope\. "
+    r"Run concrete verification commands \(tests, linters, or scripts\) for every change when possible\. "
+    r"Report concise, factual results: changed file paths, exact verification commands and outcomes, "
+    r"and any remaining risks or blockers\.)?"
+)
+
+
 def build_worker_developer_instructions(
     worker_cfg: dict[str, Any], *, allow_nested: bool = False
 ) -> str:
     """Build explicit subagent-scoped developer_instructions flattened to single line for Windows `.cmd` safety."""
     custom = _clean_optional_str(worker_cfg.get("developer_instructions"))
-    if not custom:
-        raw_inst = NESTED_SUBAGENT_INSTRUCTIONS if allow_nested else DEFAULT_DEVELOPER_INSTRUCTIONS
-    elif "SUBAGENT ROLE DECLARATION" in custom:
-        raw_inst = custom
-    else:
-        prefix = NESTED_SUBAGENT_PREFIX if allow_nested else SUBAGENT_ROLE_PREFIX
-        raw_inst = f"{prefix} {custom}"
-    return " ".join(raw_inst.split())
+    policy = NESTED_SUBAGENT_INSTRUCTIONS if allow_nested else DEFAULT_DEVELOPER_INSTRUCTIONS
+    if custom:
+        flat = " ".join(custom.split())
+        for stock in (DEFAULT_DEVELOPER_INSTRUCTIONS, NESTED_SUBAGENT_INSTRUCTIONS):
+            if flat == stock or flat.startswith(stock + " "):
+                custom = flat[len(stock):].strip()
+                break
+        else:
+            if ("SUBAGENT ROLE DECLARATION" in flat and "immediately return" in flat
+                    and "SINGLE-PASS PRECHECK" not in flat):
+                # 旧原厂段落是单行，优先用稳定的交接句分隔，以保留用户在后面追加的内容。
+                legacy_end = _LEGACY_HANDOFF_END.search(flat)
+                if legacy_end:
+                    custom = flat[legacy_end.end():].strip()
+                else:
+                    custom = custom.partition("\n")[2].strip()
+    return " ".join(f"{policy} {custom or ''}".split())
+
+_SENSITIVE_MAP_KEYS = frozenset({"http_headers", "env_http_headers", "env", "query_params"})
+_PROXY_ENV_KEYS = frozenset({"http_proxy", "https_proxy", "all_proxy"})
+_KEY_PATH_RE = re.compile('"(?:\\\\.|[^"\\\\])*"|\'[^\']*\'|[^."\']+')
+_URL_RE = re.compile(r"^(?:https?|socks5h?)://", re.IGNORECASE)
 
 NON_SECRET_KEYS: set[str] = {
     "tool_output_token_limit",
@@ -104,7 +147,7 @@ NON_SECRET_KEYS: set[str] = {
 }
 
 SENSITIVE_KEY_PATTERN = re.compile(
-    r"(api_?key|bearer|secret|password|authorization|cookie|credential|_token$|^token$)",
+    r"(api[-_]?key|bearer|secret|password|authorization|cookie|credential|(?:^|[-_])token$|^jwt$)",
     re.IGNORECASE,
 )
 
@@ -179,6 +222,7 @@ DEFAULT_WORKBENCH_CONFIG: dict[str, Any] = {
         "forwarded_mcp_servers": [],
         "native_passthrough_subagents": ["browser", "image-generator"],
         "allow_nested_subagents": False,
+        "auto_check_updates": True,
         "max_concurrent_runs": 5,
         "retention_hours": 24,
         "worker_timeout_sec": 0,
@@ -241,6 +285,79 @@ def atomic_write_text(path: Path, text: str) -> None:
                 pass
 
 
+@contextmanager
+def _workbench_config_lock(data_dir: Path) -> Iterator[None]:
+    """在稳定的锁文件上做跨进程互斥，避免原子替换配置文件时丢失锁。"""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = data_dir / _WORKBENCH_LOCK_FILENAME
+    if data_dir.is_symlink() or path.is_symlink():
+        raise ValueError("Workbench lock and data directory must not be symbolic links.")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}.")
+
+
+def _read_json_object(path: Path, *, reject_symlink: bool = False) -> dict[str, Any]:
+    try:
+        if (reject_symlink and path.is_symlink()) or not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=_reject_json_constant)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+def _valid_data_receipt(data: dict[str, Any]) -> bool:
+    created_at = data.get("created_at")
+    if (data.get("product") != "agy-codex" or type(data.get("schema_version")) is not int
+            or data["schema_version"] != 1 or not isinstance(created_at, str) or not created_at.endswith("Z")):
+        return False
+    try:
+        timestamp = datetime.fromisoformat(created_at[:-1] + "+00:00")
+    except ValueError:
+        return False
+    return timestamp.tzinfo is not None
+
+
+def ensure_data_receipt(data_dir: Path) -> Path:
+    """Atomically mark a persistent data directory without overwriting a valid receipt."""
+    path = data_dir / DATA_RECEIPT_FILENAME
+    with _workbench_config_lock(data_dir):
+        if path.is_symlink():
+            raise ValueError("Data receipt must not be a symbolic link.")
+        if not _valid_data_receipt(_read_json_object(path)):
+            receipt = {
+                "product": "agy-codex",
+                "schema_version": 1,
+                "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            }
+            atomic_write_text(path, json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+    return path
+
+
+def read_install_receipt(plugin_root: Path | None = None) -> dict[str, Any]:
+    """Return the installed plugin's receipt, or an empty mapping for unusable data."""
+    root = plugin_root if plugin_root is not None else Path(__file__).resolve().parent.parent
+    data = _read_json_object(root / ".agy-codex-install.json", reject_symlink=True)
+    if any(key in data and not _clean_optional_str(data[key]) for key in ("codexHome", "dataDir")):
+        return {}
+    return data
+
+
 def load_toml_file(path: Path) -> tuple[dict[str, Any], str | None]:
     """Load a TOML file with `tomllib`, returning `(data, error_message)`."""
     if not path.is_file():
@@ -275,19 +392,23 @@ def to_toml_literal(value: Any) -> str:
     raise TypeError(f"Unsupported TOML literal type: {type(value).__name__}")
 
 
+def _key_path_parts(key_path: str) -> list[str]:
+    return [part.strip('"\'').lower() for part in _KEY_PATH_RE.findall(key_path)]
+
+
+def _is_sensitive_path(parts: list[str]) -> bool:
+    if not parts or parts[-1] in NON_SECRET_KEYS:
+        return False
+    ancestors = parts[:-1]
+    if (_SENSITIVE_MAP_KEYS.intersection(ancestors)
+            or any(pair == ("shell_environment_policy", "set") for pair in zip(ancestors, ancestors[1:]))):
+        return True
+    return any(SENSITIVE_KEY_PATTERN.search(part) for part in parts)
+
+
 def is_sensitive_key(key_path: str) -> bool:
     """Return True if a config key or dotted key path may hold a secret/credential."""
-    parts = [p.strip('"').strip("'") for p in key_path.split(".") if p]
-    if not parts:
-        return False
-    leaf = parts[-1]
-    if leaf in NON_SECRET_KEYS:
-        return False
-    if "http_headers" in parts[:-1]:
-        return True
-    if any(SENSITIVE_KEY_PATTERN.search(p) for p in parts):
-        return True
-    return False
+    return _is_sensitive_path(_key_path_parts(key_path))
 
 
 def redact_url(url: str | None) -> str | None:
@@ -308,18 +429,28 @@ def redact_url(url: str | None) -> str | None:
         return "<redacted>"
 
 
-def redact_value_for_key(key_path: str, value: Any) -> Any:
-    """Redact scalar/dict values when key_path is sensitive."""
-    if is_sensitive_key(key_path):
-        return "<redacted>"
+def _redact_config_value(parts: list[str], value: Any) -> Any:
     if isinstance(value, dict):
-        return {
-            str(k): redact_value_for_key(f"{key_path}.{k}", v)
-            for k, v in value.items()
-        }
-    if isinstance(value, str) and key_path.rsplit(".", 1)[-1].strip('"\'') in ("base_url", "url"):
-        return redact_url(value)
+        return {str(key): _redact_config_value([*parts, str(key).lower()], val) for key, val in value.items()}
+    sensitive = _is_sensitive_path(parts)
+    if isinstance(value, str) and _URL_RE.match(value.strip()):
+        sanitized = redact_url(value.strip())
+        # 仅代理环境变量可在敏感映射中保留已清洗的端点，不能借同名请求头绕过脱敏。
+        proxy_env = parts and parts[-1] in _PROXY_ENV_KEYS and (
+            parts[-2:-1] == ["env"] or parts[-3:-1] == ["shell_environment_policy", "set"]
+        )
+        if not sensitive or proxy_env:
+            return sanitized
+    if sensitive:
+        return "<redacted>"
+    if isinstance(value, list):
+        return [_redact_config_value(parts, item) for item in value]
     return value
+
+
+def redact_value_for_key(key_path: str, value: Any) -> Any:
+    """Keep diagnostic map keys but never expose values from secret-bearing paths."""
+    return _redact_config_value(_key_path_parts(key_path), value)
 
 
 def _clean_optional_str(val: Any) -> str | None:
@@ -346,17 +477,17 @@ def _normalize_efforts_list(raw: Any) -> list[str]:
     return out
 
 
+def _parse_strict_bool(val: Any, default: bool) -> bool:
+    return val if isinstance(val, bool) else default
+
+
 def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_WORKBENCH_CONFIG)
     if not isinstance(raw, dict):
         return cfg
 
-    if "enabled" in raw and raw.get("enabled") is not None:
-        cfg["enabled"] = bool(raw.get("enabled"))
-    if "intercept_native_subagents" in raw and raw.get("intercept_native_subagents") is not None:
-        cfg["intercept_native_subagents"] = bool(raw.get("intercept_native_subagents"))
-    if "exclude_orchestrator_models" in raw and raw.get("exclude_orchestrator_models") is not None:
-        cfg["exclude_orchestrator_models"] = bool(raw.get("exclude_orchestrator_models"))
+    for key in _WORKBENCH_TOGGLES:
+        cfg[key] = _parse_strict_bool(raw.get(key), cfg[key])
 
     raw_defaults = raw.get("defaults")
     if isinstance(raw_defaults, dict):
@@ -386,7 +517,7 @@ def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
         cwp = _clean_optional_str(raw_mapping.get("context_window_policy"))
         if cwp in ("same_model_only", "always_forward", "never_forward"):
             cfg["mapping"]["context_window_policy"] = cwp
-        for field_key in ("extra_whitelist_keys", "forwarded_mcp_servers", "native_passthrough_subagents"):
+        for field_key in _MAPPING_LISTS:
             if field_key not in raw_mapping:
                 continue
             raw_list = raw_mapping.get(field_key)
@@ -401,8 +532,8 @@ def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
                         ):
                             cleaned_list.append(ks)
                 cfg["mapping"][field_key] = cleaned_list
-        if "allow_nested_subagents" in raw_mapping:
-            cfg["mapping"]["allow_nested_subagents"] = bool(raw_mapping.get("allow_nested_subagents"))
+        for key in _MAPPING_TOGGLES:
+            cfg["mapping"][key] = _parse_strict_bool(raw_mapping.get(key), cfg["mapping"][key])
         if "max_concurrent_runs" in raw_mapping:
             try:
                 mcr = int(raw_mapping.get("max_concurrent_runs"))
@@ -498,53 +629,67 @@ def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
     return cfg
 
 
+def _validate_workbench_types(raw: Any) -> None:
+    if not isinstance(raw, dict):
+        raise ValueError("Workbench config must be a JSON object.")
+    def validate(section: dict[str, Any], prefix: str, *groups: tuple[Any, tuple[str, ...]]) -> None:
+        for valid_type, fields in groups:
+            for key in fields:
+                if key in section and not isinstance(section[key], valid_type):
+                    raise ValueError(f"Invalid type for '{prefix}{key}'.")
+
+    validate(raw, "", (bool, _WORKBENCH_TOGGLES), (dict, ("defaults", "mapping", "presets")),
+             (list, ("excluded_models", "custom_models")))
+    validate(raw.get("defaults", {}), "defaults.",
+             ((str, type(None)), ("model", "provider", "effort", "config_mode", "mode")))
+    mapping = raw.get("mapping", {})
+    validate(mapping, "mapping.", (bool, _MAPPING_TOGGLES), (list, _MAPPING_LISTS))
+    for section, key in ((raw, "excluded_models"), *((mapping, k) for k in _MAPPING_LISTS)):
+        if any(not isinstance(item, str) for item in section.get(key, ())):
+            raise ValueError(f"'{key}' must contain only strings.")
+
+
 def load_workbench_config(data_dir: Path | str | None = None) -> dict[str, Any]:
-    """Load and normalize `${PLUGIN_DATA}/workbench-config.json`."""
-    ddir = get_plugin_data_dir(data_dir)
-    path = ddir / "workbench-config.json"
-    if not path.is_file():
-        return copy.deepcopy(DEFAULT_WORKBENCH_CONFIG)
+    """Load the workbench config without rewriting damaged or unreadable files."""
+    path = get_plugin_data_dir(data_dir) / _WORKBENCH_CONFIG_FILENAME
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError("Workbench config must be a regular file.")
+        raw = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=_reject_json_constant)
+        _validate_workbench_types(raw)
         return _normalize_workbench_config(raw)
-    except Exception:
+    except FileNotFoundError:
         return copy.deepcopy(DEFAULT_WORKBENCH_CONFIG)
+    except (OSError, ValueError, OverflowError, RecursionError) as exc:
+        cfg = copy.deepcopy(DEFAULT_WORKBENCH_CONFIG)
+        cfg.update(enabled=False, intercept_native_subagents=False, _config_error=str(exc))
+        return cfg
 
 
 def save_workbench_config(payload: dict[str, Any], data_dir: Path | str | None = None) -> dict[str, Any]:
     """Validate, merge if partial, and atomically save `${PLUGIN_DATA}/workbench-config.json`."""
-    if not isinstance(payload, dict):
-        raise ValueError("Workbench config payload must be a JSON object.")
-    with _CONFIG_LOCK:
-        return _save_workbench_config(payload, data_dir)
+    _validate_workbench_types(payload)
+    ddir = get_plugin_data_dir(data_dir)
+    ensure_data_receipt(ddir)
+    with _workbench_config_lock(ddir):
+        return _save_workbench_config(payload, ddir)
 
 
-def _save_workbench_config(payload: dict[str, Any], data_dir: Path | str | None) -> dict[str, Any]:
+def _save_workbench_config(payload: dict[str, Any], data_dir: Path) -> dict[str, Any]:
     merged = load_workbench_config(data_dir)
+    if merged.get("_config_error"):
+        raise ValueError("Workbench config is damaged or unreadable; repair it before saving.")
 
-    for bool_key in ("enabled", "intercept_native_subagents", "exclude_orchestrator_models"):
+    for bool_key in _WORKBENCH_TOGGLES:
         if bool_key in payload:
-            if not isinstance(payload[bool_key], bool):
-                raise ValueError(f"'{bool_key}' must be a boolean.")
             merged[bool_key] = payload[bool_key]
 
     for key in ("defaults", "mapping"):
         if key in payload:
-            if not isinstance(payload[key], dict):
-                raise ValueError(f"'{key}' must be an object.")
             merged[key].update(payload[key])
-    if "excluded_models" in payload:
-        if not isinstance(payload["excluded_models"], list):
-            raise ValueError("'excluded_models' must be a list.")
-        merged["excluded_models"] = payload["excluded_models"]
-    if "custom_models" in payload:
-        if not isinstance(payload["custom_models"], list):
-            raise ValueError("'custom_models' must be a list.")
-        merged["custom_models"] = payload["custom_models"]
-    if "presets" in payload:
-        if not isinstance(payload["presets"], dict):
-            raise ValueError("'presets' must be an object.")
-        merged["presets"] = payload["presets"]
+    for key in ("excluded_models", "custom_models", "presets"):
+        if key in payload:
+            merged[key] = payload[key]
 
     # Validate explicit enum fields before normalizing so invalid inputs fail loudly
     raw_defaults = merged.get("defaults") or {}
@@ -588,9 +733,8 @@ def _save_workbench_config(payload: dict[str, Any], data_dir: Path | str | None)
             raise ValueError(f"'{key}' must be an integer between 0 and 86400.")
 
     normalized = _normalize_workbench_config(merged)
-    ddir = get_plugin_data_dir(data_dir)
     atomic_write_text(
-        ddir / "workbench-config.json",
+        data_dir / _WORKBENCH_CONFIG_FILENAME,
         json.dumps(normalized, ensure_ascii=False, indent=2) + "\n",
     )
     return normalized
@@ -987,6 +1131,7 @@ def resolve_effective_run_config(
     cli_mode: str | None = None,
     cli_config_mode: str | None = None,
     enforce_orchestrator_guard: bool = True,
+    enforce_excluded_guard: bool = True,
     workbench_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve effective `(model, provider, effort, mode, config_mode)` across 5 precedence layers."""
@@ -1032,29 +1177,31 @@ def resolve_effective_run_config(
 
     excluded = set(wb_cfg.get("excluded_models") or [])
     exclude_orch = bool(wb_cfg.get("exclude_orchestrator_models", True))
+    skipped_default = False
     eff_model = req_model
     if eff_model is None:
         for value in (preset_obj.get("model"), wb_defaults.get("model"),
                       worker_cfg.get("model"), base_cfg.get("model")):
             candidate = _clean_optional_str(value)
-            if not candidate or candidate in excluded:
+            if not candidate:
                 continue
-            if exclude_orch and is_orchestrator_model(
+            if candidate in excluded or (exclude_orch and is_orchestrator_model(
                 candidate, models_by_slug.get(candidate, {}).get("display_name", "")
-            ):
+            )):
+                skipped_default = True
                 continue
             eff_model = candidate
             break
-    explicit_provider = pick(
+
+    matched_model = models_by_slug.get(eff_model) if eff_model else None
+    eff_provider = pick(
         req_provider,
         preset_obj.get("provider"),
         wb_defaults.get("provider"),
-    )
-    eff_provider = pick(
-        explicit_provider,
+        (matched_model or {}).get("provider"),
         worker_cfg.get("model_provider"),
         base_cfg.get("model_provider"),
-    )
+    ) or "openai"
     eff_effort = pick(
         req_effort,
         preset_obj.get("effort"),
@@ -1070,8 +1217,7 @@ def resolve_effective_run_config(
         pick(cli_config_mode, wb_defaults.get("config_mode"), "isolated") or "isolated"
     )
 
-    matched_model = models_by_slug.get(eff_model) if eff_model else None
-    if bool(wb_cfg.get("exclude_orchestrator_models", True)) and eff_model and is_orchestrator_model(
+    if exclude_orch and eff_model and is_orchestrator_model(
         eff_model, (matched_model or {}).get("display_name", "")
     ):
         if enforce_orchestrator_guard:
@@ -1082,18 +1228,11 @@ def resolve_effective_run_config(
         warnings.append(
             f"Model {eff_model!r} is excluded by exclude_orchestrator_models guard."
         )
-    if matched_model:
-        # Auto-select model's declared provider when neither caller nor preset/workbench pinned one
-        if matched_model.get("provider") and not explicit_provider:
-            eff_provider = matched_model["provider"]
-        if matched_model.get("excluded"):
-            warnings.append(
-                f"Model {eff_model!r} is in excluded_models list; running only because explicitly resolved."
-            )
-    elif eff_model and eff_model in set(wb_cfg.get("excluded_models") or []):
-        warnings.append(
-            f"Model {eff_model!r} is in excluded_models list; running only because explicitly resolved."
-        )
+    if req_model in excluded:
+        message = f"Model {req_model!r} is in excluded_models list."
+        if enforce_excluded_guard:
+            raise ValueError(message)
+        warnings.append(f"{message} Running only because the exclusion guard was explicitly disabled.")
 
     original_effort = eff_effort
     mapping = wb_cfg.get("mapping") or {}
@@ -1129,11 +1268,77 @@ def resolve_effective_run_config(
         "preset": preset_name,
         "catalog_path": src_meta["catalog_path"],
         "matched_model": matched_model,
+        "models": all_models,
+        "default_model_blocked": skipped_default and eff_model is None,
         "base_cfg": base_cfg,
         "worker_cfg": worker_cfg,
         "wb_cfg": wb_cfg,
         "warnings": warnings,
     }
+
+
+def _merged_provider_config(
+    base_cfg: dict[str, Any], worker_cfg: dict[str, Any], provider: str
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for cfg in (base_cfg, worker_cfg):
+        providers = cfg.get("model_providers")
+        if isinstance(providers, dict) and isinstance(providers.get(provider), dict):
+            merged.update(providers[provider])
+    return merged
+
+
+def check_active_provider_auth(
+    codex_home: Path,
+    data_dir: Path,
+    *,
+    cfg: dict[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Check only the effective provider; cfg can be a workbench or already-resolved config."""
+    if cfg is not None and all(key in cfg for key in ("effective", "base_cfg", "worker_cfg", "wb_cfg")):
+        resolved = cfg
+    else:
+        try:
+            resolved = resolve_effective_run_config(codex_home, data_dir, workbench_config=cfg)
+        except (OSError, RuntimeError, ValueError):
+            return {"status": "unknown", "ok": False, "provider": "", "source": "config",
+                    "detail": "Could not resolve the active provider."}
+
+    base_cfg, worker_cfg = resolved["base_cfg"], resolved["worker_cfg"]
+    provider = resolved["effective"]["provider"]
+    provider_cfg = _merged_provider_config(base_cfg, worker_cfg, provider)
+    environment = os.environ if env is None else env
+
+    def result(status: str, source: str, detail: str) -> dict[str, Any]:
+        return {"status": status, "ok": status == "ready", "provider": provider, "source": source, "detail": detail}
+
+    if resolved["wb_cfg"].get("_config_error"):
+        return result("unknown", "config", "Workbench configuration is damaged or unreadable.")
+    env_key = _clean_optional_str(provider_cfg.get("env_key"))
+    if env_key and _clean_optional_str(environment.get(env_key)):
+        return result("ready", "provider_env_key", "The active provider's environment credential is set.")
+    for key in ("experimental_bearer_token", "api_key"):
+        if _clean_optional_str(provider_cfg.get(key)):
+            return result("ready", key, "The active provider has a configured credential.")
+    for key in ("CODEX_API_KEY", "OPENAI_API_KEY"):
+        if (key != "OPENAI_API_KEY" or provider == "openai") and _clean_optional_str(environment.get(key)):
+            return result("ready", key, "A Codex environment credential is set.")
+
+    auth = _read_json_object(codex_home / "auth.json")
+    tokens = auth.get("tokens")
+    if (any(_clean_optional_str(auth.get(key)) for key in ("OPENAI_API_KEY", "api_key", "token"))
+            or any(_clean_optional_str(entry.get(key))
+                   for entry in (auth, tokens) if isinstance(entry, dict)
+                   for key in ("access_token", "refresh_token", "id_token"))):
+        return result("ready", "auth.json", "Codex has a stored login credential.")
+    if provider_cfg.get("requires_openai_auth") is False and _clean_optional_str(provider_cfg.get("base_url")):
+        return result("ready", "auth_not_required", "The active endpoint explicitly does not require OpenAI authentication.")
+    credential_store = (_clean_optional_str(worker_cfg.get("cli_auth_credentials_store"))
+                        or _clean_optional_str(base_cfg.get("cli_auth_credentials_store")))
+    if credential_store == "keyring":
+        return result("unknown", "keyring", "Keyring credentials cannot be verified locally.")
+    return result("unconfigured", "none", "No credential was detected for the active provider.")
 
 
 def collect_isolated_overrides(
@@ -1246,11 +1451,7 @@ def collect_isolated_overrides(
     active_provider = eff.get("provider")
     provider_keys: list[str] = []
     if isinstance(active_provider, str) and active_provider:
-        merged_provider: dict[str, Any] = {}
-        for src in (base_cfg, worker_cfg):
-            provs = src.get("model_providers")
-            if isinstance(provs, dict) and isinstance(provs.get(active_provider), dict):
-                merged_provider.update(provs[active_provider])
+        merged_provider = _merged_provider_config(base_cfg, worker_cfg, active_provider)
 
         p_prefix = f"model_providers.{to_toml_key(active_provider)}"
         for p_key, p_val in merged_provider.items():
