@@ -13,7 +13,7 @@ description: >-
 ## 开关尊重、结构化参数与档位纪律
 
 - **开箱即用与开关尊重**：在 `enabled=true` 且 `intercept_native_subagents=true` 且本地 Codex CLI 已就绪时，独立只读审查与根因会诊子任务默认优先走 `agy-codex` MCP（`preset="review"` / `"debug"`）；当用户或工具返回 Codex 子代理已暂停（`enabled=false`，或 `intercept_native_subagents=false` 且用户未指定 Codex）时，立刻改用 Antigravity 原生子 Agent 完成审查，不得强行绕过开关。
-- **合规默认模型优先沿用与 Orchestrator 防嵌套排除**：模型选择依次遵循「用户当轮指定 -> `preset.model` -> 工作台 `defaults.model` -> `~/.codex/config.toml` 合规默认模型」（符合 `exclude_orchestrator_models=true` 与 `excluded_models`，绝不选择 Orchestrator 编排类模型），仅四层均未解析出合规模型时先调用 `list_codex_models` 列给用户选定。
+- **合规默认模型优先沿用与 Orchestrator 防嵌套排除**：模型选择依次遵循「用户当轮指定 -> `preset.model` -> 工作台 `defaults.model` -> `~/.codex/config.toml` 合规默认模型」（符合 `exclude_orchestrator_models=true` 与 `excluded_models`，绝不选择 Orchestrator 编排类模型），有本地候选但未解析出合规默认模型时，先调用 `list_codex_models` 列给用户选定。若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。
 - **结构化传参**：调用 `start_codex_task` 时传入可选参数 `title`、`role`、`conversation_id`、`conversation_title`、`context_files`、`acceptance_criteria`、`non_goals`，并通过 `open_codex_panel(tab="subagents", run_id=...)`（`tab` 支持 `"subagents" | "history" | "stats" | "models"`）在右侧查看进度。
 - **档位纪律与粒度**：常规合并前代码审查（`review`）使用 `medium` 或 `high`，仅将 `xhigh` 留给复杂疑难根因会诊（`debug`）；单次会诊聚焦 1 个有界问题域（2–5 分钟）。
 
@@ -22,7 +22,7 @@ description: >-
 1. **合并前代码审查（`preset="review"`，默认 `read-only` + `medium`）**：
    - 通过 `context_files` 传入 2–5 个待审核心文件/设计契约，`non_goals` 明确只读与不修改代码，`acceptance_criteria` 列出重点核查项（正确性、边界条件、安全与并发、测试覆盖），禁止只传 `"大厂级升级"` 或 `"全链路优化"` 这类空洞口号而不给具体验收规格。
 2. **疑难根因会诊（`preset="debug"`，默认 `read-only` + `xhigh`）**：
-   - 当主线排查陷入僵局或存在多个竞争假设时，把完整现象、复现命令、已排除假设、接口契约与 2–5 个关键锚点文件（`context_files`）交给推理强度更高的 Codex 模型做独立根因推演；若线索不足则要求其返回 `status="blocked"` 列明疑点而非臆测结论。
+   - 当主线排查陷入僵局或存在多个竞争假设时，把完整现象、复现命令、已排除假设、接口契约与 2–5 个关键锚点文件（`context_files`）交给推理强度更高的 Codex 模型做独立根因推演；若线索不足，应用编号裁决流程，不臆测结论。
 
 ## 分级、上下文交接与输出要求
 
@@ -30,11 +30,13 @@ description: >-
 - 每条发现按 **`Critical` / `Important` / `Minor`** 分级；
 - 必须附带精确的 **`file:line`** 位置、触发条件与最小可验证证据；
 - 严禁修改任何文件（由 `mode="read-only"` 强制保证）。
-- 若后续要把审查发现转交给写 Worker 修复，主 Agent 必须补齐完整的六段式自包含业务上下文包（1. 业务背景与当前实现、2. 2–5 个必读锚点 `context_files`、3. 精确规格与接口契约、4. 改动范围与 `non_goals`、5. 遇疑点返回 `status="blocked"` 的反脑补熔断、6. `acceptance_criteria` 与必跑验证命令）。
+- 若后续要把审查发现转交给写 Worker 修复，主 Agent 必须补齐完整的六段式自包含业务上下文包（1. 业务背景与当前实现、2. 2–5 个必读锚点 `context_files`、3. 精确规格与接口契约、4. 改动范围与 `non_goals`、5. 编号裁决的反脑补熔断、6. `acceptance_criteria` 与必跑验证命令）。
+
+[SINGLE-PASS PRECHECK] 首次编辑前通读白名单锚点；业务规则不明、缺少前置条件或源码与契约冲突时立即停写，继续安全只读核查。一次交全编号裁决单，逐项列出文件位置、冲突双方和所需裁决。无交付报 `blocked`，有独立可验收成果报 `partial`，结束本轮待父级统一裁决。
 
 ## 主 Agent 甄别与归档原则（禁止审查套审查）
 
-1. **技术甄别而非盲从**：逐条核实 Codex 指出的 `file:line` 与复现逻辑，有道理则采纳修复，误报则明确说明原因并忽略；若返回 `status="partial"`，视为未完成审查，需先补齐剩余范围复核而不能当作 `done`。
+1. **技术甄别而非盲从**：逐条核实 Codex 指出的 `file:line` 与复现逻辑，有道理则采纳修复，误报则明确说明原因并忽略；若返回 `status="partial"`，视为未完成审查，需先补齐剩余范围复核而不能当作 `done`。若返回编号裁决单，主 Agent 一次性裁决全部疑点后再续接。
 2. **禁止无限套娃审查**：一般只对真正新发现的高风险改动追加单点复核，避免对已确认通过的代码循环互相审查消耗时间和上下文。
 3. **用完即销毁与关闭归档**：甄别结论并验证 diff 与测试通过后，调用 `close_codex_task(run_id)` 将审查标签从右侧活跃栏移出，保留 24 小时日志于「历史对话」按 Antigravity 大会话分组追溯，不要留一堆已完结标签占满侧栏。
 4. **最终责任在主 Agent**：采纳修改后必须亲自验证 diff 与测试通过再结束任务。

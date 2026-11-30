@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import logging
 import os
 import platform
 import re
@@ -18,6 +20,9 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +41,8 @@ DEFAULT_SCHEMA = (
 DEFAULT_LOG_ROOT = Path(tempfile.gettempdir()) / "agy-codex-runs"
 DEFAULT_WORKTREE_ROOT = Path(tempfile.gettempdir()) / "agy-codex-worktrees"
 
+_LOG = logging.getLogger(__name__)
+
 SHELL_WRAPPER_RE = re.compile(
     r'^(?:'
     r'"?[^"\r\n]*?(?:bash|zsh)(?:\.exe)?"?\s+-(?:l?c)'
@@ -48,47 +55,46 @@ SHELL_WRAPPER_RE = re.compile(
 
 
 def get_codex_home(explicit: Path | str | None = None) -> Path:
+    if not explicit and not os.environ.get("CODEX_HOME"):
+        explicit = codex_catalog.read_install_receipt().get("codexHome")
     return codex_catalog.get_codex_home(explicit)
 
 
+def get_plugin_data_dir(explicit: Path | str | None = None) -> Path:
+    if not explicit and not os.environ.get("AGY_CODEX_DATA_DIR"):
+        explicit = codex_catalog.read_install_receipt().get("dataDir")
+    return codex_catalog.get_plugin_data_dir(explicit)
+
+
 def get_shared_runs_dir(data_dir: Path | str | None = None) -> Path:
-    return codex_catalog.get_plugin_data_dir(data_dir) / "runs"
+    return get_plugin_data_dir(data_dir) / "runs"
+
+
+def _cli_install_dirs(env: Mapping[str, str]) -> list[Path]:
+    if os.name == "nt":
+        dirs = []
+        if appdata := env.get("APPDATA"):
+            dirs.append(Path(appdata) / "npm")
+        if local := env.get("LOCALAPPDATA"):
+            dirs.extend((Path(local) / "Programs" / "codex", Path(local) / "pnpm"))
+        if profile := env.get("USERPROFILE"):
+            dirs.append(Path(profile) / "scoop" / "shims")
+        return dirs
+    home = Path.home()
+    return [Path("/opt/homebrew/bin"), Path("/usr/local/bin"), home / ".local" / "bin",
+            home / ".cargo" / "bin", home / ".volta" / "bin", home / ".local" / "share" / "pnpm"]
 
 
 def find_codex_bin() -> str:
-    """Locate `codex` CLI executable across Windows, macOS, and Linux (skipping .ps1 on Windows)."""
-    env_bin = os.environ.get("CODEX_BIN")
-    if env_bin and Path(env_bin).is_file():
-        return str(_npm_codex_exe(Path(env_bin)) or env_bin)
-
-    candidates: list[str] = []
-    if os.name == "nt":
-        for name in ("codex.exe", "codex.cmd", "codex.bat", "codex"):
-            found = shutil.which(name)
-            if found and not found.lower().endswith(".ps1"):
-                candidates.append(found)
-        appdata = os.environ.get("APPDATA")
-        localappdata = os.environ.get("LOCALAPPDATA")
-        if localappdata:
-            candidates.append(str(Path(localappdata) / "Programs" / "codex" / "codex.exe"))
-        if appdata:
-            candidates.append(str(Path(appdata) / "npm" / "codex.cmd"))
-    else:
-        found = shutil.which("codex")
-        if found:
-            candidates.append(found)
-        candidates.extend(
-            [
-                "/opt/homebrew/bin/codex",
-                "/usr/local/bin/codex",
-                str(Path.home() / ".local" / "bin" / "codex"),
-            ]
-        )
-
+    """Locate the Codex CLI without picking PowerShell shims on Windows."""
+    names = ("codex.exe", "codex.cmd", "codex.bat", "codex") if os.name == "nt" else ("codex",)
+    candidates = [os.environ.get("CODEX_BIN"), *(shutil.which(name) for name in names)]
+    candidates.extend(str(directory / name) for directory in _cli_install_dirs(os.environ) for name in names)
     for candidate in candidates:
-        if candidate and Path(candidate).is_file() and not candidate.lower().endswith(".ps1"):
-            return str(_npm_codex_exe(Path(candidate)) or candidate)
-
+        if (candidate and not candidate.lower().endswith(".ps1") and Path(candidate).is_file()
+                and (os.name == "nt" or os.access(candidate, os.X_OK))):
+            path = Path(candidate).absolute()
+            return str(_npm_codex_exe(path) or path)
     raise FileNotFoundError(
         "codex CLI executable not found. Checked CODEX_BIN, PATH, and standard OS install locations."
     )
@@ -134,48 +140,46 @@ def _codex_launcher(codex_bin: str) -> list[str]:
     return [codex_bin]
 
 
-def build_exec_env() -> dict[str, str]:
-    """Ensure standard CLI install dirs and UTF-8 Python settings are present in env."""
+def build_exec_env(repo_root: Path | None = None) -> dict[str, str]:
+    """Prepare the worker environment; only trust the exact validated workspace."""
     env = os.environ.copy()
     path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-    if os.name == "nt":
-        extra = [
-            p
-            for p in (
-                os.environ.get("APPDATA") and str(Path(os.environ["APPDATA"]) / "npm"),
-                os.environ.get("LOCALAPPDATA")
-                and str(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "codex"),
-            )
-            if p
-        ]
-    else:
-        extra = [
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            str(Path.home() / ".local" / "bin"),
-        ]
-    for prefix in reversed(extra):
+    for directory in reversed(_cli_install_dirs(env)):
+        prefix = str(directory)
         if prefix not in path_parts:
             path_parts.insert(0, prefix)
     env["PATH"] = os.pathsep.join(path_parts)
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
-
-    raw_git_count = env.get("GIT_CONFIG_COUNT")
-    try:
-        git_count = max(0, int(str(raw_git_count).strip())) if raw_git_count is not None else 0
-    except ValueError:
-        git_count = 0
-    has_safe_dir = any(
-        (env.get(f"GIT_CONFIG_KEY_{i}") or "").strip().lower() == "safe.directory"
-        and env.get(f"GIT_CONFIG_VALUE_{i}") == "*"
-        for i in range(git_count)
-    )
-    if not has_safe_dir:
+    if repo_root is not None:
+        try:
+            git_count = max(0, int(env.get("GIT_CONFIG_COUNT", "0")))
+        except ValueError:
+            git_count = 0
         env[f"GIT_CONFIG_KEY_{git_count}"] = "safe.directory"
-        env[f"GIT_CONFIG_VALUE_{git_count}"] = "*"
+        env[f"GIT_CONFIG_VALUE_{git_count}"] = repo_root.resolve().as_posix()
         env["GIT_CONFIG_COUNT"] = str(git_count + 1)
+    return env
 
+
+def find_git_bin(env: Mapping[str, str]) -> str | None:
+    names = ("git.exe", "git") if os.name == "nt" else ("git",)
+    for name in names:
+        if found := shutil.which(name, path=env.get("PATH", "")):
+            return found
+    if os.name == "nt":
+        for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "USERPROFILE"):
+            if root := env.get(key):
+                for relative in ("Git/cmd/git.exe", "Programs/Git/cmd/git.exe", "scoop/shims/git.exe"):
+                    path = Path(root) / relative
+                    if path.is_file():
+                        return str(path)
+    return None
+
+
+def build_worker_env(codex_home: Path, data_dir: Path, cwd: Path | None = None) -> dict[str, str]:
+    env = build_exec_env(cwd)
+    env.update(CODEX_HOME=str(codex_home), AGY_CODEX_DATA_DIR=str(data_dir))
     return env
 
 
@@ -187,6 +191,141 @@ def _silent_subprocess_kwargs() -> dict[str, Any]:
     return kwargs
 
 
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+
+
+def _open_windows_process(pid: int) -> tuple[Any, Any]:
+    kernel = ctypes.windll.kernel32
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel, kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+
+
+def _windows_process_is_alive(kernel: Any, handle: Any) -> bool:
+    kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
+    exit_code = wintypes.DWORD()
+    return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value == _STILL_ACTIVE)
+
+
+def _windows_process_create_time(kernel: Any, handle: Any) -> int | None:
+    filetime_ptr = ctypes.POINTER(wintypes.FILETIME)
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE, filetime_ptr, filetime_ptr, filetime_ptr, filetime_ptr)
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+    if kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in (created, exited, system, user))):
+        return (created.dwHighDateTime << 32) | created.dwLowDateTime
+    return None
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    if type(pid) is not int or pid <= 0:
+        return False
+    if os.name == "nt":
+        if pid > 0xFFFFFFFF:
+            return False
+        kernel, handle = _open_windows_process(pid)
+        if not handle:
+            return False
+        try:
+            return _windows_process_is_alive(kernel, handle)
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+
+
+def get_process_create_time(pid: int) -> int | str | None:
+    if type(pid) is not int or pid <= 0:
+        return None
+    if os.name == "nt":
+        if pid > 0xFFFFFFFF:
+            return None
+        kernel, handle = _open_windows_process(pid)
+        if not handle:
+            return None
+        try:
+            return _windows_process_create_time(kernel, handle)
+        finally:
+            kernel.CloseHandle(handle)
+    if sys.platform.startswith("linux"):
+        try:
+            # comm 字段可能包含空格或括号；尾部第 20 项是原始第 22 字段。
+            stat_text = Path(f"/proc/{pid}/stat").read_bytes()
+            return int(stat_text.rsplit(b")", 1)[1].split()[19])
+        except (OSError, IndexError, ValueError):
+            return None
+    if os.name == "posix":
+        try:
+            proc = subprocess.run(
+                ["/bin/ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
+                encoding="ascii", errors="replace", env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, timeout=2,
+            )
+            if proc.returncode == 0:
+                started = " ".join(proc.stdout.split())
+                if re.fullmatch(r"[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}", started):
+                    return started
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+def process_identity_status(pid: int | None, create_time: int | str | None) -> str:
+    """Distinguish an unverified live process from a known exit or PID reuse."""
+    if pid is None or not is_pid_alive(pid):
+        return "exited"
+    if not (type(create_time) is int and create_time >= 0 or isinstance(create_time, str) and create_time.strip()):
+        return "unverified"
+    current = get_process_create_time(pid)
+    if current is None:
+        return "unverified"
+    return "verified" if current == create_time else "reused"
+
+
+def has_process_identity(pid: int | None, create_time: int | str | None) -> bool:
+    return process_identity_status(pid, create_time) == "verified"
+
+
+def terminate_verified_process(pid: int | None, create_time: int | str | None) -> bool:
+    if pid is None or not has_process_identity(pid, create_time):
+        return False
+    if os.name == "nt":
+        # 持有原进程的内核对象，避免清理进程树期间 PID 被复用。
+        kernel, handle = _open_windows_process(pid)
+        if not handle:
+            return False
+        try:
+            if not _windows_process_is_alive(kernel, handle) or _windows_process_create_time(kernel, handle) != create_time:
+                return False
+            terminate_process_tree(pid)
+        finally:
+            kernel.CloseHandle(handle)
+        return True
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        return False  # 无安全信号句柄的平台保守地只标记取消。
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return False
+    try:
+        if not has_process_identity(pid, create_time):
+            return False
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def terminate_process_tree(proc_or_pid: subprocess.Popen[Any] | int | None, *, force: bool = False) -> None:
     """Terminate a process and all its descendants cleanly across Windows and POSIX."""
     if proc_or_pid is None:
@@ -196,6 +335,8 @@ def terminate_process_tree(proc_or_pid: subprocess.Popen[Any] | int | None, *, f
         return
 
     if os.name == "nt":
+        if isinstance(proc_or_pid, subprocess.Popen) and proc_or_pid.poll() is not None:
+            return
         try:
             result = subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
@@ -239,8 +380,13 @@ def terminate_process_tree(proc_or_pid: subprocess.Popen[Any] | int | None, *, f
 
 
 def run_git(cwd: Path, args: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str]:
+    env = build_exec_env(cwd)
+    git_bin = find_git_bin(env)
+    if not git_bin:
+        raise FileNotFoundError("Git executable not found; install Git or add it to PATH.")
     return subprocess.run(
-        ["git", "-C", str(cwd), *args],
+        [git_bin, "-C", str(cwd), *args],
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -267,7 +413,7 @@ def get_git_root(path: Path) -> Path:
 
 def get_worktree_root(data_dir: Path | str | None = None) -> Path:
     """Resolve isolated Git worktree directory outside TEMP to avoid Windows split writable root conflicts."""
-    return (codex_catalog.get_plugin_data_dir(data_dir) / "worktrees").resolve()
+    return (get_plugin_data_dir(data_dir) / "worktrees").resolve()
 
 
 def create_isolated_worktree(
@@ -291,7 +437,7 @@ def create_isolated_worktree(
             f"Invalid worktree name {slug!r}. Use only letters, digits, '.', '_', or '-'."
         )
 
-    wt_root = codex_catalog.get_plugin_data_dir(data_dir) / "worktrees"
+    wt_root = get_plugin_data_dir(data_dir) / "worktrees"
     wt_candidate = wt_root / slug
     for path in (wt_root, wt_candidate):
         try:
@@ -328,6 +474,28 @@ def create_isolated_worktree(
         "base_repo": str(base_repo),
         "cleanup_command": cleanup_cmd,
     }
+
+
+def rollback_new_worktree(worktree: Mapping[str, str]) -> bool:
+    """Remove only a freshly-created clean worktree; Git refuses to remove user changes."""
+    try:
+        repo = Path(worktree["base_repo"])
+        removed = run_git(repo, ["worktree", "remove", worktree["path"]])
+        if removed.returncode != 0:
+            return False
+        deleted = run_git(repo, ["branch", "-d", worktree["branch"]])
+        return deleted.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def relocate_command_cwd(cmd: list[str], original: Path, actual: Path) -> None:
+    """Retarget a validated command after its isolated worktree is created."""
+    for index in range(len(cmd) - 2, -1, -1):
+        if cmd[index:index + 2] == ["-C", str(original)]:
+            cmd[index + 1] = str(actual)
+            return
+    raise RuntimeError("Validated Codex command has no working directory argument.")
 
 
 def read_prompt(prompt: str | None, prompt_file: str | None) -> str:
@@ -536,6 +704,58 @@ def sanitize_command_for_meta(cmd: list[str], has_prompt: bool) -> list[str]:
     return redacted
 
 
+_CLI_CAPABILITIES = frozenset({
+    "ignore_user_config", "sandbox", "output_schema", "json", "ephemeral", "thread_source", "search", "image",
+})
+_DEFAULT_RUN_CAPABILITIES = frozenset({"ignore_user_config", "sandbox", "json", "output_schema", "ephemeral"})
+_CLI_PROBE_CACHE: dict[tuple[Path, int, int], dict[str, Any]] = {}
+_CLI_PROBE_LOCK = threading.Lock()
+_CLI_OPTION_RE = re.compile(r"^\s*(?:-[A-Za-z](?:,\s*|\s+))?--([a-z][a-z-]*)(?:[\s=,]|$)", re.M)
+
+
+def probe_cli_capabilities(codex_bin: str, *, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Probe the installed executable once per file version, not once per run."""
+    launcher = _codex_launcher(codex_bin)
+    binary = Path(launcher[-1]).resolve()
+    try:
+        info = binary.stat()
+    except OSError:
+        return {"probed": False, "version_ok": False, "version": "", "flags": [], "resume_flags": []}
+    key = (binary, info.st_mtime_ns, info.st_size)
+
+    def probe(*args: str) -> tuple[bool, str]:
+        try:
+            proc = subprocess.run(
+                [*launcher, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=env, timeout=5, **_silent_subprocess_kwargs(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False, ""
+        return proc.returncode == 0, "\n".join((proc.stdout, proc.stderr)).strip()
+
+    def flags(output: str) -> list[str]:
+        return sorted({name.replace("-", "_") for name in _CLI_OPTION_RE.findall(output)} & _CLI_CAPABILITIES)
+
+    with _CLI_PROBE_LOCK:
+        cached = _CLI_PROBE_CACHE.get(key)
+        if cached is None:
+            version_ok, version = probe("--version")
+            exec_ok, exec_help = probe("exec", "--help")
+            resume_ok, resume_help = probe("exec", "resume", "--help")
+            cached = {
+                "probed": exec_ok and bool(re.search(r"^\s*Usage:", exec_help, re.M | re.I)
+                                           or _CLI_OPTION_RE.search(exec_help)),
+                "version_ok": version_ok,
+                "version": version,
+                "flags": flags(exec_help) if exec_ok else [],
+                "resume_flags": flags(resume_help) if resume_ok else [],
+            }
+            if len(_CLI_PROBE_CACHE) >= 32:
+                _CLI_PROBE_CACHE.pop(next(iter(_CLI_PROBE_CACHE)))
+            _CLI_PROBE_CACHE[key] = cached
+        return {**cached, "flags": list(cached["flags"]), "resume_flags": list(cached["resume_flags"])}
+
+
 def build_codex_command(
     codex_bin: str,
     cwd: Path,
@@ -563,12 +783,13 @@ def build_codex_command(
     allow_json: bool = True,
     check_git: bool = True,
     quiet: bool = True,
+    resolved_config: dict[str, Any] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Build full Codex CLI command and resolution metadata consistently for CLI, MCP, and preview."""
     chome = get_codex_home(codex_home)
-    ddir = codex_catalog.get_plugin_data_dir(data_dir)
+    ddir = get_plugin_data_dir(data_dir)
 
-    resolved_cfg = codex_catalog.resolve_effective_run_config(
+    resolved_cfg = resolved_config if resolved_config is not None else codex_catalog.resolve_effective_run_config(
         chome,
         ddir,
         cli_model=cli_model,
@@ -578,13 +799,45 @@ def build_codex_command(
         cli_mode=cli_mode,
         cli_config_mode=cli_config_mode,
     )
+    if config_error := resolved_cfg["wb_cfg"].get("_config_error"):
+        raise RuntimeError(f"Cannot use the workbench configuration: {config_error}")
     eff = resolved_cfg["effective"]
     req_cfg_mode = cli_config_mode or eff.get("config_mode") or "isolated"
     effective_config_mode = resolve_config_mode(req_cfg_mode, no_worker_profile, quiet)
     eff_mode = eff.get("mode") or "write"
     sandbox = "read-only" if (subcommand == "review" or eff_mode == "read-only") else "workspace-write"
 
-    cmd = [*_codex_launcher(codex_bin), "exec"]
+    structured = allow_schema and not raw
+    if structured and not DEFAULT_SCHEMA.is_file():
+        raise RuntimeError(f"Structured handoff schema is missing: {DEFAULT_SCHEMA}")
+    capabilities = probe_cli_capabilities(codex_bin, env=build_worker_env(chome, ddir))
+    capability_warning = None
+    if not capabilities["probed"]:
+        raise RuntimeError(
+            "Unable to verify Codex CLI capabilities (`codex exec --help` failed or returned unrecognized output); refusing to launch."
+        )
+    supported = set(capabilities["flags"])
+    required = {"sandbox"}
+    if effective_config_mode == "isolated":
+        required.add("ignore_user_config")
+    if allow_json:
+        required.add("json")
+    if structured:
+        required.add("output_schema")
+    if allow_ephemeral and not persist:
+        required.add("ephemeral")
+    missing = sorted("--" + name.replace("_", "-") for name in required - supported)
+    if missing:
+        raise RuntimeError("Incompatible Codex CLI; required flags are missing: " + ", ".join(missing))
+    if allow_thread_source and subcommand == "exec" and "thread_source" not in supported:
+        allow_thread_source = False
+        capability_warning = "Codex CLI does not support --thread-source; omitting the optional display marker."
+        _LOG.warning(capability_warning)
+
+    cmd = _codex_launcher(codex_bin)
+    if allow_search and search:
+        cmd.append("--search")
+    cmd.append("exec")
     meta: dict[str, Any] = {
         "requested": resolved_cfg["requested"],
         "effective": {**eff, "config_mode": effective_config_mode, "mode": eff_mode},
@@ -643,9 +896,9 @@ def build_codex_command(
         )
         cmd.extend(["-c", f"developer_instructions={codex_catalog.to_toml_literal(dev_inst)}"])
 
+    if capability_warning:
+        meta["warnings"].append(capability_warning)
     cmd.extend(["-s", sandbox])
-    if allow_search and search:
-        cmd.append("--search")
     cmd.extend(["-C", str(cwd)])
     if allow_extra_dirs:
         for extra_dir in add_dir or []:
@@ -656,7 +909,7 @@ def build_codex_command(
         cmd.extend(["--thread-source", "subagent"])
     if allow_ephemeral and not persist:
         cmd.append("--ephemeral")
-    if allow_schema and not raw and DEFAULT_SCHEMA.is_file():
+    if structured:
         cmd.extend(["--output-schema", str(DEFAULT_SCHEMA)])
     if allow_json:
         cmd.append("--json")
@@ -665,11 +918,93 @@ def build_codex_command(
     return cmd, meta
 
 
+def classify_terminal_result(
+    *, raw: bool, exit_code: int, timed_out: bool, cancelled: bool, parsed_result: Any, error: str | None,
+) -> tuple[str, str | None]:
+    if cancelled:
+        return "cancelled", "Cancelled by user."
+    if timed_out:
+        return "error", error or "Timed out."
+    if exit_code != 0:
+        return "error", error or f"codex exited with code {exit_code}"
+    if raw:
+        return "done", None
+    text_arrays = ("changed_files", "risks", "next_steps")
+    if isinstance(parsed_result, dict) and parsed_result.keys() == {*text_arrays, "status", "summary", "verification"}:
+        status, summary, checks = parsed_result["status"], parsed_result["summary"], parsed_result["verification"]
+        if (status in ("done", "blocked", "partial") and isinstance(summary, str) and summary.strip()
+                and all(isinstance(parsed_result[key], list) and all(isinstance(item, str) for item in parsed_result[key])
+                        for key in text_arrays)
+                and isinstance(checks, list)
+                and all(isinstance(check, dict) and check.keys() == {"command", "passed", "notes"}
+                        and isinstance(check["command"], str) and isinstance(check["passed"], bool)
+                        and isinstance(check["notes"], str) for check in checks)):
+            return status, truncate_text(summary, 300) if status != "done" else None
+    return "error", "Structured handoff output missing required fields or invalid schema"
+
+
+@contextmanager
+def run_state_lock(state_path: Path) -> Iterator[None]:
+    # 所有状态写入与取消登记共用同一把锁，避免检查哨兵后、原子替换前的竞态。
+    lock_path = state_path.with_name(".state.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if lock_path.is_symlink():
+        raise ValueError("Run state lock must not be a symbolic link.")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def read_run_cancellation(state_path: Path) -> dict[str, Any] | None:
+    flag_path = state_path.with_name("cancel.flag")
+    if flag_path.is_symlink() or not flag_path.is_file():
+        return None
+    return codex_catalog._read_json_object(flag_path, reject_symlink=True)
+
+
+def apply_run_cancellation(payload: dict[str, Any], flag: dict[str, Any]) -> None:
+    finished_at = flag.get("cancelled_at")
+    if type(finished_at) not in (int, float):
+        finished_at = time.time()
+    reason = flag.get("reason")
+    payload.update(status="cancelled", ok=False, pid=None, remaining_timeout_sec=None, in_flight_command=None,
+                   health="healthy", health_reason=None, idle_sec=None, finished_at=finished_at, updated_at=finished_at,
+                   error=reason if isinstance(reason, str) and reason else "Cancelled by user.")
+    if isinstance(started_at := payload.get("started_at"), (int, float)):
+        payload["duration_sec"] = payload["elapsed_sec"] = round(max(0.0, finished_at - started_at), 2)
+
+
+def write_run_snapshot(
+    state_path: Path, payload: dict[str, Any], *, preserve_cancelled: bool = True,
+) -> dict[str, Any] | None:
+    """Persist a snapshot without replacing a cancellation committed by another process."""
+    with run_state_lock(state_path):
+        flag = read_run_cancellation(state_path)
+        if flag is not None:
+            apply_run_cancellation(payload, flag)
+            if preserve_cancelled and codex_catalog._read_json_object(state_path).get("status") == "cancelled":
+                return flag
+        codex_catalog.atomic_write_text(state_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        return flag
+
+
 class PanelStateSyncer:
     """Best-effort atomic sync of live CLI run progress into the Agy Codex MCP panel runs dir."""
 
     def __init__(self, runs_dir: Path, meta: dict[str, Any]) -> None:
         self.run_id = str(meta["run_id"])
+        self.owner_instance_id = uuid.uuid4().hex
         self.state_path = runs_dir / self.run_id / "state.json"
         self.events_path = runs_dir / self.run_id / "events.jsonl"
         self.started_at = float(meta.get("started_at") or time.time())
@@ -682,6 +1017,8 @@ class PanelStateSyncer:
             "run_id": self.run_id,
             "source": "cli",
             "pid": None,
+            "process_create_time": None,
+            "owner_instance_id": None,
             "ok": False,
             "status": "running",
             "title": meta.get("title") or derive_short_title(prompt_str, 16),
@@ -714,6 +1051,7 @@ class PanelStateSyncer:
             "session_id": None,
             "tokens_used": None,
             "usage": None,
+            "usage_source": "none",
             "worktree": meta.get("worktree"),
             "result": None,
             "error": None,
@@ -726,15 +1064,14 @@ class PanelStateSyncer:
         if not force and (now_mono - self._last_state_write) < 0.25:
             return
         try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
             if self.state["duration_sec"] is None:
                 self.state["elapsed_sec"] = round(max(0.0, time.time() - self.started_at), 2)
             payload = {**self.state, "seq": self.seq}
-            codex_catalog.atomic_write_text(
-                self.state_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-            )
+            if write_run_snapshot(self.state_path, payload) is not None:
+                payload.pop("seq")
+                self.state.update(payload)
             self._last_state_write = time.monotonic()
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def append_event(self, payload: dict[str, Any]) -> None:
@@ -750,13 +1087,7 @@ class PanelStateSyncer:
             pass
 
     def was_cancelled_externally(self) -> bool:
-        try:
-            if not self.state_path.is_file():
-                return False
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
-            return isinstance(data, dict) and data.get("status") == "cancelled"
-        except Exception:
-            return False
+        return read_run_cancellation(self.state_path) is not None
 
 
 def emit_progress(quiet: bool, message: str) -> None:
@@ -775,9 +1106,13 @@ def run_codex(
     panel_meta: dict[str, Any] | None = None,
     data_dir: Path | str | None = None,
     stdin_prompt: str | None = None,
+    raw: bool = False,
+    cwd: Path | None = None,
+    codex_home: Path | None = None,
+    worktree: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute Codex CLI via Popen, stream milestones to stderr, and capture telemetry."""
-    env = build_exec_env()
+    env = build_worker_env(get_codex_home(codex_home), get_plugin_data_dir(data_dir), cwd)
     start = time.monotonic()
     timed_out = False
     log_lines: list[str] = []
@@ -790,6 +1125,7 @@ def run_codex(
 
     session_id: str | None = None
     last_agent_message = ""
+    worker_error: str | None = None
     observed_model: str | None = None
     observed_effort: str | None = None
     usage_totals = {
@@ -815,11 +1151,17 @@ def run_codex(
     else:
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)
-    write_prompt_to_stdin(proc, stdin_prompt)
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except (OSError, ValueError):
+        if worktree is not None and not rollback_new_worktree(worktree):
+            _LOG.warning("Could not roll back the new worktree: %s", worktree["path"])
+        raise
     if syncer is not None:
-        syncer.state["pid"] = proc.pid
+        syncer.state.update(pid=proc.pid, process_create_time=get_process_create_time(proc.pid),
+                            owner_instance_id=syncer.owner_instance_id)
         syncer.write(force=True)
+    write_prompt_to_stdin(proc, stdin_prompt)
 
     def on_timeout() -> None:
         nonlocal timed_out
@@ -941,7 +1283,7 @@ def run_codex(
                         elif etype == "item.completed" and itype:
                             emit_progress(quiet, itype)
                     elif etype == "turn.completed":
-                        u = event.get("usage") or {}
+                        u = event.get("usage")
                         if isinstance(u, dict):
                             saw_usage = True
                             in_t = int(u.get("input_tokens") or 0)
@@ -957,6 +1299,7 @@ def run_codex(
                             )
                             if syncer is not None:
                                 syncer.state["usage"] = dict(usage_totals)
+                                syncer.state["usage_source"] = "turn.completed"
                                 syncer.state["tokens_used"] = (
                                     usage_totals["input_tokens"] + usage_totals["output_tokens"]
                                 )
@@ -979,7 +1322,8 @@ def run_codex(
                             or (err_obj.get("message") if isinstance(err_obj, dict) else None)
                             or stripped
                         )
-                        emit_progress(quiet, f"error: {truncate_text(str(msg), 160)}")
+                        worker_error = str(msg)
+                        emit_progress(quiet, f"error: {truncate_text(worker_error, 160)}")
                         if syncer is not None:
                             syncer.state["error"] = str(msg)
                             syncer.append_event({"kind": "error", "message": str(msg)})
@@ -1044,43 +1388,15 @@ def run_codex(
     obs_effort = observed_effort or fallback["effort"]
     resolved_model = obs_model or fallback_model
 
-    handoff_status = parsed_result.get("status") if isinstance(parsed_result, dict) else None
-    handoff_summary = (
-        codex_catalog._clean_optional_str(parsed_result.get("summary"))
-        if isinstance(parsed_result, dict)
-        else None
+    handoff_summary = parsed_result.get("summary") if isinstance(parsed_result, dict) else None
+    if not isinstance(handoff_summary, str) or not handoff_summary.strip():
+        handoff_summary = None
+    final_status, err_msg = classify_terminal_result(
+        raw=raw, exit_code=exit_code, timed_out=timed_out,
+        cancelled=syncer is not None and syncer.was_cancelled_externally(), parsed_result=parsed_result,
+        error=f"Timed out after {timeout}s" if timed_out else worker_error,
     )
-
     if syncer is not None:
-        cancelled = syncer.was_cancelled_externally()
-        if cancelled:
-            final_status = "cancelled"
-        elif timed_out or exit_code != 0:
-            final_status = "error"
-        elif handoff_status == "blocked":
-            final_status = "blocked"
-        elif handoff_status == "partial":
-            final_status = "partial"
-        elif handoff_status == "failed":
-            final_status = "error"
-        else:
-            final_status = "done"
-
-        err_msg: str | None = None
-        if final_status == "cancelled":
-            err_msg = "Cancelled by user."
-        elif final_status == "blocked":
-            err_msg = syncer.state.get("error") or handoff_summary or "Worker reported status=blocked."
-        elif final_status == "partial":
-            err_msg = syncer.state.get("error") or handoff_summary or "Worker reported status=partial."
-        elif final_status == "error":
-            if timed_out:
-                err_msg = f"Timed out after {timeout}s"
-            elif exit_code != 0:
-                err_msg = syncer.state.get("error") or f"codex exited with code {exit_code}"
-            else:
-                err_msg = syncer.state.get("error") or handoff_summary or "Worker reported status=failed."
-
         digest_src = handoff_summary or err_msg or str(syncer.state.get("work_digest") or "")
         syncer.state.update(
             {
@@ -1102,17 +1418,7 @@ def run_codex(
             }
         )
         syncer.write(force=True)
-    else:
-        if timed_out or exit_code != 0:
-            final_status = "error"
-        elif handoff_status == "blocked":
-            final_status = "blocked"
-        elif handoff_status == "partial":
-            final_status = "partial"
-        elif handoff_status == "failed":
-            final_status = "error"
-        else:
-            final_status = "done"
+        final_status, err_msg = syncer.state["status"], syncer.state["error"]
 
     summary: dict[str, Any] = {
         "ok": final_status == "done",
@@ -1124,7 +1430,9 @@ def run_codex(
         "observed": {"model": obs_model, "effort": obs_effort},
         "session_id": resolved_session,
         "tokens_used": resolved_tokens,
+        "usage_source": "turn.completed" if saw_usage else "none",
         "result": parsed_result,
+        "error": err_msg,
         "output_file": str(output_file),
         "log_file": str(log_file),
     }
@@ -1182,14 +1490,14 @@ def doctor_report(
 ) -> dict[str, Any]:
     """Validate local prerequisites and return structured health check report (secrets redacted)."""
     chome = get_codex_home(codex_home)
-    ddir = codex_catalog.get_plugin_data_dir(data_dir)
+    ddir = get_plugin_data_dir(data_dir)
     env = build_exec_env()
     checks: dict[str, dict[str, Any]] = {}
     all_required_ok = True
 
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     checks["python"] = {
-        "ok": sys.version_info >= (3, 10),
+        "ok": sys.version_info >= (3, 11),
         "required": True,
         "version": py_ver,
         "tomllib_available": codex_catalog.tomllib is not None,
@@ -1199,23 +1507,19 @@ def doctor_report(
 
     try:
         codex_bin = find_codex_bin()
-        ver_proc = subprocess.run(
-            [*_codex_launcher(codex_bin), "--version"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            timeout=10,
-            **_silent_subprocess_kwargs(),
-        )
-        ver_str = (ver_proc.stdout or ver_proc.stderr).strip()
-        codex_ok = ver_proc.returncode == 0
+        capabilities = probe_cli_capabilities(codex_bin, env=build_worker_env(chome, ddir))
+        missing_required = sorted(_DEFAULT_RUN_CAPABILITIES - set(capabilities["flags"]))
+        capabilities = {
+            **capabilities,
+            "default_run_supported": capabilities["probed"] and not missing_required,
+            "missing_required": missing_required,
+        }
         checks["codex_bin"] = {
-            "ok": codex_ok,
+            "ok": capabilities["version_ok"] and capabilities["default_run_supported"],
             "required": True,
             "path": codex_bin,
-            "version": ver_str,
+            "version": capabilities["version"],
+            "capabilities": capabilities,
         }
     except Exception as exc:
         checks["codex_bin"] = {"ok": False, "required": True, "error": str(exc)}
@@ -1262,27 +1566,27 @@ def doctor_report(
     if not config_ok:
         all_required_ok = False
 
-    # Auth: non-fatal if active custom provider has token/env_key
     auth_file = chome / "auth.json"
-    auth_exists = auth_file.is_file() and auth_file.stat().st_size > 0
-    active_prov_id = (disc.get("effective_defaults") or {}).get("provider")
-    active_prov = next(
-        (p for p in (disc.get("providers") or []) if p.get("id") == active_prov_id), None
+    try:
+        auth_exists = auth_file.is_file() and auth_file.stat().st_size > 0
+    except OSError:
+        auth_exists = False
+    auth = codex_catalog.check_active_provider_auth(chome, ddir, env=env)
+    has_provider_auth = auth["ok"] and auth["source"] not in (
+        "auth.json",
+        "auth_not_required",
+        "anonymous_endpoint",
     )
-    has_provider_auth = bool(active_prov and active_prov.get("has_auth_token"))
-    auth_required = not has_provider_auth
-    auth_ok = auth_exists or has_provider_auth
     checks["auth"] = {
-        "ok": auth_ok,
-        "required": auth_required,
+        **auth,
+        "required": not has_provider_auth
+        and auth["source"] not in ("auth_not_required", "anonymous_endpoint"),
         "auth_json_exists": auth_exists,
         "provider_auth_configured": has_provider_auth,
         "path": str(auth_file),
-        "hint": None
-        if auth_ok
-        else "Run 'codex login' or configure provider env_key/token in config.toml.",
+        "hint": None if auth["ok"] else "Run 'codex login' or configure provider env_key/token in config.toml.",
     }
-    if auth_required and not auth_ok:
+    if not auth["ok"]:
         all_required_ok = False
 
     # Schema
@@ -1306,13 +1610,14 @@ def doctor_report(
         all_required_ok = False
 
     # Git (optional, required for --worktree)
-    git_bin = shutil.which("git", path=env.get("PATH"))
+    git_bin = find_git_bin(env)
     git_ok = False
     git_ver: str | None = None
     if git_bin:
         try:
             gp = subprocess.run(
                 [git_bin, "--version"],
+                env=env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1430,6 +1735,7 @@ def main() -> int:
     if args.subcommand == "models":
         res = dict(
             codex_catalog.discover_models_and_config(
+                get_codex_home(), get_plugin_data_dir(),
                 query=args.query,
                 provider=args.provider,
                 include_hidden=False,
@@ -1454,11 +1760,12 @@ def main() -> int:
 
     codex_bin = find_codex_bin()
     codex_home = get_codex_home()
-    data_dir = codex_catalog.get_plugin_data_dir()
-    initial_cwd = Path(args.cwd).resolve()
+    data_dir = get_plugin_data_dir()
+    initial_cwd = Path(args.cwd).expanduser().resolve()
+    if not initial_cwd.is_dir():
+        raise ValueError(f"Working directory does not exist: {initial_cwd}")
     run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     run_dir = Path(args.log_dir) / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
     log_file = run_dir / "codex.log"
     output_file = run_dir / (
         "output.txt" if args.raw or args.subcommand == "review" else "output.json"
@@ -1466,15 +1773,7 @@ def main() -> int:
 
     worktree_info: dict[str, str] | None = None
     cwd = initial_cwd
-    if args.subcommand == "exec" and args.worktree is not None:
-        worktree_info = create_isolated_worktree(
-            initial_cwd, args.worktree if args.worktree else None, run_id, data_dir=data_dir
-        )
-        cwd = Path(worktree_info["path"])
-        emit_progress(
-            args.quiet,
-            f"worktree={worktree_info['path']} (branch={worktree_info['branch']})",
-        )
+    wants_worktree = args.subcommand == "exec" and args.worktree is not None
 
     has_prompt = False
     prompt_text = ""
@@ -1504,7 +1803,7 @@ def main() -> int:
             allow_extra_dirs=True,
             allow_search=True,
             allow_json=True,
-            check_git=True,
+            check_git=not wants_worktree,
             quiet=args.quiet,
         )
         cmd.append("-")
@@ -1583,6 +1882,18 @@ def main() -> int:
     else:
         raise ValueError(f"Unsupported subcommand: {args.subcommand}")
 
+    run_dir.mkdir(parents=True, exist_ok=False)
+    if wants_worktree:
+        worktree_info = create_isolated_worktree(
+            initial_cwd, args.worktree if args.worktree else None, run_id, data_dir=data_dir
+        )
+        cwd = Path(worktree_info["path"])
+        relocate_command_cwd(cmd, initial_cwd, cwd)
+        emit_progress(
+            args.quiet,
+            f"worktree={worktree_info['path']} (branch={worktree_info['branch']})",
+        )
+
     eff = meta["effective"]
     fallback_model = eff.get("model")
     panel_meta: dict[str, Any] | None = None
@@ -1617,6 +1928,8 @@ def main() -> int:
         panel_meta=panel_meta,
         data_dir=data_dir,
         stdin_prompt=prompt_text if has_prompt else None,
+        raw=args.raw or args.subcommand == "review",
+        cwd=cwd, codex_home=codex_home, worktree=worktree_info,
     )
     summary["config_mode"] = eff.get("config_mode")
     summary["provider"] = eff.get("provider")

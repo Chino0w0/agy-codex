@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SERVER_DIR = Path(__file__).resolve().parent.parent / "plugin" / "agy-codex" / "server"
 if str(SERVER_DIR) not in sys.path:
@@ -608,6 +609,150 @@ class TestTelemetry(unittest.TestCase):
         live_model = next(r for r in stats_live["by_model"] if r["name"] == "m-live")
         self.assertEqual(live_model["done_count"], 0)
         self.assertIsNone(live_model["success_rate"])
+
+    def test_stats_v2_status_and_reliability(self) -> None:
+        now = time.time()
+        statuses = ("done", "blocked", "partial", "error", "cancelled", "running", "novel-status")
+        runs = [
+            {
+                "run_id": status, "status": status, "started_at": now,
+                "model": "m1", "provider": "p1", "effort": "high", "role": "coding",
+            }
+            for status in statuses
+        ]
+        runs[0].update(origin="user", raw=True)
+        runs[1]["raw"] = True
+        stats = codex_telemetry.compute_stats(runs, self.codex_home, self.data_dir, time_range="all")
+        overview = stats["overview"]
+        self.assertEqual(stats["stats_version"], 2)
+        counts = dict.fromkeys(statuses[:5], 1)
+        self.assertEqual(overview["counts_by_status"], {**counts, "running": 1, "unknown": 1})
+        self.assertEqual(overview["execution_reliability"], {"numerator": 3, "denominator": 4, "pct": 75.0})
+        self.assertEqual(overview["error_count"], 3)
+        for key in ("blocked_count", "partial_count", "technical_error_count", "unknown_count", "user_direct_count"):
+            self.assertEqual(overview[key], 1, key)
+        self.assertEqual(overview["raw_count"], 2)
+        self.assertEqual([e["status"] for e in stats["recent_technical_errors"]], ["error"])
+        self.assertEqual({e["status"] for e in stats["recent_blocked"]}, {"blocked", "partial"})
+        self.assertEqual({e["status"] for e in stats["recent_errors"]}, {"blocked", "partial", "error"})
+        for bucket in ("daily", "by_model", "by_provider", "by_effort", "by_role"):
+            row, = stats[bucket]
+            self.assertEqual(row["counts_by_status"], counts, bucket)
+            self.assertEqual(row["execution_reliability_pct"], 75.0, bucket)
+
+    def test_stats_v2_zero_denominators(self) -> None:
+        runs = [{"run_id": "active", "status": "running", "started_at": time.time()}]
+        stats = codex_telemetry.compute_stats(runs, self.codex_home, self.data_dir, time_range="all")
+        no_sample = {"numerator": 0, "denominator": 0, "pct": None}
+        self.assertEqual(stats["overview"]["execution_reliability"], no_sample)
+        self.assertEqual(stats["overview"]["first_pass"], {**no_sample, "unknown_groups": 0})
+        self.assertIsNone(stats["daily"][0]["execution_reliability_pct"])
+        self.assertIsNone(stats["by_model"][0]["execution_reliability_pct"])
+
+    def test_stats_v2_corrupt_ledger_lines_are_skipped_independently(self) -> None:
+        ledger = self.data_dir / codex_telemetry.LEDGER_FILENAME
+        ledger.write_bytes(b"\n".join((
+            b'{"run_id":"before","status":"done","tokens_used":"10"}',
+            b'{"run_id":"bad-byte","title":"\xff"}',
+            b'{"run_id":"bad-json"',
+            b'{"run_id":"bad-ts","started_at":"not-a-number"}',
+            b'{"run_id":"bad-usage","usage":{"input_tokens":[]}}',
+            b'{"run_id":"bad-date-range","started_at":1e100}',
+            b'[]',
+            b'{"run_id":"before","tokens_used":"invalid"}',
+            b'{"run_id":"after","status":"error","tokens_used":15}',
+            b'',
+        )))
+        original = ledger.read_bytes()
+        records, corrupt_count = codex_telemetry.read_ledger_records_with_diagnostics(self.data_dir)
+        self.assertEqual(corrupt_count, 7)
+        self.assertEqual([r["run_id"] for r in records], ["before", "after"])
+        self.assertEqual(codex_telemetry.read_ledger_records(self.data_dir), records)
+        stats = codex_telemetry.compute_stats([], self.codex_home, self.data_dir, time_range="all")
+        self.assertEqual(stats["overview"]["corrupt_ledger_lines"], 7)
+        self.assertEqual(stats["overview"]["total_tokens"], 25)
+        self.assertTrue(any("7 条损坏记录" in warning for warning in stats["warnings"]))
+        self.assertEqual(ledger.read_bytes(), original)
+
+    def test_stats_v2_first_pass_uses_full_explicit_lineage_before_filtering(self) -> None:
+        now = time.time()
+
+        def run(run_id, status, **metadata):
+            return dict(run_id=run_id, status=status, started_at=now, model="m1", provider="p1", **metadata)
+
+        outside = run("outside", "blocked", thread_group_id="old", turn_index=1)
+        outside["started_at"] -= 8 * 86400
+        failed_first = run("first-blocked", "blocked", thread_group_id="retry", turn_index=1, raw=False, origin="assistant")
+        filtered = run("first-filtered", "done", thread_group_id="filtered")
+        filtered.update(model="m2", provider="p2")
+        for archived in (outside, failed_first, filtered):
+            codex_telemetry.append_ledger_record(self.data_dir, archived)
+        archived = {r["run_id"]: r for r in codex_telemetry.read_ledger_records(self.data_dir)}
+        self.assertEqual(archived["first-blocked"]["origin"], "assistant")
+        self.assertIs(archived["first-blocked"]["raw"], False)
+        self.assertEqual(archived["first-blocked"]["thread_group_id"], "retry")
+        self.assertEqual(archived["first-blocked"]["turn_index"], 1)
+        runs = [
+            run("retry-done", "done", thread_group_id="retry", parent_run_id="first-blocked", turn_index=2),
+            run("old-done", "done", thread_group_id="old", parent_run_id="outside", turn_index=2),
+            run("filtered-done", "done", thread_group_id="filtered", parent_run_id="first-filtered"),
+            run("fallback-later", "blocked", thread_group_id="fallback"),
+            run("fallback-first", "done", thread_group_id="fallback"),
+            run("no-root", "done", thread_group_id="incomplete", parent_run_id="missing"),
+            run("direct", "done", thread_group_id="direct", origin="user"),
+            run("raw", "done", thread_group_id="raw", raw=True),
+            run("legacy-1", "done", title="same", cwd="same"),
+            run("legacy-2", "error", title="same", cwd="same"),
+            run("legacy-running", "running"),
+            run("running-first", "running", thread_group_id="running", turn_index=1),
+            run("running-next", "done", thread_group_id="running", parent_run_id="running-first"),
+        ]
+        runs[4]["started_at"] -= 10
+        codex_telemetry.append_ledger_record(self.data_dir, runs[0])
+        archived_followup = next(r for r in codex_telemetry.read_ledger_records(self.data_dir) if r["run_id"] == "retry-done")
+        self.assertEqual(archived_followup["parent_run_id"], "first-blocked")
+        expected = {"numerator": 1, "denominator": 2, "pct": 50.0, "unknown_groups": 2}
+        for filters in ({"model": "m1"}, {"provider": "p1"}):
+            stats = codex_telemetry.compute_stats(runs, self.codex_home, self.data_dir, time_range="7d", **filters)
+            self.assertEqual(stats["overview"]["first_pass"], expected, filters)
+
+    def test_stats_v2_first_pass_excludes_explicit_followups_without_parents(self) -> None:
+        def run(group, run_id, ts, status="done", **extra):
+            return dict(thread_group_id=group, run_id=run_id, started_at=ts, status=status, **extra)
+
+        followup = run("mixed", "archived-followup", 300, turn_index=2)
+        codex_telemetry.append_ledger_record(self.data_dir, followup)
+        runs = [
+            run("second-only", "second", 200, turn_index=2),
+            run("mixed", "unindexed-root", 100),
+            run("explicit-first", "unindexed-early", 100),
+            run("explicit-first", "first", 200, status="blocked", turn_index=1),
+            run("legacy", "root", 100),
+            run("legacy", "child", 200, status="error", parent_run_id="root"),
+        ]
+        stats = codex_telemetry.compute_stats(runs, self.codex_home, self.data_dir, time_range="all")
+        self.assertEqual(stats["overview"]["first_pass"], {
+            "numerator": 1, "denominator": 2, "pct": 50.0, "unknown_groups": 0,
+        })
+
+    def test_stats_v2_deduplicates_archived_and_active_threads_across_time_window(self) -> None:
+        now = time.time()
+        old_ts = now - 8 * 86400
+        codex_telemetry.append_ledger_record(self.data_dir, {
+            "run_id": "archived", "session_id": "archived-thread", "status": "done", "started_at": old_ts,
+        })
+        active = [{"run_id": "active", "session_id": "active-thread", "started_at": old_ts, "status": "running"}]
+        sessions = [
+            {"thread_id": thread_id, "updated_at": now, "tokens_used": 10}
+            for thread_id in ("archived-thread", "active-thread", "local-thread")
+        ]
+        with patch.object(codex_telemetry, "read_local_codex_sessions", return_value={"sessions": sessions}):
+            for scope in ("all", "codex_local"):
+                with self.subTest(scope=scope):
+                    stats = codex_telemetry.compute_stats(active, self.codex_home, self.data_dir, scope=scope, time_range="7d")
+                    self.assertEqual(stats["overview"]["plugin_run_count"], 0)
+                    self.assertEqual(stats["overview"]["local_user_session_count"], 1)
+                    self.assertEqual(stats["overview"]["total_tokens"], 10)
 
     def test_rapid_back_to_back_and_concurrent_ledger_writes_never_lock_timeout(self) -> None:
         import concurrent.futures

@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -261,11 +264,12 @@ class TestCatalogAndWhitelist(unittest.TestCase):
             },
             self.data_dir,
         )
+        with self.assertRaisesRegex(ValueError, "excluded_models"):
+            codex_catalog.collect_isolated_overrides(
+                self.codex_home, self.data_dir, cli_model="relay/hidden-legacy"
+            )
         ov_custom, meta_custom = codex_catalog.collect_isolated_overrides(
-            self.codex_home,
-            self.data_dir,
-            cli_model="relay/hidden-legacy",
-            cli_effort="xhigh",
+            self.codex_home, self.data_dir, cli_model="relay/allowed", cli_effort="xhigh"
         )
         ov_custom_dict = dict(ov_custom)
         self.assertEqual(ov_custom_dict["model_reasoning_effort"], "xhigh")
@@ -275,7 +279,8 @@ class TestCatalogAndWhitelist(unittest.TestCase):
         self.assertNotIn("agents.enabled", ov_custom_dict)
         self.assertNotIn("features.multi_agent", ov_custom_dict)
         self.assertIn("SUBAGENT ROLE DECLARATION", ov_custom_dict["developer_instructions"])
-        self.assertTrue(any("excluded_models" in w for w in meta_custom["warnings"]))
+        self.assertIn("Nested subagents are explicitly enabled", ov_custom_dict["developer_instructions"])
+        self.assertFalse(any("excluded_models" in w for w in meta_custom["warnings"]))
 
     def test_precedence_layers_and_custom_catalog_mode(self) -> None:
         (self.codex_home / "config.toml").write_text(
@@ -526,19 +531,20 @@ class TestCatalogAndWhitelist(unittest.TestCase):
             for k in git_keys:
                 os.environ.pop(k, None)
             env_fresh = codex_run.build_exec_env()
-            self.assertEqual(env_fresh["GIT_CONFIG_COUNT"], "1")
-            self.assertEqual(env_fresh["GIT_CONFIG_KEY_0"], "safe.directory")
-            self.assertEqual(env_fresh["GIT_CONFIG_VALUE_0"], "*")
+            self.assertNotIn("GIT_CONFIG_COUNT", env_fresh)
+            self.assertNotIn("GIT_CONFIG_KEY_0", env_fresh)
 
             os.environ["GIT_CONFIG_COUNT"] = "1"
             os.environ["GIT_CONFIG_KEY_0"] = "user.name"
             os.environ["GIT_CONFIG_VALUE_0"] = "Tester"
-            env_append = codex_run.build_exec_env()
+            self.assertEqual(codex_run.build_exec_env()["GIT_CONFIG_COUNT"], "1")
+            repo_root = self.root.resolve()
+            env_append = codex_run.build_exec_env(repo_root)
             self.assertEqual(env_append["GIT_CONFIG_COUNT"], "2")
             self.assertEqual(env_append["GIT_CONFIG_KEY_0"], "user.name")
             self.assertEqual(env_append["GIT_CONFIG_VALUE_0"], "Tester")
             self.assertEqual(env_append["GIT_CONFIG_KEY_1"], "safe.directory")
-            self.assertEqual(env_append["GIT_CONFIG_VALUE_1"], "*")
+            self.assertEqual(env_append["GIT_CONFIG_VALUE_1"], repo_root.as_posix())
         finally:
             for k, old_val in saved_env.items():
                 if old_val is None:
@@ -610,7 +616,7 @@ url = "{endpoint}"
                              ["-c", f'{key}="{safe_url}"'])
         self.assertEqual(codex_catalog.redact_url(safe_url + "?page=2#private"), safe_url + "?page=2")
 
-    def test_excluded_default_is_skipped_but_explicit_override_warns(self) -> None:
+    def test_excluded_default_is_skipped_but_explicit_override_is_blocked(self) -> None:
         excluded, fallback = "excluded-fixture", "fallback-fixture"
         (self.codex_home / "config.toml").write_text(f'model = "{fallback}"\n', encoding="utf-8")
         codex_catalog.save_workbench_config(
@@ -618,9 +624,365 @@ url = "{endpoint}"
         )
         automatic = codex_catalog.resolve_effective_run_config(self.codex_home, self.data_dir)
         self.assertEqual(automatic["effective"]["model"], fallback)
-        explicit = codex_catalog.resolve_effective_run_config(self.codex_home, self.data_dir, cli_model=excluded)
+        self.assertFalse(automatic["default_model_blocked"])
+        with self.assertRaisesRegex(ValueError, "excluded_models"):
+            codex_catalog.resolve_effective_run_config(self.codex_home, self.data_dir, cli_model=excluded)
+        explicit = codex_catalog.resolve_effective_run_config(
+            self.codex_home, self.data_dir, cli_model=excluded, enforce_excluded_guard=False
+        )
         self.assertEqual(explicit["effective"]["model"], excluded)
         self.assertIn("excluded_models", " ".join(explicit["warnings"]))
+        codex_catalog.save_workbench_config({"excluded_models": [excluded, fallback]}, self.data_dir)
+        blocked = codex_catalog.resolve_effective_run_config(self.codex_home, self.data_dir)
+        self.assertIsNone(blocked["effective"]["model"])
+        self.assertIs(blocked["default_model_blocked"], True)
+        discovered = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir)
+        self.assertIs(discovered["default_model_blocked"], True)
+        self.assertIs(discovered["catalog_empty"], False)
+        no_catalog = codex_catalog.discover_models_and_config(self.root / "empty-home", self.data_dir)
+        self.assertEqual(no_catalog["models"], [])
+        self.assertIs(no_catalog["catalog_empty"], True)
+        codex_catalog.save_workbench_config({"custom_models": [{"slug": "selectable"}]}, self.data_dir)
+        filtered = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir, query="no-match")
+        self.assertEqual(filtered["models"], [])
+        self.assertIs(filtered["catalog_empty"], False)
+
+    def test_data_receipt_atomic_creation_and_valid_receipt_preservation(self) -> None:
+        data_dir = self.root / "new-data"
+        path = codex_catalog.ensure_data_receipt(data_dir)
+        self.assertEqual(path, data_dir / ".agy-codex-data.json")
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        self.assertTrue(codex_catalog.is_valid_data_receipt(data_dir))
+        self.assertEqual(set(receipt), {"product", "schema_version", "created_at"})
+        self.assertEqual(receipt["product"], "agy-codex")
+        self.assertIs(type(receipt["schema_version"]), int)
+        self.assertEqual(receipt["schema_version"], 1)
+        self.assertTrue(receipt["created_at"].endswith("Z"))
+        stamp = datetime.fromisoformat(receipt["created_at"][:-1] + "+00:00")
+        self.assertLess(abs((datetime.now(timezone.utc) - stamp).total_seconds()), 60)
+        original = path.read_bytes() + b" "
+        path.write_bytes(original)
+        codex_catalog.save_workbench_config({"enabled": False}, data_dir)
+        self.assertEqual(codex_catalog.ensure_data_receipt(data_dir), path)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertTrue((data_dir / ".workbench-config.lock").is_file())
+
+    def test_only_known_default_data_entries_allow_legacy_receipt_migration(self) -> None:
+        home = self.root / "home"
+        default = home / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+        custom = self.root / "agy-codex"
+        for directory in (default, custom):
+            (directory / "runs").mkdir(parents=True)
+            (directory / "update-check.json").touch()
+            (directory / "update-lock.guard").touch()
+        unknown = default / "unknown.txt"
+        unknown.touch()
+        with mock.patch.object(Path, "home", return_value=home):
+            for directory in (default, custom):
+                with self.assertRaisesRegex(ValueError, "Refusing to claim non-empty directory"):
+                    codex_catalog.ensure_data_receipt(directory)
+                self.assertFalse((directory / ".workbench-config.lock").exists())
+                self.assertFalse((directory / codex_catalog.DATA_RECEIPT_FILENAME).exists())
+            unknown.unlink()
+            self.assertTrue(codex_catalog.ensure_data_receipt(default).is_file())
+            self.assertTrue(codex_catalog.is_valid_data_receipt(default))
+            self.assertFalse(codex_catalog.is_valid_data_receipt(custom))
+            with self.assertRaisesRegex(ValueError, "Refusing to claim non-empty directory"):
+                codex_catalog.save_workbench_config({}, custom)
+            self.assertFalse((custom / ".workbench-config.lock").exists())
+
+    def test_data_receipt_rejects_symlinks(self) -> None:
+        path = self.data_dir / codex_catalog.DATA_RECEIPT_FILENAME
+        target = self.root / "unrelated.json"
+        target.write_text("{}", encoding="utf-8")
+        try:
+            path.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"Symlinks not available: {exc}")
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            codex_catalog.ensure_data_receipt(self.data_dir)
+        self.assertEqual(target.read_text(encoding="utf-8"), "{}")
+        self.assertTrue(path.is_symlink())
+
+    def test_read_install_receipt_valid_and_invalid_formats(self) -> None:
+        path = self.root / ".agy-codex-install.json"
+        self.assertEqual(codex_catalog.read_install_receipt(self.root), {})
+        for invalid in (
+            '{', '[]', '{"dataDir": 9}', '{}', '{"name": "other"}', '{"product": "other"}',
+            '{"product": "agy-codex", "dataDir": "relative/directory"}',
+            '{"product": "agy-codex", "codexHome": " "}',
+            '{"product": "agy-codex", "codexHome": null}',
+        ):
+            with self.subTest(invalid=invalid):
+                path.write_text(invalid, encoding="utf-8")
+                self.assertEqual(codex_catalog.read_install_receipt(self.root), {})
+        receipt = {"name": "agy-codex", "codexHome": str(self.codex_home), "dataDir": str(self.data_dir)}
+        path.write_text(json.dumps(receipt), encoding="utf-8-sig")
+        self.assertEqual(codex_catalog.read_install_receipt(self.root), receipt)
+        with mock.patch.object(codex_catalog, "__file__", str(self.root / "server" / "codex_catalog.py")):
+            self.assertEqual(codex_catalog.read_install_receipt(), receipt)
+
+    def test_read_install_receipt_rejects_linked_receipt(self) -> None:
+        path = self.root / ".agy-codex-install.json"
+        target = self.root / "elsewhere.json"
+        target.write_text(json.dumps({"product": "agy-codex"}), encoding="utf-8")
+        try:
+            path.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"Symlinks not available: {exc}")
+        self.assertEqual(codex_catalog.read_install_receipt(self.root), {})
+
+    def test_workbench_rejects_same_invalid_enums_on_load_and_save(self) -> None:
+        codex_catalog.ensure_data_receipt(self.data_dir)
+        path = self.data_dir / "workbench-config.json"
+        for section, key, value in (
+            ("defaults", "mode", "readonly"), ("defaults", "config_mode", "isolated-profile"),
+            ("mapping", "catalog_mode", "automatic"), ("mapping", "effort_policy", "clamp"),
+            ("mapping", "context_window_policy", "forward"), ("defaults", "mode", None),
+        ):
+            with self.subTest(field=f"{section}.{key}", value=value):
+                bad = {section: {key: value}}
+                encoded = json.dumps(bad).encode()
+                path.write_bytes(encoded)
+                loaded = codex_catalog.load_workbench_config(self.data_dir)
+                self.assertFalse(loaded["enabled"])
+                self.assertFalse(loaded["intercept_native_subagents"])
+                self.assertIn(f"{section}.{key}", loaded["_config_error"])
+                with self.assertRaisesRegex(ValueError, "repair it before saving"):
+                    codex_catalog.save_workbench_config({"enabled": True}, self.data_dir)
+                self.assertEqual(path.read_bytes(), encoded)
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, f"Invalid {section}.{key}"):
+                    codex_catalog.save_workbench_config(bad, self.data_dir)
+                self.assertFalse(path.exists())
+
+    def test_workbench_corrupt_configs_are_preserved_and_bom_supported(self) -> None:
+        codex_catalog.ensure_data_receipt(self.data_dir)
+        path = self.data_dir / "workbench-config.json"
+        for contents in (b'{', b'[]', b'null', b'{"mapping": []}', b'{"enabled": "false"}',
+                         b'{"defaults": {"model": 7}}', b'{"mapping": {"allow_nested_subagents": "false"}}',
+                         b'{"mapping": {"auto_check_updates": "false"}}', b'{"excluded_models": [9]}',
+                         b'{"mapping": {"native_passthrough_subagents": [false]}}',
+                         b'{"unknown": NaN}', bytes([255])):
+            with self.subTest(contents=contents):
+                path.write_bytes(contents)
+                cfg = codex_catalog.load_workbench_config(self.data_dir)
+                self.assertIs(cfg["enabled"], False)
+                self.assertIs(cfg["intercept_native_subagents"], False)
+                self.assertTrue(cfg["_config_error"])
+                with self.assertRaisesRegex(ValueError, "repair it before saving"):
+                    codex_catalog.save_workbench_config({"enabled": True}, self.data_dir)
+                self.assertEqual(path.read_bytes(), contents)
+        path.write_text('{"enabled": false}', encoding="utf-8-sig")
+        cfg = codex_catalog.load_workbench_config(self.data_dir)
+        self.assertNotIn("_config_error", cfg)
+        self.assertIs(cfg["enabled"], False)
+        self.assertIs(cfg["mapping"]["auto_check_updates"], True)
+        saved = codex_catalog.save_workbench_config({"mapping": {"auto_check_updates": False}}, self.data_dir)
+        self.assertIs(saved["mapping"]["auto_check_updates"], False)
+        self.assertIs(codex_catalog.load_workbench_config(self.data_dir)["mapping"]["auto_check_updates"], False)
+        with self.assertRaises(ValueError):
+            codex_catalog.save_workbench_config({"mapping": {"auto_check_updates": "false"}}, self.data_dir)
+        self.assertIs(codex_catalog._parse_strict_bool("false", False), False)
+        self.assertIs(codex_catalog._parse_strict_bool("false", True), True)
+
+    def test_workbench_partial_saves_are_serialized_across_processes(self) -> None:
+        codex_catalog.save_workbench_config({}, self.data_dir)
+        script = '''
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import codex_catalog as catalog
+started = Path(sys.argv[4])
+data_dir = Path(sys.argv[2])
+load = catalog.load_workbench_config
+def delayed_load(path):
+    config = load(path)
+    if started.name == "first-loaded":
+        started.touch()
+        deadline = time.monotonic() + 4
+        while not (started.parent / "second-started").is_file():
+            if time.monotonic() > deadline:
+                raise RuntimeError("concurrent save did not start")
+            time.sleep(0.01)
+        time.sleep(0.25)
+    return config
+catalog.load_workbench_config = delayed_load
+if started.name == "second-started":
+    started.touch()
+catalog.save_workbench_config(json.loads(sys.argv[3]), data_dir)
+'''
+        prefix = [sys.executable, "-c", script, str(SERVER_DIR), str(self.data_dir)]
+        first_ready = self.root / "first-loaded"
+        with subprocess.Popen([*prefix, '{"enabled": false}', str(first_ready)]) as first:
+            try:
+                deadline = time.monotonic() + 5
+                while not first_ready.is_file() and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(first_ready.is_file(), "first writer did not reach its read")
+                second = subprocess.run(
+                    [*prefix, '{"mapping": {"auto_check_updates": false}}', str(self.root / "second-started")],
+                    timeout=8, check=True,
+                )
+                self.assertEqual(second.returncode, 0)
+                self.assertEqual(first.wait(timeout=8), 0)
+            finally:
+                if first.poll() is None:
+                    first.kill()
+        cfg = codex_catalog.load_workbench_config(self.data_dir)
+        self.assertIs(cfg["enabled"], False)
+        self.assertIs(cfg["mapping"]["auto_check_updates"], False)
+
+    def test_active_provider_matches_run_resolution_priority(self) -> None:
+        base_path = self.codex_home / "config.toml"
+        worker_path = self.codex_home / "worker.config.toml"
+        base_path.write_text('model = "shared"\nmodel_provider = "base"\n', encoding="utf-8")
+        worker_path.write_text('model_provider = "worker"\n', encoding="utf-8")
+        for provider, defaults, custom_models, worker_text, base_text in (
+            ("workbench", {"provider": "workbench"}, [{"slug": "shared", "provider": "model"}], None, None),
+            ("model", {}, [{"slug": "shared", "provider": "model"}], None, None),
+            ("worker", {}, [{"slug": "shared"}], None, None),
+            ("base", {}, [], '', None),
+            ("openai", {}, [], '', ''),
+        ):
+            with self.subTest(provider=provider):
+                if worker_text is not None:
+                    worker_path.write_text(worker_text, encoding="utf-8")
+                if base_text is not None:
+                    base_path.write_text(base_text, encoding="utf-8")
+                cfg = {"defaults": defaults, "custom_models": custom_models}
+                run = codex_catalog.resolve_effective_run_config(self.codex_home, self.data_dir, workbench_config=cfg)
+                for snapshot in (cfg, run):
+                    auth = codex_catalog.check_active_provider_auth(self.codex_home, self.data_dir, cfg=snapshot, env={})
+                    self.assertEqual(auth["provider"], provider)
+                    self.assertEqual(auth["provider"], run["effective"]["provider"])
+                    self.assertFalse(auth["ok"])
+
+    def test_active_provider_auth_credential_order_and_secret_free_output(self) -> None:
+        base = self.codex_home / "config.toml"
+        worker = self.codex_home / "worker.config.toml"
+        login = self.codex_home / "auth.json"
+        base.write_text(
+            'model_provider = "selected"\ncli_auth_credentials_store = "keyring"\n'
+            '[model_providers.selected]\nbase_url = "https://selected.invalid"\nenv_key = "BASE_KEY"\n'
+            '[model_providers.inactive]\nexperimental_bearer_token = "fake-inactive-secret"\n',
+            encoding="utf-8",
+        )
+        env = {"WORKER_KEY": "fake-env-secret", "CODEX_API_KEY": "fake-codex-secret", "OPENAI_API_KEY": "fake-openai-secret"}
+        token_lines = 'experimental_bearer_token = "fake-bearer-secret"\napi_key = "fake-api-secret"\n'
+
+        def select_worker(overrides: str) -> None:
+            worker.write_text('[model_providers.selected]\nenv_key = "WORKER_KEY"\n' + overrides, encoding="utf-8")
+
+        def check(status: str, source: str, current_env=None):
+            result = codex_catalog.check_active_provider_auth(self.codex_home, self.data_dir, env=current_env or {})
+            self.assertEqual(set(result), {"status", "ok", "provider", "source", "detail"})
+            self.assertEqual((result["status"], result["ok"], result["source"]), (status, status == "ready", source))
+            self.assertNotIn("fake-", json.dumps(result))
+
+        login.write_text('{"tokens": {"access_token": "fake-oauth-secret"}}', encoding="utf-8")
+        select_worker(token_lines)
+        check("ready", "provider_env_key", env)
+        check("ready", "experimental_bearer_token", {**env, "WORKER_KEY": " "})
+        select_worker(token_lines.split('\n', 1)[1])
+        check("ready", "api_key", {"CODEX_API_KEY": env["CODEX_API_KEY"]})
+        select_worker('requires_openai_auth = false\n')
+        check("unconfigured", "missing_env:WORKER_KEY", {"CODEX_API_KEY": env["CODEX_API_KEY"]})
+        check("unconfigured", "missing_env:WORKER_KEY", {"OPENAI_API_KEY": env["OPENAI_API_KEY"]})
+        select_worker('requires_openai_auth = true\n')
+        check("unconfigured", "missing_env:WORKER_KEY", {"BASE_KEY": "fake-base-secret"})
+
+        base.write_text(base.read_text(encoding="utf-8").replace('env_key = "BASE_KEY"\n', ''), encoding="utf-8")
+        worker.write_text('[model_providers.selected]\nrequires_openai_auth = false\n', encoding="utf-8")
+        check("ready", "anonymous_endpoint", env)
+        worker.write_text('[model_providers.selected]\nrequires_openai_auth = true\n', encoding="utf-8")
+        check("ready", "CODEX_API_KEY", env)
+        check("ready", "OPENAI_API_KEY", {"OPENAI_API_KEY": env["OPENAI_API_KEY"]})
+        check("ready", "auth.json")
+        for invalid in ('{', '[]', '{}', '{"tokens": {}}', '{"OPENAI_API_KEY": " ", "token": false}', '{"auth_mode": "chatgpt"}'):
+            with self.subTest(invalid=invalid):
+                login.write_text(invalid, encoding="utf-8")
+                check("unknown", "keyring")
+        base.write_text(base.read_text(encoding="utf-8").replace('"keyring"', '"file"'), encoding="utf-8")
+        check("unconfigured", "none")
+        worker.write_text('', encoding="utf-8")
+        check("unconfigured", "none", env)
+        base.write_text('', encoding="utf-8")
+        check("ready", "OPENAI_API_KEY", {"OPENAI_API_KEY": env["OPENAI_API_KEY"]})
+        login.write_text('{"OPENAI_API_KEY": "fake-login-key"}', encoding="utf-8-sig")
+        check("ready", "auth.json")
+
+    def test_redact_proxy_values_and_sensitive_map_values_without_losing_keys(self) -> None:
+        proxy = "socks5h://proxy-user:proxy-pass@localhost:1060/v1?signature=hidden#private"
+        web = "HTTPS://person:pw@example.invalid/v1?page=3#fragment"
+        for proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            with self.subTest(key=proxy_key):
+                self.assertEqual(codex_catalog.redact_value_for_key(f"shell_environment_policy.set.{proxy_key}", proxy),
+                                 "socks5h://localhost:1060/v1")
+        self.assertEqual(codex_catalog.redact_value_for_key("unknown_preference", web), "https://example.invalid/v1?page=3")
+        self.assertEqual(codex_catalog.redact_value_for_key("preference", "https://example.invalid/?access-token=raw"),
+                         "https://example.invalid/")
+        self.assertEqual(codex_catalog.redact_value_for_key('config.env."nested.env_key"', "opaque"), "<redacted>")
+        self.assertEqual(codex_catalog.redact_value_for_key("config.http_headers.HTTPS_PROXY", proxy), "<redacted>")
+        self.assertEqual(codex_catalog.redact_value_for_key("url_list", [web, proxy]),
+                         ["https://example.invalid/v1?page=3", "socks5h://localhost:1060/v1"])
+        for section in ("http_headers", "env_http_headers", "env", "query_params", "credentials"):
+            with self.subTest(section=section):
+                self.assertEqual(codex_catalog.redact_value_for_key(f"config.{section}", {
+                    "generic": "raw", "hidden_url": web, "env_key": "ENV_NAME", "nested": {"value": 42},
+                }), {"generic": "<redacted>", "hidden_url": "<redacted>", "env_key": "<redacted>",
+                     "nested": {"value": "<redacted>"}})
+        provider = codex_catalog.redact_value_for_key("model_providers.example-api-key", {
+            "env_key": "ENV_NAME", "requires_openai_auth": False,
+            "http_headers": {"env_key": "opaque", "requires_openai_auth": "secret"},
+        })
+        self.assertEqual(provider, {
+            "env_key": "ENV_NAME", "requires_openai_auth": False,
+            "http_headers": {"env_key": "<redacted>", "requires_openai_auth": "<redacted>"},
+        })
+        self.assertEqual(codex_catalog.redact_value_for_key("shell_environment_policy.set.env_key", "opaque"),
+                         "<redacted>")
+        (self.codex_home / "config.toml").write_text(
+            f'[shell_environment_policy.set]\nHTTPS_PROXY = "{proxy}"\n', encoding="utf-8"
+        )
+        values, meta = codex_catalog.collect_isolated_overrides(self.codex_home, self.data_dir)
+        key = "shell_environment_policy.set.HTTPS_PROXY"
+        self.assertEqual(dict(values)[key], proxy)
+        self.assertEqual(meta["redacted_overrides"][key], "socks5h://localhost:1060/v1")
+        self.assertNotIn("proxy-pass", json.dumps(meta))
+
+    def test_worker_role_migrates_stock_profiles_and_retains_custom_text(self) -> None:
+        profile = SERVER_DIR.parents[2] / "profiles" / "worker.config.toml"
+        stock = tomllib.loads(profile.read_text(encoding="utf-8"))["developer_instructions"]
+        self.assertEqual(" ".join(stock.split()), codex_catalog.DEFAULT_DEVELOPER_INSTRUCTIONS)
+        legacy = (
+            '[SUBAGENT ROLE DECLARATION / 子代理身份声明] You are a LEAF SUBAGENT; immediately return `blocked`. '
+            'Keep the final JSON handoff concise (short summary, key file paths, compact verification notes) '
+            'and finish writing it well before timeout. Do not ask interactive follow-up questions, and do not '
+            'modify files outside the requested scope. Run concrete verification commands (tests, linters, or '
+            'scripts) for every change when possible. Report concise, factual results: changed file paths, '
+            'exact verification commands and outcomes, and any remaining risks or blockers.'
+        )
+        for nested in (False, True):
+            policy = codex_catalog.NESTED_SUBAGENT_INSTRUCTIONS if nested else codex_catalog.DEFAULT_DEVELOPER_INSTRUCTIONS
+            with self.subTest(nested=nested):
+                for text in (stock, legacy, ""):
+                    actual = codex_catalog.build_worker_developer_instructions({"developer_instructions": text}, allow_nested=nested)
+                    self.assertEqual(actual, policy)
+                    self.assertEqual(actual.count("[SINGLE-PASS PRECHECK]"), 1)
+                    self.assertNotIn("immediately return", actual)
+                    self.assertIn('`status: "blocked"`', actual)
+                    self.assertIn('`status: "partial"`', actual)
+                for text in (stock, legacy, codex_catalog.NESTED_SUBAGENT_INSTRUCTIONS,
+                             '[SUBAGENT ROLE DECLARATION] immediately return `blocked`.'):
+                    actual = codex_catalog.build_worker_developer_instructions(
+                        {"developer_instructions": text + "\n\nKeep a custom\nparagraph."}, allow_nested=nested
+                    )
+                    self.assertEqual(actual, policy + " Keep a custom paragraph.")
+                custom_only = codex_catalog.build_worker_developer_instructions(
+                    {"developer_instructions": "Keep the user's custom instructions."}, allow_nested=nested
+                )
+                self.assertEqual(custom_only, policy + " Keep the user's custom instructions.")
 
     @unittest.skipUnless(os.name == "nt", "Windows npm launcher")
     def test_windows_npm_launcher_prefers_native_and_keeps_non_npm_shim(self) -> None:
@@ -639,6 +1001,37 @@ url = "{endpoint}"
             native.touch()
             self.assertEqual(codex_run.find_codex_bin(), str(native))
             self.assertEqual(codex_run._codex_launcher(str(shim)), [str(native)])
+
+
+    def test_astra_rereview_receipt_conflict_tilde_preset_mode_and_legacy_migration(self) -> None:
+        plugin_dir = self.root / "fake_plugin"
+        plugin_dir.mkdir()
+        receipt_path = plugin_dir / ".agy-codex-install.json"
+        receipt_path.write_text(json.dumps({"product": "other", "name": "agy-codex"}), encoding="utf-8")
+        self.assertEqual(codex_catalog.read_install_receipt(plugin_dir), {})
+
+        receipt_path.write_text(json.dumps({"product": "agy-codex", "dataDir": "~/private"}), encoding="utf-8")
+        self.assertEqual(codex_catalog.read_install_receipt(plugin_dir), {})
+
+        ddir = self.root / "bad_preset_data"
+        ddir.mkdir()
+        (ddir / "workbench-config.json").write_text(
+            json.dumps({"enabled": True, "presets": {"audit": {"mode": "read_only"}}}),
+            encoding="utf-8",
+        )
+        loaded = codex_catalog.load_workbench_config(ddir)
+        self.assertFalse(loaded["enabled"])
+        self.assertFalse(loaded["intercept_native_subagents"])
+        self.assertIn("presets.audit.mode", str(loaded.get("_config_error") or ""))
+
+        legacy_dir = self.root / "legacy_min_data"
+        legacy_dir.mkdir()
+        (legacy_dir / codex_catalog.DATA_RECEIPT_FILENAME).write_text(
+            json.dumps({"product": "agy-codex"}), encoding="utf-8"
+        )
+        (legacy_dir / "runs").mkdir()
+        codex_catalog.ensure_data_receipt(legacy_dir)
+        self.assertTrue(codex_catalog.is_valid_data_receipt(legacy_dir))
 
 
 if __name__ == "__main__":

@@ -33,9 +33,13 @@ export function remoteUpdateLabel(check: UpdateCheckPayload): string {
   return [versionLabel(check.remote_version), commit].filter(Boolean).join(" / ");
 }
 
+export function updateComparisonWarning(check: UpdateCheckPayload | null): string | null {
+  return check?.comparable === false ? check.comparison_reason || "无法比较当前版本与远端版本。" : null;
+}
+
 export const MCP_REFRESH_GUIDANCE = "请在 Antigravity 设置 -> MCP Servers 中刷新 agy-codex（或重启客户端）生效。";
 
-export function renderUpdateCard(st: PluginUpdateViewState): string {
+export function renderUpdateCard(st: PluginUpdateViewState, autoCheckUpdates?: boolean): string {
   const { check, status, checking, starting } = st;
   const running = isUpdateRunning(status);
   const blocked = updateBlockReason(st);
@@ -55,6 +59,7 @@ export function renderUpdateCard(st: PluginUpdateViewState): string {
   const failure = status?.status === "failed"
     ? `<div class="banner-warn">更新失败: ${escapeHtml(status.error || status.message || status.phase_label)}</div>` : "";
   const error = st.error || check?.error;
+  const comparisonWarning = updateComparisonWarning(check);
   return `<section id="plugin-update-card" class="section-card plugin-update-card" aria-labelledby="plugin-update-title">
     <div class="section-title"><span id="plugin-update-title">插件版本与在线更新同步</span></div>
     <dl class="update-version-grid">
@@ -64,16 +69,20 @@ export function renderUpdateCard(st: PluginUpdateViewState): string {
       <div><dt>上次检查</dt><dd>${escapeHtml(formatTimestamp(check?.checked_at))}${check?.from_cache ? "（缓存）" : ""}</dd></div>
       <div><dt>GitHub 仓库</dt><dd>${repoLink}</dd></div>
     </dl>
+    ${autoCheckUpdates === undefined ? "" : `<label>
+      <input id="cfg-auto-check-updates" type="checkbox"${autoCheckUpdates ? " checked" : ""} /> 自动检查在线更新
+    </label>`}
     <div class="section-actions update-actions">
       <button type="button" class="btn btn-sm" id="check-updates-btn"${busy || checking ? " disabled" : ""}>${checking ? "检查中…" : "检查更新"}</button>
       <button type="button" class="btn btn-sm" id="check-main-updates-btn"${busy || checking ? " disabled" : ""}>检查 main 最新提交</button>
       <button type="button" class="btn btn-primary btn-sm" id="start-update-btn"${busy || checking || blocked ? " disabled" : ""}>一键在线更新同步</button>
     </div>
-    <div class="plugin-update-feedback" role="status"${busy || completion || failure || blocked || error ? "" : " hidden"}>
+    <div class="plugin-update-feedback" role="status"${busy || completion || failure || blocked || error || comparisonWarning ? "" : " hidden"}>
       ${busy ? `<div class="update-progress"><span class="status-dot is-running" aria-hidden="true"></span>${escapeHtml(starting ? "正在启动更新…" : (status?.phase_label || "正在更新…"))}</div>` : ""}
       ${completion}${failure}
       ${blocked ? `<div class="banner-warn">${escapeHtml(blocked)}</div>` : ""}
       ${error ? `<div class="banner-warn">${escapeHtml(error)}</div>` : ""}
+      ${comparisonWarning ? `<div class="banner-warn">${escapeHtml(comparisonWarning)}</div>` : ""}
     </div>
     ${check?.notes?.trim() ? `<details id="plugin-update-notes" class="update-notes"><summary>查看更新说明</summary><div>${escapeHtml(check.notes)}</div></details>` : ""}
   </section>`;
@@ -97,7 +106,7 @@ export interface ModelsViewState {
 }
 
 export function renderModelsView(st: ModelsViewState): string {
-  const updateCard = renderUpdateCard(st.update);
+  const updateCard = renderUpdateCard(st.update, st.draft ? st.draft.mapping.auto_check_updates !== false : undefined);
   if (!st.data || !st.draft) {
     return `<div class="scroll-y custom-scroll config-view-root">
       <div class="page-stack">

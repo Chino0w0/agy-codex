@@ -10,6 +10,7 @@ Reads:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -26,7 +27,14 @@ from codex_catalog import atomic_write_text, get_codex_home, get_plugin_data_dir
 
 LEDGER_FILENAME = "stats-ledger.jsonl"
 _LEDGER_LOCK = threading.Lock()
-_TERMINAL_STATUSES = frozenset({"done", "partial", "error", "blocked", "cancelled"})
+_RELIABILITY_STATUSES = ("done", "blocked", "partial", "error")
+_BUCKET_STATUSES = (*_RELIABILITY_STATUSES, "cancelled")
+_TERMINAL_STATUSES = frozenset(_BUCKET_STATUSES)
+_ISSUE_MESSAGES = {
+    "blocked": "Worker reported blocked",
+    "partial": "Worker reported status=partial",
+    "error": "Unknown error",
+}
 
 STATE_DB_RE = re.compile(r"^state_(\d+)\.sqlite$")
 THREAD_CANDIDATE_COLS = (
@@ -627,6 +635,14 @@ def _normalize_ledger_record(run_summary: dict[str, Any]) -> dict[str, Any]:
         "closed_by": run_summary.get("closed_by"),
         "error": run_summary.get("error"),
     }
+    for key in ("origin", "thread_group_id", "parent_run_id"):
+        value = run_summary.get(key)
+        if isinstance(value, str):
+            record[key] = value
+    if isinstance(run_summary.get("raw"), bool):
+        record["raw"] = run_summary["raw"]
+    if type(run_summary.get("turn_index")) is int:
+        record["turn_index"] = run_summary["turn_index"]
     if "timeout_sec" in run_summary:
         raw_timeout = run_summary.get("timeout_sec")
         if raw_timeout is None:
@@ -634,7 +650,7 @@ def _normalize_ledger_record(run_summary: dict[str, Any]) -> dict[str, Any]:
         elif not isinstance(raw_timeout, bool):
             try:
                 record["timeout_sec"] = int(raw_timeout)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
     return record
 
@@ -730,35 +746,58 @@ def append_ledger_record(data_dir: Path, run_summary: dict[str, Any]) -> None:
             atomic_write_text(ledger_path, updated)
 
 
-def read_ledger_records(data_dir: Path) -> list[dict[str, Any]]:
-    """Read `stats-ledger.jsonl`, deduplicating by `run_id` (latest wins) with `expired=True`."""
-    ledger_path = Path(data_dir) / LEDGER_FILENAME
-    if not ledger_path.is_file():
-        return []
+def _convert_ledger_numbers(record: dict[str, Any]) -> None:
+    for key in ("started_at", "finished_at", "duration_sec", "closed_at"):
+        value = record[key]
+        if value is not None:
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError(f"Invalid ledger number: {key}")
+            if key == "started_at" and number > 0:
+                # 避免超出平台时间戳范围的值在日统计聚合阶段中断请求。
+                datetime.fromtimestamp(number)
+            record[key] = number
+    if record["tokens_used"] is not None:
+        record["tokens_used"] = int(record["tokens_used"])
+    usage = record["usage"]
+    if usage is not None:
+        for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"):
+            if key in usage and usage[key] is not None:
+                usage[key] = int(usage[key])
+
+
+def read_ledger_records_with_diagnostics(data_dir: Path) -> tuple[list[dict[str, Any]], int]:
+    """逐行读取账本，保留每个 run_id 的最后一条有效记录并报告损坏行数。"""
     try:
-        text = ledger_path.read_text(encoding="utf-8")
+        content = (Path(data_dir) / LEDGER_FILENAME).read_bytes()
     except OSError:
-        return []
+        return [], 0
 
     by_id: dict[str, dict[str, Any]] = {}
-    for raw_line in text.split("\n"):
-        line = raw_line.strip()
-        if not line:
+    corrupt_count = 0
+    for line in content.split(b"\n"):
+        if not line.strip():
             continue
         try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        norm = _normalize_ledger_record(obj)
-        rid = norm["run_id"]
-        if not rid:
+            obj = json.loads(line.decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise TypeError("Ledger record must be an object")
+            norm = _normalize_ledger_record(obj)
+            rid = norm["run_id"]
+            if not rid:
+                raise ValueError("Ledger record must have a run_id")
+            _convert_ledger_numbers(norm)
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, OverflowError, OSError):
+            corrupt_count += 1
             continue
         norm["ok"] = norm["status"] == "done"
         norm["expired"] = True
         by_id[rid] = norm
-    return list(by_id.values())
+    return list(by_id.values()), corrupt_count
+
+
+def read_ledger_records(data_dir: Path) -> list[dict[str, Any]]:
+    return read_ledger_records_with_diagnostics(data_dir)[0]
 
 
 def prune_expired_runs(
@@ -857,6 +896,50 @@ def _date_label(ts: float) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
 
 
+def _stats_ratio(numerator: int, denominator: int) -> dict[str, Any]:
+    return {
+        "numerator": numerator,
+        "denominator": denominator,
+        "pct": round(numerator / denominator * 100.0, 1) if denominator else None,
+    }
+
+
+def _execution_reliability(counts: dict[str, int]) -> dict[str, Any]:
+    reliable = counts["done"] + counts["blocked"] + counts["partial"]
+    return _stats_ratio(reliable, reliable + counts["error"])
+
+
+def _structured_group_id(run: dict[str, Any]) -> str:
+    group_id = run.get("thread_group_id")
+    return group_id.strip() if isinstance(group_id, str) else ""
+
+
+def _is_structured_delegation(run: dict[str, Any]) -> bool:
+    return run.get("origin") != "user" and run.get("raw") is not True
+
+
+def _first_turns_by_group(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    first_turns: dict[str, dict[str, Any]] = {}
+    first_times: dict[str, float] = {}
+    # 任一轮带显式序号时，不从缺失序号的记录推断首轮。
+    indexed_groups = {_structured_group_id(run) for run in runs if "turn_index" in run}
+    for run in runs:
+        group_id = _structured_group_id(run)
+        if not group_id or not _is_structured_delegation(run):
+            continue
+        if group_id in indexed_groups:
+            index = run.get("turn_index")
+            if type(index) is not int or index != 1:
+                continue
+        elif run.get("parent_run_id"):
+            continue
+        started_at = float(run.get("started_at") or 0)
+        if group_id not in first_times or started_at < first_times[group_id]:
+            first_turns[group_id] = run
+            first_times[group_id] = started_at
+    return first_turns
+
+
 def compute_stats(
     plugin_runs: list[dict[str, Any]],
     codex_home: Path | str | None = None,
@@ -878,22 +961,16 @@ def compute_stats(
     m_filter = model.strip()
     p_filter = provider.strip()
 
+    ledger_records, corrupt_count = read_ledger_records_with_diagnostics(ddir)
+    by_run_id = {r["run_id"]: r for r in ledger_records}
     merged_plugin_runs: list[dict[str, Any]] = []
-    if scope in ("all", "antigravity"):
-        by_run_id: dict[str, dict[str, Any]] = {}
-        for rec in read_ledger_records(ddir):
-            rid = str(rec.get("run_id") or "").strip()
-            if rid:
-                by_run_id[rid] = rec
-        for r in plugin_runs:
-            rid = str(r.get("run_id") or "").strip()
-            if rid:
-                by_run_id[rid] = r
-            else:
-                merged_plugin_runs.append(r)
-        merged_plugin_runs.extend(by_run_id.values())
-    else:
-        merged_plugin_runs = list(plugin_runs)
+    for run in plugin_runs:
+        rid = str(run.get("run_id") or "").strip()
+        if rid:
+            by_run_id[rid] = run
+        else:
+            merged_plugin_runs.append(run)
+    merged_plugin_runs.extend(by_run_id.values())
 
     plugin_session_ids = {
         str(r.get("session_id")).strip()
@@ -903,6 +980,8 @@ def compute_stats(
 
     local_sessions: list[dict[str, Any]] = []
     warnings: list[str] = []
+    if corrupt_count:
+        warnings.append(f"统计账本已跳过 {corrupt_count} 条损坏记录。")
     if scope in ("all", "codex_local"):
         local_res = read_local_codex_sessions(codex_home, data_dir, limit=2000)
         warnings.extend(local_res.get("warnings") or [])
@@ -912,8 +991,12 @@ def compute_stats(
         ]
 
     selected_items: list[dict[str, Any]] = []
+    first_pass_numerator = first_pass_denominator = unknown_groups = 0
+    user_direct_count = raw_count = 0
 
     if scope in ("all", "antigravity"):
+        # 先在全量谱系中定位首轮，再应用日期、模型和 Provider 筛选。
+        first_turns = _first_turns_by_group(merged_plugin_runs)
         for r in merged_plugin_runs:
             ts = float(r.get("started_at") or 0)
             if cutoff is not None and ts < cutoff:
@@ -924,6 +1007,16 @@ def compute_stats(
                 continue
             if p_filter and rprov != p_filter:
                 continue
+            st = str(r.get("status") or "unknown")
+            user_direct_count += r.get("origin") == "user"
+            raw_count += r.get("raw") is True
+            if st in _RELIABILITY_STATUSES and _is_structured_delegation(r):
+                group_id = _structured_group_id(r)
+                if not group_id:
+                    unknown_groups += 1
+                elif first_turns.get(group_id) is r:
+                    first_pass_denominator += 1
+                    first_pass_numerator += st == "done"
             rrole = str(
                 r.get("role") or ("只读探索" if r.get("mode") == "read-only" else "代码实现")
             )
@@ -933,7 +1026,7 @@ def compute_stats(
                     "id": r.get("run_id") or "",
                     "parent_session_id": str(r.get("parent_session_id") or "default"),
                     "ts": ts,
-                    "status": str(r.get("status") or "unknown"),
+                    "status": st,
                     "model": rmodel or "(default)",
                     "provider": rprov or "(default)",
                     "effort": str(r.get("effort") or "(default)"),
@@ -975,10 +1068,7 @@ def compute_stats(
     plugin_count = 0
     local_user_count = 0
     local_subagent_count = 0
-    running_count = 0
-    done_count = 0
-    error_count = 0
-    cancelled_count = 0
+    counts_by_status = dict.fromkeys((*_BUCKET_STATUSES, "running", "unknown"), 0)
     antigravity_sessions: set[str] = set()
 
     total_tokens = 0
@@ -1001,37 +1091,23 @@ def compute_stats(
 
     for item in selected_items:
         is_plugin = item["kind"] == "plugin"
+        st = item.get("status")
         if is_plugin:
             plugin_count += 1
             psid = item.get("parent_session_id")
             if psid:
                 antigravity_sessions.add(psid)
-            st = item["status"]
-            if st == "running":
-                running_count += 1
-            elif st == "done":
-                done_count += 1
-            elif st in ("error", "blocked", "partial"):
-                error_count += 1
-                fallback_err = (
-                    "Worker reported blocked"
-                    if st == "blocked"
-                    else (
-                        "Worker reported status=partial"
-                        if st == "partial"
-                        else "Unknown error"
-                    )
-                )
+            counts_by_status[st if st in counts_by_status else "unknown"] += 1
+            if st in _ISSUE_MESSAGES:
                 recent_errors.append(
                     {
                         "run_id": item["id"],
                         "model": item["model"],
                         "ts": item["ts"],
-                        "error": str(item.get("error") or fallback_err),
+                        "error": str(item.get("error") or _ISSUE_MESSAGES[st]),
+                        "status": st,
                     }
                 )
-            elif st == "cancelled":
-                cancelled_count += 1
 
             dur = item.get("duration_sec")
             if isinstance(dur, (int, float)) and dur >= 0:
@@ -1076,12 +1152,15 @@ def compute_stats(
                     "tokens": 0,
                     "cached_tokens": 0,
                     "errors": 0,
+                    "counts_by_status": dict.fromkeys(_BUCKET_STATUSES, 0),
                 },
             )
             dbucket["count"] += 1
             if is_plugin:
                 dbucket["plugin_count"] += 1
-                if item.get("status") in ("error", "blocked", "partial"):
+                if st in _BUCKET_STATUSES:
+                    dbucket["counts_by_status"][st] += 1
+                if st in _ISSUE_MESSAGES:
                     dbucket["errors"] += 1
             else:
                 dbucket["local_count"] += 1
@@ -1104,8 +1183,7 @@ def compute_stats(
                     "input_tokens": 0,
                     "cached_tokens": 0,
                     "output_tokens": 0,
-                    "errors": 0,
-                    "done_count": 0,
+                    "counts_by_status": dict.fromkeys(_BUCKET_STATUSES, 0),
                     "dur_sum": 0.0,
                     "dur_count": 0,
                 },
@@ -1115,15 +1193,14 @@ def compute_stats(
             b["input_tokens"] += in_t
             b["cached_tokens"] += c_t
             b["output_tokens"] += out_t
-            if is_plugin:
-                if st == "done":
-                    b["done_count"] += 1
-                elif st in ("error", "blocked", "partial"):
-                    b["errors"] += 1
+            if is_plugin and st in _BUCKET_STATUSES:
+                b["counts_by_status"][st] += 1
             if is_plugin and isinstance(item.get("duration_sec"), (int, float)):
                 b["dur_sum"] += float(item["duration_sec"])
                 b["dur_count"] += 1
 
+    done_count = counts_by_status["done"]
+    error_count = sum(counts_by_status[status] for status in _ISSUE_MESSAGES)
     finished_plugin = done_count + error_count
     success_rate = round((done_count / finished_plugin) * 100.0, 1) if finished_plugin > 0 else None
     cache_hit_rate = (
@@ -1136,7 +1213,9 @@ def compute_stats(
         for val in d.values():
             in_sum = val["input_tokens"]
             dcnt = val["dur_count"]
-            terminal = val["done_count"] + val["errors"]
+            counts = val["counts_by_status"]
+            errors = sum(counts[status] for status in _ISSUE_MESSAGES)
+            terminal = counts["done"] + errors
             rows.append(
                 {
                     "name": val["name"],
@@ -1148,9 +1227,11 @@ def compute_stats(
                     "cache_hit_rate": round((val["cached_tokens"] / in_sum) * 100.0, 1)
                     if in_sum > 0
                     else None,
-                    "errors": val["errors"],
-                    "done_count": val["done_count"],
-                    "success_rate": round(val["done_count"] / terminal * 100.0, 1) if terminal else None,
+                    "errors": errors,
+                    "done_count": counts["done"],
+                    "success_rate": _stats_ratio(counts["done"], terminal)["pct"],
+                    "counts_by_status": counts,
+                    "execution_reliability_pct": _execution_reliability(counts)["pct"],
                     "avg_duration_sec": round(val["dur_sum"] / dcnt, 2) if dcnt > 0 else None,
                 }
             )
@@ -1158,10 +1239,13 @@ def compute_stats(
         return rows
 
     daily_list = sorted(daily_map.values(), key=lambda d: d["date"])
+    for day in daily_list:
+        day["execution_reliability_pct"] = _execution_reliability(day["counts_by_status"])["pct"]
     recent_errors.sort(key=lambda e: e["ts"], reverse=True)
     archive_metrics = compute_archive_metrics(ddir / "runs", merged_plugin_runs)
 
     return {
+        "stats_version": 2,
         "scope": scope,
         "range": time_range,
         "overview": {
@@ -1172,10 +1256,23 @@ def compute_stats(
             "archive_storage_bytes": archive_metrics["archive_storage_bytes"],
             "local_user_session_count": local_user_count,
             "local_subagent_count": local_subagent_count,
-            "running_count": running_count,
+            "running_count": counts_by_status["running"],
             "done_count": done_count,
             "error_count": error_count,
-            "cancelled_count": cancelled_count,
+            "cancelled_count": counts_by_status["cancelled"],
+            "counts_by_status": counts_by_status,
+            "blocked_count": counts_by_status["blocked"],
+            "partial_count": counts_by_status["partial"],
+            "technical_error_count": counts_by_status["error"],
+            "unknown_count": counts_by_status["unknown"],
+            "execution_reliability": _execution_reliability(counts_by_status),
+            "first_pass": {
+                **_stats_ratio(first_pass_numerator, first_pass_denominator),
+                "unknown_groups": unknown_groups,
+            },
+            "user_direct_count": user_direct_count,
+            "raw_count": raw_count,
+            "corrupt_ledger_lines": corrupt_count,
             "success_rate": success_rate,
             "total_tokens": total_tokens,
             "input_tokens": input_tokens,
@@ -1193,5 +1290,7 @@ def compute_stats(
         "by_effort": finalize_dim(effort_map),
         "by_role": finalize_dim(role_map),
         "recent_errors": recent_errors[:20],
+        "recent_technical_errors": [r for r in recent_errors if r["status"] == "error"][:20],
+        "recent_blocked": [r for r in recent_errors if r["status"] in ("blocked", "partial")][:20],
         "warnings": warnings,
     }

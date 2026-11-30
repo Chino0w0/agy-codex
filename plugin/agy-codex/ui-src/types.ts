@@ -179,6 +179,27 @@ export interface CloseRunPayload {
   closed_24h_count?: number;
 }
 
+export type StatsBucketCounts = Record<"done" | "blocked" | "partial" | "error" | "cancelled", number>;
+export type StatsStatusCounts = StatsBucketCounts & Record<"running" | "unknown", number>;
+
+export interface StatsRatio {
+  numerator: number;
+  denominator: number;
+  pct: number | null;
+}
+
+export interface StatsFirstPass extends StatsRatio {
+  unknown_groups: number;
+}
+
+export interface StatsRecentIssue {
+  run_id: string;
+  model: string;
+  ts: number;
+  error: string;
+  status?: "error" | "blocked" | "partial";
+}
+
 export interface StatsOverview {
   total_items: number;
   plugin_run_count: number;
@@ -199,9 +220,26 @@ export interface StatsOverview {
   session_count?: number;
   archive_24h_count?: number;
   archive_storage_bytes?: number;
+  local_user_session_count?: number;
+  local_subagent_count?: number;
+  counts_by_status?: StatsStatusCounts;
+  blocked_count?: number;
+  partial_count?: number;
+  technical_error_count?: number;
+  unknown_count?: number;
+  execution_reliability?: StatsRatio;
+  first_pass?: StatsFirstPass;
+  user_direct_count?: number;
+  raw_count?: number;
+  corrupt_ledger_lines?: number;
 }
 
-export interface StatsDimRow {
+interface StatsBucketMetrics {
+  counts_by_status?: StatsBucketCounts;
+  execution_reliability_pct?: number | null;
+}
+
+export interface StatsDimRow extends StatsBucketMetrics {
   name: string;
   count: number;
   tokens: number;
@@ -216,13 +254,15 @@ export interface StatsDimRow {
 }
 
 export interface StatsPayload {
-  scope: "antigravity";
+  stats_version?: number;
+  scope: "antigravity" | "codex_local" | "all";
   range: "today" | "7d" | "30d" | "all";
   overview: StatsOverview;
-  daily: Array<{
+  daily: Array<StatsBucketMetrics & {
     date: string;
     count: number;
     plugin_count?: number;
+    local_count?: number;
     tokens: number;
     cached_tokens: number;
     errors: number;
@@ -231,7 +271,9 @@ export interface StatsPayload {
   by_role?: StatsDimRow[];
   by_provider: StatsDimRow[];
   by_effort: StatsDimRow[];
-  recent_errors: Array<{ run_id: string; model: string; ts: number; error: string }>;
+  recent_errors: StatsRecentIssue[];
+  recent_technical_errors?: Array<StatsRecentIssue & { status: "error" }>;
+  recent_blocked?: Array<StatsRecentIssue & { status: "blocked" | "partial" }>;
   warnings?: string[];
 }
 
@@ -304,6 +346,7 @@ export interface WorkbenchConfig {
     retention_hours?: number;
     worker_timeout_sec?: number;
     idle_timeout_sec?: number;
+    auto_check_updates?: boolean;
   };
   excluded_models: string[];
   custom_models: Array<{
@@ -404,6 +447,8 @@ export interface UpdateCheckPayload {
   remote_short_commit?: string | null;
   latest_id?: string | null;
   update_available: boolean;
+  comparable?: boolean;
+  comparison_reason?: string | null;
   dismissed_version?: string | null;
   is_dismissed: boolean;
   release_url?: string | null;

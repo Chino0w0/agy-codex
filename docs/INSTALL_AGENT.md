@@ -5,7 +5,7 @@
 ## 安装步骤
 
 1. 确认项目根目录包含 `install.py`（Windows 可直接执行 `install.ps1`，macOS / Linux 可执行 `install.sh`）。
-2. 检查本地可用 Python（要求 `>= 3.10`，推荐 `>= 3.11` 以启用 `tomllib` 白名单隔离；Windows 优先用 `python`，macOS / Linux 优先用 `python3`）。
+2. 检查本地可用 Python（要求 `>= 3.11` 以启用标准库 `tomllib` 白名单隔离；Windows 优先用 `py -3` 或 `python`，macOS / Linux 优先用 `python3`）。
 3. 在项目根目录执行统一安装入口：
    - **Windows (PowerShell)**：`powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`（或 `python install.py`）
    - **macOS / Linux**：`sh ./install.sh`（或 `python3 install.py`）

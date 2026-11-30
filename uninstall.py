@@ -15,6 +15,7 @@ import os
 import shutil
 import stat
 import sys
+from datetime import datetime
 from pathlib import Path
 
 
@@ -38,8 +39,12 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-_DATA_FILES = ("workbench-config.json", "stats-ledger.jsonl", "telemetry-cache.json")
-_DATA_DIRS = ("runs", "worktrees")
+INSTALL_RECEIPT_FILENAME = ".agy-codex-install.json"
+DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
+_DATA_FILES = (
+    "workbench-config.json", "stats-ledger.jsonl", "telemetry-cache.json", "update-state.json",
+    "update-check.json", "update.lock", "update-lock.guard", ".stats-ledger.lock", ".workbench-config.lock",
+)
 
 
 def _safe_print(msg: str, *, error: bool = False) -> None:
@@ -61,26 +66,63 @@ def _is_link_or_reparse_point(path: Path) -> bool:
     )
 
 
-def _has_plugin_marker(path: Path) -> bool:
-    receipt = path / ".agy-codex-install.json"
-    if not _is_link_or_reparse_point(receipt) and receipt.is_file():
-        return True
-    meta = path / "plugin.json"
-    if _is_link_or_reparse_point(meta) or not meta.is_file():
+def _read_marker(path: Path) -> dict:
+    if _is_link_or_reparse_point(path) or not path.is_file():
+        return {}
+    try:
+        marker = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (ValueError, OSError, RecursionError):
+        return {}
+    return marker if isinstance(marker, dict) else {}
+
+
+def _is_source_tree(path: Path) -> bool:
+    roots = (path, path.parent, path.parent.parent) if path.parent.name.casefold() == "plugin" else (path, path.parent)
+    return (path / "ui-src").is_dir() or any(
+        os.path.lexists(root / name) for root in roots for name in (".git", "install.py", "uninstall.py")
+    )
+
+
+def _managed_plugin_paths(root: Path) -> set[Path]:
+    receipt = _read_marker(root / INSTALL_RECEIPT_FILENAME)
+    files = receipt.get("files")
+    if (receipt.get("product") != "agy-codex" and receipt.get("name") != "agy-codex") or not isinstance(files, list):
+        raise ValueError(f"Refusing to remove a plugin directory without a valid Agy Codex install receipt: {root}")
+    paths = set()
+    for entry in files:
+        relative = entry.get("path") if isinstance(entry, dict) else None
+        parts = relative.split("/") if isinstance(relative, str) else []
+        if not parts or any(
+            not part or part in (".", "..") or any(char in part for char in "\\:\x00") for part in parts
+        ):
+            raise ValueError(f"Invalid file path in Agy Codex install receipt: {relative!r}")
+        path = root
+        for part in parts:
+            path /= part
+            if _is_link_or_reparse_point(path):
+                break
+        else:
+            if not path.resolve().is_relative_to(root) or path == root:
+                raise ValueError(f"Invalid file path in Agy Codex install receipt: {relative!r}")
+            if path != root / INSTALL_RECEIPT_FILENAME:
+                paths.add(path)
+    return paths
+
+
+def _valid_data_receipt(root: Path) -> bool:
+    receipt = _read_marker(root / DATA_RECEIPT_FILENAME)
+    created_at = receipt.get("created_at")
+    if (receipt.get("product") != "agy-codex" or type(receipt.get("schema_version")) is not int
+            or receipt["schema_version"] != 1 or not isinstance(created_at, str) or not created_at.endswith("Z")):
         return False
     try:
-        metadata = json.loads(meta.read_text(encoding="utf-8"))
-    except (ValueError, OSError):
+        return datetime.fromisoformat(created_at[:-1] + "+00:00").tzinfo is not None
+    except ValueError:
         return False
-    return isinstance(metadata, dict) and metadata.get("name") == "agy-codex"
 
 
-def _has_data_marker(path: Path) -> bool:
-    files = (path / name for name in _DATA_FILES)
-    dirs = (path / name for name in _DATA_DIRS)
-    return any(not _is_link_or_reparse_point(item) and item.is_file() for item in files) or any(
-        not _is_link_or_reparse_point(item) and item.is_dir() for item in dirs
-    )
+def _default_data_dir() -> Path:
+    return Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
 
 
 def _validate_removable_dir(path: Path, *, kind: str, plugins_dir: Path, codex_home: Path) -> Path:
@@ -107,12 +149,52 @@ def _validate_removable_dir(path: Path, *, kind: str, plugins_dir: Path, codex_h
         return resolved
     if not resolved.is_dir():
         raise ValueError(f"Not a directory ({kind}): {path}")
-    if kind == "plugin directory" and not _has_plugin_marker(resolved):
-        raise ValueError(f"Refusing to remove a plugin directory not marked as Agy Codex: {path}")
-    if kind == "data directory" and resolved.name != "agy-codex" and not _has_data_marker(resolved):
-        if any(resolved.iterdir()):
-            raise ValueError(f"Refusing to remove a non-empty data directory not marked as Agy Codex: {path}")
+    if kind == "plugin directory" and _is_source_tree(resolved):
+        raise ValueError(f"Refusing to remove an Agy Codex source tree: {path}")
+    if (
+        kind == "data directory" and resolved != _default_data_dir().resolve()
+        and not _valid_data_receipt(resolved)
+        and any(resolved.iterdir())
+    ):
+        raise ValueError(f"Refusing to remove a non-empty data directory not marked as Agy Codex: {path}")
     return resolved
+
+
+def _remove_managed_plugin(root: Path, files: set[Path]) -> None:
+    empty_candidates: set[Path] = {root}
+    for path in files:
+        if path.is_file():
+            path.unlink()
+        empty_candidates.update(parent for parent in path.parents if parent.is_relative_to(root))
+
+    # 只清理与清单内受管 .py 模块对应的字节码，保留第三方 .pyc/.pyo 文件。
+    managed_py_stems: dict[Path, set[str]] = {}
+    for path in files:
+        if path.suffix == ".py":
+            managed_py_stems.setdefault(path.parent, set()).add(path.stem)
+    for directory, stems in managed_py_stems.items():
+        cache = directory / "__pycache__"
+        if _is_link_or_reparse_point(cache) or not cache.is_dir():
+            continue
+        for file in cache.iterdir():
+            module_stem = file.name.split(".", 1)[0]
+            if (
+                file.suffix in (".pyc", ".pyo")
+                and module_stem in stems
+                and not _is_link_or_reparse_point(file)
+                and file.is_file()
+            ):
+                file.unlink()
+        empty_candidates.add(cache)
+
+    (root / INSTALL_RECEIPT_FILENAME).unlink()
+    for directory in sorted(empty_candidates, key=lambda path: -len(path.parts)):
+        if directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
+    if root.exists():
+        _safe_print(f"Preserved remaining files in plugin directory: {root}")
+    else:
+        _safe_print(f"Removed plugin directory: {root}")
 
 
 def _has_worktrees(data_dir: Path) -> bool:
@@ -123,21 +205,39 @@ def _has_worktrees(data_dir: Path) -> bool:
     )
 
 
-def _remove_data_except_worktrees(data_dir: Path) -> None:
+def _remove_managed_data(data_dir: Path, *, preserve_worktrees: bool) -> None:
     for name in _DATA_FILES:
         item = data_dir / name
         if not _is_link_or_reparse_point(item) and item.is_file():
             item.unlink()
     runs = data_dir / "runs"
-    if not _is_link_or_reparse_point(runs) and runs.is_dir():
+    if not _is_link_or_reparse_point(runs) and runs.is_dir() and runs.resolve().parent == data_dir:
         shutil.rmtree(runs)
-    _safe_print(
-        f"Warning: Preserved {data_dir / 'worktrees'}. "
-        "Use `git worktree remove` to clean up the remaining worktrees, then rerun uninstall."
-    )
+    worktrees = data_dir / "worktrees"
+    if preserve_worktrees:
+        _safe_print(
+            f"Warning: Preserved {worktrees}. "
+            "Use `git worktree remove` to clean up the remaining worktrees, then rerun uninstall."
+        )
+    elif not _is_link_or_reparse_point(worktrees) and worktrees.is_dir() and not any(worktrees.iterdir()):
+        worktrees.rmdir()
+    jobs = data_dir / "update-jobs"
+    if not _is_link_or_reparse_point(jobs) and jobs.is_dir() and not any(jobs.iterdir()):
+        jobs.rmdir()
+    # 保留归属收据，方便手动清理工作树或更新任务目录后再次卸载。
+    if not preserve_worktrees and not os.path.lexists(jobs) and _valid_data_receipt(data_dir):
+        (data_dir / DATA_RECEIPT_FILENAME).unlink()
+    if any(data_dir.iterdir()):
+        _safe_print(f"Preserved remaining files in plugin data directory: {data_dir}")
+    else:
+        data_dir.rmdir()
+        _safe_print(f"Removed plugin data directory: {data_dir}")
 
 
 def main() -> int:
+    if sys.version_info < (3, 11):
+        _safe_print("Error: Python 3.11+ is required.", error=True)
+        return 1
     args = parse_args()
     plugins_dir = Path(
         args.plugins_dir
@@ -147,7 +247,7 @@ def main() -> int:
     data_dir = Path(
         args.data_dir
         or os.environ.get("AGY_CODEX_DATA_DIR")
-        or (Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex")
+        or _default_data_dir()
     ).expanduser()
 
     codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
@@ -155,24 +255,21 @@ def main() -> int:
     target_plugin = _validate_removable_dir(
         plugins_dir / "agy-codex", kind="plugin directory", plugins_dir=plugins_dir, codex_home=codex_home
     )
+    managed_files = _managed_plugin_paths(target_plugin) if target_plugin.exists() else None
     preserve_worktrees = False
     if not args.keep_data:
         data_dir = _validate_removable_dir(data_dir, kind="data directory", plugins_dir=plugins_dir, codex_home=codex_home)
         preserve_worktrees = _has_worktrees(data_dir)
 
-    if target_plugin.exists():
-        shutil.rmtree(target_plugin)
-        _safe_print(f"Removed plugin directory: {target_plugin}")
+    if managed_files is not None:
+        _remove_managed_plugin(target_plugin, managed_files)
     else:
         _safe_print(f"Plugin directory not present: {target_plugin}")
 
     if args.keep_data:
         _safe_print(f"Preserved plugin data directory: {data_dir}")
-    elif preserve_worktrees:
-        _remove_data_except_worktrees(data_dir)
     elif data_dir.exists():
-        shutil.rmtree(data_dir)
-        _safe_print(f"Removed plugin data directory: {data_dir}")
+        _remove_managed_data(data_dir, preserve_worktrees=preserve_worktrees)
     else:
         _safe_print(f"Plugin data directory not present: {data_dir}")
 

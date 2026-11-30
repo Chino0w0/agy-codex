@@ -21,11 +21,11 @@ description: >-
 ## 标准派发流程
 
 ### 1. 模型与预设发现（合规默认优先沿用）
-若 `SessionStart` 钩子或前序对话已告知合规默认模型，可直接派发 `start_codex_task`，无需重复调用 `list_codex_models`；仅在需要筛选可用模型/档位或未解析出合规默认模型时调用 `list_codex_models(query=..., provider=...)`（其返回精简的文本调度简报与完整结构化信息）：
+若 `SessionStart` 钩子或前序对话已告知合规默认模型，可直接派发 `start_codex_task`，无需重复调用 `list_codex_models`；如需筛选可用模型/档位，或有本地候选但未解析出合规默认模型时才调用 `list_codex_models(query=..., provider=...)`（其返回精简的文本调度简报与完整结构化信息）：
 - 可见模型（`visibility != "hide"`，含 `custom_models`、`model_catalog_json`、`models_cache.json` 与 `config.toml`）、支持的 `supported_reasoning_levels` 与 `context_window`；
 - 已脱敏的 `providers`、`presets`（默认包含 `explore` / `coding` / `frontend` / `review` / `debug` / `fast`，含各自 `when_to_use`）与 `excluded_models`（不要主动把已排除模型当默认值或回退候选）。
 - **Orchestrator 防嵌套排除**：遵循 `exclude_orchestrator_models=true`，绝不选择 Orchestrator 编排类模型作为 Codex 子代理目标。
-- **合规默认模型优先**：解析顺序为「用户当轮指定模型 -> `preset.model` -> 工作台 `defaults.model` -> 用户 `~/.codex/config.toml` 合规默认模型（`effective_defaults.model` 且未被排除/非 Orchestrator）」。能解析出合规模型时直接派发；仅当四层均未解析出合规模型时，才先列候选模型与档位让用户选定后再派发 `start_codex_task`。
+- **合规默认模型优先**：解析顺序为「用户当轮指定模型 -> `preset.model` -> 工作台 `defaults.model` -> 用户 `~/.codex/config.toml` 合规默认模型（`effective_defaults.model` 且未被排除/非 Orchestrator）」。能解析出合规模型时直接派发；若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。
 
 ### 2. 单任务粒度、档位纪律与六段式自包含业务上下文
 
@@ -40,7 +40,7 @@ description: >-
 2. 必读锚点文件：<通过 context_files 传入 2–5 个设计文档、共享 Schema 或同风格参考页>
 3. 精确规格与接口契约：<接口路径、字段类型、状态流转、文案/阈值常量>
 4. 改动范围与明确不做：<白名单文件/目录；与 non_goals 一致的禁止边界>
-5. 反脑补熔断：<遇业务规则不明或源码与契约冲突，禁止猜想硬写，直接返回 status="blocked" 列明疑点>
+5. 反脑补熔断：[SINGLE-PASS PRECHECK] 首次编辑前通读白名单锚点；业务规则不明、缺少前置条件或源码与契约冲突时立即停写，继续安全只读核查。一次交全编号裁决单，逐项列出文件位置、冲突双方和所需裁决。无交付报 `blocked`，有独立可验收成果报 `partial`，结束本轮待父级统一裁决。
 6. 可机检验收标准：<与 acceptance_criteria 一致的检查项及必跑测试/构建/静态检查命令>
 ```
 
@@ -55,7 +55,7 @@ description: >-
 
 1. 若 `ok=false`、`status="partial"`、`status="blocked"` 或测试未通过，先读取 `error` 与 `log_file` 定位根因（范围不清 / 缺上下文 / 沙箱限制 / 模型能力不足）：
    - **将 `status="partial"` 视为未完成任务**：Codex 仅完成部分目标时绝不可当成 `done` 放行，主 Agent 必须审查已完成 diff 与剩余项，再决定补派精准续接任务或亲自收尾。
-   - **`status="blocked"` 反脑补触发**：根据其列明的疑点补充规格契约或由主 Agent 亲自排查后重派。
+   - **反脑补熔断回传**：主 Agent 一次性裁决 `blocked` 或 `partial` 回传的整份编号清单，再补齐契约并续接，或亲自接管。
    - **明确属于模型能力或档位不足时**：直接切换更强合规模型或提高 `effort` 重派（若原任务仍在跑，先 `stop_codex_task`），不要在弱档位反复重试。
    - 若上下文和方向正确仅差收尾修补，启动时传 `persist=true`，再用 `session_id` 续聊迭代，**最多 `resume` 2 轮**；仍未解决则由主 Agent 亲自接管。
 2. **零盲信验收门禁**：无论 Codex 自报 `status: "done"` 与否，主 Agent 返回前必须核对 `changed_files`、`git diff` 与关键测试输出，由主 Agent 统一整合答复用户。

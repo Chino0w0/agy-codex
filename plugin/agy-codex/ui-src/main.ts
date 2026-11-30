@@ -16,7 +16,7 @@ import type {
 } from "./types";
 import { escapeHtml, formatDuration, getRunShortTitle, renderCodexToggleButton } from "./utils";
 import { renderHistoryView, type HistoryFilter } from "./views/history";
-import { isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason } from "./views/models";
+import { isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning } from "./views/models";
 import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, type UserTaskDraft } from "./views/monitor";
 import { renderStatsView } from "./views/stats";
 import { renderTraceView, type TraceViewState } from "./views/trace";
@@ -504,7 +504,6 @@ function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configRea
   if (configReadSeq === configMutationSeq && !configWritePending) {
     applyConfigFlags(data as Partial<ConfigFlags>);
   }
-  if ("default_cwd" in data && data.default_cwd?.trim()) defaultCwd = data.default_cwd.trim();
   if ("retention_hours" in data && typeof data.retention_hours === "number") {
     retentionHours = data.retention_hours;
   }
@@ -538,7 +537,12 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
       throw new Error(extractToolErrorMessage(res, "任务列表接口返回空数据"));
     }
     // 新建或追问已返回更新的列表时，不让旧的列表请求覆盖它。
-    if (listReadSeq === monitorRunMutationSeq) applyRunListMetadata(data, configReadSeq);
+    if (listReadSeq === monitorRunMutationSeq) {
+      applyRunListMetadata(data, configReadSeq);
+      if (data.scope_session_id === (parentSid ?? null) && typeof data.default_cwd === "string") {
+        setDefaultCwd(data.default_cwd);
+      }
+    }
 
     let focusedChanged = false;
     if (panelRuns.length === 0) {
@@ -963,7 +967,6 @@ async function loadWorkbenchConfig(keepDraft: boolean): Promise<void> {
     if ((res as { isError?: boolean } | undefined)?.isError || !data || !data.workbench_config) {
       modelsLoadError = extractToolErrorMessage(res, "配置服务返回空数据");
     } else {
-      if (data.default_cwd?.trim()) defaultCwd = data.default_cwd.trim();
       const freshConfig = configReadSeq === configMutationSeq && !configWritePending;
       if (freshConfig || !workbenchData) workbenchData = data;
       if (freshConfig) {
@@ -1036,8 +1039,13 @@ function blankUserTaskDraft(): UserTaskDraft {
   return { prompt: "", cwd: "", model: "", effort: "", mode: "write", worktree: "", persist: true };
 }
 
+function setDefaultCwd(cwd: string): void {
+  defaultCwd = cwd.trim();
+  if (!composerCwdEdited) composerDraft.cwd = defaultCwd;
+}
+
 function getComposerDraft(): UserTaskDraft {
-  return composerCwdEdited ? composerDraft : { ...composerDraft, cwd: defaultCwd || panelRuns[0]?.cwd || "" };
+  return composerCwdEdited ? composerDraft : { ...composerDraft, cwd: defaultCwd || "" };
 }
 
 function getComposerModels() {
@@ -1202,15 +1210,18 @@ async function checkForUpdates(args: UpdateCheckArgs, announce = false): Promise
   updateCheckError = null;
   renderUpdateUi();
   try {
-    const res = await app.callServerTool({ name: "check_for_updates", arguments: args });
+    const res = await app.callServerTool({
+      name: "check_for_updates",
+      arguments: { ...args, respect_auto_check: args.force === false },
+    });
     if (seq !== updateCheckSeq || !resourcesActive || viewMode !== "panel") return;
     const data = res?.structuredContent as UpdateCheckPayload | undefined;
     if (res?.isError || !data?.ok) throw new Error(data?.error || extractToolErrorMessage(res, "更新检查未返回有效结果"));
     updateCheck = data;
     if (announce) {
       const label = remoteUpdateLabel(data);
-      showToast(args.dismiss_version ? "已忽略此版本" : data.update_available
-        ? `发现更新${label ? `: ${label}` : ""}` : "当前已是最新版本");
+      showToast(updateComparisonWarning(data) ?? (args.dismiss_version ? "已忽略此版本" : data.update_available
+        ? `发现更新${label ? `: ${label}` : ""}` : "当前已是最新版本"));
     }
   } catch (err) {
     if (seq !== updateCheckSeq || !resourcesActive || viewMode !== "panel") return;
@@ -1334,6 +1345,10 @@ function renderUpdateBanner(): string {
 }
 
 function bindUpdateActions(container: ParentNode): void {
+  const autoCheck = container.querySelector<HTMLInputElement>("#cfg-auto-check-updates");
+  autoCheck?.addEventListener("change", () => {
+    if (workbenchDraft) workbenchDraft.mapping.auto_check_updates = autoCheck.checked;
+  });
   const repoLink = container.querySelector<HTMLAnchorElement>("#plugin-update-repo-link");
   repoLink?.addEventListener("click", (event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -1381,7 +1396,8 @@ function renderUpdateUi(): void {
   }
   const card = document.getElementById("plugin-update-card");
   if (card) {
-    const html = renderUpdateCard(getUpdateViewState());
+    const autoCheckUpdates = workbenchDraft ? workbenchDraft.mapping.auto_check_updates !== false : undefined;
+    const html = renderUpdateCard(getUpdateViewState(), autoCheckUpdates);
     if (html !== updateMarkup.get(card)) {
       const previousNotes = card.querySelector<HTMLDetailsElement>("#plugin-update-notes");
       const notesOpen = Boolean(previousNotes?.open);
@@ -1409,6 +1425,10 @@ function syncDraftFromDom(): void {
     (document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null)?.value ?? "";
   const checked = (id: string) =>
     Boolean((document.getElementById(id) as HTMLInputElement | null)?.checked);
+
+  if (document.getElementById("cfg-auto-check-updates")) {
+    workbenchDraft.mapping.auto_check_updates = checked("cfg-auto-check-updates");
+  }
 
   if (document.getElementById("cfg-def-model")) {
     workbenchDraft.defaults.provider = val("cfg-def-provider").trim() || null;
@@ -1481,26 +1501,44 @@ function syncDraftFromDom(): void {
   });
 }
 
-async function openFileInAuxPane(filePath: string): Promise<void> {
-  const cwd =
-    (activeTab === "history" ? historySelectedRunDetail?.cwd : currentRun?.cwd) || ".";
-  const clean = filePath.replace(/^\\\\\?\\/, "");
-  let abs = clean;
-  if (!clean.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(clean)) {
-    const base = cwd.replace(/^\\\\\?\\/, "").replace(/[\\/]+$/, "");
-    abs = `${base}/${clean.replace(/^[\\/]+/, "")}`;
+function buildFileUri(filePath: string, cwd: string): string {
+  const normalizeWindows = (path: string) => path.replace(/\\/g, "/")
+    .replace(/^\/\/\?\/UNC\//i, "//")
+    .replace(/^\/\/\?\/(?=[A-Za-z]:\/)/, "");
+  const isPosix = (path: string) => path.startsWith("/") && !path.startsWith("//");
+  const absolute = (path: string) => path.startsWith("/") || /^[A-Za-z]:\//.test(path);
+  let path = isPosix(filePath) ? filePath : normalizeWindows(filePath);
+  if (!absolute(path)) {
+    const base = isPosix(cwd) ? cwd : normalizeWindows(cwd);
+    const relative = isPosix(cwd) ? filePath : path;
+    path = `${base.replace(/\/+$/, "")}/${relative}`;
   }
-  const normalized = abs.replace(/\\/g, "/");
-  const uri = normalized.startsWith("/") ? `file://${normalized}` : `file:///${normalized}`;
+
+  // UNC 的服务名是 URI authority；其余路径按段编码，不编码分隔符。
+  const encodePath = (part: string) => part.split("/").map(encodeURIComponent).join("/");
+  const unc = /^\/\/([^/]+)(\/[^/]+.*)$/.exec(path);
+  if (unc) return `file://${encodeURIComponent(unc[1])}${encodePath(unc[2])}`;
+  const drive = /^([A-Za-z]:)(\/.*)$/.exec(path);
+  if (drive) return `file:///${drive[1]}${encodePath(drive[2])}`;
+  return `file://${path.startsWith("/") ? "" : "/"}${encodePath(path)}`;
+}
+
+async function openFileInAuxPane(filePath: string): Promise<void> {
+  const cwd = (activeTab === "history" ? historySelectedRunDetail?.cwd : currentRun?.cwd) || ".";
   try {
+    const uri = buildFileUri(filePath, cwd);
     // Antigravity 的宿主扩展不在 SDK 的标准请求联合类型内。
     const request = { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri } };
-    await app.request(request as unknown as Parameters<typeof app.request>[0], AuxPaneResponseSchema);
+    const result = await app.request(request as unknown as Parameters<typeof app.request>[0], AuxPaneResponseSchema);
+    if (!result?.isError) return;
   } catch {
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(filePath).catch(() => {});
-      showToast(`已复制路径: ${filePath}`);
-    }
+    // 宿主不支持文件面板时，降级为复制原始路径。
+  }
+  try {
+    await navigator.clipboard.writeText(filePath);
+    showToast(`已复制路径: ${filePath}`);
+  } catch {
+    showToast(`复制路径失败: ${filePath}`);
   }
 }
 
@@ -2076,6 +2114,7 @@ function bindInteractions(): void {
     btn.addEventListener("click", () => {
       if (!scopeSessionId) return;
       scopeMode = scopeMode === "session" ? "all" : "session";
+      setDefaultCwd("");
       narrowPickerOpen = false;
       monitorRunMutationSeq++;
       render();
@@ -2706,7 +2745,7 @@ app.ontoolresult = (result) => {
     scopeSessionTitle = typeof sc.scope_session_title === "string" && sc.scope_session_title.trim()
       ? sc.scope_session_title.trim() : null;
     scopeMode = incomingScopeId && sc.scope_mode !== "all" ? "session" : "all";
-    if (typeof sc.default_cwd === "string" && sc.default_cwd.trim()) defaultCwd = sc.default_cwd.trim();
+    setDefaultCwd(typeof sc.default_cwd === "string" ? sc.default_cwd : "");
     activeRunsCount = Number(sc.active_runs ?? panelRuns.filter((r) => r.status === "running").length);
     globalActiveRuns = Number(sc.global_active_runs ?? activeRunsCount);
     totalUnclosedRuns = Number(sc.total_unclosed_runs ?? panelRuns.length);
@@ -2745,7 +2784,15 @@ app.ontoolresult = (result) => {
     }
     if (!updateInitialized) {
       updateInitialized = true;
-      void checkForUpdates({ force: false });
+      const lifecycle = updateLifecycleSeq;
+      void (async () => {
+        if (!workbenchData) await refreshWorkbenchConfig();
+        if (lifecycle !== updateLifecycleSeq || !resourcesActive || viewMode !== "panel") return;
+        const config = workbenchData?.workbench_config;
+        if (config && config.mapping.auto_check_updates !== false) {
+          await checkForUpdates({ force: false });
+        }
+      })();
       void refreshUpdateStatus().catch(() => { /* 更新卡展示错误；不阻塞首屏。 */ });
     }
     scheduleUpdatePolling();

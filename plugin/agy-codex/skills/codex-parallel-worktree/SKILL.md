@@ -12,7 +12,7 @@ description: >-
 当面临 2 个以上互不依赖、可并行推进的模块或调查域时，利用 `agy-codex` 的 `worktree` 隔离与滚动等待能力实现高吞吐并行开发。
 
 ## 与 Antigravity 原生子 Agent 的协作边界
-- **开箱即默认与开关尊重**：只要「Codex 联动」开关（`enabled=true`）与默认接管（`intercept_native_subagents=true`）开启且本地 Codex CLI 已就绪，2 个以上可并行模块的编码/重构/排障/调研拆分默认通过 `agy-codex` 的 `worktree` 并发派发（仅 `browser`、`image-generator` 等原生专有子代理走原生）。当用户或工具返回 `enabled=false`（或 `intercept_native_subagents=false` 且用户未指定 Codex）时，立刻改用 Antigravity 原生并行（`superpowers:dispatching-parallel-agents`），不得强行绕过开关。
+- **开箱即默认与开关尊重**：只要「Codex 联动」开关（`enabled=true`）与默认接管（`intercept_native_subagents=true`）开启且本地 Codex CLI 已就绪，2 个以上可并行模块的编码/重构/排障/调研拆分默认通过 `agy-codex` 的 `worktree` 并发派发（仅 `browser`、`image-generator` 等原生专有子代理走原生）。当用户或工具返回 `enabled=false`（或 `intercept_native_subagents=false` 且用户未指定 Codex）时，立刻改用 当前可用的 Antigravity 原生并行工具，不得强行绕过开关。
 
 ## 并行编排四步法
 
@@ -24,11 +24,11 @@ description: >-
   2. 必读锚点文件（通过 `context_files` 传入 2–5 个设计文档、共享 Schema 或同风格参考页）
   3. 精确规格与接口契约（接口路径、字段类型、状态流转、文案/阈值常量）
   4. 改动范围与明确不做（白名单文件与 `non_goals`）
-  5. 反脑补熔断（遇业务规则不明或源码与契约冲突，禁止猜想硬写，直接返回 `status="blocked"` 列明疑点）
+  5. 反脑补熔断：[SINGLE-PASS PRECHECK] 首次编辑前通读白名单锚点；业务规则不明、缺少前置条件或源码与契约冲突时立即停写，继续安全只读核查。一次交全编号裁决单，逐项列出文件位置、冲突双方和所需裁决。无交付报 `blocked`，有独立可验收成果报 `partial`，结束本轮待父级统一裁决。
   6. 可机检验收标准（`acceptance_criteria` 与必跑验证命令）
 - 按模块或测试文件划分互不交叉的写入范围；**同一组文件绝不分配给两个并发写任务**。
-- 先检查 `list_codex_models` 返回的 `max_concurrent_runs`（默认 5）与当前活跃任务数，同时保持活跃槽位不超过上限。
-- **合规默认模型优先沿用与 Orchestrator 防嵌套排除**：遵循 `exclude_orchestrator_models=true`，绝不选择 Orchestrator 编排类模型作为 Codex 子代理目标。模型优先级依次为「用户当轮指定 -> `preset.model` -> 工作台 `defaults.model` -> `~/.codex/config.toml` 合规默认模型」；只要四层之一已解析出合规模型即可直接并发派发，仅当四层均未绑定合规模型时先请用户确认模型与档位分配。
+- 先检查 `SessionStart` 或工作台已给出的 `max_concurrent_runs`（默认 5）与当前活跃任务数，保持活跃槽位不超过上限。
+- **合规默认模型优先沿用与 Orchestrator 防嵌套排除**：遵循 `exclude_orchestrator_models=true`，绝不选择 Orchestrator 编排类模型作为 Codex 子代理目标。模型优先级依次为「用户当轮指定 -> `preset.model` -> 工作台 `defaults.model` -> `~/.codex/config.toml` 合规默认模型」；只要四层之一已解析出合规模型即可直接并发派发，若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。有本地候选但未绑定合规默认模型时，再确认模型与档位分配。
 
 ### 2. 并发派发（强制写任务启用 `worktree`）
 - **写任务**：为每个分支传唯一的 `worktree` 名称（例如 `worktree="auth-fix"`、`worktree="cli-flags"`），每个子 Agent 会在独立 Git worktree（分支 `codex/<name>`）中工作，主工作区保持干净。
@@ -43,7 +43,7 @@ description: >-
    - 或用 `get_codex_task_status(run_ids=[...])` 随时非阻塞查看全部槽位进展。
 2. 对已完成的 `codex/<name>` 分支立即做增量审查：
    - `git diff HEAD...codex/<name>` 检查改动范围与代码质量；
-   - 若某分支返回 `status="partial"`，必须将其视为**未完成工作**（审查现有改动并补派收尾任务或由主 Agent 接管，严禁当作 `done` 直接合入）；若返回 `status="blocked"`，先核对并补充缺失契约再继续；
+   - 若某分支返回 `status="partial"`，必须将其视为**未完成工作**（审查现有改动并补派收尾任务或由主 Agent 接管，严禁当作 `done` 直接合入）；如分支回传编号裁决单，主 Agent 先一次性裁决并补齐契约再继续；
    - 若有新需求或可利用空出槽位，在契约明确的前提下派发下一批待办任务，保持流水线满载。
 3. 若某分支超时未完，调用 `get_codex_task_status` 跟踪或决定是否 `stop_codex_task`；更换执行者前务必先停止原任务。
 
