@@ -1,5 +1,5 @@
 import type { CommandPreviewPayload, UpdateCheckPayload, UpdateStatusPayload, WorkbenchConfig, WorkbenchPayload } from "../types";
-import { escapeHtml, formatNumber, formatTimestamp, renderCodexToggleButton, renderHelpTip } from "../utils";
+import { escapeHtml, formatNumber, formatTimestamp, renderCodexToggleButton, renderHelpTip, renderSafeReleaseNotesHtml } from "../utils";
 
 const BUILTIN_PRESET_LABELS = {
   explore: "只读探索", coding: "编码实现", frontend: "前端迭代", review: "独立审查",
@@ -48,17 +48,28 @@ export function updateComparisonWarning(check: UpdateCheckPayload | null): strin
 
 export const MCP_REFRESH_GUIDANCE = "请在 Antigravity 设置 -> MCP Servers 中刷新 agy-codex（或重启客户端）生效。";
 
+function githubReleaseUrl(value?: string | null): string | null {
+  if (!value || !/^https:\/\/github\.com\//i.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.origin === "https://github.com" && !url.username && !url.password && url.pathname !== "/" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export function renderUpdateCard(st: PluginUpdateViewState, autoCheckUpdates?: boolean): string {
   const { check, status, checking, starting } = st;
   const running = isUpdateRunning(status);
   const blocked = updateBlockReason(st);
   const busy = starting || running;
-  const currentVersion = versionLabel(status?.current_version || check?.current_version || st.pluginVersion || "1.6.0");
+  const currentVersion = versionLabel(status?.current_version || check?.current_version || st.pluginVersion);
   const currentCommit = (status?.current_commit || check?.current_commit)?.slice(0, 8);
   const channel = check?.channel || status?.channel;
   const repo = check?.repo.replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "") || "";
   const repoLink = /^[\w.-]+\/[\w.-]+$/.test(repo)
     ? `<a id="plugin-update-repo-link" href="https://github.com/${escapeHtml(repo)}" target="_blank" rel="noopener noreferrer">${escapeHtml(repo)}</a>` : "—";
+  const releaseUrl = githubReleaseUrl(check?.release_url);
   const target = versionLabel(status?.target_version) || status?.target_commit?.slice(0, 8);
   const completedText = status?.message
     ? (status.message.includes("MCP Servers") ? status.message : `${status.message} ${MCP_REFRESH_GUIDANCE}`)
@@ -85,6 +96,7 @@ export function renderUpdateCard(st: PluginUpdateViewState, autoCheckUpdates?: b
       <button type="button" class="btn btn-sm" id="check-updates-btn"${busy || checking ? " disabled" : ""}>${checking ? "检查中…" : "检查更新"}</button>
       <button type="button" class="btn btn-sm" id="check-main-updates-btn"${busy || checking ? " disabled" : ""}>检查 main 最新提交</button>
       <button type="button" class="btn btn-primary btn-sm" id="start-update-btn"${busy || checking || blocked ? " disabled" : ""}>一键在线更新同步</button>
+      ${releaseUrl ? `<a id="plugin-update-release-link" href="${escapeHtml(releaseUrl)}" target="_blank" rel="noopener noreferrer">在 GitHub 查看完整日志</a>` : ""}
     </div>
     <div class="plugin-update-feedback" role="status"${busy || completion || failure || blocked || error || comparisonWarning ? "" : " hidden"}>
       ${busy ? `<div class="update-progress"><span class="status-dot is-running" aria-hidden="true"></span>${escapeHtml(starting ? "正在启动更新…" : (status?.phase_label || "正在更新…"))}</div>` : ""}
@@ -93,7 +105,7 @@ export function renderUpdateCard(st: PluginUpdateViewState, autoCheckUpdates?: b
       ${error ? `<div class="banner-warn">${escapeHtml(error)}</div>` : ""}
       ${comparisonWarning ? `<div class="banner-warn">${escapeHtml(comparisonWarning)}</div>` : ""}
     </div>
-    ${check?.notes?.trim() ? `<details id="plugin-update-notes" class="update-notes"><summary>查看更新说明</summary><div>${escapeHtml(check.notes)}</div></details>` : ""}
+    ${check?.notes?.trim() ? `<details id="plugin-update-notes" class="update-notes"><summary>查看更新说明</summary><div class="release-notes-body">${renderSafeReleaseNotesHtml(check.notes)}</div></details>` : ""}
   </section>`;
 }
 
@@ -101,6 +113,9 @@ export interface ModelsViewState {
   data: WorkbenchPayload | null;
   draft: WorkbenchConfig | null;
   preview: CommandPreviewPayload | null;
+  previewLoading: boolean;
+  previewError: string | null;
+  dirty: boolean;
   searchQuery: string;
   loading?: boolean;
   loadError?: string | null;
@@ -112,6 +127,15 @@ export interface ModelsViewState {
   statusMsg: string | null;
   errorMsg: string | null;
   update: PluginUpdateViewState;
+}
+
+type SelectChoice = { value: string; label: string };
+
+function selectOptions(current: string | null | undefined, inherit: string, choices: SelectChoice[]): string {
+  const option = (value: string, label: string) =>
+    `<option value="${escapeHtml(value)}"${(current || "") === value ? " selected" : ""}>${escapeHtml(label)}</option>`;
+  return option("", inherit) + choices.map(({ value, label }) => option(value, label)).join("") +
+    (current && !choices.some(({ value }) => current === value) ? option(current, `${current}（当前配置）`) : "");
 }
 
 export function renderModelsView(st: ModelsViewState): string {
@@ -135,7 +159,7 @@ export function renderModelsView(st: ModelsViewState): string {
   const doc = d.doctor;
   const effDef = d.effective_defaults || {};
   const retentionHours =
-    cfg.retention_hours ?? cfg.mapping.retention_hours ?? st.retentionHours ?? 24;
+    cfg.mapping.retention_hours ?? cfg.retention_hours ?? st.retentionHours ?? 24;
 
   const feedbackHtml = st.statusMsg
     ? `<div class="banner-ok">${escapeHtml(st.statusMsg)}</div>`
@@ -146,9 +170,8 @@ export function renderModelsView(st: ModelsViewState): string {
   // Card 1: Instant Switch & Orchestrator Guard
   const switchCardHtml = `<div class="section-card">
     <div class="section-title">
-      <span>Codex 子代理即时开关与编排保护</span>
+      <span>运行开关与保护</span>
       <div class="section-actions">
-        <button type="button" class="btn btn-sm" id="preview-cmd-btn">预览命令行参数</button>
         <button type="button" class="btn btn-primary btn-sm" id="save-workbench-btn" ${st.saving ? "disabled" : ""}>${st.saving ? "保存中..." : "保存配置"}</button>
       </div>
     </div>
@@ -175,7 +198,7 @@ export function renderModelsView(st: ModelsViewState): string {
             ${renderHelpTip(
               "intercept-native",
               "默认接管原生子代理路由",
-              "开启后通过 Antigravity 官方 `PreToolUse` 钩子自动把通用子代理（编码、排障、审查、调研等）重定向给 Codex 联动；`browser`、`image-generator` 等专有能力自动放行，若本机尚未安装或登录 Codex CLI 也会自动降级放行原生不阻塞。",
+              "通用子任务会自动交给 Codex，浏览器和图片生成等专有能力仍由 Antigravity 处理。Codex 未就绪时会自动使用原生子代理。",
             )}
           </div>
           <div class="switch-row-desc">${st.interceptNativeSubagents ? "已激活：通用子任务默认自动走 Codex" : "仅按需：需在对话中显式指定或通过规则触发 Codex"}</div>
@@ -201,32 +224,23 @@ export function renderModelsView(st: ModelsViewState): string {
   </div>`;
 
   // Card 2 & 3 Grid: Defaults/Retention + Forwarded MCP
-  const providerOptions = [
-    `<option value="">(继承 config.toml)</option>`,
-    ...d.providers.map(
-      (p) =>
-        `<option value="${escapeHtml(p.id)}"${cfg.defaults.provider === p.id ? " selected" : ""}>${escapeHtml(p.id)} (${escapeHtml(p.name)})</option>`,
-    ),
-  ].join("");
+  const modelChoices = d.models
+    .filter((m) => !(m.orchestrator_excluded && st.excludeOrchestratorModels))
+    .map((m) => ({ value: m.slug, label: `${m.slug}${m.display_name && m.display_name !== m.slug ? ` (${m.display_name})` : ""}` }));
+  const providerChoices = d.providers.map((p) => ({ value: p.id, label: p.name && p.name !== p.id ? `${p.id} (${p.name})` : p.id }));
 
   const activeEffModel = cfg.defaults.model || String(effDef.model || "");
   const matchedModelObj = d.models.find((m) => m.slug === activeEffModel);
   const effortChoices = Array.from(
-    new Set([...(matchedModelObj?.supported_reasoning_levels || []), ...d.standard_efforts]),
+    new Set([...(matchedModelObj?.supported_reasoning_levels || []), ...d.standard_efforts, ...(cfg.defaults.effort ? [cfg.defaults.effort] : [])]),
   );
 
   const defaultsCardHtml = `<div class="section-card">
-    <div class="section-title"><span>派发默认值与留存策略</span></div>
+    <div class="section-title"><span>默认配置</span></div>
     <div class="form-stack">
       <div class="field">
-        <label for="cfg-def-model">默认派发模型 (留空则沿用 config.toml 合规默认模型)</label>
-        <input type="text" id="cfg-def-model" list="known-models-datalist" value="${escapeHtml(cfg.defaults.model || "")}" placeholder="沿用 config.toml 合规默认模型 (推荐留空)" />
-        <datalist id="known-models-datalist">
-          ${d.models
-            .filter((m) => !(m.orchestrator_excluded && st.excludeOrchestratorModels))
-            .map((m) => `<option value="${escapeHtml(m.slug)}">${escapeHtml(m.display_name)}</option>`)
-            .join("")}
-        </datalist>
+        <label for="cfg-def-model">默认派发模型</label>
+        <select id="cfg-def-model">${selectOptions(cfg.defaults.model, "继承 config.toml 默认模型", modelChoices)}</select>
       </div>
 
       <div class="form-row-2">
@@ -259,7 +273,7 @@ export function renderModelsView(st: ModelsViewState): string {
       <div class="form-row-2">
         <div class="field">
           <label for="cfg-def-provider">默认 Provider</label>
-          <select id="cfg-def-provider">${providerOptions}</select>
+          <select id="cfg-def-provider">${selectOptions(cfg.defaults.provider, "继承默认", providerChoices)}</select>
         </div>
 
         <div class="field">
@@ -280,57 +294,61 @@ export function renderModelsView(st: ModelsViewState): string {
       </div>
 
       <div class="field">
-        <label for="cfg-map-storage-mode">Codex 会话存储</label>
+        <div class="label-with-tip">
+          <label for="cfg-map-storage-mode">Codex 会话存储</label>
+          ${renderHelpTip("storage-mode", "Codex 会话存储", "私有目录与个人 Codex 历史分开。仅使用 ChatGPT 账号登录时，私有目录会运行临时会话；选择共享个人目录后可保留会话以便续聊。")}
+        </div>
         <select id="cfg-map-storage-mode">
-          <option value="private"${cfg.mapping.subagent_storage_mode !== "shared" ? " selected" : ""}>插件私有目录 (推荐，不污染个人 Codex Desktop)</option>
-          <option value="shared"${cfg.mapping.subagent_storage_mode === "shared" ? " selected" : ""}>共享个人 Codex 目录 (仅显式选择)</option>
+          <option value="private"${cfg.mapping.subagent_storage_mode !== "shared" ? " selected" : ""}>插件独立目录（推荐）</option>
+          <option value="shared"${cfg.mapping.subagent_storage_mode === "shared" ? " selected" : ""}>共享个人目录</option>
         </select>
-      </div>
-      <div class="retention-box">
-        <span class="retention-title">v1.6.0 持久化与 ${retentionHours}h 追溯</span>
-        <div class="trace-muted">委派的只读任务默认使用 <code>--ephemeral</code>；可写任务默认保存在插件私有 <code>CODEX_HOME</code>，支持 <code>reply_codex_task</code> 多轮续接。私有模式不会复制或链接个人 <code>auth.json</code>，也不会向个人 Codex Desktop 写入会话。私有持久化不可用时，默认留存自动降级为临时模式；显式要求 <code>persist=true</code> 时会报错。归档日志保留 ${retentionHours} 小时，过期后仅保留统计与摘要。</div>
+        <div class="trace-muted">默认保存在插件独立目录，不污染个人 Codex Desktop；详细说明见右侧问号。</div>
       </div>
 
       <details class="advanced-cfg">
-        <summary>高级映射与隔离策略 (${escapeHtml(cfg.defaults.config_mode)} / ${escapeHtml(cfg.mapping.catalog_mode)})</summary>
+        <summary>高级映射与隔离策略</summary>
         <div class="advanced-cfg-body">
           <div class="form-row-2">
             <div class="field">
-              <label for="cfg-def-config-mode">配置隔离模式 (config_mode)</label>
+              <label for="cfg-def-config-mode">配置隔离模式</label>
               <select id="cfg-def-config-mode">
-                <option value="isolated"${cfg.defaults.config_mode === "isolated" ? " selected" : ""}>isolated (白名单隔离, 推荐)</option>
-                <option value="profile"${cfg.defaults.config_mode === "profile" ? " selected" : ""}>profile (-p worker)</option>
-                <option value="inherit"${cfg.defaults.config_mode === "inherit" ? " selected" : ""}>inherit (继承完整 config.toml)</option>
+                <option value="isolated"${cfg.defaults.config_mode === "isolated" ? " selected" : ""}>仅使用所需配置（推荐）</option>
+                <option value="profile"${cfg.defaults.config_mode === "profile" ? " selected" : ""}>使用 Worker 配置</option>
+                <option value="inherit"${cfg.defaults.config_mode === "inherit" ? " selected" : ""}>沿用全部个人配置</option>
               </select>
             </div>
             <div class="field">
-              <label for="cfg-map-catalog-mode">Catalog 映射模式</label>
+              <label for="cfg-map-catalog-mode">模型目录来源</label>
               <select id="cfg-map-catalog-mode">
-                <option value="auto"${cfg.mapping.catalog_mode === "auto" ? " selected" : ""}>auto (自动透传)</option>
-                <option value="custom"${cfg.mapping.catalog_mode === "custom" ? " selected" : ""}>custom (自定义路径)</option>
-                <option value="off"${cfg.mapping.catalog_mode === "off" ? " selected" : ""}>off (禁用注入)</option>
+                <option value="auto"${cfg.mapping.catalog_mode === "auto" ? " selected" : ""}>自动发现</option>
+                <option value="custom"${cfg.mapping.catalog_mode === "custom" ? " selected" : ""}>使用自定义目录</option>
+                <option value="off"${cfg.mapping.catalog_mode === "off" ? " selected" : ""}>不加载额外目录</option>
               </select>
             </div>
             <div class="field">
               <label for="cfg-map-effort-policy">推理档位策略</label>
               <select id="cfg-map-effort-policy">
-                <option value="clamp_with_warning"${cfg.mapping.effort_policy === "clamp_with_warning" ? " selected" : ""}>clamp_with_warning (钳位并警告)</option>
-                <option value="passthrough"${cfg.mapping.effort_policy === "passthrough" ? " selected" : ""}>passthrough (原样透传)</option>
+                <option value="clamp_with_warning"${cfg.mapping.effort_policy === "clamp_with_warning" ? " selected" : ""}>超出模型上限时调整并提醒</option>
+                <option value="passthrough"${cfg.mapping.effort_policy === "passthrough" ? " selected" : ""}>使用所选档位</option>
               </select>
             </div>
             <div class="field">
               <label for="cfg-map-cw-policy">上下文窗口透传</label>
               <select id="cfg-map-cw-policy">
-                <option value="same_model_only"${cfg.mapping.context_window_policy === "same_model_only" ? " selected" : ""}>same_model_only (仅同模型)</option>
-                <option value="always_forward"${cfg.mapping.context_window_policy === "always_forward" ? " selected" : ""}>always_forward (总是透传)</option>
-                <option value="never_forward"${cfg.mapping.context_window_policy === "never_forward" ? " selected" : ""}>never_forward (不透传)</option>
+                <option value="same_model_only"${cfg.mapping.context_window_policy === "same_model_only" ? " selected" : ""}>仅相同模型</option>
+                <option value="always_forward"${cfg.mapping.context_window_policy === "always_forward" ? " selected" : ""}>总是沿用</option>
+                <option value="never_forward"${cfg.mapping.context_window_policy === "never_forward" ? " selected" : ""}>不沿用</option>
               </select>
             </div>
           </div>
           <div class="field">
-            <label for="cfg-map-catalog-path">自定义 Catalog 路径</label>
+            <label for="cfg-map-catalog-path">自定义模型目录路径</label>
             <input type="text" id="cfg-map-catalog-path" value="${escapeHtml(cfg.mapping.catalog_path_override || "")}" placeholder="相对 CODEX_HOME 或绝对路径" />
           </div>
+          ${d.catalog_loaded ? `<label class="checkbox-inline">
+            <input type="checkbox" id="cfg-map-include-cache"${cfg.mapping.include_models_cache ? " checked" : ""} />
+            <span>包含 models_cache.json 缓存模型（仅自定义目录生效时可选开启）</span>
+          </label>` : ""}
           <div class="field">
             <label for="cfg-map-extra-keys">额外白名单键 (逗号分隔)</label>
             <input type="text" id="cfg-map-extra-keys" value="${escapeHtml((cfg.mapping.extra_whitelist_keys || []).join(", "))}" placeholder="如 web_search, allow_login_shell" />
@@ -341,7 +359,7 @@ export function renderModelsView(st: ModelsViewState): string {
           </div>
           <label class="checkbox-inline">
             <input type="checkbox" id="cfg-map-allow-nested" ${cfg.mapping.allow_nested_subagents ? "checked" : ""} />
-            <span>允许 Codex 内部派生子线程 (allow_nested_subagents)</span>
+            <span>允许 Codex 派生子线程</span>
           </label>
         </div>
       </details>
@@ -356,8 +374,8 @@ export function renderModelsView(st: ModelsViewState): string {
         <span>按需透传 MCP 工具</span>
         ${renderHelpTip(
           "direct-ns",
-          "透传 MCP 与 direct_only_tool_namespaces",
-          "默认全关以防桌面端 MCP 阻塞。仅勾选的项目才会写入隔离配置并注入 `features.code_mode.direct_only_tool_namespaces`，使 Codex 子代理无需额外激活即可直连工具。",
+          "选择可用的 MCP 工具",
+          "只勾选任务需要的 MCP 服务。默认不共享任何服务，以免无关工具拖慢任务。",
         )}
       </div>
       <span class="trace-muted">按需勾选</span>
@@ -401,11 +419,11 @@ export function renderModelsView(st: ModelsViewState): string {
   const catalogCardHtml = `<div class="section-card">
     <div class="section-title">
       <div class="label-with-tip">
-        <span>可用模型目录 (${visibleModels.length} / ${d.all_models_count})</span>
+        <span>可用模型 (${visibleModels.length})</span>
         ${renderHelpTip(
           "direct-mode",
-          "tool_mode: direct 受限与目录过滤",
-          "列表已过滤 `visibility=hide` 隐藏模型。标记为 `受限: direct` 的条目（`tool_mode: direct` 或 `supports_search_tool=false`）不会加载透传 MCP 与原生搜索工具。",
+          "模型与工具兼容性",
+          "目录不会显示隐藏模型。标记为「工具受限」的模型不使用共享的 MCP 服务或内置搜索。",
         )}
       </div>
       <input type="search" id="model-search-input" class="compact-search" value="${escapeHtml(st.searchQuery)}" placeholder="搜索模型 slug / 名称..." />
@@ -425,7 +443,7 @@ export function renderModelsView(st: ModelsViewState): string {
                 if (isOrchGuarded) {
                   compatBadge = `<span class="badge badge-err">已排除 (Orchestrator 保护)</span>`;
                 } else if (isDirectRestricted) {
-                  compatBadge = `<span class="badge badge-warn">受限: direct</span>`;
+                  compatBadge = `<span class="badge badge-warn">工具受限</span>`;
                 }
 
                 const levels =
@@ -476,8 +494,8 @@ export function renderModelsView(st: ModelsViewState): string {
     if (p?.effort) efforts.add(p.effort);
     return `<tr${disabled ? ' class="is-disabled-preset"' : ""}>
         <td><code>${escapeHtml(pname)}</code> <span class="trace-muted">${escapeHtml(label)}</span>${!p ? `<div class="trace-muted">保存后恢复内置默认</div>` : ""}</td>
-        <td><input type="text" data-preset-field="model" data-preset-name="${escapeHtml(pname)}" value="${escapeHtml(p?.model || "")}" placeholder="继承默认"${fieldDisabled} /></td>
-        <td><input type="text" data-preset-field="provider" data-preset-name="${escapeHtml(pname)}" value="${escapeHtml(p?.provider || "")}" placeholder="继承默认"${fieldDisabled} /></td>
+        <td><select aria-label="${escapeHtml(pname)} 模型" data-preset-field="model" data-preset-name="${escapeHtml(pname)}"${fieldDisabled}>${selectOptions(p?.model, "继承默认", modelChoices)}</select></td>
+        <td><select aria-label="${escapeHtml(pname)} Provider" data-preset-field="provider" data-preset-name="${escapeHtml(pname)}"${fieldDisabled}>${selectOptions(p?.provider, "继承默认", providerChoices)}</select></td>
         <td>
           <select data-preset-field="effort" data-preset-name="${escapeHtml(pname)}"${fieldDisabled}>
             <option value="">默认</option>
@@ -552,7 +570,10 @@ export function renderModelsView(st: ModelsViewState): string {
   const doctorPreviewCardHtml = `<div class="section-card">
     <div class="section-title">
       <span>环境自检与命令行预览</span>
-      <button type="button" class="btn btn-sm" id="run-doctor-btn">重新体检</button>
+      <div class="section-actions">
+        <button type="button" class="btn btn-sm" id="run-doctor-btn">重新体检</button>
+        <button type="button" class="btn btn-sm" id="preview-cmd-btn"${st.previewLoading ? ' disabled aria-busy="true"' : ""}>${st.previewLoading ? "生成中..." : "预览命令行参数"}</button>
+      </div>
     </div>
     <div class="chip-row" style="margin-bottom:6px">${docBadges || `<span class="trace-muted">点击重新体检查看环境检查结果</span>`}</div>
     <div class="trace-muted">
@@ -561,10 +582,14 @@ export function renderModelsView(st: ModelsViewState): string {
       Effort: <code>${escapeHtml(String(effDef.effort || "默认"))}</code> |
       目录模式: <code>${escapeHtml(d.catalog_mode)}</code>
     </div>
+    ${st.previewError ? `<div class="banner-warn" role="alert">${escapeHtml(st.previewError)}</div>` : ""}
     ${
       st.preview
         ? `<div style="margin-top:8px">
-            <div class="trace-muted">命令预览 (已自动脱敏):</div>
+            <div class="section-actions preview-copy-row">
+              <span class="trace-muted">命令预览（已隐藏敏感信息）</span>
+              <button type="button" class="btn btn-sm" data-copy="${escapeHtml(st.preview.command_line)}">复制命令</button>
+            </div>
             <pre class="code-box">${escapeHtml(st.preview.command_line)}</pre>
             ${
               st.preview.warnings && st.preview.warnings.length > 0
@@ -576,7 +601,7 @@ export function renderModelsView(st: ModelsViewState): string {
     }
   </div>`;
 
-  return `<div class="scroll-y custom-scroll config-view-root">
+  return `<div class="scroll-y custom-scroll config-view-root"${st.saving ? " inert" : ""}>
     <div class="page-stack">
       ${updateCard}
       ${feedbackHtml}
@@ -589,6 +614,13 @@ export function renderModelsView(st: ModelsViewState): string {
       ${presetsCardHtml}
       ${customModelsHtml}
       ${doctorPreviewCardHtml}
+    </div>
+  </div>
+  <div class="dirty-save-bar"${st.dirty ? "" : " hidden"}>
+    <span role="status">有未保存的配置更改</span>
+    <div class="section-actions">
+      <button type="button" id="discard-workbench-btn" class="btn btn-sm"${st.saving ? " disabled" : ""}>放弃更改</button>
+      <button type="button" id="save-workbench-btn-sticky" class="btn btn-primary btn-sm"${st.saving ? " disabled" : ""}>${st.saving ? "保存中..." : "保存配置"}</button>
     </div>
   </div>`;
 }
