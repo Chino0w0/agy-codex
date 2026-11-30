@@ -812,24 +812,27 @@ def build_codex_command(
         raise RuntimeError(f"Structured handoff schema is missing: {DEFAULT_SCHEMA}")
     capabilities = probe_cli_capabilities(codex_bin, env=build_worker_env(chome, ddir))
     capability_warning = None
-    if capabilities["probed"]:
-        supported = set(capabilities["flags"])
-        required = {"sandbox"}
-        if effective_config_mode == "isolated":
-            required.add("ignore_user_config")
-        if allow_json:
-            required.add("json")
-        if structured:
-            required.add("output_schema")
-        if allow_ephemeral and not persist:
-            required.add("ephemeral")
-        missing = sorted("--" + name.replace("_", "-") for name in required - supported)
-        if missing:
-            raise RuntimeError("Incompatible Codex CLI; required flags are missing: " + ", ".join(missing))
-        if allow_thread_source and subcommand == "exec" and "thread_source" not in supported:
-            allow_thread_source = False
-            capability_warning = "Codex CLI does not support --thread-source; omitting the optional display marker."
-            _LOG.warning(capability_warning)
+    if not capabilities["probed"]:
+        raise RuntimeError(
+            "Unable to verify Codex CLI capabilities (`codex exec --help` failed or returned unrecognized output); refusing to launch."
+        )
+    supported = set(capabilities["flags"])
+    required = {"sandbox"}
+    if effective_config_mode == "isolated":
+        required.add("ignore_user_config")
+    if allow_json:
+        required.add("json")
+    if structured:
+        required.add("output_schema")
+    if allow_ephemeral and not persist:
+        required.add("ephemeral")
+    missing = sorted("--" + name.replace("_", "-") for name in required - supported)
+    if missing:
+        raise RuntimeError("Incompatible Codex CLI; required flags are missing: " + ", ".join(missing))
+    if allow_thread_source and subcommand == "exec" and "thread_source" not in supported:
+        allow_thread_source = False
+        capability_warning = "Codex CLI does not support --thread-source; omitting the optional display marker."
+        _LOG.warning(capability_warning)
 
     cmd = _codex_launcher(codex_bin)
     if allow_search and search:
@@ -1512,7 +1515,7 @@ def doctor_report(
             "missing_required": missing_required,
         }
         checks["codex_bin"] = {
-            "ok": capabilities["version_ok"] and (not capabilities["probed"] or not missing_required),
+            "ok": capabilities["version_ok"] and capabilities["default_run_supported"],
             "required": True,
             "path": codex_bin,
             "version": capabilities["version"],

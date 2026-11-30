@@ -1003,5 +1003,36 @@ catalog.save_workbench_config(json.loads(sys.argv[3]), data_dir)
             self.assertEqual(codex_run._codex_launcher(str(shim)), [str(native)])
 
 
+    def test_astra_rereview_receipt_conflict_tilde_preset_mode_and_legacy_migration(self) -> None:
+        plugin_dir = self.root / "fake_plugin"
+        plugin_dir.mkdir()
+        receipt_path = plugin_dir / ".agy-codex-install.json"
+        receipt_path.write_text(json.dumps({"product": "other", "name": "agy-codex"}), encoding="utf-8")
+        self.assertEqual(codex_catalog.read_install_receipt(plugin_dir), {})
+
+        receipt_path.write_text(json.dumps({"product": "agy-codex", "dataDir": "~/private"}), encoding="utf-8")
+        self.assertEqual(codex_catalog.read_install_receipt(plugin_dir), {})
+
+        ddir = self.root / "bad_preset_data"
+        ddir.mkdir()
+        (ddir / "workbench-config.json").write_text(
+            json.dumps({"enabled": True, "presets": {"audit": {"mode": "read_only"}}}),
+            encoding="utf-8",
+        )
+        loaded = codex_catalog.load_workbench_config(ddir)
+        self.assertFalse(loaded["enabled"])
+        self.assertFalse(loaded["intercept_native_subagents"])
+        self.assertIn("presets.audit.mode", str(loaded.get("_config_error") or ""))
+
+        legacy_dir = self.root / "legacy_min_data"
+        legacy_dir.mkdir()
+        (legacy_dir / codex_catalog.DATA_RECEIPT_FILENAME).write_text(
+            json.dumps({"product": "agy-codex"}), encoding="utf-8"
+        )
+        (legacy_dir / "runs").mkdir()
+        codex_catalog.ensure_data_receipt(legacy_dir)
+        self.assertTrue(codex_catalog.is_valid_data_receipt(legacy_dir))
+
+
 if __name__ == "__main__":
     unittest.main()

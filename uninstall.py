@@ -167,13 +167,23 @@ def _remove_managed_plugin(root: Path, files: set[Path]) -> None:
             path.unlink()
         empty_candidates.update(parent for parent in path.parents if parent.is_relative_to(root))
 
-    # 只在受管目录中清理 Python 字节码；不遍历用户目录或跟随链接。
-    for directory in tuple(empty_candidates):
+    # 只清理与清单内受管 .py 模块对应的字节码，保留第三方 .pyc/.pyo 文件。
+    managed_py_stems: dict[Path, set[str]] = {}
+    for path in files:
+        if path.suffix == ".py":
+            managed_py_stems.setdefault(path.parent, set()).add(path.stem)
+    for directory, stems in managed_py_stems.items():
         cache = directory / "__pycache__"
         if _is_link_or_reparse_point(cache) or not cache.is_dir():
             continue
         for file in cache.iterdir():
-            if file.suffix in (".pyc", ".pyo") and not _is_link_or_reparse_point(file) and file.is_file():
+            module_stem = file.name.split(".", 1)[0]
+            if (
+                file.suffix in (".pyc", ".pyo")
+                and module_stem in stems
+                and not _is_link_or_reparse_point(file)
+                and file.is_file()
+            ):
                 file.unlink()
         empty_candidates.add(cache)
 

@@ -367,30 +367,63 @@ def is_valid_data_receipt(data_dir: Path) -> bool:
         return False
 
 
+def _is_legacy_minimal_data_receipt(data_dir: Path) -> bool:
+    """Recognize the pre-fix install.py receipt `{"product": "agy-codex"}` for safe migration."""
+    try:
+        if _is_link_or_reparse_point(data_dir):
+            return False
+        data = _read_json_object(data_dir / DATA_RECEIPT_FILENAME, reject_symlink=True)
+    except OSError:
+        return False
+    return (
+        data.get("product") == "agy-codex"
+        and "schema_version" not in data
+        and set(data.keys()) <= {"product", "created_at"}
+    )
+
+
+def _assert_claimable_data_dir(
+    data_dir: Path, *, ignore_entries: frozenset[str] = frozenset()
+) -> None:
+    """Ensure a data directory may safely be claimed before writing lockfiles or receipts."""
+    if is_valid_data_receipt(data_dir):
+        return
+    if not data_dir.exists():
+        return
+    if not data_dir.is_dir():
+        raise ValueError(f"Data path is not a directory: {data_dir}")
+    entries = {item.name for item in data_dir.iterdir()} - set(ignore_entries)
+    if not entries:
+        return
+    default_dir = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+    is_default = data_dir.resolve() == default_dir.resolve()
+    allowed_names = _LEGACY_DATA_ENTRIES | {DATA_RECEIPT_FILENAME}
+    all_legacy = all(name in allowed_names or fnmatchcase(name, "update-*.json") for name in entries)
+    if is_default and all_legacy:
+        return
+    if _is_legacy_minimal_data_receipt(data_dir) and all_legacy:
+        return
+    raise ValueError(f"Refusing to claim non-empty directory without valid Agy Codex data receipt: {data_dir}")
+
+
 def ensure_data_receipt(data_dir: Path) -> Path:
-    """Atomically mark an empty directory or migrate a known default installation."""
+    """Atomically mark an empty directory or migrate a known installation."""
     path = data_dir / DATA_RECEIPT_FILENAME
     if _is_link_or_reparse_point(data_dir) or _is_link_or_reparse_point(path):
         raise ValueError("Data directory and receipt must not be a symbolic link or reparse point.")
     if is_valid_data_receipt(data_dir):
         return path
 
-    default_dir = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
-    if data_dir.exists():
-        if not data_dir.is_dir():
-            raise ValueError(f"Data path is not a directory: {data_dir}")
-        entries = {item.name for item in data_dir.iterdir()}
-        if entries and not (
-            data_dir.resolve() == default_dir.resolve()
-            and all(name in _LEGACY_DATA_ENTRIES or fnmatchcase(name, "update-*.json") for name in entries)
-        ) and not is_valid_data_receipt(data_dir):
-            raise ValueError(f"Refusing to claim non-empty directory without valid Agy Codex data receipt: {data_dir}")
-
-    # 目录归属通过检查后，才允许创建锁及数据收据。
+    # 加锁前先做归属检查，避免向未认领的非空目录写入锁文件。
+    _assert_claimable_data_dir(data_dir)
+    existed_lock = (data_dir / _WORKBENCH_LOCK_FILENAME).exists()
     with _workbench_config_lock(data_dir):
         if _is_link_or_reparse_point(path):
             raise ValueError("Data receipt must not be a symbolic link or reparse point.")
         if not is_valid_data_receipt(data_dir):
+            # 锁内二次复核目录条目，消除检查与加锁之间的 TOCTOU 窗口。
+            ignore = frozenset() if existed_lock else frozenset({_WORKBENCH_LOCK_FILENAME})
+            _assert_claimable_data_dir(data_dir, ignore_entries=ignore)
             receipt = {
                 "product": "agy-codex",
                 "schema_version": 1,
@@ -409,13 +442,23 @@ def read_install_receipt(plugin_root: Path | None = None) -> dict[str, Any]:
     except OSError:
         return {}
     data = _read_json_object(root / ".agy-codex-install.json", reject_symlink=True)
-    if data.get("product") != "agy-codex" and data.get("name") != "agy-codex":
+    product = data.get("product")
+    if product is not None:
+        if product != "agy-codex":
+            return {}
+    elif data.get("name") != "agy-codex":
         return {}
     for key in ("codexHome", "dataDir"):
         if key in data:
             path = data[key]
             try:
-                if not isinstance(path, str) or not path.strip() or "\0" in path or not Path(path).expanduser().is_absolute():
+                if (
+                    not isinstance(path, str)
+                    or not path.strip()
+                    or "\0" in path
+                    or path.strip().startswith("~")
+                    or not Path(path).is_absolute()
+                ):
                     return {}
             except (RuntimeError, ValueError):
                 return {}
@@ -727,6 +770,17 @@ def _validate_workbench_enums(raw: dict[str, Any]) -> None:
     effort = raw.get("defaults", {}).get("effort")
     if effort not in (None, "") and not EFFORT_RE.fullmatch(effort.strip()):
         raise ValueError(f"Invalid default effort: {effort!r}")
+    presets = raw.get("presets", {})
+    if isinstance(presets, dict):
+        for pname, pval in presets.items():
+            if not isinstance(pval, dict):
+                raise ValueError(f"Invalid preset {pname!r}: must be an object.")
+            if "mode" in pval and pval["mode"] not in (None, "write", "read-only"):
+                raise ValueError(f"Invalid presets.{pname}.mode: {pval['mode']!r}")
+            peffort = pval.get("effort")
+            if peffort not in (None, ""):
+                if not isinstance(peffort, str) or not EFFORT_RE.fullmatch(peffort.strip()):
+                    raise ValueError(f"Invalid presets.{pname}.effort: {peffort!r}")
 
 
 def load_workbench_config(data_dir: Path | str | None = None) -> dict[str, Any]:

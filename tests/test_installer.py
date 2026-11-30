@@ -662,6 +662,19 @@ class TestInstaller(unittest.TestCase):
             holder.terminate()
             holder.wait(timeout=5)
 
+    def test_uninstall_preserves_unmanaged_pycache_bytecode(self) -> None:
+        self._assert_ok(self._install())
+        pycache = self.installed / "server" / "__pycache__"
+        pycache.mkdir(parents=True, exist_ok=True)
+        managed_pyc = pycache / "codex_run.cpython-314.pyc"
+        third_party_pyc = pycache / "user_extra_module.cpython-314.pyc"
+        managed_pyc.write_bytes(b"managed")
+        third_party_pyc.write_bytes(b"keep-third-party")
+        self._assert_ok(self._uninstall("--keep-data"))
+        self.assertFalse(managed_pyc.exists())
+        self.assertTrue(third_party_pyc.is_file())
+        self.assertEqual(third_party_pyc.read_bytes(), b"keep-third-party")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -650,15 +650,11 @@ class RunManager:
         self.owner_instance_id = uuid.uuid4().hex
         self.storage_error: str | None = None
         try:
-            if not _can_claim_data_dir(self.data_dir):
-                self.storage_error = (
-                    f"Refusing to claim non-empty directory without valid Agy Codex data receipt: {self.data_dir}"
-                )
-            else:
-                if _data_path_is_link(self.runs_dir):
-                    raise ValueError("Agy Codex runs directory must not be a symbolic link or reparse point.")
-                codex_catalog.ensure_data_receipt(self.data_dir)
-                self.runs_dir.mkdir(parents=True, exist_ok=True)
+            if _data_path_is_link(self.runs_dir):
+                raise ValueError("Agy Codex runs directory must not be a symbolic link or reparse point.")
+            codex_catalog._assert_claimable_data_dir(self.data_dir)
+            codex_catalog.ensure_data_receipt(self.data_dir)
+            self.runs_dir.mkdir(parents=True, exist_ok=True)
         except (OSError, ValueError) as exc:
             self.storage_error = str(exc)
         self._runs: dict[str, RunState] = {}
@@ -730,11 +726,16 @@ class RunManager:
         flag = codex_run.write_run_snapshot(
             self._state_path(state.run_id), payload, preserve_cancelled=preserve_cancelled,
         )
-        # 跨进程取消可能只负责标记；进度线程仍需等待自己启动的子进程退出。
-        if flag is not None and state.status != "running":
+        # 若另一管理器写入了 cancel.flag，持有本地 Popen 的所属管理器须立即同步取消状态并终止子进程。
+        if flag is not None:
+            proc_to_stop = state.process if state.status == "running" else None
             state.status, state.error = payload["status"], payload["error"]
+            state.pid = None
+            state.in_flight_command = None
             state.finished_at = state.updated_at = payload["finished_at"]
             state.duration_sec = payload["duration_sec"]
+            if proc_to_stop is not None and proc_to_stop.poll() is None:
+                codex_run.terminate_process_tree(proc_to_stop)
         state._last_state_write = time.monotonic()
         self._invalidate_summary(state.run_id)
 
@@ -1887,17 +1888,23 @@ class RunManager:
                 if state.status != "running":
                     return self._live_summary(state)
                 path = self._state_path(state.run_id)
+                now = time.time()
+                cancel_reason = "Cancelled by user."
                 with codex_run.run_state_lock(path):
-                    if codex_run.read_run_cancellation(path) is not None:
-                        return self._live_summary(state)
-                    now = time.time()
-                    self._write_cancel_flag(state.run_id, "Cancelled by user.", now)
-                proc = state.process  # 本管理器持有原始 Popen，不使用磁盘上的 PID 判断所有权。
+                    existing_cancel = codex_run.read_run_cancellation(path)
+                    if existing_cancel is None:
+                        self._write_cancel_flag(state.run_id, cancel_reason, now)
+                    else:
+                        cancel_reason = str(existing_cancel.get("error") or cancel_reason)
+                        if isinstance(existing_cancel.get("finished_at"), (int, float)):
+                            now = float(existing_cancel["finished_at"])
+                # 即使另一管理器已写入 cancel.flag，持有本地 Popen 的所属管理器仍必须终止并回收进程。
+                proc = state.process
                 should_notify = True
                 state.status = "cancelled"
                 state.pid = None
                 state.in_flight_command = None
-                state.error = "Cancelled by user."
+                state.error = cancel_reason
                 state.finished_at = now
                 state.duration_sec = round(max(0.0, now - state.started_at), 2)
                 self._append_event(state, {"kind": "error", "message": state.error})
@@ -2921,6 +2928,13 @@ class McpServer:
             })
 
         if name == "check_for_updates":
+            if self.manager.storage_error:
+                return self._tool_ok({
+                    "ok": False,
+                    "update_available": False,
+                    "error": self.manager.storage_error,
+                    "from_cache": False,
+                })
             return self._tool_ok(codex_updater.check_for_updates(
                 PLUGIN_ROOT, ddir, force=bool(arguments.get("force", False)),
                 channel=arguments.get("channel", "auto"), dismiss_version=arguments.get("dismiss_version"),
@@ -2935,6 +2949,17 @@ class McpServer:
             ))
 
         if name == "get_update_status":
+            if self.manager.storage_error:
+                local = codex_updater.read_local_install_info(PLUGIN_ROOT)
+                return self._tool_ok({
+                    "status": "idle",
+                    "phase_label": "未初始化",
+                    "message": self.manager.storage_error,
+                    "error": self.manager.storage_error,
+                    "restart_required": False,
+                    "check": None,
+                    **{k: local[k] for k in ("current_version", "current_commit", "can_self_update", "self_update_blocked_reason")},
+                })
             return self._tool_ok(codex_updater.get_update_status(PLUGIN_ROOT, ddir))
 
         if name == "get_run_events":

@@ -29,6 +29,22 @@ import json, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli 0.172.0", flush=True)
+    sys.exit(0)
+if "--help" in args and "exec" in args:
+    print(
+        "Usage: codex exec [OPTIONS]\n"
+        "  --ignore-user-config\n"
+        "  --sandbox <MODE>\n"
+        "  --output-schema <FILE>\n"
+        "  --json\n"
+        "  --ephemeral\n"
+        "  --thread-source <SRC>\n"
+        "  --image <FILE>\n",
+        flush=True,
+    )
+    sys.exit(0)
 out_file = None
 sleep_sec = 0.05
 for i, a in enumerate(args):
@@ -337,7 +353,8 @@ class TestMcpServerAndRunner(unittest.TestCase):
             self.assertEqual(codex_run.get_plugin_data_dir(), self.data_dir)
             report = codex_run.doctor_report()
             self.assertIn("capabilities", report["checks"]["codex_bin"])
-            self.assertFalse(report["checks"]["codex_bin"]["capabilities"]["probed"])
+            self.assertTrue(report["checks"]["codex_bin"]["capabilities"]["probed"])
+            self.assertTrue(report["checks"]["codex_bin"]["ok"])
             auth = report["checks"]["auth"]
             self.assertEqual((auth["status"], auth["provider"], auth["source"]),
                              ("ready", "gw", "experimental_bearer_token"))
@@ -983,6 +1000,8 @@ class TestMcpServerAndRunner(unittest.TestCase):
                     "import json, sys",
                     "from pathlib import Path",
                     "args = sys.argv[1:]",
+                    "if args == ['--version']: print('codex-cli 0.172.0'); sys.exit(0)",
+                    "if '--help' in args and 'exec' in args: print('Usage: codex exec\\n  --ignore-user-config\\n  --sandbox\\n  --output-schema\\n  --json\\n  --ephemeral\\n  --thread-source\\n'); sys.exit(0)",
                     "out_file = next((Path(args[i+1]) for i, a in enumerate(args) if a == '-o' and i + 1 < len(args)), None)",
                     'payload = {"status": "blocked", "summary": "sandbox policy rejected shell", "changed_files": [], "verification": [], "risks": [], "next_steps": []}',
                     "if out_file: out_file.write_text(json.dumps(payload), encoding='utf-8')",
@@ -1383,6 +1402,8 @@ class TestMcpServerAndRunner(unittest.TestCase):
                     "import json, sys",
                     "from pathlib import Path",
                     "args = sys.argv[1:]",
+                    "if args == ['--version']: print('codex-cli 0.172.0'); sys.exit(0)",
+                    "if '--help' in args and 'exec' in args: print('Usage: codex exec\\n  --ignore-user-config\\n  --sandbox\\n  --output-schema\\n  --json\\n  --ephemeral\\n  --thread-source\\n'); sys.exit(0)",
                     "out_file = next((Path(args[i+1]) for i, a in enumerate(args) if a == '-o' and i + 1 < len(args)), None)",
                     'payload = {"status": "partial", "summary": "only edited 1 of 2 files", "changed_files": ["a.py"], "verification": [], "risks": ["b.py pending"], "next_steps": ["finish b.py"]}',
                     "if out_file: out_file.write_text(json.dumps(payload), encoding='utf-8')",
@@ -1730,6 +1751,8 @@ class TestMcpServerAndRunner(unittest.TestCase):
             "\n".join(
                 [
                     "import json, sys, time",
+                    "if sys.argv[1:] == ['--version']: print('codex-cli 0.172.0'); sys.exit(0)",
+                    "if '--help' in sys.argv[1:] and 'exec' in sys.argv[1:]: print('Usage: codex exec\\n  --ignore-user-config\\n  --sandbox\\n  --output-schema\\n  --json\\n  --ephemeral\\n  --thread-source\\n'); sys.exit(0)",
                     'print(json.dumps({"type": "thread.started", "thread_id": "0199-timeout-1"}), flush=True)',
                     'print(json.dumps({"type": "item.completed", "item": {"id": "m0", "type": "agent_message", "text": "Opening preamble before scanning..."}}), flush=True)',
                     'print(json.dumps({"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "command": "echo scan1", "status": "completed", "exit_code": 0, "aggregated_output": "ok1"}}), flush=True)',
@@ -1881,6 +1904,64 @@ class TestMcpServerAndRunner(unittest.TestCase):
         )
         inferred = self.manager.infer_default_cwd(parent_session_id="conv-wt")
         self.assertEqual(Path(inferred).resolve(), self.workdir.resolve())
+
+    def test_astra_rereview_unprobed_cli_cancel_flag_reap_and_unclaimed_updater_guard(self) -> None:
+        # 1. When exec --help probe fails (probed=False), doctor must report codex_bin.ok=False
+        #    and build_codex_command must refuse to launch.
+        unprobed = {"probed": False, "version_ok": True, "version": "codex-cli 0.1", "flags": [], "resume_flags": []}
+        with (
+            mock.patch.object(codex_run, "find_codex_bin", return_value=str(self.fake_bin)),
+            mock.patch.object(codex_run, "probe_cli_capabilities", return_value=unprobed),
+        ):
+            rep = codex_run.doctor_report(self.codex_home, self.data_dir)
+            self.assertFalse(rep["checks"]["codex_bin"]["ok"])
+            self.assertFalse(rep["checks"]["codex_bin"]["capabilities"]["default_run_supported"])
+            with self.assertRaisesRegex(RuntimeError, "Unable to verify Codex CLI capabilities"):
+                codex_run.build_codex_command(
+                    str(self.fake_bin),
+                    self.workdir,
+                    self.root / "out.json",
+                    codex_home=self.codex_home,
+                    data_dir=self.data_dir,
+                    check_git=False,
+                )
+
+        # 2. If another manager already wrote cancel.flag while our owner holds a live Popen,
+        #    _cancel_live_run MUST still terminate the live Popen and mark in-memory status cancelled.
+        run = self.manager.start_run(
+            {"prompt": "SLEEP_LONG external cancel test", "cwd": str(self.workdir), "mode": "read-only"}
+        )
+        deadline = time.time() + 5
+        while run.process is None and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertIsNotNone(run.process)
+        proc = run.process
+        self.manager._write_cancel_flag(run.run_id, "Cancelled externally.", time.time())
+        cancelled = self.manager._cancel_live_run(run)
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(run.status, "cancelled")
+        self.assertIsNotNone(proc.poll())
+
+        # 3. Unclaimed non-empty custom data dir must not be written by check_for_updates or get_update_status
+        unknown_dir = self.root / "foreign_dir"
+        (unknown_dir / "runs").mkdir(parents=True)
+        (unknown_dir / "runs" / "foreign.txt").write_text("do not touch", encoding="utf-8")
+        foreign_mgr = mcp_server.RunManager(unknown_dir, self.codex_home)
+        foreign_server = mcp_server.McpServer(foreign_mgr)
+        self.assertIsNotNone(foreign_server.manager.storage_error)
+        chk = foreign_server.handle_request({
+            "jsonrpc": "2.0", "id": 901, "method": "tools/call",
+            "params": {"name": "check_for_updates", "arguments": {"force": False}},
+        })["result"]["structuredContent"]
+        self.assertFalse(chk["ok"])
+        self.assertFalse((unknown_dir / "update-check.json").exists())
+        self.assertFalse((unknown_dir / "update-lock.guard").exists())
+        st = foreign_server.handle_request({
+            "jsonrpc": "2.0", "id": 902, "method": "tools/call",
+            "params": {"name": "get_update_status", "arguments": {}},
+        })["result"]["structuredContent"]
+        self.assertTrue(st["error"])
+        self.assertFalse((unknown_dir / "update-lock.guard").exists())
 
 
 if __name__ == "__main__":
