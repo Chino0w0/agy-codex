@@ -1569,10 +1569,15 @@ def doctor_report(
     except OSError:
         auth_exists = False
     auth = codex_catalog.check_active_provider_auth(chome, ddir, env=env)
-    has_provider_auth = auth["ok"] and auth["source"] not in ("auth.json", "auth_not_required")
+    has_provider_auth = auth["ok"] and auth["source"] not in (
+        "auth.json",
+        "auth_not_required",
+        "anonymous_endpoint",
+    )
     checks["auth"] = {
         **auth,
-        "required": not has_provider_auth and auth["source"] != "auth_not_required",
+        "required": not has_provider_auth
+        and auth["source"] not in ("auth_not_required", "anonymous_endpoint"),
         "auth_json_exists": auth_exists,
         "provider_auth_configured": has_provider_auth,
         "path": str(auth_file),
