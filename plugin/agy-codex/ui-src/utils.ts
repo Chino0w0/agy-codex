@@ -1,4 +1,4 @@
-import type { CommandEvent, RunSnapshot, TimelineEvent, UsageInfo } from "./types";
+import type { CommandEvent, RunSnapshot, ThreadGroupSummary, TimelineEvent, UsageInfo } from "./types";
 
 export type SemanticKind = "read" | "list" | "search" | "exec";
 
@@ -23,6 +23,70 @@ export const ICONS = {
   arrowDown: `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v9.5"/><path d="M4 8.75L8 12.75l4-4"/></svg>`,
   closeX: `<svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 3l6 6M9 3L3 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
 };
+
+export function runThreadId(run: RunSnapshot): string {
+  return run.thread_group_id || run.run_id;
+}
+
+export function buildThreadGroups(runs: RunSnapshot[], serverGroups?: ThreadGroupSummary[]): ThreadGroupSummary[] {
+  const serverByGroup = new Map(serverGroups?.map((group) => [group.thread_group_id, group]));
+  const serverIdByRun = new Map<string, string>();
+  for (const group of serverGroups ?? []) {
+    for (const id of [...group.turns, ...group.runs.map((run) => run.run_id)]) {
+      serverIdByRun.set(id, group.thread_group_id);
+    }
+  }
+  const visibleByGroup = new Map<string, RunSnapshot[]>();
+  for (const run of runs) {
+    const id = run.thread_group_id || serverIdByRun.get(run.run_id) || run.run_id;
+    const visible = visibleByGroup.get(id) ?? [];
+    visible.push(run);
+    visibleByGroup.set(id, visible);
+  }
+  const groups = Array.from(visibleByGroup, ([id, visible]) => {
+    visible.sort((a, b) => (a.turn_index ?? 1) - (b.turn_index ?? 1) || (a.started_at ?? 0) - (b.started_at ?? 0));
+    const server = serverByGroup.get(id);
+    const head = visible.find((run) => run.run_id === server?.head_run_id) ?? visible[visible.length - 1];
+    const { session_id, parent_session_id, parent_session_title, origin, title, role, status, resumable, closed, closed_at, closed_by } = head;
+    return {
+      session_id, parent_session_id, parent_session_title, origin, title, role, status, resumable, closed, closed_at, closed_by,
+      ...server,
+      thread_group_id: id,
+      head_run_id: head.run_id,
+      turn_count: server?.turn_count ?? visible.length,
+      turns: visible.map((run) => run.run_id),
+      runs: visible,
+    };
+  });
+  const latestStarted = (group: ThreadGroupSummary) => group.runs[group.runs.length - 1].started_at ?? 0;
+  return groups.sort((a, b) => Number(groupRunning(b)) - Number(groupRunning(a)) || latestStarted(b) - latestStarted(a));
+}
+
+export function groupRunning(group: ThreadGroupSummary): boolean {
+  return group.runs.some((run) => run.status === "running");
+}
+
+export function groupHead(group: ThreadGroupSummary): RunSnapshot {
+  return group.runs.find((run) => run.run_id === group.head_run_id)!;
+}
+
+export function renderTurnCountBadge(group: ThreadGroupSummary): string {
+  if (group.turn_count <= 1) return "";
+  const count = group.runs.length < group.turn_count ? `${group.runs.length}/${group.turn_count}` : group.turn_count;
+  return `<span class="turn-count-badge">${count} 轮</span>`;
+}
+
+export const MAX_RUN_IMAGES = 4;
+
+export function renderImagePathChips(paths: string[], context: "composer" | "followup", disabled: boolean): string {
+  return paths.length ? `<ul class="image-path-chips" aria-label="图片路径附件">${paths.map((path, index) => `
+    <li><code title="${escapeHtml(path)}">${escapeHtml(path)}</code>
+      <button type="button" class="link-btn" data-${context}-del-image="${index}" aria-label="移除图片 ${index + 1}"${disabled ? " disabled" : ""}>×</button></li>`).join("")}</ul>` : "";
+}
+
+export function createClientRequestId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
 
 export function escapeHtml(text: string): string {
   return String(text || "")

@@ -1,6 +1,9 @@
-import type { HistoryPayload, RunSnapshot } from "../types";
+import type { HistoryPayload, RunSnapshot, ThreadGroupSummary } from "../types";
 import {
+  buildThreadGroups,
   escapeHtml,
+  groupHead,
+  renderTurnCountBadge,
   formatDuration,
   formatTimestamp,
   formatTokensBadge,
@@ -29,6 +32,34 @@ function matchesHistoryFilter(run: RunSnapshot, filter: HistoryFilter): boolean 
   return true;
 }
 
+export function visibleHistorySessions(payload: HistoryPayload | null, filter: HistoryFilter) {
+  return (payload?.sessions ?? []).map((session) => {
+    const runs = session.runs.filter((run) => matchesHistoryFilter(run, filter));
+    return { ...session, runs, groups: buildThreadGroups(runs, session.groups ?? payload?.groups) };
+  }).filter((session) => session.groups.length > 0);
+}
+
+function summarizeGroupMetrics(group: ThreadGroupSummary): string[] {
+  const usage = { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0 };
+  let elapsed = 0;
+  let tokens = 0;
+  let completeUsage = true;
+  for (const run of group.runs) {
+    elapsed += run.duration_sec ?? run.elapsed_sec ?? 0;
+    tokens += run.tokens_used ?? ((run.usage?.input_tokens ?? 0) + (run.usage?.output_tokens ?? 0));
+    if (run.usage) {
+      usage.input_tokens += run.usage.input_tokens || 0;
+      usage.cached_input_tokens += run.usage.cached_input_tokens || 0;
+      usage.output_tokens += run.usage.output_tokens || 0;
+    } else {
+      completeUsage = false;
+    }
+  }
+  const prefix = group.runs.length < group.turn_count ? "可见轮 " : group.turn_count > 1 ? "合计 " : "";
+  const tokenBadge = formatTokensBadge(completeUsage ? usage : null, tokens);
+  return [`${prefix}${formatDuration(elapsed)}`, ...(tokenBadge ? [tokenBadge] : [])];
+}
+
 export interface HistoryViewState {
   query: string;
   filter: HistoryFilter;
@@ -44,31 +75,14 @@ export interface HistoryViewState {
 }
 
 export function renderHistoryView(st: HistoryViewState): string {
-  const rawSessions = st.payload?.sessions || [];
-  const sessions = rawSessions
-    .map((s) => ({
-      ...s,
-      runs: (s.runs || []).filter((r) => matchesHistoryFilter(r, st.filter)),
-    }))
-    .filter((s) => s.runs.length > 0);
+  const sessions = visibleHistorySessions(st.payload, st.filter);
   const retentionHours = st.payload?.retention_hours ?? st.retentionHours;
-
-  const allRuns: RunSnapshot[] = [];
-  for (const s of sessions) {
-    for (const r of s.runs || []) {
-      allRuns.push(r);
-    }
-  }
-
-  let selectedRun: RunSnapshot | null = null;
-  if (st.selectedRunDetail && st.selectedRunDetail.run_id === st.selectedRunId) {
-    selectedRun = st.selectedRunDetail;
-  } else if (st.selectedRunId) {
-    selectedRun = allRuns.find((r) => r.run_id === st.selectedRunId) || null;
-  }
-  if (!selectedRun && allRuns.length > 0) {
-    selectedRun = allRuns[0];
-  }
+  const groups = sessions.flatMap((session) => session.groups);
+  const selectedGroup = groups.find((group) => group.runs.some((run) => run.run_id === st.selectedRunId)) ?? groups[0];
+  const selectedSummary = selectedGroup
+    ? selectedGroup.runs.find((run) => run.run_id === st.selectedRunId) ?? groupHead(selectedGroup) : null;
+  const selectedRun = st.selectedRunDetail?.run_id === selectedSummary?.run_id
+    ? st.selectedRunDetail : selectedSummary;
 
   const allOpen = sessions.length > 0 && sessions.every((s) => st.openSessionIds.has(s.session_id));
 
@@ -145,9 +159,10 @@ export function renderHistoryView(st: HistoryViewState): string {
           issueCount > 0 ? `${issueCount} 异常` : "",
         ].filter(Boolean);
 
-        const itemsHtml = runs
-          .map((r) => {
-            const isSel = selectedRun?.run_id === r.run_id;
+        const itemsHtml = sess.groups
+          .map((group) => {
+            const r = groupHead(group);
+            const isSel = selectedGroup === group;
             const role = getRunRole(r);
             const statusMeta = getRunStatusMeta(r.status);
             const showStatusBadge =
@@ -168,14 +183,7 @@ export function renderHistoryView(st: HistoryViewState): string {
               : "";
             const model = r.observed?.model || r.model || r.effective?.model || "默认模型";
             const effort = r.observed?.effort || r.effort || r.effective?.effort || "默认";
-            const elapsed =
-              typeof r.duration_sec === "number"
-                ? r.duration_sec
-                : typeof r.elapsed_sec === "number"
-                  ? r.elapsed_sec
-                  : 0;
-            const tokBadge = formatTokensBadge(r.usage, r.tokens_used);
-            const metaLine = [model, effort, formatDuration(elapsed), tokBadge]
+            const metaLine = [model, effort, ...summarizeGroupMetrics(group)]
               .filter(Boolean)
               .join(" | ");
 
@@ -191,6 +199,7 @@ export function renderHistoryView(st: HistoryViewState): string {
                 <span class="badge badge-info badge-nowrap" title="${escapeHtml(role)}">${escapeHtml(role)}</span>
                 ${showStatusBadge ? `<span class="badge ${statusMeta.badgeClass} badge-nowrap">${escapeHtml(statusMeta.label)}</span>` : ""}
                 ${archiveChip}
+                ${renderTurnCountBadge(group)}
               </div>
               <div class="history-run-digest">${escapeHtml(digest)}</div>
               <div class="history-run-meta" title="${escapeHtml(metaLine)}">${escapeHtml(metaLine)}</div>
@@ -206,7 +215,7 @@ export function renderHistoryView(st: HistoryViewState): string {
                 ${metaParts.length ? `<span class="session-sub">${escapeHtml(metaParts.join(" | "))}</span>` : ""}
               </div>
               <div class="session-summary-right">
-                <span class="badge badge-nowrap">${runs.length} 个子 Agent</span>
+                <span class="badge badge-nowrap">${sess.groups.length} 个线程</span>
                 <span class="session-count-sub${issueCount > 0 ? " is-warn" : ""}">${escapeHtml(subParts.join(" | "))}</span>
               </div>
             </div>
@@ -218,7 +227,7 @@ export function renderHistoryView(st: HistoryViewState): string {
   }
 
   const detailInnerHtml = selectedRun
-    ? `<div class="history-detail-trace">${renderTraceView(selectedRun, st.traceState, { readOnly: true })}</div>`
+    ? `<div class="history-detail-trace">${renderTraceView(selectedRun, st.traceState, { readOnly: true, group: selectedGroup })}</div>`
     : `<div class="empty-hint" style="padding:18px">点击左侧任意 Antigravity 会话下的子 Agent，查看它执行的具体任务和日志。</div>`;
 
   return `<div class="history-view${st.inspecting ? " is-inspecting" : ""}">

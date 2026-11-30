@@ -4,7 +4,7 @@
 
 # Agy Codex (`agy-codex`)
 
-**Antigravity 2.0 ↔ OpenAI Codex CLI 原生多模型子 Agent 协同与监控工作台插件**
+**Antigravity 2.0 ↔ OpenAI Codex CLI 原生多模型子 Agent 协同与监控工作台插件（v1.6.0）**
 
 [简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
 
@@ -50,10 +50,23 @@ flowchart LR
 
 | 视图 | 你能看到与操控什么 |
 | :--- | :--- |
-| **活跃监控 (Active Monitor)** | 多对话自动隔离（`本对话 / 全部` 一键切换，带 `+N` 角标）；窄侧栏全宽胶囊下拉切换器 + `< >` 步进与后台异常提示点；点击 **「+ 新建对话」** 直接发起 `persist=true` / `raw=true` 的 Codex 多轮对话，支持连续追问与一键「发给主 Agent 复核」；带旋转加载反馈的强制刷新按钮。 |
-| **历史对话 (History)** | 严格按 Antigravity 大会话分组折叠，4 行层次清晰卡片（状态标题 + 角色/归档徽章 + 工作摘要 + 模型耗时指标）；支持 `1` 至 `168` 小时可配归档留存（默认 `24h`）与一键恢复。 |
+| **活跃监控 (Active Monitor)** | 按 Codex 线程合并宽屏标签和窄屏胶囊；通过轮次条逐轮查看独立日志。支持「+ 新建对话」直连、原线程回复、原参数重试和编辑后新建，以及本对话/全部对话切换和一键复核。 |
+| **历史对话 (History)** | 按 Antigravity 大会话组织，每个 Codex 线程一张卡片；筛选后显示可见轮数与总轮数。可逐轮只读追溯、一键恢复到活跃监控，或从未过期轮次重试和编辑后新建。 |
 | **统计面板 v2 (Usage Stats)** | 基于永久紧凑账本 `stats-ledger.jsonl`（逐行坏数据容错，不做费用估算）：透明展示 **执行可靠率**（`done+blocked+partial / 有效终态`）、**任务完成与一次直通分布**（显式谱系 + 分子分母，零分母标「无样本」）、每日缓存命中趋势、模型/角色/Provider/档位分布，并将「最近技术报错」与「需裁决/部分完成」分栏展示。 |
-| **模型与配置 (Models & Config)** | 内置纯标准库 **GitHub 在线更新同步**（支持 Releases 资产校验与 `main` Atom 零限流回退、离线 5 分钟退避、「自动检查在线更新」开关与原子热更新）；可视化切换联动开关、模型排除、按需透传 MCP、原生放行白名单、角色预设、**Dry-Run 脱敏命令预览**与 `doctor` 体检。 |
+| **模型与配置 (Models & Config)** | 内置纯标准库 **GitHub 在线更新同步**（支持 Releases 资产校验与 `main` Atom 零限流回退、离线 5 分钟退避、「自动检查在线更新」开关与原子热更新）；可视化切换联动开关、模型排除、按需透传 MCP、原生放行白名单、内置角色预设启停、私有或共享存储、**Dry-Run 脱敏命令预览**与 `doctor` 体检。 |
+
+### 多轮操作与工具
+
+「原线程回复」仅在可续聊的最新轮次使用，保留原 Codex 会话。「原参数重试」按冻结参数启动新的 Codex 会话；可写重试会先内联确认并创建独立 Git Worktree，非 Git 工作目录应使用「编辑后新建」。后者加载完整任务指令和冻结参数，可修改后发起独立线程；默认不继承 `add_dir`，只有显式勾选才会传递额外可写目录。
+
+| 工具或参数 | 用途 |
+| :--- | :--- |
+| `reply_codex_task(run_id, prompt, request_id, images?)` | 从 Antigravity 续接当前大会话下插件拥有的 Agent 线程，指定最新轮次；用户直连线程从工作台回复。 |
+| `show_codex_progress(run_ids, conversation_id?)` | 打开轻量的只读 MCP 进度卡，跟踪指定线程的最新轮次。 |
+| `preset="adversarial-review"` | 强制只读的反方审查预设，适合查找反证、失败条件和隐藏风险。 |
+| `images` | `start_codex_task`、`reply_codex_task` 和工作台直连支持最多 4 张授权工作目录内的本地 PNG/JPEG。路径由执行机读取并发给所选 Provider，不接受上传控件或 URL。 |
+
+委派的只读任务默认以 `--ephemeral` 运行，可写任务默认写入插件私有 `CODEX_HOME` 以支持续接。私有模式不复制、不链接个人 `auth.json`，也不向个人 Codex Desktop 写入会话；默认私有留存不可用时自动降级为临时运行，显式要求 `persist=true` 时则报错。工作台直连默认勾选持久化，在私有留存不可用的环境可取消勾选。只有主动将 `mapping.subagent_storage_mode` 设为 `shared`，才使用个人 Codex 目录存储持久会话。
 
 ---
 
@@ -90,6 +103,8 @@ git clone https://github.com/Chino0w0/agy-codex.git
 cd agy-codex
 sh ./install.sh
 ```
+
+默认安装 `mcp-default`（MCP 工作台和进度卡）。宿主支持原生 Sidecar 时，可使用同一 Python 3.11+ 解释器运行 `python install.py --ui-layout sidecar-capsule`，额外启用只读胶囊入口；操作仍在 MCP 工作台进行。升级时重传此参数可保留该布局。
 
 > 提示：安装脚本在写盘前会严格校验 Python 3.11+；可通过 `--python <path>` 绑定稳定解释器，后续升级/迁移 Python 环境时追加 `--rebind-python --python <path>` 即可就地重绑而不重装。
 
@@ -150,6 +165,8 @@ sh ./uninstall.sh
 | `defaults.model` | `null` | 固定默认派发模型（留空自动沿用合规默认模型，OAuth 零目录支持账号默认模型） |
 | `mapping.native_passthrough_subagents` | `["browser", "image-generator"]` | 原生专有子代理放行白名单（内置额外放行无障碍审计与诊断专有代理） |
 | `mapping.auto_check_updates` | `true` | 打开工作台时是否自动检查 GitHub 更新（离线/受管网络可一键关闭） |
+| `mapping.subagent_storage_mode` | `private` | 持久会话默认存入插件私有目录；可显式选 `shared` 使用个人 Codex 目录。 |
+| `disabled_presets` | `[]` | 禁用的内置角色预设，可在工作台中重新启用。 |
 | `mapping.retention_hours` | `24` | 已关闭任务完整事件时间线留存小时数（支持 `1` 至 `168` 小时） |
 | `mapping.forwarded_mcp_servers` | `[]` | 按需白名单透传给隔离 Codex Worker 的 MCP 服务名 |
 
@@ -185,7 +202,7 @@ agy-codex/
 │   └── worker.config.toml                      # Codex CLI Worker 轻量配置模板
 ├── plugin/
 │   └── agy-codex/                              # Antigravity 一体化原生插件
-│       ├── plugin.json                         # 插件元数据 (v1.5.0)
+│       ├── plugin.json                         # 插件元数据 (v1.6.0)
 │       ├── mcp_config.json                     # MCP Server 配置
 │       ├── hooks.json                          # SessionStart / PreToolUse 路由钩子
 │       ├── assets/
@@ -206,7 +223,7 @@ agy-codex/
 │       │   ├── codex_updater.py                # 纯标准库 GitHub 在线更新与同步引擎
 │       │   └── handoff_schema.json             # 结构化交付 JSON Schema
 │       └── ui-src/                             # 前端 TypeScript 源码（仅二次开发打包用）
-└── tests/                                      # Python unittest 自动化测试套件 (154 项)
+└── tests/                                      # Python unittest 自动化测试套件
 ```
 
 </details>

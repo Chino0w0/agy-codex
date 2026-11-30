@@ -78,6 +78,13 @@ export interface WorktreeInfo {
   cleanup_command: string;
 }
 
+export interface RunImageMeta {
+  path: string;
+  name: string;
+  size: number;
+  mime: string;
+}
+
 export interface RunSnapshot {
   run_id: string;
   source?: "mcp" | "cli";
@@ -114,6 +121,16 @@ export interface RunSnapshot {
   in_flight_command?: string | null;
   recent_errors?: string[];
   session_id?: string | null;
+  resumable?: boolean;
+  images?: RunImageMeta[];
+  thread_group_id?: string;
+  parent_run_id?: string | null;
+  turn_index?: number;
+  retry_of_run_id?: string | null;
+  cloned_from_run_id?: string | null;
+  scope_unknown?: boolean;
+  persist_fallback_reason?: string | null;
+  codex_home_mode?: "private" | "shared" | "temporary" | string;
   tokens_used?: number | null;
   usage?: UsageInfo | null;
   worktree?: WorktreeInfo | null;
@@ -134,6 +151,71 @@ export interface RunSnapshot {
   ttl_remaining_sec?: number | null;
 }
 
+export interface ThreadGroupSummary {
+  thread_group_id: string;
+  head_run_id: string;
+  turn_count: number;
+  session_id?: string | null;
+  parent_session_id?: string | null;
+  parent_session_title?: string | null;
+  origin?: "agent" | "user" | string | null;
+  title?: string | null;
+  role?: string | null;
+  status: RunSnapshot["status"];
+  resumable?: boolean;
+  closed?: boolean;
+  closed_at?: number | null;
+  closed_by?: string | null;
+  issue_count?: number;
+  turns: string[];
+  runs: RunSnapshot[];
+}
+
+export interface RunTransitionError {
+  ok: false;
+  run_id: string;
+  thread_group_id?: string | null;
+  status?: "expired" | string;
+  resumable?: boolean;
+  reason_code?: string | null;
+  error: string;
+}
+
+export type RetryRunPayload = (RunSnapshot & { ok: true; reason_code?: null; error?: null }) | RunTransitionError;
+export type SendFollowupPayload =
+  | (RunSnapshot & { ok: true; resumable?: boolean; reason_code?: null; error?: null; active_runs?: number; max_concurrent_runs?: number })
+  | RunTransitionError;
+
+export interface CloneDraftContract {
+  prompt?: string;
+  cwd?: string;
+  mode?: "write" | "read-only";
+  config_mode?: "isolated" | "profile" | "inherit";
+  model?: string | null;
+  provider?: string | null;
+  effort?: string | null;
+  preset?: string | null;
+  worktree?: string | null;
+  persist?: boolean;
+  search?: boolean;
+  raw?: boolean;
+  timeout?: number;
+  title?: string | null;
+  role?: string | null;
+  images?: string[];
+  add_dir?: string[];
+  context_files?: string[];
+  acceptance_criteria?: string[];
+  non_goals?: string[];
+  conversation_id?: string | null;
+  conversation_title?: string | null;
+  cloned_from_run_id?: string;
+}
+
+export type CloneDraftPayload =
+  | { ok: true; run_id: string; draft: CloneDraftContract }
+  | RunTransitionError;
+
 export interface HistorySessionGroup {
   session_id: string;
   title: string;
@@ -142,12 +224,14 @@ export interface HistorySessionGroup {
   active_count: number;
   closed_count: number;
   runs: RunSnapshot[];
+  groups?: ThreadGroupSummary[];
 }
 
 export interface HistoryPayload {
   sessions: HistorySessionGroup[];
   total_runs: number;
   retention_hours?: number;
+  groups?: ThreadGroupSummary[];
 }
 
 export interface ListRunsPayload {
@@ -166,6 +250,7 @@ export interface ListRunsPayload {
   intercept_native_subagents?: boolean;
   exclude_orchestrator_models?: boolean;
   retention_hours?: number;
+  groups?: ThreadGroupSummary[];
 }
 
 export interface CloseRunPayload {
@@ -177,6 +262,7 @@ export interface CloseRunPayload {
   global_active_runs?: number;
   active_runs?: number;
   closed_24h_count?: number;
+  groups?: ThreadGroupSummary[];
 }
 
 export type StatsBucketCounts = Record<"done" | "blocked" | "partial" | "error" | "cancelled", number>;
@@ -347,6 +433,7 @@ export interface WorkbenchConfig {
     worker_timeout_sec?: number;
     idle_timeout_sec?: number;
     auto_check_updates?: boolean;
+    subagent_storage_mode?: "private" | "shared";
   };
   excluded_models: string[];
   custom_models: Array<{
@@ -358,6 +445,7 @@ export interface WorkbenchConfig {
     context_window?: number | null;
   }>;
   presets: Record<string, PresetEntry>;
+  disabled_presets?: string[];
 }
 
 export interface DoctorCheckItem {
@@ -434,6 +522,7 @@ export type StartUserTaskPayload = RunSnapshot & {
   active_runs: number;
   max_concurrent_runs: number;
   runs?: RunSnapshot[];
+  groups?: ThreadGroupSummary[];
 };
 
 export interface UpdateCheckPayload {
@@ -492,6 +581,8 @@ export type ServerToolName =
   | "reopen_run"
   | "cancel_run"
   | "send_followup"
+  | "retry_run"
+  | "get_clone_draft"
   | "get_stats"
   | "get_workbench_config"
   | "save_workbench_config"
