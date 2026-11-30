@@ -31,6 +31,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ import codex_telemetry  # noqa: E402
 import codex_updater  # noqa: E402
 
 APP_URI = "ui://agy-codex/app.html"
+PROGRESS_URI = "ui://agy-codex/progress.html"
 
 
 _RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -83,6 +85,13 @@ def load_app_html() -> str:
         "<!doctype html><html><body><p>Agy Codex UI asset missing "
         "(expected assets/app.html).</p></body></html>"
     )
+
+
+def load_progress_html() -> str:
+    try:
+        return (PLUGIN_ROOT / "assets" / "progress.html").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "<!doctype html><html lang='zh-CN'><p>进度卡资源尚未安装。</p></html>"
 
 
 def safe_parse_handoff(raw_text: str) -> Any:
@@ -389,6 +398,20 @@ class RunState:
     closed_by: str | None = None
     expired: bool = False
     worktree: dict[str, str] | None = None
+    owns_new_worktree: bool = False
+    images: list[dict[str, Any]] = field(default_factory=list)
+    thread_group_id: str | None = None
+    parent_run_id: str | None = None
+    turn_index: int = 1
+    retry_of_run_id: str | None = None
+    cloned_from_run_id: str | None = None
+    scope_unknown: bool = False
+    persist_fallback_reason: str | None = None
+    codex_home_mode: str = "temporary"
+    runtime_codex_home: Path | None = field(default=None, repr=False)
+    launch_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    launch_failed: bool = False
+    launch_rolled_back: bool = False
     requested: dict[str, Any] = field(default_factory=dict)
     effective: dict[str, Any] = field(default_factory=dict)
     observed: dict[str, Any] = field(default_factory=lambda: {"model": None, "effort": None})
@@ -566,6 +589,17 @@ class RunState:
             "effort": self.effort,
             "preset": self.preset,
             "persist": self.persist,
+            "resumable": self.persist and (self.status == "running" or self.session_id is not None),
+            "images": copy.deepcopy(self.images),
+            "thread_group_id": self.thread_group_id,
+            "parent_run_id": self.parent_run_id,
+            "turn_index": self.turn_index,
+            "retry_of_run_id": self.retry_of_run_id,
+            "cloned_from_run_id": self.cloned_from_run_id,
+            "scope_unknown": self.scope_unknown,
+            "persist_fallback_reason": self.persist_fallback_reason,
+            "codex_home_mode": self.codex_home_mode,
+            "launch_rolled_back": self.launch_rolled_back,
             "origin": self.origin,
             "raw": self.raw,
             "requested": copy.deepcopy(self.requested),
@@ -721,7 +755,7 @@ class RunManager:
         now_mono = time.monotonic()
         if not force and (now_mono - state._last_state_write) < 0.25:
             return
-        payload = state.to_summary_dict()
+        payload = self._redact_attachment_paths(state.to_summary_dict())
         payload["seq"] = state.seq
         flag = codex_run.write_run_snapshot(
             self._state_path(state.run_id), payload, preserve_cancelled=preserve_cancelled,
@@ -862,7 +896,113 @@ class RunManager:
                     return cwd
         return ""
 
-    def start_run(self, params: dict[str, Any], *, bypass_enabled_check: bool = False) -> RunState:
+    @property
+    def _groups_path(self) -> Path:
+        return self.data_dir / "thread-groups.json"
+
+    def _read_groups(self) -> dict[str, dict[str, Any]]:
+        if _data_path_is_link(self._groups_path):
+            raise ValueError("Thread groups must not be stored in a linked file.")
+        try:
+            groups = json.loads(self._groups_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(groups, dict) or not all(isinstance(value, dict) for value in groups.values()):
+            raise ValueError("Invalid thread-groups.json.")
+        return groups
+
+    @contextmanager
+    def _locked_groups(self):
+        self._require_writable_storage()
+        with codex_run.run_state_lock(self._groups_path, lock_name=".thread-groups.lock"):
+            yield self._read_groups()
+
+    def _write_groups(self, groups: dict[str, dict[str, Any]]) -> None:
+        codex_catalog.atomic_write_text(self._groups_path, json.dumps(groups, ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def _group_for_run(groups: dict[str, dict[str, Any]], run_id: str):
+        for group_id, group in groups.items():
+            if run_id in group["turns"]:
+                return group_id, group
+        return None, None
+
+    @staticmethod
+    def _redact_attachment_paths(summary):
+        if images := summary.get("images"):
+            summary = dict(summary)
+            paths = set()
+            for image in images:
+                path = image["path"]
+                paths.update((path, path.replace(chr(92), "/"), json.dumps(path, ensure_ascii=False)[1:-1]))
+            # 错误与摘要可能包含 CLI 回显的附件路径；永久账本只写清洗后的短文本。
+            for key in ("work_digest", "error", "title", "role", "prompt_preview"):
+                if isinstance(summary.get(key), str):
+                    for path in paths:
+                        summary[key] = re.sub(re.escape(path), "<image>", summary[key], flags=re.IGNORECASE)
+        return summary
+
+    def _append_ledger(self, summary):
+        codex_telemetry.append_ledger_record(self.data_dir, self._redact_attachment_paths(summary))
+
+    def _read_launch_spec(self, run_id: str) -> dict[str, Any] | None:
+        path = self._run_file(run_id, "launch-spec.json")
+        return codex_catalog._read_json_object(path, reject_symlink=True) or None
+
+    def _persistence(self, params, resolved, source_home, origin):
+        explicit = params.get("persist")
+        if "persist" in params and type(explicit) is not bool:
+            raise ValueError("'persist' must be a boolean when supplied.")
+        desired = explicit if explicit is not None else origin == "user" or resolved["effective"]["mode"] == "write"
+        if not desired:
+            return False, "temporary", source_home, None
+        mapping = resolved["wb_cfg"].get("mapping") or {}
+        if mapping.get("subagent_storage_mode") == "shared":
+            return True, "shared", source_home, None
+        config_mode = codex_run.resolve_config_mode(resolved["effective"]["config_mode"], False, True)
+        if config_mode != "isolated":
+            usable, reason = False, "Private CODEX_HOME persistence requires config_mode='isolated'"
+        else:
+            usable, reason = codex_catalog.can_use_private_codex_home(
+                source_home, self.data_dir, cfg=resolved, env=os.environ,
+            )
+        if usable:
+            home = codex_catalog.get_private_codex_home(self.data_dir.resolve())
+            try:
+                if _data_path_is_link(home) or (home.exists() and not home.is_dir()):
+                    raise OSError("not a regular directory")
+                if home.exists() and not os.access(home, os.W_OK):
+                    raise OSError("directory is not writable")
+            except OSError:
+                reason = "Private CODEX_HOME is not a writable, non-linked directory."
+            else:
+                return True, "private", home, None
+        if explicit is True:
+            raise ValueError(f"Cannot use persist=True: {reason}")
+        return False, "temporary", source_home, reason
+
+    @staticmethod
+    def _hash_payload(payload: Any) -> str:
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _policy_fingerprint(cls, resolved, meta, *, cwd, search, add_dir, home_mode, home):
+        effective = {key: val for key, val in meta["effective"].items() if key != "original_effort"}
+        # 非隔离模式会加载源配置；对未知策略变化保守拒绝，不记录配置原文或凭据。
+        inherited = None
+        if effective["config_mode"] != "isolated":
+            inherited = [codex_catalog.redact_value_for_key("", resolved[key]) for key in ("base_cfg", "worker_cfg")]
+        return cls._hash_payload({
+            "effective": effective, "cwd": str(cwd), "search": search, "add_dir": add_dir,
+            "home_mode": home_mode, "home": str(home), "overrides": meta["redacted_overrides"],
+            "inherited": inherited,
+            "allow_nested": (resolved["wb_cfg"].get("mapping") or {}).get("allow_nested_subagents", False),
+        })
+
+    def start_run(
+        self, params: dict[str, Any], *, bypass_enabled_check: bool = False,
+        transition: dict[str, Any] | None = None,
+    ) -> RunState:
         with self._lock:
             if self._shutting_down:
                 raise ValueError("The run manager is shutting down.")
@@ -875,8 +1015,7 @@ class RunManager:
                 "Delegate this subtask using Antigravity native subagents, or re-enable Codex subagents in Agy Codex."
             )
 
-        prompt = str(params.get("prompt") or "").strip()
-        if not prompt:
+        if not isinstance(raw_prompt := params.get("prompt"), str) or not (prompt := raw_prompt.strip()):
             raise ValueError("'prompt' is required.")
 
         mode_arg = params.get("mode")
@@ -901,11 +1040,10 @@ class RunManager:
         effort_str = str(effort).strip() if isinstance(effort, str) and effort.strip() else None
         preset = params.get("preset")
         preset_str = str(preset).strip() if isinstance(preset, str) and preset.strip() else None
-        persist = bool(params.get("persist", False))
-        resume_sid = params.get("session_id")
-        resume_sid_str = (
-            str(resume_sid).strip() if isinstance(resume_sid, str) and resume_sid.strip() else None
-        )
+        if "session_id" in params:
+            raise ValueError("Use a plugin-owned thread group to resume a session.")
+        frozen = transition.get("frozen") if transition else None
+        resume_sid_str = transition.get("session_id") if transition else None
         worktree_arg = params.get("worktree")
         search = bool(params.get("search", False))
         raw = bool(params.get("raw", False))
@@ -946,7 +1084,7 @@ class RunManager:
         else:
             effective_prompt = prompt
 
-        codex_home = codex_run.get_codex_home(self.codex_home)
+        codex_home = codex_run.get_codex_home(self.codex_home).resolve()
         resolved = codex_catalog.resolve_effective_run_config(
             codex_home, self.data_dir, cli_model=model_str, cli_provider=provider_str,
             cli_effort=effort_str, preset=preset_str, cli_mode=mode_str,
@@ -963,49 +1101,51 @@ class RunManager:
         if not initial_cwd.is_dir():
             raise ValueError(f"Working directory does not exist: {initial_cwd}")
 
+        persist, home_mode, runtime_home, persist_reason = self._persistence(params, resolved, codex_home, origin)
         codex_bin = codex_run.find_codex_bin()
-        run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        run_id = transition["run_id"] if transition else f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         run_dir = self.runs_dir / self._validate_run_id(run_id)
         log_file = self._run_file(run_id, "codex.log")
         output_file = self._run_file(run_id, "output.txt" if raw else "output.json")
         wants_worktree = worktree_arg is not None and not resume_sid_str
-        worktree_info: dict[str, str] | None = None
+        worktree_info: dict[str, str] | None = (transition.get("existing_worktree") if transition else None)
+        if frozen:
+            worktree_info = frozen.get("worktree")
         cwd = initial_cwd
+        add_dir = [str((initial_cwd / directory).resolve()) for directory in add_dir]
+        input_images = params.get("images")
 
-        cmd, meta = codex_run.build_codex_command(
-            codex_bin,
-            cwd,
-            output_file,
-            subcommand="resume" if resume_sid_str else "exec",
-            codex_home=codex_home,
-            data_dir=self.data_dir,
-            cli_model=model_str,
-            cli_provider=provider_str,
-            cli_effort=effort_str,
-            preset=preset_str,
-            cli_mode=mode_str,
-            cli_config_mode=cfg_mode_str,
-            persist=persist,
-            raw=raw,
-            search=search if not resume_sid_str else False,
-            add_dir=add_dir if not resume_sid_str else [],
-            allow_ephemeral=(resume_sid_str is None),
-            allow_thread_source=(resume_sid_str is None),
-            allow_schema=not raw,
-            allow_extra_dirs=(resume_sid_str is None),
-            allow_search=(resume_sid_str is None),
-            allow_json=True,
-            check_git=not wants_worktree,
-            quiet=True,
-            resolved_config=resolved,
-        )
-        if resume_sid_str:
-            cmd.extend(["resume", resume_sid_str, "-"])
-        else:
-            cmd.append("-")
+        def build(cwd, images, *, check_git):
+            return codex_run.build_codex_command(
+                codex_bin, cwd, output_file, codex_home=codex_home, data_dir=self.data_dir,
+                cli_model=model_str, cli_provider=provider_str, cli_effort=effort_str, preset=preset_str,
+                cli_mode=mode_str, cli_config_mode=cfg_mode_str, persist=persist, raw=raw, search=search,
+                add_dir=add_dir, check_git=check_git, resolved_config=resolved, images=images,
+                resume_session_id=resume_sid_str,
+            )
+
+        cmd, meta = build(cwd, input_images, check_git=not wants_worktree)
+        if home_mode == "private":
+            try:
+                runtime_home.mkdir(mode=0o700, exist_ok=True)
+                if _data_path_is_link(runtime_home) or not os.access(runtime_home, os.W_OK):
+                    raise OSError("directory is linked or not writable")
+            except OSError as exc:
+                persist_reason = "Private CODEX_HOME is not a writable, non-linked directory."
+                if params.get("persist") is True:
+                    raise ValueError(f"Cannot use persist=True: {persist_reason}") from exc
+                persist, home_mode, runtime_home = False, "temporary", codex_home
+                cmd, meta = build(cwd, input_images, check_git=not wants_worktree)
+        policy = transition.get("policy", frozen) if transition else None
+        if policy and self._policy_fingerprint(
+            resolved, meta, cwd=cwd, search=search, add_dir=add_dir, home_mode=home_mode, home=runtime_home,
+        ) != policy["policy_fingerprint"]:
+            raise ValueError("policy_changed: the current launch policy differs from the frozen policy.")
 
         eff = meta["effective"]
         warnings = list(meta.get("warnings") or [])
+        if persist_reason:
+            warnings.append(persist_reason)
         if origin == "agent" and eff.get("mode") == "write" and len(prompt) < 80 and not context_files:
             warnings.append(
                 "Write task prompt is short (< 80 chars) without context_files; consider providing reference files and acceptance_criteria to avoid guesswork."
@@ -1030,25 +1170,33 @@ class RunManager:
             or preset_label
             or ("只读探索" if eff.get("mode") == "read-only" else "代码实现")
         )
-        parent_session_id = (
-            codex_catalog._clean_optional_str(params.get("conversation_id"))
-            or codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
-            or f"ws:{initial_cwd.name}"
-        )
-        parent_session_title = (
-            codex_catalog._clean_optional_str(params.get("conversation_title")) or initial_cwd.name
-        )
+        trusted_id = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+        parent_session_id = (codex_catalog._clean_optional_str(params.get("conversation_id"))
+                             or trusted_id or ("user-direct" if origin == "user" else "unscoped"))
+        scope_unknown = parent_session_id == "unscoped"
+        parent_session_title = ("未绑定会话" if scope_unknown else
+            (codex_catalog._clean_optional_str(params.get("conversation_title")) or initial_cwd.name))
+        group_id = transition["group_id"] if transition else run_id
+        parent_run_id = transition.get("parent_run_id") if transition else None
+        turn_index = transition["turn_index"] if transition else 1
+        retry_of = transition.get("retry_of_run_id") if transition else None
+        cloned_from = params.get("cloned_from_run_id")
+        if cloned_from is not None:
+            self._validate_run_id(cloned_from)
 
-        try:
-            run_dir.mkdir(parents=True, exist_ok=False)
-            codex_catalog.atomic_write_text(self._prompt_path(run_id), effective_prompt)
-        except OSError as exc:
-            raise self._storage_write_error(str(exc)) from exc
         if wants_worktree:
             wt_name = codex_catalog._clean_optional_str(worktree_arg)
             worktree_info = codex_run.create_isolated_worktree(initial_cwd, wt_name, run_id, data_dir=self.data_dir)
             cwd = Path(worktree_info["path"])
-            codex_run.relocate_command_cwd(cmd, initial_cwd, cwd)
+            try:
+                if meta["images"]:
+                    # 工作树改变后，重新检查实际传给 CLI 的附件是否仍在授权范围内。
+                    cmd, meta = build(cwd, input_images, check_git=False)
+                else:
+                    codex_run.relocate_command_cwd(cmd, initial_cwd, cwd)
+            except (OSError, ValueError, RuntimeError):
+                codex_run.rollback_new_worktree(worktree_info)
+                raise
 
         state = RunState(
             run_id=run_id,
@@ -1065,11 +1213,23 @@ class RunManager:
             origin=origin,
             raw=raw,
             resume_session_id=resume_sid_str,
+            session_id=resume_sid_str,
             title=title_str,
             role=role_str,
             parent_session_id=parent_session_id,
             parent_session_title=parent_session_title,
             worktree=worktree_info,
+            owns_new_worktree=wants_worktree,
+            images=meta["images"],
+            thread_group_id=group_id,
+            parent_run_id=parent_run_id,
+            turn_index=turn_index,
+            retry_of_run_id=retry_of,
+            cloned_from_run_id=cloned_from,
+            scope_unknown=scope_unknown,
+            persist_fallback_reason=persist_reason,
+            codex_home_mode=home_mode,
+            runtime_codex_home=runtime_home,
             requested=meta.get("requested") or {},
             effective=eff,
             warnings=warnings,
@@ -1083,20 +1243,84 @@ class RunManager:
             args=(state, cmd, log_file, output_file, timeout, effective_prompt),
             daemon=True,
         )
+        contract = {key: params[key] for key in (
+            "model", "provider", "effort", "preset", "mode", "config_mode", "persist", "search", "raw",
+            "timeout", "title", "role", "images", "worktree", "cloned_from_run_id",
+        ) if key in params and params[key] is not None}
+        contract.update(
+            prompt=raw_prompt, cwd=str(initial_cwd), add_dir=add_dir, context_files=context_files,
+            acceptance_criteria=acceptance_criteria, non_goals=non_goals,
+            conversation_id=parent_session_id, conversation_title=parent_session_title,
+        )
+        spec = {
+            "contract": contract, "cwd": str(cwd), "worktree": worktree_info,
+            "mode": state.mode, "config_mode": state.config_mode, "search": search, "add_dir": add_dir,
+            "timeout_sec": timeout, "raw": raw, "origin": origin, "requested": state.requested,
+            "effective": eff, "preset": state.preset, "role": role_str, "title": title_str,
+            "images": state.images, "persist": persist, "codex_home_mode": home_mode, "codex_home_path": str(runtime_home),
+            "policy_fingerprint": self._policy_fingerprint(
+                resolved, meta, cwd=cwd, search=search, add_dir=add_dir, home_mode=home_mode, home=runtime_home,
+            ),
+        }
+
+        def register_and_launch(groups):
+            old_group = copy.deepcopy(groups.get(group_id))
+            group = groups.setdefault(group_id, {
+                "parent_session_id": parent_session_id, "parent_session_title": parent_session_title,
+                "origin": origin, "closed": False, "closed_at": None, "closed_by": None,
+                "turns": [], "request_ids": {},
+            })
+            group.update(head_run_id=run_id, session_id=resume_sid_str, codex_home_mode=home_mode,
+                         codex_home_path=str(runtime_home))
+            group["turns"].append(run_id)
+            group["turn_count"] = len(group["turns"])
+            if transition and transition.get("request_id"):
+                group["request_ids"][transition["request_id"]] = {
+                    "run_id": run_id, "payload_hash": transition["payload_hash"],
+                }
+            if transition:
+                group.update(closed=False, closed_at=None, closed_by=None)
+            self._write_groups(groups)
+            try:
+                with self._lock:
+                    if self._shutting_down:
+                        raise ValueError("The run manager is shutting down.")
+                    self._persist_state(state, force=True)
+                    self._runs[run_id] = state
+                    try:
+                        state.worker.start()
+                    except RuntimeError:
+                        self._runs.pop(run_id, None)
+                        state.status = "error"
+                        state.launch_rolled_back = transition is not None
+                        self._persist_state(state, force=True)
+                        raise
+                # 另一个进程看到新 head 前，先让 Popen 写入进程身份。组锁不持有状态锁。
+                state.launch_event.wait()
+                if transition and state.launch_failed:
+                    raise RuntimeError(state.error or "Failed to launch Codex CLI.")
+            except (OSError, ValueError, RuntimeError):
+                if old_group is None:
+                    groups.pop(group_id, None)
+                else:
+                    groups[group_id] = old_group
+                self._write_groups(groups)
+                raise
+
         try:
-            with self._lock:
-                if self._shutting_down:
-                    raise ValueError("The run manager is shutting down.")
-                self._persist_state(state, force=True)
-                self._runs[run_id] = state
-                try:
-                    state.worker.start()
-                except RuntimeError:
-                    self._runs.pop(run_id, None)
-                    raise
+            run_dir.mkdir(parents=True, exist_ok=False)
+            codex_catalog.atomic_write_text(self._prompt_path(run_id), effective_prompt)
+            codex_catalog.atomic_write_text(self._run_file(run_id, "launch-spec.json"),
+                                            json.dumps(spec, ensure_ascii=False, indent=2) + "\n")
+            if transition:
+                register_and_launch(transition["groups"])
+            else:
+                with self._locked_groups() as groups:
+                    register_and_launch(groups)
         except (OSError, ValueError, RuntimeError) as exc:
-            if worktree_info is not None and not codex_run.rollback_new_worktree(worktree_info):
-                raise RuntimeError(f"{exc}. Could not roll back the new worktree: {worktree_info['path']}") from exc
+            if wants_worktree and state.worktree is not None and not state.launch_failed:
+                if not codex_run.rollback_new_worktree(state.worktree):
+                    raise RuntimeError(f"{exc}. Could not roll back the new worktree: {state.worktree['path']}") from exc
             if isinstance(exc, OSError):
                 raise self._storage_write_error(str(exc)) from exc
             raise
@@ -1193,7 +1417,8 @@ class RunManager:
                 "errors": "replace",
                 "bufsize": 1,
                 "env": codex_run.build_worker_env(
-                    codex_run.get_codex_home(self.codex_home), self.data_dir, Path(state.cwd)
+                    codex_run.get_codex_home(self.codex_home), self.data_dir, Path(state.cwd),
+                    runtime_codex_home=state.runtime_codex_home,
                 ),
             }
             if os.name == "nt":
@@ -1210,6 +1435,7 @@ class RunManager:
                 state.owner_instance_id = self.owner_instance_id
                 state.updated_at = time.time()
                 self._persist_state(state, force=True)
+            state.launch_event.set()
 
             if timeout > 0:
                 timer = threading.Timer(timeout, on_timeout)
@@ -1284,7 +1510,7 @@ class RunManager:
                 if timer is not None:
                     timer.cancel()
                 stop_readers.set()
-                if proc is None and state.worktree is not None:
+                if proc is None and state.owns_new_worktree and state.worktree is not None:
                     if codex_run.rollback_new_worktree(state.worktree):
                         state.worktree = None
                     else:
@@ -1301,6 +1527,9 @@ class RunManager:
                         if pipe is not None and pipe not in active_pipes:
                             pipe.close()
             finally:
+                state.launch_failed = proc is None
+                state.launch_rolled_back = state.launch_failed and state.parent_run_id is not None
+                state.launch_event.set()
                 try:
                     self._finish_worker(
                         state, proc, timeout, timed_out, idle_timeout_error, parsed_result, fallback, stderr_tail
@@ -1386,8 +1615,11 @@ class RunManager:
                 except (OSError, ValueError):
                     pass
             summary = state.to_summary_dict()
+        if not state.launch_rolled_back:
+            self._record_group_session(state)
         try:
-            codex_telemetry.append_ledger_record(self.data_dir, summary)
+            if not state.launch_rolled_back:
+                self._append_ledger(summary)
         except (OSError, UnicodeError):
             pass
 
@@ -1798,7 +2030,8 @@ class RunManager:
                     persisted["expired"] = False
                     seen[child.name] = persisted
 
-        items = list(seen.values())
+        items = [item for item in seen.values() if not item.get("launch_rolled_back")]
+        self._apply_group_closure(items)
         if not include_closed:
             items = [r for r in items if not r.get("closed")]
         scope_sid = codex_catalog._clean_optional_str(parent_session_id)
@@ -1876,7 +2109,7 @@ class RunManager:
                 fh.write(json.dumps(err_ev, ensure_ascii=False) + "\n")
         except OSError:
             pass
-        codex_telemetry.append_ledger_record(self.data_dir, persisted)
+        self._append_ledger(persisted)
         persisted.pop("seq", None)
         return persisted
 
@@ -1947,40 +2180,50 @@ class RunManager:
         close_all_finished: bool = False,
         parent_session_id: str | None = None,
     ) -> dict[str, Any]:
-        self._require_writable_storage()
-        skipped_running_ids: list[str] = []
-        targets: list[str] = []
-        run_ids = [self._validate_run_id(rid) for rid in run_ids]
-
-        if close_all_finished:
-            unclosed = self.list_runs(
-                status="all",
-                limit=1000,
-                include_closed=False,
-                parent_session_id=parent_session_id,
-            )
-            for item in unclosed:
-                rid = str(item.get("run_id") or "")
-                if not rid:
-                    continue
-                if item.get("status") == "running":
-                    skipped_running_ids.append(rid)
-                else:
-                    targets.append(rid)
-        else:
-            deduped = list(dict.fromkeys(run_ids))
-            if not deduped:
+        with self._locked_groups() as groups:
+            requested = [self._validate_run_id(run_id) for run_id in run_ids]
+            if close_all_finished:
+                requested = [run["run_id"] for run in self.list_runs(
+                    status="all", limit=1000, include_closed=False, parent_session_id=parent_session_id,
+                )]
+            if not requested and not close_all_finished:
                 raise ValueError("Provide 'run_id', 'run_ids', or 'close_all_finished=true'.")
-            for rid in deduped:
-                summary = self._get_summary(rid)
-                if summary.get("status") == "running":
-                    skipped_running_ids.append(rid)
-                else:
-                    targets.append(rid)
-            if not targets and skipped_running_ids:
+            targets, running, closing = [], [], {}
+            visited = set()
+            for run_id in dict.fromkeys(requested):
+                group_id, group = self._group_for_run(groups, run_id)
+                if not group:
+                    summary = self._get_summary(run_id)
+                    (running if summary.get("status") == "running" else targets).append(run_id)
+                    continue
+                if parent_session_id and group.get("parent_session_id") != parent_session_id:
+                    continue
+                if group_id in visited:
+                    continue
+                visited.add(group_id)
+                existing = [item for rid in group["turns"] if (item := self._summary_if_present(rid))]
+                active = [item["run_id"] for item in existing if item.get("status") == "running"]
+                if active:
+                    running.extend(active)
+                    continue
+                closing[group_id] = group
+                targets.extend(item["run_id"] for item in existing)
+            if not targets and not closing and running and not close_all_finished:
                 raise ValueError("Cannot close running task(s); call stop_codex_task first.")
+            now = time.time()
+            for group in closing.values():
+                group.update(closed=True, closed_at=now, closed_by=closed_by)
+            if closing:
+                self._write_groups(groups)
+            result = self._close_run_states(list(dict.fromkeys(targets)), closed_by, now) if targets else {
+                "closed_ids": [], "skipped_running_ids": [], "closed_by": closed_by, "closed_at": now if closing else None,
+            }
+            result["skipped_running_ids"] = list(dict.fromkeys(running + result["skipped_running_ids"]))
+            result["closed_group_ids"] = list(closing)
+            return result
 
-        now = time.time()
+    def _close_run_states(self, targets: list[str], closed_by: str, now: float) -> dict[str, Any]:
+        skipped_running_ids: list[str] = []
         closed_ids: list[str] = []
         for rid in targets:
             with self._lock:
@@ -2011,7 +2254,7 @@ class RunManager:
                     self._summary_cache.pop(rid, None)
                 summary = persisted
 
-            codex_telemetry.append_ledger_record(self.data_dir, summary)
+            self._append_ledger(summary)
             closed_ids.append(rid)
 
         return {
@@ -2022,6 +2265,19 @@ class RunManager:
         }
 
     def reopen_run(self, run_id: str) -> dict[str, Any]:
+        rid = self._validate_run_id(run_id)
+        with self._locked_groups() as groups:
+            _, group = self._group_for_run(groups, rid)
+            summary = self._reopen_run_unlocked(rid)
+            if group and group.get("closed"):
+                for other in group["turns"]:
+                    if other != rid and self._summary_if_present(other):
+                        self._reopen_run_unlocked(other)
+                group.update(closed=False, closed_at=None, closed_by=None)
+                self._write_groups(groups)
+            return summary
+
+    def _reopen_run_unlocked(self, run_id: str) -> dict[str, Any]:
         self._require_writable_storage()
         rid = self._validate_run_id(run_id)
 
@@ -2034,7 +2290,7 @@ class RunManager:
                 state.closed_by = None
                 self._persist_state(state, force=True, preserve_cancelled=False)
                 summary = state.to_summary_dict()
-            codex_telemetry.append_ledger_record(self.data_dir, summary)
+            self._append_ledger(summary)
             return summary
 
         persisted = self._load_persisted_state(rid)
@@ -2054,58 +2310,292 @@ class RunManager:
         codex_run.write_run_snapshot(self._state_path(rid), persisted, preserve_cancelled=False)
         with self._cache_lock:
             self._summary_cache.pop(rid, None)
-        codex_telemetry.append_ledger_record(self.data_dir, persisted)
+        self._append_ledger(persisted)
         persisted.pop("events", None)
         persisted.pop("seq", None)
         return persisted
 
-    def send_followup(self, run_id: str, prompt: str) -> RunState:
-        rid = self._validate_run_id(run_id)
-        followup_prompt = str(prompt or "").strip()
-        if not followup_prompt:
+    @staticmethod
+    def _transition_error(run_id, group_id, reason, error):
+        return {"ok": False, "resumable": False, "reason_code": reason, "error": error,
+                "thread_group_id": group_id, "run_id": run_id}
+
+    @staticmethod
+    def _request_id(value):
+        if not isinstance(value, str) or not value.strip() or len(value) > 128 or not value.isprintable():
+            raise ValueError("'request_id' must be a non-empty printable string up to 128 characters.")
+        return value
+
+    def _summary_if_present(self, run_id):
+        try:
+            return self._get_summary(run_id)
+        except ValueError:
+            return None
+
+    def _transition_result(self, run_id, group_id, group, *, replayed=False):
+        summary = self._summary_if_present(run_id) or {
+            "run_id": run_id, "status": "expired", "turn_index": group["turns"].index(run_id) + 1,
+        }
+        return {**summary, "ok": True, "reason_code": None, "thread_group_id": group_id, "replayed": replayed}
+
+    def _check_replay(self, run_id, group_id, group, request_id, payload_hash):
+        previous = group["request_ids"].get(request_id)
+        if previous and previous["payload_hash"] != payload_hash:
+            return self._transition_error(run_id, group_id, "idempotency_conflict",
+                                          "This request_id was already used with a different payload.")
+        if previous:
+            return self._transition_result(previous["run_id"], group_id, group, replayed=True)
+        return None
+
+    def _transition_data(self, groups, group_id, group, source_id, request_id, payload_hash):
+        return {"groups": groups, "group_id": group_id, "parent_run_id": source_id,
+                "run_id": f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}",
+                "turn_index": len(group["turns"]) + 1, "request_id": request_id, "payload_hash": payload_hash}
+
+    @staticmethod
+    def _frozen_params(spec):
+        params = {**spec["contract"], **{key: spec[key] for key in (
+            "cwd", "mode", "config_mode", "search", "add_dir", "raw", "origin", "role", "title",
+        )}, "timeout": spec["timeout_sec"]}
+        params.pop("worktree", None)
+        return params
+
+    @staticmethod
+    def _worktree_intact(spec):
+        cwd = Path(spec["cwd"])
+        if not cwd.is_dir() or _data_path_is_link(cwd) or cwd.resolve() != cwd:
+            return False
+        wt = spec.get("worktree")
+        if not wt:
+            return True
+        try:
+            result = codex_run.run_git(cwd, ["symbolic-ref", "--quiet", "HEAD"], timeout=5)
+            common = codex_run.run_git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=5)
+            base = codex_run.run_git(Path(wt["base_repo"]), ["rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=5)
+            return (Path(wt["path"]) == cwd and result.returncode == common.returncode == base.returncode == 0
+                    and result.stdout.strip() == f"refs/heads/{wt['branch']}"
+                    and Path(common.stdout.strip()).resolve() == Path(base.stdout.strip()).resolve())
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _reply_locked(self, groups, run_id, prompt, request_id, images, *, model_visible):
+        group_id, group = self._group_for_run(groups, run_id)
+        fail = lambda reason, error: self._transition_error(run_id, group_id, reason, error)
+        if model_visible and group:
+            if group.get("origin") != "agent":
+                return fail("user_thread_forbidden", "A model cannot reply to a user thread.")
+            scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+            if scope and group.get("parent_session_id") not in (scope, "unscoped"):
+                return fail("session_scope_mismatch", "The run belongs to a different conversation.")
+        enabled = codex_catalog.load_workbench_config(self.data_dir).get("enabled", True)
+        if not enabled and (model_visible or not group or group.get("origin") != "user"):
+            return fail("disabled", "Codex subagent dispatch is paused (enabled=false).")
+        if not group:
+            return fail("not_resumable", "The run has no plugin-owned thread group.")
+        payload_hash = self._hash_payload(["reply", run_id, prompt, images or []])
+        if replay := self._check_replay(run_id, group_id, group, request_id, payload_hash):
+            return replay
+        if group.get("closed"):
+            return fail("closed", "Reopen this thread group before replying.")
+        if group["head_run_id"] != run_id:
+            return fail("stale_head", "Reply to the current head run instead.")
+        summary = self._summary_if_present(run_id)
+        if summary and summary.get("status") == "running":
+            return fail("running", "Wait for the current turn to finish before replying.")
+        spec = self._read_launch_spec(run_id)
+        if not spec or not summary:
+            return fail("expired", "The frozen launch contract has expired.")
+        try:
+            session_id = codex_run.normalize_session_uuid(summary.get("session_id"))
+        except ValueError:
+            session_id = None
+        if not spec.get("persist") or not session_id or group.get("session_id") not in (None, session_id):
+            return fail("not_resumable", "The run has no resumable Codex session.")
+        if not self._worktree_intact(spec):
+            return fail("worktree_missing", "The original working directory or worktree branch no longer matches.")
+        if any(group.get(key) != spec.get(key) for key in ("codex_home_mode", "codex_home_path")):
+            return fail("policy_changed", "The thread's Codex home does not match its frozen contract.")
+        params = self._frozen_params(spec)
+        params.update(prompt=prompt, images=images, persist=True, context_files=[], acceptance_criteria=[], non_goals=[])
+        transition = self._transition_data(groups, group_id, group, run_id, request_id, payload_hash)
+        transition.update(frozen=spec, session_id=session_id)
+        try:
+            state = self.start_run(params, bypass_enabled_check=not model_visible and spec["origin"] == "user",
+                                   transition=transition)
+        except (ValueError, RuntimeError, OSError) as exc:
+            error = str(exc)
+            reason = ("unsupported_image_flag" if error.startswith("unsupported_image_flag:") else
+                      "invalid_images" if error.startswith(("Image", "images")) else
+                      "disabled" if "enabled=false" in error else
+                      "policy_changed" if isinstance(exc, ValueError) else "launch_failed")
+            return fail(reason, error)
+        return {**state.to_summary_dict(), "ok": True, "resumable": True, "reason_code": None}
+
+    def reply_run(self, run_id, prompt, request_id, images=None, *, model_visible=True):
+        run_id = self._validate_run_id(run_id)
+        if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("'prompt' is required.")
+        request_id = self._request_id(request_id)
+        self._maybe_prune_expired()
+        with self._locked_groups() as groups:
+            return self._reply_locked(groups, run_id, prompt.strip(), request_id, images, model_visible=model_visible)
 
-        summary = self._get_summary(rid)
-        if summary.get("status") == "running":
-            raise ValueError(f"Run {rid!r} is still running; wait for completion before follow-up.")
-        session_id = str(summary.get("session_id") or "").strip()
-        if not summary.get("persist") or not session_id:
-            raise ValueError(
-                f"Run {rid!r} cannot be resumed (requires persist=True and a valid session_id)."
-            )
+    def reply_session(self, session_id, prompt, images=None):
+        session_id = codex_run.normalize_session_uuid(session_id)
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("'prompt' is required.")
+        self._maybe_prune_expired()
+        with self._locked_groups() as groups:
+            for group in groups.values():
+                if group.get("session_id") == session_id:
+                    return self._reply_locked(groups, group["head_run_id"], prompt.strip(), uuid.uuid4().hex,
+                                              images, model_visible=True)
+        raise ValueError("The session_id does not belong to a resumable Agy Codex thread group.")
 
-        orig_title = str(summary.get("title") or "").strip()
-        if orig_title:
-            next_title = (
-                orig_title
-                if "(续)" in orig_title
-                else codex_run.truncate_text(f"{orig_title} (续)", 32)
-            )
-        else:
-            next_title = codex_run.truncate_text(followup_prompt, 24)
+    def send_followup(self, run_id, prompt, images=None, request_id=None):
+        return self.reply_run(run_id, prompt, uuid.uuid4().hex if request_id is None else request_id, images,
+                              model_visible=False)
 
-        origin = summary.get("origin", "agent")
-        return self.start_run(
-            {
-                "prompt": followup_prompt,
-                "cwd": summary.get("cwd"),
-                "model": summary.get("model"),
-                "provider": summary.get("provider"),
-                "effort": summary.get("effort"),
-                "preset": summary.get("preset"),
-                "mode": summary.get("mode"),
-                "config_mode": summary.get("config_mode"),
-                "role": summary.get("role"),
-                "title": next_title,
-                "conversation_id": summary.get("parent_session_id"),
-                "conversation_title": summary.get("parent_session_title"),
-                "persist": True,
-                "session_id": session_id,
-                "origin": origin,
-                "raw": summary.get("raw", False),
-            },
-            bypass_enabled_check=origin == "user",
-        )
+    def _record_group_session(self, state):
+        if not state.thread_group_id or not state.persist:
+            return
+        try:
+            session_id = codex_run.normalize_session_uuid(state.session_id)
+        except ValueError:
+            return
+        try:
+            with self._locked_groups() as groups:
+                group = groups.get(state.thread_group_id)
+                if group and group["head_run_id"] == state.run_id and group.get("session_id") != session_id:
+                    group["session_id"] = session_id
+                    self._write_groups(groups)
+        except (OSError, ValueError):
+            pass
+
+    def retry_run(self, run_id, request_id, *, worktree=None, allow_in_place=False):
+        run_id = self._validate_run_id(run_id)
+        request_id = self._request_id(request_id)
+        if type(allow_in_place) is not bool:
+            raise ValueError("'allow_in_place' must be a boolean.")
+        if worktree is not None and (not isinstance(worktree, str) or not worktree.strip()):
+            raise ValueError("'worktree' must be a non-empty name.")
+        self._maybe_prune_expired()
+        with self._locked_groups() as groups:
+            group_id, group = self._group_for_run(groups, run_id)
+            fail = lambda reason, error: self._transition_error(run_id, group_id, reason, error)
+            if not group:
+                return fail("expired", "The frozen launch contract has expired or is unavailable.")
+            payload_hash = self._hash_payload(["retry", run_id, worktree, allow_in_place])
+            if replay := self._check_replay(run_id, group_id, group, request_id, payload_hash):
+                return replay
+            head = self._summary_if_present(group["head_run_id"])
+            if head and head.get("status") == "running":
+                return fail("running", "Wait for the current turn to finish before retrying.")
+            spec = self._read_launch_spec(run_id)
+            if not spec:
+                return fail("expired", "The frozen launch contract has expired.")
+            cwd = Path(spec["cwd"])
+            if not cwd.is_dir() or cwd.resolve() != cwd or _data_path_is_link(cwd):
+                return fail("worktree_missing", "The original working directory no longer exists or has changed.")
+            transition = self._transition_data(groups, group_id, group, run_id, request_id, payload_hash)
+            transition.update(retry_of_run_id=run_id, policy=spec)
+            params = self._frozen_params(spec)
+            params.update({k: v for k, v in spec["effective"].items() if k in ("model", "provider", "effort", "preset")})
+            params["persist"] = spec["persist"]
+            if spec["mode"] == "read-only":
+                transition["existing_worktree"] = spec.get("worktree")
+            params.pop("cloned_from_run_id", None)
+            if spec["mode"] == "write":
+                if codex_run.is_git_repo(cwd):
+                    params["worktree"] = worktree or f"retry-{transition['run_id'].rsplit('-', 1)[-1]}"
+                elif not allow_in_place:
+                    return fail("non_git_write_retry_requires_clone", "Use Edit and create a new run to confirm a directory.")
+            try:
+                state = self.start_run(params, bypass_enabled_check=spec["origin"] == "user", transition=transition)
+            except (ValueError, RuntimeError, OSError) as exc:
+                return fail("policy_changed" if str(exc).startswith("policy_changed:") else "launch_failed", str(exc))
+            return {**state.to_summary_dict(), "ok": True, "reason_code": None}
+
+    def get_clone_draft(self, run_id):
+        run_id = self._validate_run_id(run_id)
+        self._maybe_prune_expired()
+        spec = self._read_launch_spec(run_id)
+        if not spec:
+            return self._transition_error(run_id, None, "expired", "The frozen launch contract has expired.")
+        return {"ok": True, "run_id": run_id, "draft": {**spec["contract"], "cloned_from_run_id": run_id}}
+
+    def _apply_group_closure(self, runs):
+        groups = self._read_groups()
+        for run in runs:
+            group = groups.get(run.get("thread_group_id"))
+            if group:
+                run.update({key: group.get(key) for key in ("closed", "closed_at", "closed_by")})
+
+    def group_summaries(self, runs):
+        groups = self._read_groups()
+        by_id = {run["run_id"]: run for run in runs}
+        members = {}
+        for run in runs:
+            members.setdefault(run.get("thread_group_id") or run["run_id"], []).append(run)
+        result = []
+        for group_id, subset in members.items():
+            group = groups.get(group_id, {})
+            head_id = group.get("head_run_id") or subset[0]["run_id"]
+            head = by_id.get(head_id) or self._summary_if_present(head_id) or subset[0]
+            result.append({
+                "thread_group_id": group_id, "head_run_id": head_id, "turn_count": len(group.get("turns", subset)),
+                "session_id": group.get("session_id") or head.get("session_id"),
+                "parent_session_id": head.get("parent_session_id"), "parent_session_title": head.get("parent_session_title"),
+                "origin": head.get("origin"), "title": head.get("title"), "role": head.get("role"),
+                "status": head.get("status"), "resumable": bool(head.get("resumable")),
+                "closed": bool(group.get("closed", head.get("closed"))),
+                "closed_at": group.get("closed_at", head.get("closed_at")),
+                "closed_by": group.get("closed_by", head.get("closed_by")),
+                "issue_count": sum(run.get("status") in _ISSUE_STATUSES for run in subset),
+                "turns": [run["run_id"] for run in sorted(subset, key=lambda item: item.get("turn_index", 1))],
+                "runs": subset,
+            })
+        return result
+
+    def get_progress_snapshot(self, run_ids, conversation_id=None, *, model_visible=False):
+        if not isinstance(run_ids, list) or not run_ids:
+            raise ValueError("'run_ids' must be a non-empty array.")
+        requested = list(dict.fromkeys(self._validate_run_id(run_id) for run_id in run_ids))
+        scope = codex_catalog._clean_optional_str(conversation_id)
+        host_scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+        if model_visible and host_scope:
+            scope = host_scope
+        groups = self._read_groups()
+        items = []
+        seen = set()
+        for run_id in requested:
+            group_id, group = self._group_for_run(groups, run_id)
+            group_id = group_id or run_id
+            if group_id in seen:
+                continue
+            head_id = group["head_run_id"] if group else run_id
+            run = self._summary_if_present(head_id)
+            if not run or run.get("status") not in _ISSUE_STATUSES | {"running", "done"}:
+                continue
+            if scope and run.get("parent_session_id") not in (scope, "unscoped"):
+                continue
+            if model_visible and run.get("origin") not in (None, "agent"):
+                continue
+            seen.add(group_id)
+            items.append({
+                "run_id": head_id, "head_run_id": head_id, "thread_group_id": group_id,
+                "turn_index": int(run.get("turn_index") or 1), "turn_count": len(group["turns"]) if group else 1,
+                "title": run.get("title") or head_id, "role": run.get("role") or "",
+                "status": run["status"], "health": run.get("health") or "healthy", "health_reason": run.get("health_reason"),
+                "elapsed_sec": float(run.get("elapsed_sec") or 0), "completed_commands": int(run.get("completed_commands") or 0),
+                "latest_step": run.get("in_flight_command") or None, "model": run.get("model"),
+            })
+        return {"conversation_id": scope, "requested_run_ids": requested, "items": items,
+                "running_count": sum(item["status"] == "running" for item in items),
+                "done_count": sum(item["status"] == "done" for item in items),
+                "attention_count": sum(item["status"] in _ISSUE_STATUSES or item["health"] != "healthy" for item in items),
+                "sidecar_ready": codex_catalog.check_sidecar_ready(self.data_dir, pid_alive_fn=codex_run.is_pid_alive)["ready"],
+                "updated_at": time.time()}
 
     def get_history(
         self,
@@ -2135,6 +2625,7 @@ class RunManager:
                 by_id[rid] = r_copy
 
         items = list(by_id.values())
+        self._apply_group_closure(items)
         if fmode == "closed":
             items = [r for r in items if bool(r.get("closed"))]
         elif fmode == "active":
@@ -2211,13 +2702,57 @@ class RunManager:
         retention_hours = int((wb_cfg.get("mapping") or {}).get("retention_hours", 24))
         return {
             "sessions": sessions,
-            "groups": sessions,
+            "groups": self.group_summaries(sliced),
+            "runs": sliced,
             "total_runs": len(sliced),
             "retention_hours": retention_hours,
         }
 
 
+_IMAGES_SCHEMA = {"type": "array", "items": {"type": "string"}, "maxItems": 4}
+_PROGRESS_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["run_ids"],
+    "properties": {"run_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                   "conversation_id": {"type": ["string", "null"]}},
+}
+_REPLY_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["run_id", "prompt", "request_id"],
+    "properties": {"run_id": {"type": "string"}, "prompt": {"type": "string"},
+                   "request_id": {"type": "string"}, "images": _IMAGES_SCHEMA},
+}
+
 TOOLS_DEF: list[dict[str, Any]] = [
+    {
+        "name": "reply_codex_task", "title": "Reply to Codex Worker",
+        "description": "Resume the current turn of a plugin-owned agent thread without changing its launch policy.",
+        "inputSchema": _REPLY_SCHEMA,
+    },
+    {
+        "name": "show_codex_progress", "title": "Show Codex Progress",
+        "description": "Show a lightweight live progress card for the supplied runs.",
+        "inputSchema": _PROGRESS_SCHEMA,
+        "_meta": {"ui": {"resourceUri": PROGRESS_URI}},
+    },
+    {
+        "name": "get_progress_snapshot", "title": "Get Codex Progress Snapshot",
+        "description": "App-only: follow the latest turn of each requested thread group.",
+        "inputSchema": _PROGRESS_SCHEMA, "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "retry_run", "title": "Retry Codex Run",
+        "description": "App-only: start a new Codex thread using the frozen run contract.",
+        "inputSchema": {"type": "object", "additionalProperties": False, "required": ["run_id", "request_id"],
+                        "properties": {"run_id": {"type": "string"}, "request_id": {"type": "string"},
+                                       "worktree": {"type": "string"}, "allow_in_place": {"type": "boolean"}}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "get_clone_draft", "title": "Get Codex Clone Draft",
+        "description": "App-only: read the original editable run contract before starting a new run.",
+        "inputSchema": {"type": "object", "additionalProperties": False, "required": ["run_id"],
+                        "properties": {"run_id": {"type": "string"}}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
     {
         "name": "list_codex_models",
         "title": "List Codex Models & Presets",
@@ -2249,7 +2784,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
-            "required": ["prompt", "cwd"],
+            "required": ["prompt"],
             "properties": {
                 "prompt": {"type": "string", "description": "Self-contained bounded task contract for Codex."},
                 "cwd": {"type": "string", "description": "Absolute working directory path."},
@@ -2275,8 +2810,9 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "effort": {"type": "string", "description": "Reasoning effort (none/minimal/low/medium/high/xhigh/max/ultra or catalog level)."},
                 "preset": {"type": "string", "description": "Optional role preset (explore/coding/frontend/review/debug/fast or custom)."},
                 "worktree": {"type": "string", "description": "Optional Git worktree name for isolated branch execution."},
-                "persist": {"type": "boolean", "default": False, "description": "Persist session on disk for later resume."},
-                "session_id": {"type": "string", "description": "Existing session_id to resume."},
+                "persist": {"type": "boolean", "description": "Defaults to temporary for read-only; write tries persistence."},
+                "images": _IMAGES_SCHEMA,
+                "session_id": {"type": "string", "description": "Resume a plugin-owned agent session with its frozen launch settings only."},
                 "search": {"type": "boolean", "default": False, "description": "Enable live web search."},
                 "add_dir": {"type": "array", "items": {"type": "string"}, "description": "Additional writable directories."},
                 "raw": {"type": "boolean", "default": False, "description": "Disable JSON output schema."},
@@ -2411,6 +2947,14 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "persist": {"type": "boolean", "default": True},
                 "raw": {"type": "boolean", "default": True},
                 "search": {"type": "boolean", "default": False},
+                "images": _IMAGES_SCHEMA,
+                "cloned_from_run_id": {"type": "string"},
+                "add_dir": {"type": "array", "items": {"type": "string"}},
+                "context_files": {"type": "array", "items": {"type": "string"}},
+                "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                "non_goals": {"type": "array", "items": {"type": "string"}},
+                "timeout": {"type": "integer", "minimum": 0},
+                "role": {"type": "string"},
             },
         },
         "_meta": {"ui": {"visibility": ["app"]}},
@@ -2534,6 +3078,8 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "properties": {
                 "run_id": {"type": "string"},
                 "prompt": {"type": "string"},
+                "images": _IMAGES_SCHEMA,
+                "request_id": {"type": "string"},
             },
         },
         "_meta": {"ui": {"visibility": ["app"]}},
@@ -2705,7 +3251,13 @@ class McpServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": TOOLS_DEF}
+                tools = TOOLS_DEF
+                if codex_catalog.read_install_receipt(PLUGIN_ROOT).get("uiLayout") == "sidecar-capsule":
+                    tools = copy.deepcopy(TOOLS_DEF)
+                    panel = next(tool for tool in tools if tool["name"] == "open_codex_panel")
+                    entrypoints = panel["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+                    entrypoints[:] = [entry for entry in entrypoints if entry["type"] == "global"]
+                result = {"tools": tools}
             elif method == "tools/call":
                 name = str(params.get("name") or "")
                 arguments = params.get("arguments") or {}
@@ -2718,19 +3270,20 @@ class McpServer:
                             "name": "Agy Codex Workbench",
                             "description": "Live subagent monitor, unified telemetry, and model config UI",
                             "mimeType": "text/html;profile=mcp-app",
-                        }
+                        },
+                        {"uri": PROGRESS_URI, "name": "Agy Codex Progress", "mimeType": "text/html;profile=mcp-app"},
                     ]
                 }
             elif method == "resources/read":
                 uri = str(params.get("uri") or "")
-                if uri != APP_URI:
+                if uri not in (APP_URI, PROGRESS_URI):
                     return self._error(req_id, -32602, f"Unknown resource URI: {uri}")
                 result = {
                     "contents": [
                         {
-                            "uri": APP_URI,
+                            "uri": uri,
                             "mimeType": "text/html;profile=mcp-app",
-                            "text": load_app_html(),
+                            "text": load_app_html() if uri == APP_URI else load_progress_html(),
                             "_meta": {"ui": {"prefersBorder": False}},
                         }
                     ]
@@ -2770,7 +3323,32 @@ class McpServer:
             payload["recommended_wait_timeout_sec"] = 120
             return self._tool_ok(payload, text=brief)
 
+        if name in ("start_codex_task", "reply_codex_task", "send_followup", "show_codex_progress",
+                    "get_progress_snapshot", "retry_run", "get_clone_draft"):
+            schema = next(tool["inputSchema"] for tool in TOOLS_DEF if tool["name"] == name)
+            if unexpected := arguments.keys() - schema["properties"].keys():
+                raise ValueError(f"Unexpected argument(s): {', '.join(sorted(unexpected))}")
+        if name == "reply_codex_task":
+            return self._tool_ok(self.manager.reply_run(arguments.get("run_id"), arguments.get("prompt"),
+                                                        arguments.get("request_id"), arguments.get("images")))
+        if name == "retry_run":
+            return self._tool_ok(self.manager.retry_run(arguments.get("run_id"), arguments.get("request_id"),
+                worktree=arguments.get("worktree"), allow_in_place=arguments.get("allow_in_place", False)))
+        if name == "get_clone_draft":
+            return self._tool_ok(self.manager.get_clone_draft(arguments.get("run_id")))
+        if name in ("show_codex_progress", "get_progress_snapshot"):
+            payload = self.manager.get_progress_snapshot(arguments.get("run_ids"), arguments.get("conversation_id"),
+                                                         model_visible=name == "show_codex_progress")
+            if name == "get_progress_snapshot":
+                return self._tool_ok(payload)
+            brief = f"Codex progress: {payload['running_count']} running, {payload['done_count']} done, {payload['attention_count']} need attention."
+            if payload["sidecar_ready"]:
+                brief += "\n[打开 Agy Codex](sidecar://agy-codex/workbench/)"
+            return self._tool_ok(payload, text=brief)
         if name == "start_codex_task":
+            if "session_id" in arguments:
+                return self._tool_ok(self.manager.reply_session(
+                    arguments["session_id"], arguments.get("prompt"), arguments.get("images")))
             state = self.manager.start_run({**arguments, "origin": "agent"})
             with state.lock:
                 summary = state.to_summary_dict()
@@ -2784,7 +3362,10 @@ class McpServer:
                 "to open or update live progress in the right side pane, then call wait_codex_task(..., timeout=120) "
                 "or get_codex_task_status."
             )
-            return self._tool_ok(summary, text=format_start_brief(summary))
+            brief = format_start_brief(summary)
+            if codex_catalog.check_sidecar_ready(ddir, pid_alive_fn=codex_run.is_pid_alive)["ready"]:
+                brief += "\n[打开 Agy Codex](sidecar://agy-codex/workbench/)"
+            return self._tool_ok(summary, text=brief)
 
         if name == "wait_codex_task":
             run_ids = self._collect_run_ids(arguments)
@@ -2864,6 +3445,7 @@ class McpServer:
                 "view": "panel",
                 "tab": tab,
                 "runs": runs,
+                "groups": self.manager.group_summaries(runs),
                 "selected_run_id": selected,
                 "scope_session_id": scope_sid,
                 "scope_session_title": scope_title,
@@ -2901,10 +3483,10 @@ class McpServer:
                 raise ValueError(f"Unexpected argument(s): {', '.join(sorted(unexpected))}")
             conv_id = codex_catalog._clean_optional_str(arguments.get("conversation_id"))
             conv_title = codex_catalog._clean_optional_str(arguments.get("conversation_title"))
-            user_args = {"persist": True, "raw": True, **arguments}
+            user_args = {"raw": True, **arguments}
             user_args.update(
                 origin="user",
-                role="用户直连",
+                role=codex_catalog._clean_optional_str(arguments.get("role")) or "用户直连",
                 conversation_id=conv_id or "user-direct",
                 conversation_title=conv_title or (conv_id if conv_id else "用户直连 Codex"),
             )
@@ -2998,6 +3580,7 @@ class McpServer:
             return self._tool_ok(
                 {
                     "runs": runs,
+                    "groups": self.manager.group_summaries(runs),
                     "scope_session_id": scope_sid,
                     "total_unclosed_runs": total_unclosed,
                     "other_sessions_runs": other_sessions,
@@ -3060,9 +3643,9 @@ class McpServer:
         if name == "send_followup":
             run_id = str(arguments.get("run_id") or "").strip()
             prompt = str(arguments.get("prompt") or "").strip()
-            state = self.manager.send_followup(run_id, prompt)
-            with state.lock:
-                summary = state.to_summary_dict()
+            summary = self.manager.send_followup(run_id, prompt, arguments.get("images"), arguments.get("request_id"))
+            if not summary.get("ok"):
+                return {**self._tool_ok(summary, text=summary["error"]), "isError": True}
             wb_cfg = codex_catalog.load_workbench_config(ddir)
             summary["active_runs"] = self.manager.active_count()
             summary["max_concurrent_runs"] = int(

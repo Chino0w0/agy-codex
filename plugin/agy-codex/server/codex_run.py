@@ -24,7 +24,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -177,9 +177,11 @@ def find_git_bin(env: Mapping[str, str]) -> str | None:
     return None
 
 
-def build_worker_env(codex_home: Path, data_dir: Path, cwd: Path | None = None) -> dict[str, str]:
+def build_worker_env(
+    codex_home: Path, data_dir: Path, cwd: Path | None = None, *, runtime_codex_home: Path | None = None,
+) -> dict[str, str]:
     env = build_exec_env(cwd)
-    env.update(CODEX_HOME=str(codex_home), AGY_CODEX_DATA_DIR=str(data_dir))
+    env.update(CODEX_HOME=str(runtime_codex_home or codex_home), AGY_CODEX_DATA_DIR=str(data_dir))
     return env
 
 
@@ -756,6 +758,89 @@ def probe_cli_capabilities(codex_bin: str, *, env: Mapping[str, str] | None = No
         return {**cached, "flags": list(cached["flags"]), "resume_flags": list(cached["resume_flags"])}
 
 
+def validate_image_attachments(
+    images: list[str] | None, cwd: Path, add_dir: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    if images is None:
+        return []
+    if not isinstance(images, list) or len(images) > 4:
+        raise ValueError("images must be a list of at most 4 local image paths.")
+    if not images:
+        return []
+    roots = [cwd.resolve(), *((cwd / path).resolve() for path in add_dir or [])]
+    limit = 10 * 1024 * 1024
+    total = 0
+    metadata = []
+    for index, image in enumerate(images, 1):
+        label = f"Image {index}"
+        if (not isinstance(image, str) or not image.strip() or "\0" in image
+                or re.match(r"(?:https?://|data:|file:)", image, re.I)):
+            raise ValueError(f"{label} must be a local file path.")
+        windows_path = image.replace(chr(92), "/")
+        if (windows_path.startswith(("//?/", "//./", "/??/"))
+                or ":" in re.sub(r"^[A-Za-z]:", "", windows_path)
+                or re.search(
+                    r"(?:^|/)(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:[. :/]|$)",
+                    windows_path, re.I,
+                )):
+            raise ValueError(f"{label} must not be a Windows device path.")
+        try:
+            path = (cwd / image).resolve(strict=True)
+            if not any(path.is_relative_to(root) for root in roots):
+                raise ValueError(f"{label} is outside the authorized working directories.")
+            if not path.is_file():
+                raise ValueError(f"{label} must be a readable regular file.")
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(path, flags), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f"{label} must be a readable regular file.")
+                size = info.st_size
+                if size > limit:
+                    raise ValueError(f"{label} exceeds 10 MiB.")
+                total += size
+                if total > 2 * limit:
+                    raise ValueError("Image attachments exceed 20 MiB in total.")
+                header = stream.read(8)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"{label} must be a readable regular file.") from exc
+        if header == b"\x89PNG\r\n\x1a\n":
+            mime = "image/png"
+        elif header.startswith(b"\xff\xd8\xff"):
+            mime = "image/jpeg"
+        else:
+            raise ValueError(f"{label} is not a PNG or JPEG file.")
+        metadata.append({"path": str(path), "name": path.name, "size": size, "mime": mime})
+    return metadata
+
+
+def normalize_session_uuid(session_id: str) -> str:
+    if not isinstance(session_id, str) or not re.fullmatch(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", session_id,
+    ):
+        raise ValueError("A valid Codex session UUID is required.")
+    return str(uuid.UUID(session_id))
+
+
+def archive_codex_thread(
+    codex_bin: str, session_id: str, *, env: Mapping[str, str] | None = None,
+) -> tuple[bool, str | None]:
+    try:
+        result = subprocess.run(
+            [*_codex_launcher(codex_bin), "archive", normalize_session_uuid(session_id)],
+            env=env, capture_output=True, timeout=5, **_silent_subprocess_kwargs(),
+        )
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    return (True, None) if result.returncode == 0 else (False, f"Codex archive exited with code {result.returncode}.")
+
+
+class LaunchPlan(NamedTuple):
+    argv: list[str]
+    metadata: dict[str, Any]
+
+
 def build_codex_command(
     codex_bin: str,
     cwd: Path,
@@ -784,11 +869,20 @@ def build_codex_command(
     check_git: bool = True,
     quiet: bool = True,
     resolved_config: dict[str, Any] | None = None,
-) -> tuple[list[str], dict[str, Any]]:
+    images: list[str] | None = None,
+    resume_session_id: str | None = None,
+) -> LaunchPlan:
     """Build full Codex CLI command and resolution metadata consistently for CLI, MCP, and preview."""
     chome = get_codex_home(codex_home)
     ddir = get_plugin_data_dir(data_dir)
 
+    if resume_session_id is not None:
+        resume_session_id = normalize_session_uuid(resume_session_id)
+        subcommand = "resume"
+        allow_ephemeral = allow_thread_source = False
+    # 附件根目录与 CLI 授权目录使用相同的相对路径口径。
+    extra_dirs = [str((cwd / path).resolve()) for path in add_dir or []] if allow_extra_dirs else []
+    attachments = validate_image_attachments(images, cwd, extra_dirs)
     resolved_cfg = resolved_config if resolved_config is not None else codex_catalog.resolve_effective_run_config(
         chome,
         ddir,
@@ -817,6 +911,8 @@ def build_codex_command(
             "Unable to verify Codex CLI capabilities (`codex exec --help` failed or returned unrecognized output); refusing to launch."
         )
     supported = set(capabilities["flags"])
+    if attachments and "image" not in capabilities["resume_flags" if subcommand == "resume" else "flags"]:
+        raise ValueError(f"unsupported_image_flag: this Codex CLI does not support images for {subcommand}.")
     required = {"sandbox"}
     if effective_config_mode == "isolated":
         required.add("ignore_user_config")
@@ -835,6 +931,9 @@ def build_codex_command(
         _LOG.warning(capability_warning)
 
     cmd = _codex_launcher(codex_bin)
+    if os.name == "nt" and Path(cmd[0]).suffix.lower() in (".cmd", ".bat"):
+        if any(re.search(r"[%!&|<>^\r\n]", attachment["path"]) for attachment in attachments):
+            raise ValueError("Image paths with shell metacharacters require the native Codex launcher on Windows.")
     if allow_search and search:
         cmd.append("--search")
     cmd.append("exec")
@@ -845,7 +944,9 @@ def build_codex_command(
         "warnings": list(resolved_cfg["warnings"]),
         "whitelisted_keys": [],
         "redacted_overrides": {},
+        "images": attachments,
     }
+    extra_instructions = resolved_cfg.get("preset_instructions")
 
     worker_profile_path = chome / "worker.config.toml"
 
@@ -860,6 +961,7 @@ def build_codex_command(
             preset=preset,
             cli_mode=eff_mode,
             cli_config_mode=effective_config_mode,
+            extra_instructions=extra_instructions,
         )
         for key, val in overrides:
             cmd.extend(["-c", f"{key}={codex_catalog.to_toml_literal(val)}"])
@@ -892,7 +994,7 @@ def build_codex_command(
             cmd.extend(["-c", "agents.enabled=false"])
             cmd.extend(["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"])
         dev_inst = codex_catalog.build_worker_developer_instructions(
-            worker_cfg, allow_nested=allow_nested
+            worker_cfg, allow_nested=allow_nested, extra_instructions=extra_instructions,
         )
         cmd.extend(["-c", f"developer_instructions={codex_catalog.to_toml_literal(dev_inst)}"])
 
@@ -900,9 +1002,8 @@ def build_codex_command(
         meta["warnings"].append(capability_warning)
     cmd.extend(["-s", sandbox])
     cmd.extend(["-C", str(cwd)])
-    if allow_extra_dirs:
-        for extra_dir in add_dir or []:
-            cmd.extend(["--add-dir", str(Path(extra_dir).resolve())])
+    for extra_dir in extra_dirs:
+        cmd.extend(["--add-dir", extra_dir])
     if check_git and not is_git_repo(cwd):
         cmd.append("--skip-git-repo-check")
     if allow_thread_source and subcommand == "exec":
@@ -914,8 +1015,16 @@ def build_codex_command(
     if allow_json:
         cmd.append("--json")
     cmd.extend(["-o", str(output_file)])
+    if resume_session_id:
+        cmd.append("resume")
+    for image in attachments:
+        cmd.extend(["-i", image["path"]])
+    if resume_session_id:
+        cmd.extend([resume_session_id, "-"])
+    elif subcommand == "exec":
+        cmd.append("-")
 
-    return cmd, meta
+    return LaunchPlan(cmd, meta)
 
 
 def classify_terminal_result(
@@ -944,12 +1053,17 @@ def classify_terminal_result(
 
 
 @contextmanager
-def run_state_lock(state_path: Path) -> Iterator[None]:
+def run_state_lock(state_path: Path, *, lock_name: str = ".state.lock") -> Iterator[None]:
     # 所有状态写入与取消登记共用同一把锁，避免检查哨兵后、原子替换前的竞态。
-    lock_path = state_path.with_name(".state.lock")
+    lock_path = state_path.with_name(lock_name)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    if lock_path.is_symlink():
-        raise ValueError("Run state lock must not be a symbolic link.")
+    try:
+        info = lock_path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("Lock path must be a regular file, not a link or reparse point.")
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(lock_path, flags, 0o600)
     try:
@@ -1806,9 +1920,10 @@ def main() -> int:
             check_git=not wants_worktree,
             quiet=args.quiet,
         )
-        cmd.append("-")
         has_prompt = True
     elif args.subcommand == "resume":
+        if not args.last and not args.session_id:
+            raise ValueError("Provide a session_id or pass --last.")
         prompt_text = read_prompt(args.prompt, args.prompt_file)
         cmd, meta = build_codex_command(
             codex_bin,
@@ -1833,15 +1948,10 @@ def main() -> int:
             allow_json=True,
             check_git=True,
             quiet=args.quiet,
+            resume_session_id=None if args.last else args.session_id,
         )
-        cmd.append("resume")
         if args.last:
-            cmd.append("--last")
-        elif args.session_id:
-            cmd.append(args.session_id)
-        else:
-            raise ValueError("Provide a session_id or pass --last.")
-        cmd.append("-")
+            cmd.extend(["resume", "--last", "-"])
         has_prompt = True
     elif args.subcommand == "review":
         cmd, meta = build_codex_command(
