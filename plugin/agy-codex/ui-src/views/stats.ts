@@ -1,4 +1,4 @@
-import type { StatsDimRow, StatsPayload } from "../types";
+import type { StatsBucketCounts, StatsDimRow, StatsPayload, StatsRecentIssue } from "../types";
 import {
   escapeHtml,
   formatBytes,
@@ -16,11 +16,21 @@ export interface StatsViewState {
   retentionHours: number;
 }
 
+function statusSummary(counts: StatsBucketCounts, includeFailure = true): string {
+  return `完成 ${counts.done} / 裁决 ${counts.blocked} / 部分 ${counts.partial}${includeFailure ? ` / 失败 ${counts.error}` : ""}`;
+}
+
+function dimensionStatus(row: StatsDimRow, isV2: boolean): string {
+  if (isV2 && row.counts_by_status) return statusSummary(row.counts_by_status);
+  return typeof row.success_rate === "number" ? `完成率 ${row.success_rate}%` : "";
+}
+
 function renderDimBreakdown(
   rows: StatsDimRow[],
   totalCount: number,
   emptyText: string,
   fillClass: string,
+  isV2: boolean,
 ): string {
   if (!rows || rows.length === 0) {
     return `<div class="empty-hint">${escapeHtml(emptyText)}</div>`;
@@ -41,7 +51,7 @@ function renderDimBreakdown(
             : "";
         const meta = [
           `${row.count} 次`,
-          typeof row.success_rate === "number" ? `成功 ${row.success_rate}%` : "",
+          dimensionStatus(row, isV2),
           avgDur,
           cacheTxt,
           row.tokens > 0 ? `${formatNumber(row.tokens)} tok` : "",
@@ -62,6 +72,26 @@ function renderDimBreakdown(
   </div>`;
 }
 
+function renderRecentIssues(title: string, issues: StatsRecentIssue[], showAdjudicationStatus = false): string {
+  if (issues.length === 0) return "";
+  return `<div class="section-card">
+    <div class="section-title"><span>${escapeHtml(title)} (${issues.length})</span></div>
+    <div class="error-list">
+      ${issues.slice(0, 8).map((issue) => `<div class="snippet-item">
+        <div class="snippet-main">
+          <div class="snippet-meta">
+            <span class="badge ${showAdjudicationStatus ? "badge-info" : "badge-err"}">${escapeHtml(issue.model)}</span>
+            ${showAdjudicationStatus ? `<span class="trace-muted">${issue.status === "partial" ? "部分完成" : "需裁决"}</span>` : ""}
+            <span class="trace-muted">${escapeHtml(formatTimestamp(issue.ts))}</span>
+          </div>
+          <div class="snippet-err-msg">${escapeHtml(issue.error)}</div>
+        </div>
+        <button type="button" class="btn btn-sm" data-copy="${escapeHtml(issue.error)}">复制</button>
+      </div>`).join("")}
+    </div>
+  </div>`;
+}
+
 export function renderStatsView(st: StatsViewState): string {
   const ranges: Array<{ key: StatsViewState["range"]; label: string }> = [
     { key: "today", label: "今日" },
@@ -71,7 +101,7 @@ export function renderStatsView(st: StatsViewState): string {
   ];
 
   const headerHtml = `<div class="stats-header">
-    <div class="trace-muted">仅统计 Antigravity 与 Codex 联动子 Agent 数据（永久账本 stats-ledger.jsonl，不含费用估算）</div>
+    <div class="trace-muted">仅统计 Antigravity 与 Codex 联动及直连对话数据（永久账本 stats-ledger.jsonl，不含费用估算）</div>
     <div class="stats-header-right">
       <div class="seg-group" role="group" aria-label="统计周期">
         ${ranges
@@ -107,7 +137,25 @@ export function renderStatsView(st: StatsViewState): string {
   const s = st.stats;
   const ov = s.overview;
   const dispatchCount = ov.plugin_run_count ?? ov.total_items ?? 0;
-  const issueCount = (ov.error_count || 0) + (ov.cancelled_count || 0);
+  const isV2 = (s.stats_version ?? 0) >= 2;
+  const counts = isV2 ? ov.counts_by_status : undefined;
+  const rel = isV2 ? ov.execution_reliability : undefined;
+  const fp = isV2 ? ov.first_pass : undefined;
+  const done = counts?.done ?? ov.done_count;
+  const term = done + (counts ? counts.blocked + counts.partial + counts.error : ov.error_count);
+  const techErr = counts?.error ?? (isV2 ? ov.technical_error_count : undefined);
+  const directCount = isV2 ? ov.user_direct_count ?? 0 : 0;
+  const reliabilityText = rel && rel.denominator > 0 && rel.pct !== null ? `${rel.pct}%` : "无样本";
+  const reliabilityDetail = rel
+    ? `可靠 ${rel.numerator}/${rel.denominator} | 技术失败 ${techErr ?? 0}`
+    : "旧版统计未区分技术失败与待裁决";
+  const hasFirstPass = fp && fp.denominator > 0 && fp.pct !== null;
+  const outcomeText = hasFirstPass ? `${fp.pct}%` : term > 0 ? `轮次完成 ${done}/${term}` : "无直通样本";
+  const outcomeDetail = [
+    hasFirstPass ? `直通 ${fp.numerator}/${fp.denominator}` : "",
+    counts ? statusSummary(counts, !hasFirstPass) : `完成 ${done} / 未完成 ${ov.error_count}`,
+    fp?.unknown_groups ? `旧记录 ${fp.unknown_groups}` : "",
+  ].filter(Boolean).join(" | ");
   const sessionCount = ov.session_count ?? 0;
   const archiveCount = ov.archive_24h_count ?? 0;
   const archiveBytes = ov.archive_storage_bytes ?? 0;
@@ -121,22 +169,22 @@ export function renderStatsView(st: StatsViewState): string {
     <div class="kpi-card">
       <div class="kpi-label">累计联动派发</div>
       <div class="kpi-val tabular-nums">${dispatchCount} 次</div>
-      <div class="kpi-sub">${sessionCount > 0 ? `跨越 ${sessionCount} 个 Antigravity 会话` : `进行中 ${ov.running_count} 个`}</div>
+      <div class="kpi-sub">跨越 ${sessionCount} 个 Antigravity 会话${directCount > 0 ? ` | 含直连 ${directCount} 次` : ""}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">任务成功率</div>
-      <div class="kpi-val tabular-nums">${ov.success_rate !== null ? `${ov.success_rate}%` : "-"}</div>
-      <div class="kpi-sub is-success">完成 ${ov.done_count} / 受阻异常 ${issueCount}</div>
+      <div class="kpi-label">执行可靠率</div>
+      <div class="kpi-val tabular-nums">${reliabilityText}</div>
+      <div class="kpi-sub">${reliabilityDetail}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">一次直通 / 状态分布</div>
+      <div class="kpi-val tabular-nums">${outcomeText}</div>
+      <div class="kpi-sub">${outcomeDetail}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">联动 Token 用量</div>
       <div class="kpi-val tabular-nums">${formatNumber(ov.total_tokens || 0)}</div>
-      <div class="kpi-sub">平均缓存命中 ${ov.cache_hit_rate !== null ? `${ov.cache_hit_rate}%` : "-"}</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">${st.retentionHours}h 可追溯归档</div>
-      <div class="kpi-val tabular-nums">${archiveCount} 条可查</div>
-      <div class="kpi-sub">临时日志 ${formatBytes(archiveBytes)}</div>
+      <div class="kpi-sub" title="${st.retentionHours}h 可追溯归档">缓存命中 ${ov.cache_hit_rate != null ? `${ov.cache_hit_rate}%` : "无样本"} | 归档 ${archiveCount} 条 (${formatBytes(archiveBytes)})</div>
     </div>
   </div>`;
 
@@ -154,52 +202,37 @@ export function renderStatsView(st: StatsViewState): string {
   const breakdownHtml = `<div class="stats-breakdown-grid">
     <div class="section-card">
       <div class="section-title"><span>按 Codex 模型分布</span></div>
-      ${renderDimBreakdown(s.by_model || [], dispatchCount, "暂无模型分布记录。", "is-info")}
+      ${renderDimBreakdown(s.by_model || [], dispatchCount, "暂无模型分布记录。", "is-info", isV2)}
     </div>
     <div class="section-card">
       <div class="section-title"><span>按子 Agent 角色分布</span></div>
-      ${renderDimBreakdown(s.by_role || [], dispatchCount, "暂无角色分布记录。", "is-success")}
+      ${renderDimBreakdown(s.by_role || [], dispatchCount, "暂无角色分布记录。", "is-success", isV2)}
     </div>
   </div>`;
 
+  const renderDimChip = (row: StatsDimRow, badgeClass = "") => {
+    const status = dimensionStatus(row, isV2);
+    return `<span class="badge${badgeClass}">${escapeHtml(row.name)}: ${row.count} (${formatNumber(row.tokens)})${status ? ` | ${escapeHtml(status)}` : ""}</span>`;
+  };
   const providerEffortHtml =
     (s.by_provider && s.by_provider.length > 0) || (s.by_effort && s.by_effort.length > 0)
       ? `<div class="section-card">
           <div class="section-title"><span>Provider 与推理档位分布</span></div>
           <div class="chip-row">
             <span class="trace-muted">Provider:</span>
-            ${(s.by_provider || []).map((p) => `<span class="badge">${escapeHtml(p.name)}: ${p.count} (${formatNumber(p.tokens)})</span>`).join("") || `<span class="trace-muted">-</span>`}
+            ${(s.by_provider || []).map((p) => renderDimChip(p)).join("") || `<span class="trace-muted">-</span>`}
           </div>
           <div class="chip-row" style="margin-top:6px">
             <span class="trace-muted">Effort:</span>
-            ${(s.by_effort || []).map((e) => `<span class="badge badge-info">${escapeHtml(e.name)}: ${e.count} (${formatNumber(e.tokens)})</span>`).join("") || `<span class="trace-muted">-</span>`}
+            ${(s.by_effort || []).map((e) => renderDimChip(e, " badge-info")).join("") || `<span class="trace-muted">-</span>`}
           </div>
         </div>`
       : "";
 
-  const errHtml =
-    s.recent_errors && s.recent_errors.length > 0
-      ? `<div class="section-card">
-          <div class="section-title"><span>最近报错 (${s.recent_errors.length})</span></div>
-          <div class="error-list">
-            ${s.recent_errors
-              .slice(0, 8)
-              .map(
-                (er) => `<div class="snippet-item">
-                  <div class="snippet-main">
-                    <div class="snippet-meta">
-                      <span class="badge badge-err">${escapeHtml(er.model)}</span>
-                      <span class="trace-muted">${escapeHtml(formatTimestamp(er.ts))}</span>
-                    </div>
-                    <div class="snippet-err-msg">${escapeHtml(er.error)}</div>
-                  </div>
-                  <button type="button" class="btn btn-sm" data-copy="${escapeHtml(er.error)}">复制</button>
-                </div>`,
-              )
-              .join("")}
-          </div>
-        </div>`
-      : "";
+  const errHtml = isV2
+    ? renderRecentIssues("最近技术报错", s.recent_technical_errors ?? []) +
+      renderRecentIssues("最近需裁决 / 部分完成", s.recent_blocked ?? [], true)
+    : renderRecentIssues("最近异常（旧版未分类）", s.recent_errors ?? []);
 
   return `<div class="scroll-y custom-scroll">
     <div class="page-stack">
