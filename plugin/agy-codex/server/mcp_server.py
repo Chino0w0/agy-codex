@@ -3249,7 +3249,7 @@ class McpServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "agy-codex", "version": "1.5.0"},
+                    "serverInfo": {"name": "agy-codex", "version": "1.6.0"},
                 }
             elif method == "ping":
                 result = {}

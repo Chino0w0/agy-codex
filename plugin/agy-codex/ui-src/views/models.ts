@@ -53,7 +53,7 @@ export function renderUpdateCard(st: PluginUpdateViewState, autoCheckUpdates?: b
   const running = isUpdateRunning(status);
   const blocked = updateBlockReason(st);
   const busy = starting || running;
-  const currentVersion = versionLabel(status?.current_version || check?.current_version || st.pluginVersion || "1.5.0");
+  const currentVersion = versionLabel(status?.current_version || check?.current_version || st.pluginVersion || "1.6.0");
   const currentCommit = (status?.current_commit || check?.current_commit)?.slice(0, 8);
   const channel = check?.channel || status?.channel;
   const repo = check?.repo.replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "") || "";

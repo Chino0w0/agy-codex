@@ -155,7 +155,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
     def test_protocol_and_visibility_separation(self) -> None:
         init = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-codex")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.5.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.6.0")
 
         tools_resp = self.server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
@@ -256,7 +256,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
                 payload = self._call_tool_raw(7, name, args)["result"]["structuredContent"]
                 self.assertEqual(Path(payload["default_cwd"]).resolve(), self.workdir.resolve())
                 if name == "get_workbench_config":
-                    self.assertEqual(payload["plugin_version"], "1.5.0")
+                    self.assertEqual(payload["plugin_version"], "1.6.0")
 
     def test_default_cwd_uses_only_host_workspace_or_same_session(self) -> None:
         with mock.patch.dict(os.environ, {"ANTIGRAVITY_WORKSPACE_ROOT": "", "WORKSPACE_FOLDER": "",
@@ -311,7 +311,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
             start.assert_called_once_with(root, self.data_dir, channel="main", expected_version="1.6.0", codex_home=self.codex_home)
         result = self._call_tool_raw(10, "get_update_status", {})["result"]["structuredContent"]
         self.assertEqual(result["status"], "idle")
-        self.assertEqual(result["current_version"], "1.5.0")
+        self.assertEqual(result["current_version"], "1.6.0")
 
     def test_cli_capability_probe_cache_validation_and_search_position(self) -> None:
         exec_help_lines = [
