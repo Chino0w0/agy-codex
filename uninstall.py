@@ -321,13 +321,26 @@ def main() -> int:
     )
     managed_files = _managed_plugin_paths(target_plugin) if target_plugin.exists() else None
     installed_codex_home = None
+    installed_data_dir = None
     preserve_worktrees = False
     if managed_files is not None:
-        home = _read_marker(target_plugin / INSTALL_RECEIPT_FILENAME).get("codexHome")
+        install_receipt = _read_marker(target_plugin / INSTALL_RECEIPT_FILENAME)
+        home = install_receipt.get("codexHome")
         if isinstance(home, str) and "\x00" not in home and Path(home).is_absolute():
             installed_codex_home = Path(home).resolve()
+        raw_data_dir = install_receipt.get("dataDir")
+        if isinstance(raw_data_dir, str) and "\x00" not in raw_data_dir and Path(raw_data_dir).is_absolute():
+            installed_data_dir = Path(raw_data_dir)
     if args.keep_data:
-        _protect_personal_home_for_next_uninstall(data_dir, codex_home, installed_codex_home)
+        seen_data_dirs: set[Path] = set()
+        for candidate in (data_dir, installed_data_dir):
+            if candidate is None:
+                continue
+            key = candidate.absolute()
+            if key in seen_data_dirs:
+                continue
+            seen_data_dirs.add(key)
+            _protect_personal_home_for_next_uninstall(candidate, codex_home, installed_codex_home)
     else:
         data_dir = _validate_removable_dir(data_dir, kind="data directory", plugins_dir=plugins_dir, codex_home=codex_home)
         preserve_worktrees = _has_worktrees(data_dir)

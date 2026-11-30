@@ -790,6 +790,35 @@ class TestInstaller(unittest.TestCase):
         self.assertTrue(third_party_pyc.is_file())
         self.assertEqual(third_party_pyc.read_bytes(), b"keep-third-party")
 
+    def test_keep_data_uninstall_protects_receipt_data_dir_personal_home_even_when_env_omitted(self) -> None:
+        custom_data = self.root / "custom_data"
+        personal_inside = custom_data / "codex_home"
+        # First install cleanly creates the valid data receipt in custom_data while pointing codexHome inside it
+        self._assert_ok(self._install("--codex-home", str(personal_inside), "--data-dir", str(custom_data)))
+        personal_inside.mkdir(parents=True, exist_ok=True)
+        (personal_inside / "auth.json").write_text('{"tokens":{"access_token":"keep"}}', encoding="utf-8")
+        # Simulate a previously plugin-created private marker inside a directory later used as personal CODEX_HOME
+        (personal_inside / ".agy-codex-private-home.json").write_text(
+            json.dumps({"plugin": "agy-codex", "schema": 1, "kind": "private-codex-home", "created_at": "2026-11-30T00:00:00Z"}),
+            encoding="utf-8",
+        )
+        # First uninstall uses --keep-data WITHOUT passing --data-dir or AGY_CODEX_DATA_DIR
+        other_env = {**os.environ, "CODEX_HOME": str(self.codex_home)}
+        other_env.pop("AGY_CODEX_DATA_DIR", None)
+        proc1 = subprocess.run(
+            [sys.executable, str(self.repo / "uninstall.py"), "--plugins-dir", str(self.plugins_dir), "--keep-data"],
+            env=other_env, capture_output=True, text=True,
+        )
+        self._assert_ok(proc1)
+        # Second uninstall explicitly targets custom_data WITHOUT receipt and WITHOUT CODEX_HOME pointing inside it
+        proc2 = subprocess.run(
+            [sys.executable, str(self.repo / "uninstall.py"), "--plugins-dir", str(self.plugins_dir),
+             "--data-dir", str(custom_data)],
+            env=other_env, capture_output=True, text=True,
+        )
+        self._assert_ok(proc2)
+        self.assertTrue((personal_inside / "auth.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

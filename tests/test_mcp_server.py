@@ -2482,6 +2482,58 @@ finally:
         self.assertTrue(st["error"])
         self.assertFalse((unknown_dir / "update-lock.guard").exists())
 
+    def test_astra_rereview_regressions_and_edge_hardening(self) -> None:
+        # 1. Root Popen failure must remain visible and retryable (not hidden as launch_rolled_back)
+        codex_run.probe_cli_capabilities(str(self.fake_bin))
+        with mock.patch.object(mcp_server.subprocess, "Popen", side_effect=OSError("spawn failed")):
+            root = self.manager.start_run({"prompt": "initial popen fail", "cwd": str(self.workdir), "mode": "read-only"})
+        self.assertTrue(root.done_event.wait(10))
+        self.assertFalse(root.launch_rolled_back)
+        self.assertEqual(root.status, "error")
+        visible_ids = [r["run_id"] for r in self.manager.list_runs(limit=20, include_closed=True)]
+        self.assertIn(root.run_id, visible_ids)
+        retried = self.manager.retry_run(root.run_id, request_id="retry-after-root-popen-fail")
+        self.assertTrue(retried["ok"], retried)
+        self.manager.wait_runs([retried["run_id"]], timeout=10)
+
+        # 2. Absolute image path redacts relative-to-cwd forms in work_digest before ledger write
+        abs_img = str(self.workdir / "sub" / "chart.png")
+        redacted = mcp_server.RunManager._redact_attachment_paths(
+            {"cwd": str(self.workdir), "images": [{"path": abs_img}], "work_digest": "See sub/chart.png and sub\\chart.png"},
+            [abs_img],
+        )
+        self.assertNotIn("sub/chart.png", redacted["work_digest"])
+        self.assertNotIn("sub\\chart.png", redacted["work_digest"])
+
+        # 3. Local reparse point targeting UNC path is rejected before Path.resolve()
+        fake_link = self.workdir / "link_to_net.png"
+        fake_lstat = mock.Mock(st_mode=0o120777, st_file_attributes=0x400)
+        orig_lstat = Path.lstat
+        def fake_lstat_fn(path_self):
+            if path_self == fake_link:
+                return fake_lstat
+            return orig_lstat(path_self)
+        with mock.patch.object(Path, "lstat", fake_lstat_fn), \
+             mock.patch.object(codex_run.os, "readlink", return_value=r"\\evil-server\share\leak.png"), \
+             mock.patch.object(Path, "resolve", side_effect=AssertionError("resolve must not run before reparse check")):
+            with self.assertRaisesRegex(ValueError, "network|UNC"):
+                codex_run.validate_image_attachments([fake_link.name], self.workdir)
+
+        # 4. Standalone CLI `resume` selects private CODEX_HOME consistently with `exec --persist`
+        captured_homes: list[Path] = []
+        def fake_run_codex(*args, **kwargs):
+            captured_homes.append(Path(kwargs["codex_home"]).resolve())
+            return {"ok": True, "status": "done", "session_id": "018f11a0-1234-7654-8000-000000000009"}
+        import contextlib, io
+        with mock.patch.object(codex_run, "run_codex", side_effect=fake_run_codex), \
+             mock.patch.object(codex_run.tempfile, "gettempdir", return_value=str(self.root / "cli_tmp")), \
+             mock.patch.object(sys, "argv", ["codex_run.py", "resume", "018f11a0-1234-7654-8000-000000000009",
+                                             "--cwd", str(self.workdir), "--prompt", "follow up", "--quiet"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc = codex_run.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured_homes, [mcp_server.codex_catalog.get_private_codex_home(self.data_dir).resolve()])
+
 
 if __name__ == "__main__":
     unittest.main()

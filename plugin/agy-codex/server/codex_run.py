@@ -835,6 +835,42 @@ def _image_fd_matches_path(fd: int, path: Path, info: os.stat_result, opened_at:
     return Path(buffer.value.removeprefix(chr(92) * 2 + "?" + chr(92))) == path
 
 
+def _check_no_remote_reparse_ancestors(candidate: Path, label: str, *, _depth: int = 0) -> None:
+    if _depth > 16:
+        raise ValueError(f"{label} traverses too many symbolic links.")
+    absolute = candidate.absolute()
+    parts = absolute.parts
+    if not parts:
+        return
+    cur = Path(parts[0])
+    for part in parts[1:]:
+        cur = cur / part
+        try:
+            st = cur.lstat()
+        except OSError:
+            break
+        is_reparse = stat.S_ISLNK(st.st_mode) or bool(
+            getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+        if not is_reparse:
+            continue
+        try:
+            target = os.readlink(cur)
+        except OSError as exc:
+            raise ValueError(f"{label} traverses an unreadable reparse point.") from exc
+        cleaned = target
+        if cleaned.startswith("\\\\?\\UNC\\") or cleaned.startswith("//?/UNC/"):
+            raise ValueError(f"{label} must not point to a network path.")
+        if cleaned.startswith("\\\\?\\") and len(cleaned) >= 6 and cleaned[5] == ":":
+            cleaned = cleaned[4:]
+        _check_image_path_syntax(cleaned, label)
+        drive = ntpath.splitdrive(cleaned)[0].upper()
+        if drive and _windows_drive_is_remote(drive):
+            raise ValueError(f"{label} must not point to a mapped network drive.")
+        next_target = Path(cleaned) if Path(cleaned).is_absolute() else (cur.parent / cleaned)
+        _check_no_remote_reparse_ancestors(next_target, label, _depth=_depth + 1)
+
+
 def validate_image_attachments(
     images: list[str] | None, cwd: Path, add_dir: list[str] | None = None, staging_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -848,6 +884,11 @@ def validate_image_attachments(
             raise ValueError("Image staging directory must not use a mapped network drive.")
         if "," in str(staging_dir):
             raise ValueError("Image staging directory must not contain commas.")
+    _check_no_remote_reparse_ancestors(cwd, "Image authorization root")
+    for extra in add_dir or ():
+        _check_no_remote_reparse_ancestors(cwd / extra, "Image authorization root")
+    for index, image in enumerate(images, 1):
+        _check_no_remote_reparse_ancestors(cwd / image, f"Image {index}")
     roots = [cwd.resolve(), *((cwd / path).resolve() for path in add_dir or [])]
     limit = 10 * 1024 * 1024
     total = 0
@@ -2124,12 +2165,14 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
         raise ValueError(f"Unsupported subcommand: {args.subcommand}")
 
     runtime_codex_home = codex_home
-    if args.persist and (resolved["wb_cfg"].get("mapping") or {}).get("subagent_storage_mode") != "shared":
+    wants_persistent_home = bool(args.persist or args.subcommand == "resume")
+    if wants_persistent_home and (resolved["wb_cfg"].get("mapping") or {}).get("subagent_storage_mode") != "shared":
+        flag_label = "--persist" if args.persist else "resume"
         if meta["effective"]["config_mode"] != "isolated":
-            raise ValueError("Cannot use --persist: private CODEX_HOME requires config_mode='isolated'.")
+            raise ValueError(f"Cannot use {flag_label}: private CODEX_HOME requires config_mode='isolated'.")
         usable, reason = codex_catalog.can_use_private_codex_home(codex_home, data_dir, cfg=resolved, env=os.environ)
         if not usable:
-            raise ValueError(f"Cannot use --persist: {reason}")
+            raise ValueError(f"Cannot use {flag_label}: {reason}")
         runtime_codex_home = codex_catalog.ensure_private_codex_home(data_dir, codex_home)
 
     run_dir.mkdir(parents=True, exist_ok=False)

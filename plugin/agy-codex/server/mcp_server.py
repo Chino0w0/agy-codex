@@ -974,7 +974,21 @@ class RunManager:
 
     @staticmethod
     def _redact_attachment_paths(summary, raw_paths=()):
-        pattern = _image_path_variants([*raw_paths, *(image["path"] for image in summary.get("images") or ())])
+        candidates = [*raw_paths, *(image["path"] for image in summary.get("images") or ())]
+        cwd_raw = summary.get("cwd")
+        if isinstance(cwd_raw, str) and cwd_raw.strip():
+            cwd_slash = posixpath.normpath(cwd_raw.strip().replace(chr(92), "/")).rstrip("/")
+            cwd_lower = cwd_slash.lower() if os.name == "nt" else cwd_slash
+            for p in tuple(candidates):
+                if not isinstance(p, str) or not p.strip():
+                    continue
+                p_slash = posixpath.normpath(p.strip().replace(chr(92), "/"))
+                p_cmp = p_slash.lower() if os.name == "nt" else p_slash
+                if p_cmp.startswith(cwd_lower + "/"):
+                    rel = p_slash[len(cwd_slash) + 1:]
+                    if rel:
+                        candidates.append(rel)
+        pattern = _image_path_variants(candidates)
         if not pattern:
             return summary
         summary = dict(summary)
@@ -1337,7 +1351,7 @@ class RunManager:
                             self._runs.pop(run_id, None)
                             raise
                     state.launch_event.wait()
-                    if state.launch_failed:
+                    if transition and state.launch_failed:
                         raise RuntimeError(state.error or "Failed to launch Codex CLI.")
                 except (OSError, ValueError, RuntimeError) as exc:
                     try:
@@ -1354,8 +1368,7 @@ class RunManager:
                             groups[group_id] = old_group
                         if registered:
                             self._write_groups(groups)
-                    if transition or not state.launch_failed:
-                        raise
+                    raise
                 else:
                     # 如果确认后的索引提交失败，下一位持锁者可凭已落盘状态完成提交。
                     group.pop("pending_launch")
@@ -1600,7 +1613,7 @@ class RunManager:
                             pipe.close()
             finally:
                 state.launch_failed = proc is None
-                state.launch_rolled_back = state.launch_failed
+                state.launch_rolled_back = state.launch_failed and state.turn_index > 1
                 state.launch_event.set()
                 try:
                     self._finish_worker(
