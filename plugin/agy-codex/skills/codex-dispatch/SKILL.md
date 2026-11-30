@@ -3,8 +3,8 @@ name: codex-dispatch
 description: >-
   Delegate bounded coding, debugging, exploration, or refactoring tasks to any specified
   model in local OpenAI Codex CLI via Agy Codex MCP tools (`list_codex_models`,
-  `start_codex_task`, `get_codex_task_status`, `wait_codex_task`, `stop_codex_task`,
-  `close_codex_task`, `open_codex_panel`).
+  `start_codex_task`, `show_codex_progress`, `get_codex_task_status`, `wait_codex_task`,
+  `reply_codex_task`, `stop_codex_task`, `close_codex_task`).
   Trigger whenever delegating single or sequential bounded tasks to Codex / GPT / custom models.
 ---
 
@@ -23,7 +23,7 @@ description: >-
 ### 1. 模型与预设发现（合规默认优先沿用）
 若 `SessionStart` 钩子或前序对话已告知合规默认模型，可直接派发 `start_codex_task`，无需重复调用 `list_codex_models`；如需筛选可用模型/档位，或有本地候选但未解析出合规默认模型时才调用 `list_codex_models(query=..., provider=...)`（其返回精简的文本调度简报与完整结构化信息）：
 - 可见模型（`visibility != "hide"`，含 `custom_models`、`model_catalog_json`、`models_cache.json` 与 `config.toml`）、支持的 `supported_reasoning_levels` 与 `context_window`；
-- 已脱敏的 `providers`、`presets`（默认包含 `explore` / `coding` / `frontend` / `review` / `debug` / `fast`，含各自 `when_to_use`）与 `excluded_models`（不要主动把已排除模型当默认值或回退候选）。
+- 已脱敏的 `providers`、`presets`（默认包含 `explore` / `coding` / `frontend` / `review` / `adversarial-review` / `debug` / `fast`，含各自 `when_to_use`）与 `excluded_models`（不要主动把已排除模型当默认值或回退候选）。
 - **Orchestrator 防嵌套排除**：遵循 `exclude_orchestrator_models=true`，绝不选择 Orchestrator 编排类模型作为 Codex 子代理目标。
 - **合规默认模型优先**：解析顺序为「用户当轮指定模型 -> `preset.model` -> 工作台 `defaults.model` -> 用户 `~/.codex/config.toml` 合规默认模型（`effective_defaults.model` 且未被排除/非 Orchestrator）」。能解析出合规模型时直接派发；若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。
 
@@ -44,18 +44,18 @@ description: >-
 6. 可机检验收标准：<与 acceptance_criteria 一致的检查项及必跑测试/构建/静态检查命令>
 ```
 
-### 3. 启动、右侧监控与关闭归档
-1. 调用 `start_codex_task(prompt=..., cwd=..., preset=..., model=..., provider=..., effort=..., mode=..., title=..., role=..., conversation_id=..., conversation_title=..., context_files=[...], acceptance_criteria=[...], non_goals=[...])`（保持默认 `timeout=0` 不限总时长，避免截断认真执行的长任务）立即拿到 `run_id`、`requested`、`effective` 与可能的 `warnings`（如档位自动降级或缺少业务上下文提醒）。
-2. 紧接着调用一次 `open_codex_panel(tab="subagents", run_id=<run_id>)`（`tab` 支持 `"subagents" | "history" | "stats" | "models"`），在右侧边栏打开或刷新实时进度标签页（不在对话流里渲染内联卡片）。
+### 3. 启动、单卡监控与关闭归档
+1. 调用 `start_codex_task(prompt=..., cwd=..., preset=..., model=..., provider=..., effort=..., mode=..., title=..., role=..., conversation_id=..., conversation_title=..., context_files=[...], acceptance_criteria=[...], non_goals=[...], images=[...])`（保持默认 `timeout=0` 不限总时长，避免截断认真执行的长任务）立即拿到 `run_id`、`requested`、`effective` 与可能的 `warnings`（如档位自动降级或缺少业务上下文提醒）。`images` 接受本地 PNG/JPEG 路径列表，建议使用绝对路径；无视觉材料时省略。
+2. 派发后调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，用一张紧凑内联卡展示当前会话的任务，后续等待无需刷新。仅在 `start_codex_task` 或 `show_codex_progress` 明确回报 `sidecar_ready=true` 时，才在回复附上 `[打开 Agy Codex](sidecar://agy-codex/workbench/)` 胶囊。
 3. 主 Agent 可先推进自己的只读分析或其他不冲突工作；在真正依赖结果时调用 `wait_codex_task(run_id=..., timeout=120)`（单次等待上限 120 秒以避开 MCP 传输超时，也可先用 `get_codex_task_status` 查看实时 `health` / `recent_errors` 探活）。
 4. **等待超时 ≠ 失败**：如果 `wait_codex_task` 返回 `wait_timed_out=true`，任务仍在运行中，请继续用 `get_codex_task_status` / `wait_codex_task` 跟踪，或确认跑偏时调用 `stop_codex_task(run_id)`，**禁止重复启动同一任务造成写冲突**。
-5. **用完即销毁与关闭归档**：主 Agent 验收完 Codex 子任务结论与 `git diff` 后，调用 `close_codex_task(run_id)` 将其从右侧活跃标签栏移出，保留 24 小时日志于「历史对话」中按 Antigravity 大会话分组追溯；不要留一堆已完结标签占满侧栏。
+5. 待验收完成后，调用 `close_codex_task(run_id)` 退出活跃列表；日志默认保留 24 小时，可在「历史对话」按 Antigravity 会话追溯。
+
+`write` 模式默认以插件数据目录下的私有 `CODEX_HOME` 自动持久化，支持原线程续聊，不复制或链接个人 `auth.json`。若活动 Provider 只依赖个人 `auth.json` 或无法验证的 keyring，自动持久化会回退临时模式；需要共享个人 Codex 环境时，可在设置中显式切换 `mapping.subagent_storage_mode="shared"`。
 
 ## 失败归因与控制纪律（防死循环）
 
 1. 若 `ok=false`、`status="partial"`、`status="blocked"` 或测试未通过，先读取 `error` 与 `log_file` 定位根因（范围不清 / 缺上下文 / 沙箱限制 / 模型能力不足）：
-   - **将 `status="partial"` 视为未完成任务**：Codex 仅完成部分目标时绝不可当成 `done` 放行，主 Agent 必须审查已完成 diff 与剩余项，再决定补派精准续接任务或亲自收尾。
-   - **反脑补熔断回传**：主 Agent 一次性裁决 `blocked` 或 `partial` 回传的整份编号清单，再补齐契约并续接，或亲自接管。
-   - **明确属于模型能力或档位不足时**：直接切换更强合规模型或提高 `effort` 重派（若原任务仍在跑，先 `stop_codex_task`），不要在弱档位反复重试。
-   - 若上下文和方向正确仅差收尾修补，启动时传 `persist=true`，再用 `session_id` 续聊迭代，**最多 `resume` 2 轮**；仍未解决则由主 Agent 亲自接管。
+   - `partial` 表示未完成。审查现有 diff 与剩余项；若 `blocked` 或 `partial` 回传编号裁决单，一次裁决全部编号，用 `reply_codex_task(run_id, prompt, request_id, images?)` 在原线程补齐契约并继续执行。续聊可选传本地 PNG/JPEG 路径，不销毁重起。
+   - 同一问题没有新证据或无进展，或临时模式不支持续聊时，由主 Agent 接管，禁止盲目 R3。能确认是执行能力不足且需要更换执行者时，先确保原任务已停止，避免写冲突。
 2. **零盲信验收门禁**：无论 Codex 自报 `status: "done"` 与否，主 Agent 返回前必须核对 `changed_files`、`git diff` 与关键测试输出，由主 Agent 统一整合答复用户。

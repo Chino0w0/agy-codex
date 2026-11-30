@@ -32,9 +32,9 @@ description: >-
 
 ### 2. 并发派发（强制写任务启用 `worktree`）
 - **写任务**：为每个分支传唯一的 `worktree` 名称（例如 `worktree="auth-fix"`、`worktree="cli-flags"`），每个子 Agent 会在独立 Git worktree（分支 `codex/<name>`）中工作，主工作区保持干净。
-- **只读任务**：可传 `mode="read-only"`，无需创建 `worktree`。
-- 调用 `start_codex_task`（保持默认 `timeout=0` 不限总时长）时传入可选结构化参数 `title`、`role`、`conversation_id`、`conversation_title`、`context_files`、`acceptance_criteria`、`non_goals`，并按任务复杂度混搭模型与档位（例如轻量批量脚本用 `preset="fast"`，核心模块用 `preset="coding"`，避免常规编码滥用 `xhigh`）。
-- 一批并发任务发出后，调用一次 `open_codex_panel(tab="subagents", run_id=<first_run_id>)`（`tab` 支持 `"subagents" | "history" | "stats" | "models"`）在右侧边栏集中查看所有活跃子代理实时进度。
+- **只读任务**：可传 `mode="read-only"`，无需创建 `worktree`。独立找反证时选用 `preset="adversarial-review"`，默认 `high` 且严格只读。
+- 调用 `start_codex_task`（保持默认 `timeout=0` 不限总时长）时传入可选结构化参数 `title`、`role`、`conversation_id`、`conversation_title`、`context_files`、`acceptance_criteria`、`non_goals`；需要截图或设计稿时通过 `images` 传本地 PNG/JPEG 路径列表。按任务复杂度混搭模型与档位（例如轻量批量脚本用 `preset="fast"`，核心模块用 `preset="coding"`，避免常规编码滥用 `xhigh`）。
+- 一批任务发出后，只调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，将该批进度汇总为一张紧凑内联卡。滚动等待不刷新进度卡。仅当 `start_codex_task` 或 `show_codex_progress` 明确回报 `sidecar_ready=true` 时，才在回复附上 `[打开 Agy Codex](sidecar://agy-codex/workbench/)` 胶囊。
 
 ### 3. 滚动验收（Rolling Verification）
 不要死等所有分支全部跑完才开始看结果：
@@ -43,11 +43,11 @@ description: >-
    - 或用 `get_codex_task_status(run_ids=[...])` 随时非阻塞查看全部槽位进展。
 2. 对已完成的 `codex/<name>` 分支立即做增量审查：
    - `git diff HEAD...codex/<name>` 检查改动范围与代码质量；
-   - 若某分支返回 `status="partial"`，必须将其视为**未完成工作**（审查现有改动并补派收尾任务或由主 Agent 接管，严禁当作 `done` 直接合入）；如分支回传编号裁决单，主 Agent 先一次性裁决并补齐契约再继续；
+   - `partial` 表示未完成，不直接合入。若 `blocked` 或 `partial` 分支回传编号裁决单，主 Agent 一次裁决全部编号，用 `reply_codex_task(run_id, prompt, request_id, images?)` 在原线程续接，不销毁重起。同一问题没有新证据或无进展则主 Agent 接管，禁止盲目 R3；
    - 若有新需求或可利用空出槽位，在契约明确的前提下派发下一批待办任务，保持流水线满载。
 3. 若某分支超时未完，调用 `get_codex_task_status` 跟踪或决定是否 `stop_codex_task`；更换执行者前务必先停止原任务。
 
 ### 4. 合并集成、关闭归档与清理
 1. 按依赖顺序合并或 cherry-pick 各个通过审查的 `codex/<name>` 分支到主工作区。
 2. **主 Agent 亲自在合并后的工作区运行全量测试/构建**，确认跨分支无语义冲突或回归。
-3. 使用返回结果中的 `worktree.cleanup_command` 清理临时 worktree 目录与临时分支，并对已完结子任务调用 `close_codex_task(run_id=...)` 将其从右侧活跃标签栏移出（保留 24 小时日志于「历史对话」按 Antigravity 大会话分组追溯），避免已完结标签占满侧栏，最后统一向用户汇报集成结论。
+3. 使用返回结果中的 `worktree.cleanup_command` 清理临时 worktree 目录与临时分支，并对已完结子任务调用 `close_codex_task(run_id=...)` 退出活跃列表（日志默认保留 24 小时，可在「历史对话」按 Antigravity 会话追溯），最后统一向用户汇报集成结论。
