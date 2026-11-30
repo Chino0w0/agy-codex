@@ -469,17 +469,19 @@ export function renderModelsView(st: ModelsViewState): string {
   const presetsRows = Array.from(presetNames, (pname) => {
     const p = Object.prototype.hasOwnProperty.call(cfg.presets, pname) ? cfg.presets[pname] : undefined;
     const builtin = isBuiltinPreset(pname);
-    const disabled = builtin && disabledPresets.has(pname);
+    const disabled = disabledPresets.has(pname);
     const fieldDisabled = disabled || !p || st.saving ? " disabled" : "";
-    const label = p?.label || (isBuiltinPreset(pname) ? BUILTIN_PRESET_LABELS[pname] : pname);
+    const label = p?.label || (builtin ? BUILTIN_PRESET_LABELS[pname] : pname);
+    const efforts = new Set(d.standard_efforts);
+    if (p?.effort) efforts.add(p.effort);
     return `<tr${disabled ? ' class="is-disabled-preset"' : ""}>
-        <td><code>${escapeHtml(pname)}</code> <span class="trace-muted">${escapeHtml(label)}</span>${!p && !disabled ? `<div class="trace-muted">保存后恢复默认</div>` : ""}</td>
+        <td><code>${escapeHtml(pname)}</code> <span class="trace-muted">${escapeHtml(label)}</span>${!p ? `<div class="trace-muted">保存后恢复内置默认</div>` : ""}</td>
         <td><input type="text" data-preset-field="model" data-preset-name="${escapeHtml(pname)}" value="${escapeHtml(p?.model || "")}" placeholder="继承默认"${fieldDisabled} /></td>
         <td><input type="text" data-preset-field="provider" data-preset-name="${escapeHtml(pname)}" value="${escapeHtml(p?.provider || "")}" placeholder="继承默认"${fieldDisabled} /></td>
         <td>
           <select data-preset-field="effort" data-preset-name="${escapeHtml(pname)}"${fieldDisabled}>
             <option value="">默认</option>
-            ${d.standard_efforts
+            ${Array.from(efforts)
               .map(
                 (lv) =>
                   `<option value="${escapeHtml(lv)}"${p?.effort === lv ? " selected" : ""}>${escapeHtml(lv)}</option>`,
@@ -489,11 +491,12 @@ export function renderModelsView(st: ModelsViewState): string {
         </td>
         <td>
           <select data-preset-field="mode" data-preset-name="${escapeHtml(pname)}"${fieldDisabled}>
+            ${!p ? `<option value="">内置默认</option>` : ""}
             <option value="write"${p?.mode === "write" ? " selected" : ""}>write</option>
             <option value="read-only"${p?.mode === "read-only" ? " selected" : ""}>read-only</option>
           </select>
         </td>
-        <td>${builtin ? `<label class="preset-enable"><input type="checkbox" data-preset-enabled="${escapeHtml(pname)}"${disabled ? "" : " checked"}${st.saving ? " disabled" : ""} /> 启用</label>` : `<button type="button" class="btn btn-sm" data-del-preset="${escapeHtml(pname)}"${st.saving ? " disabled" : ""}>删除</button>`}</td>
+        <td><label class="preset-enable"><input type="checkbox" data-preset-enabled="${escapeHtml(pname)}"${disabled ? "" : " checked"}${st.saving ? " disabled" : ""} /> 启用</label>${builtin ? "" : ` <button type="button" class="btn btn-sm" data-del-preset="${escapeHtml(pname)}"${st.saving ? " disabled" : ""}>删除</button>`}</td>
       </tr>`;
   }).join("");
 
