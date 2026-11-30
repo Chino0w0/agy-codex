@@ -531,19 +531,20 @@ class TestCatalogAndWhitelist(unittest.TestCase):
             for k in git_keys:
                 os.environ.pop(k, None)
             env_fresh = codex_run.build_exec_env()
-            self.assertEqual(env_fresh["GIT_CONFIG_COUNT"], "1")
-            self.assertEqual(env_fresh["GIT_CONFIG_KEY_0"], "safe.directory")
-            self.assertEqual(env_fresh["GIT_CONFIG_VALUE_0"], "*")
+            self.assertNotIn("GIT_CONFIG_COUNT", env_fresh)
+            self.assertNotIn("GIT_CONFIG_KEY_0", env_fresh)
 
             os.environ["GIT_CONFIG_COUNT"] = "1"
             os.environ["GIT_CONFIG_KEY_0"] = "user.name"
             os.environ["GIT_CONFIG_VALUE_0"] = "Tester"
-            env_append = codex_run.build_exec_env()
+            self.assertEqual(codex_run.build_exec_env()["GIT_CONFIG_COUNT"], "1")
+            repo_root = self.root.resolve()
+            env_append = codex_run.build_exec_env(repo_root)
             self.assertEqual(env_append["GIT_CONFIG_COUNT"], "2")
             self.assertEqual(env_append["GIT_CONFIG_KEY_0"], "user.name")
             self.assertEqual(env_append["GIT_CONFIG_VALUE_0"], "Tester")
             self.assertEqual(env_append["GIT_CONFIG_KEY_1"], "safe.directory")
-            self.assertEqual(env_append["GIT_CONFIG_VALUE_1"], "*")
+            self.assertEqual(env_append["GIT_CONFIG_VALUE_1"], repo_root.as_posix())
         finally:
             for k, old_val in saved_env.items():
                 if old_val is None:
