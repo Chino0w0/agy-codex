@@ -25,7 +25,7 @@ import mcp_server  # noqa: E402
 
 
 FAKE_CODEX_SCRIPT = r"""
-import json, sys, time
+import json, os, sys, time, uuid
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -56,7 +56,12 @@ if prompt == "-":
 if "SLEEP_LONG" in prompt:
     sleep_sec = 3.0
 
-print(json.dumps({"type": "thread.started", "thread_id": "0199-fake-session-1"}), flush=True)
+sid = args[-2] if "resume" in args else str(uuid.uuid4())
+print(json.dumps({"type": "thread.started", "thread_id": sid}), flush=True)
+if out_file:
+    out_file.with_name("worker-argv.json").write_text(json.dumps({
+        "args": args, "home": os.environ.get("CODEX_HOME"),
+    }), encoding="utf-8")
 print(json.dumps({
     "type": "item.completed",
     "item": {"id": "cmd_1", "type": "command_execution", "command": "pwsh -c 'pytest -q'", "status": "completed", "exit_code": 0, "aggregated_output": "1 passed"}
@@ -128,10 +133,12 @@ class TestMcpServerAndRunner(unittest.TestCase):
             "CODEX_HOME": os.environ.get("CODEX_HOME"),
             "AGY_CODEX_DATA_DIR": os.environ.get("AGY_CODEX_DATA_DIR"),
             "CODEX_BIN": os.environ.get("CODEX_BIN"),
+            "ANTIGRAVITY_CONVERSATION_ID": os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
         }
         os.environ["CODEX_HOME"] = str(self.codex_home)
         os.environ["AGY_CODEX_DATA_DIR"] = str(self.data_dir)
         os.environ["CODEX_BIN"] = str(self.fake_bin)
+        os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
 
         self.manager = mcp_server.RunManager(data_dir=self.data_dir, codex_home=self.codex_home)
         self.server = mcp_server.McpServer(manager=self.manager)
@@ -148,7 +155,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
     def test_protocol_and_visibility_separation(self) -> None:
         init = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-codex")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.5.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.6.0")
 
         tools_resp = self.server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
@@ -229,19 +236,19 @@ class TestMcpServerAndRunner(unittest.TestCase):
         done = self.manager.wait_runs([run_id], timeout=10)
         self.assertEqual(done["status"], "done")
         self.assertIsInstance(done["result"], str)
-        self.assertEqual(done["session_id"], "0199-fake-session-1")
+        self.assertEqual(codex_run.normalize_session_uuid(done["session_id"]), done["session_id"])
 
         # 从新 RunManager 的磁盘记录恢复，确保重启后仍保留直连属性。
         second = mcp_server.RunManager(data_dir=self.data_dir, codex_home=self.codex_home)
         self.addCleanup(second.shutdown)
-        followup = second.send_followup(run_id, "Follow-up question")
-        summary = followup.to_summary_dict()
+        summary = second.send_followup(run_id, "Follow-up question")
+        self.assertTrue(summary["ok"], summary)
         for key in ("origin", "raw", "role", "parent_session_id", "parent_session_title", "cwd", "mode", "model",
                     "provider", "effort", "preset", "config_mode", "persist"):
             self.assertEqual(summary[key], done[key], key)
-        self.assertEqual(followup.resume_session_id, done["session_id"])
-        self.assertTrue(followup.done_event.wait(10))
-        self.assertEqual(followup.status, "done")
+        followup = second.wait_runs([summary["run_id"]], timeout=10)
+        self.assertEqual(followup["session_id"], done["session_id"])
+        self.assertEqual(followup["status"], "done")
 
         for name in ("open_codex_panel", "list_runs", "get_workbench_config"):
             with self.subTest(name=name), mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "user-direct"}):
@@ -249,7 +256,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
                 payload = self._call_tool_raw(7, name, args)["result"]["structuredContent"]
                 self.assertEqual(Path(payload["default_cwd"]).resolve(), self.workdir.resolve())
                 if name == "get_workbench_config":
-                    self.assertEqual(payload["plugin_version"], "1.5.0")
+                    self.assertEqual(payload["plugin_version"], "1.6.0")
 
     def test_default_cwd_uses_only_host_workspace_or_same_session(self) -> None:
         with mock.patch.dict(os.environ, {"ANTIGRAVITY_WORKSPACE_ROOT": "", "WORKSPACE_FOLDER": "",
@@ -304,7 +311,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
             start.assert_called_once_with(root, self.data_dir, channel="main", expected_version="1.6.0", codex_home=self.codex_home)
         result = self._call_tool_raw(10, "get_update_status", {})["result"]["structuredContent"]
         self.assertEqual(result["status"], "idle")
-        self.assertEqual(result["current_version"], "1.5.0")
+        self.assertEqual(result["current_version"], "1.6.0")
 
     def test_cli_capability_probe_cache_validation_and_search_position(self) -> None:
         exec_help_lines = [
@@ -449,7 +456,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
         self.assertEqual(capabilities["missing_required"], [])
 
     def test_preflight_failure_leaves_no_run_or_worktree(self) -> None:
-        base = {"prompt": "preflight", "cwd": str(self.workdir), "worktree": "not-created"}
+        base = {"prompt": "preflight", "cwd": str(self.workdir), "worktree": "not-created", "persist": False}
         with mock.patch.object(codex_run, "find_codex_bin", side_effect=FileNotFoundError("missing CLI")):
             with self.assertRaisesRegex(FileNotFoundError, "missing CLI"):
                 self.manager.start_run(base)
@@ -1905,6 +1912,518 @@ class TestMcpServerAndRunner(unittest.TestCase):
         inferred = self.manager.infer_default_cwd(parent_session_id="conv-wt")
         self.assertEqual(Path(inferred).resolve(), self.workdir.resolve())
 
+    def _runtime_tool(self, name, **arguments):
+        response = self._call_tool_raw(251, name, arguments)
+        self.assertIn("result", response, response)
+        return response["result"]["structuredContent"]
+
+    def _completed_runtime_run(self, **kwargs):
+        params = {"prompt": "Full original contract for the runtime tests", "cwd": str(self.workdir), **kwargs}
+        run = self._runtime_tool("start_codex_task", **params)
+        self.assertEqual(self.manager.wait_runs([run["run_id"]], timeout=10)["status"], "done")
+        return self.manager._get_summary(run["run_id"])
+
+    def test_image_validation_command_placement_and_archive(self) -> None:
+        png = self.workdir / "attachment.png"
+        png.write_bytes(b"\x89PNG\r\n\x1a\n")
+        jpg = self.root / "attachment.jpg"
+        jpg.write_bytes(b"\xff\xd8\xff" + b"test")
+        attachments = codex_run.validate_image_attachments([png.name, str(jpg.resolve())], self.workdir, [".."])
+        self.assertEqual(attachments, [
+            {"path": str(png.resolve()), "name": png.name, "size": 8, "mime": "image/png"},
+            {"path": str(jpg.resolve()), "name": jpg.name, "size": 7, "mime": "image/jpeg"},
+        ])
+        bad = self.workdir / "not-image.png"
+        bad.write_bytes(b"not an image")
+        for files in ([str(jpg.resolve())], [bad.name], ["http://example.org/a.png"], ["https://example.org/a.png"],
+                      ["data:image/png;base64,abcd"], ["file:a.png"], [r"\\.\NUL"], ["NUL.png"], [png.name] * 5):
+            with self.subTest(files=files), self.assertRaises(ValueError):
+                codex_run.validate_image_attachments(files, self.workdir)
+        link = self.workdir / "escape.jpg"
+        try:
+            link.symlink_to(jpg)
+        except OSError:
+            pass  # Some Windows test hosts do not permit symlink creation.
+        else:
+            with self.assertRaisesRegex(ValueError, "outside"):
+                codex_run.validate_image_attachments([link.name], self.workdir)
+        with png.open("r+b") as stream:
+            stream.truncate(10 * 1024 * 1024)
+        self.assertEqual(len(codex_run.validate_image_attachments([png.name] * 2, self.workdir)), 2)
+        with self.assertRaisesRegex(ValueError, "20 MiB"):
+            codex_run.validate_image_attachments([png.name] * 3, self.workdir)
+        with png.open("r+b") as stream:
+            stream.truncate(10 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(ValueError, "10 MiB"):
+            codex_run.validate_image_attachments([png.name], self.workdir)
+        png.write_bytes(b"\x89PNG\r\n\x1a\n")
+        sid = "018f11a0-1234-7654-8000-000000000001"
+        kwargs = {"images": [png.name], "check_git": False, "search": True}
+        args = (str(self.fake_bin), self.workdir, self.root / "output.json")
+        fresh, _ = codex_run.build_codex_command(*args, **kwargs)
+        self.assertEqual(fresh[-3:], ["-i", str(png.resolve()), "-"])
+        self.assertLess(fresh.index("--search"), fresh.index("exec"))
+        resume, _ = codex_run.build_codex_command(*args, resume_session_id=sid, **kwargs)
+        self.assertEqual(resume[-5:], ["resume", "-i", str(png.resolve()), sid, "-"])
+        self.assertLess(resume.index("-s"), resume.index("resume"))
+        self.assertLess(resume.index("-C"), resume.index("resume"))
+        self.assertFalse({"--ephemeral", "--thread-source"} & set(resume))
+        caps = codex_run.probe_cli_capabilities(str(self.fake_bin))
+        for field, opts in (("flags", {}), ("resume_flags", {"resume_session_id": sid})):
+            with mock.patch.object(codex_run, "probe_cli_capabilities",
+                                   return_value={**caps, field: [f for f in caps[field] if f != "image"]}), \
+                    self.assertRaisesRegex(ValueError, "unsupported_image_flag"):
+                codex_run.build_codex_command(*args, **opts, **kwargs)
+        for config_mode in ("isolated", "profile", "inherit"):
+            review, _ = codex_run.build_codex_command(*args, preset="adversarial-review", cli_config_mode=config_mode)
+            instruction = mcp_server.codex_catalog.ADVERSARIAL_REVIEW_INSTRUCTIONS.splitlines()[0]
+            self.assertTrue(any(instruction in part for part in review))
+        with mock.patch.object(codex_run.subprocess, "run", return_value=mock.Mock(returncode=0)) as proc:
+            self.assertEqual(codex_run.archive_codex_thread(str(self.fake_bin), sid, env={"CODEX_HOME": "private"}), (True, None))
+            self.assertEqual(proc.call_args.args[0][-2:], ["archive", sid])
+            self.assertEqual(proc.call_args.kwargs["env"], {"CODEX_HOME": "private"})
+            self.assertFalse(codex_run.archive_codex_thread(str(self.fake_bin), "--last")[0])
+            self.assertEqual(proc.call_count, 1)
+
+    def test_mcp_stages_comma_image_from_open_file_and_redacts_relative_path(self) -> None:
+        image = self.workdir / "sub" / "diagram,final.png"
+        image.parent.mkdir()
+        checked = b"\x89PNG\r\n\x1a\nverified content"
+        image.write_bytes(checked)
+        before_worker = subprocess.Popen
+
+        def change_original(argv, *args, **kwargs):
+            if "-i" in argv and "-o" in argv:
+                image.write_bytes(b"not an image anymore")
+                staged = Path(argv[argv.index("-i") + 1])
+                self.assertEqual(staged.name, "img_01.png")
+                self.assertNotIn(",", str(staged))
+                self.assertEqual(staged.read_bytes(), checked)
+            return before_worker(argv, *args, **kwargs)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=change_original) as launch:
+            run = self._completed_runtime_run(mode="read-only", prompt="Inspect sub/diagram,final.png", images=["sub/diagram,final.png"])
+        argv = next(call.args[0] for call in launch.call_args_list if "-i" in call.args[0] and "-o" in call.args[0])
+        self.assertEqual(Path(argv[argv.index("-i") + 1]), Path(run["output_file"]).parent / "images" / "img_01.png")
+        self.assertEqual(image.read_bytes(), b"not an image anymore")
+        self.assertEqual(self.manager.get_clone_draft(run["run_id"])["draft"]["images"], ["sub/diagram,final.png"])
+        self.assertNotIn("staged_path", json.dumps(self.manager._read_launch_spec(run["run_id"])))
+        ledger = (self.data_dir / "stats-ledger.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("sub/diagram,final.png", ledger)
+        self.assertIn("<image>", ledger)
+        variants = self.manager._redact_attachment_paths({"work_digest": r"Look at sub\diagram,final.png"}, ["sub/diagram,final.png"])
+        self.assertEqual(variants["work_digest"], "Look at <image>")
+
+    def test_unc_and_ads_image_paths_rejected_without_resolving_or_opening(self) -> None:
+        backslash = chr(92)
+        bad_paths = (backslash * 2 + backslash.join(("server", "share", "x.png")), "//server/share/x.png",
+                     backslash * 2 + backslash.join(("?", "UNC", "server", "share", "x.png")), "x.png:ads")
+        for bad_path in bad_paths:
+            with (self.subTest(path=bad_path), mock.patch.object(Path, "resolve") as resolve,
+                  mock.patch.object(os, "open") as open_fd):
+                with self.assertRaises(ValueError):
+                    codex_run.validate_image_attachments(["valid-first.png", bad_path], self.workdir)
+                resolve.assert_not_called()
+                open_fd.assert_not_called()
+
+    def test_mapped_drive_image_is_rejected_before_resolve(self) -> None:
+        with (mock.patch.object(codex_run, "_windows_drive_is_remote", side_effect=lambda drive: drive == "Z:"),
+              mock.patch.object(Path, "resolve") as resolve, mock.patch.object(os, "open") as open_fd):
+            with self.assertRaisesRegex(ValueError, "mapped network drive"):
+                codex_run.validate_image_attachments(["Z:/x.png"], self.workdir)
+            resolve.assert_not_called()
+            open_fd.assert_not_called()
+
+    def test_image_stream_enforces_quota_when_stat_understates_size(self) -> None:
+        image = self.workdir / "growing.png"
+        with image.open("wb") as file:
+            file.write(b"\x89PNG\r\n\x1a\n")
+            file.truncate(10 * 1024 * 1024 + 1)
+        metrics = list(image.stat())
+        metrics[6] = 8
+        stage = self.root / "staging"
+        with (mock.patch.object(codex_run.os, "fstat", return_value=os.stat_result(metrics)),
+              self.assertRaisesRegex(ValueError, "exceeds 10 MiB")):
+            codex_run.validate_image_attachments([image.name], self.workdir, staging_dir=stage)
+        self.assertFalse(list(stage.iterdir()))
+
+    def test_cli_persist_uses_private_or_shared_home_and_cleans_staged_images(self) -> None:
+        image = self.workdir / "a,b.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n")
+        log_dir = self.root / "cli-logs"
+        argv = ["codex_run.py", "exec", "-C", str(self.workdir), "--prompt", "attachment", "--persist",
+                "--log-dir", str(log_dir), "--quiet", "--no-panel-sync", "--image", image.name]
+        with (mock.patch.object(sys, "argv", argv + ["--config-mode", "inherit"]),
+              self.assertRaisesRegex(ValueError, "private CODEX_HOME requires config_mode='isolated'")):
+            codex_run.main()
+        for storage in ("private", "shared"):
+            self.manager.save_workbench_config({"mapping": {"subagent_storage_mode": storage}})
+            with mock.patch.object(sys, "argv", argv), mock.patch("builtins.print"):
+                self.assertEqual(codex_run.main(), 0)
+            home = self.data_dir / "codex_home" if storage == "private" else self.codex_home
+            records = [json.loads(p.read_text(encoding="utf-8")) for p in log_dir.glob("*/worker-argv.json")]
+            record = next(r for r in records if Path(r["home"]).resolve() == home.resolve())
+            staged = Path(record["args"][record["args"].index("-i") + 1])
+            self.assertEqual(staged.name, "img_01.png")
+            self.assertFalse(staged.exists())
+            if storage == "private":
+                self.assertTrue(mcp_server.codex_catalog.is_managed_private_codex_home(home))
+                self.assertFalse((self.codex_home / "sessions").exists())
+
+    def test_automatic_private_persistence_uses_resolved_provider_and_falls_back(self) -> None:
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": ""}):
+            read = self._completed_runtime_run(mode="read-only")
+            self.assertEqual((read["persist"], read["resumable"], read["parent_session_id"],
+                              read["parent_session_title"], read["scope_unknown"]),
+                             (False, False, "unscoped", "未绑定会话", True))
+        with mock.patch.object(mcp_server.codex_catalog, "can_use_private_codex_home", wraps=
+                               mcp_server.codex_catalog.can_use_private_codex_home) as auth:
+            write = self._completed_runtime_run(mode="write", provider="gw")
+        self.assertEqual(auth.call_args.kwargs["cfg"]["effective"]["provider"], "gw")
+        self.assertIs(auth.call_args.kwargs["env"], os.environ)
+        self.assertTrue(write["resumable"])
+        self.assertEqual(write["codex_home_mode"], "private")
+        runtime_home = mcp_server.codex_catalog.get_private_codex_home(self.data_dir).resolve()
+        argv = Path(write["output_file"]).with_name("worker-argv.json")
+        self.assertEqual(Path(json.loads(argv.read_text(encoding="utf-8"))["home"]), runtime_home)
+        self.assertFalse((runtime_home / "config.toml").exists())
+        self.assertFalse((runtime_home / "auth.json").exists())
+        for config_mode in ("profile", "inherit"):
+            fallback = self._completed_runtime_run(mode="write", config_mode=config_mode)
+            self.assertFalse(fallback["resumable"])
+            self.assertEqual(fallback["persist_fallback_reason"], "Private CODEX_HOME persistence requires config_mode='isolated'")
+            with self.assertRaisesRegex(ValueError, "requires config_mode='isolated'"):
+                self.manager.start_run({"prompt": "explicit", "cwd": str(self.workdir), "persist": True,
+                                        "config_mode": config_mode})
+        with mock.patch.object(mcp_server.codex_catalog, "can_use_private_codex_home", return_value=(False, "missing auth")):
+            fallback = self._completed_runtime_run(mode="write")
+            self.assertEqual((fallback["resumable"], fallback["persist_fallback_reason"]), (False, "missing auth"))
+            with self.assertRaisesRegex(ValueError, "Cannot use persist=True: missing auth"):
+                self.manager.start_run({"prompt": "explicit", "cwd": str(self.workdir), "persist": True})
+        self.manager.save_workbench_config({"mapping": {"subagent_storage_mode": "shared"}})
+        shared = self._completed_runtime_run(config_mode="inherit", persist=True)
+        self.assertEqual(shared["codex_home_mode"], "shared")
+        self.assertEqual(codex_run.build_worker_env(self.codex_home, self.data_dir, runtime_codex_home=runtime_home)["CODEX_HOME"],
+                         str(runtime_home))
+
+    def test_reply_scoping_idempotency_frozen_policy_and_progress_head(self) -> None:
+        png = self.workdir / "private-image.png"
+        png.write_bytes(b"\x89PNG\r\n\x1a\n")
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-a"}):
+            root = self._completed_runtime_run(mode="write", search=True, add_dir=[str(self.workdir)], timeout=9)
+        run_id = root["run_id"]
+        args = {"run_id": run_id, "prompt": "continue without widening permissions", "request_id": "reply-1", "images": [png.name]}
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-b"}):
+            self.assertEqual(self._runtime_tool("reply_codex_task", **args)["reason_code"], "session_scope_mismatch")
+        self.manager.save_workbench_config({"enabled": False})
+        self.assertEqual(self._runtime_tool("reply_codex_task", **args)["reason_code"], "disabled")
+        self.manager.save_workbench_config({"enabled": True, "mapping": {"allow_nested_subagents": True}})
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-a"}):
+            self.assertEqual(self._runtime_tool("reply_codex_task", **args)["reason_code"], "policy_changed")
+            self.manager.save_workbench_config({"mapping": {"allow_nested_subagents": False}})
+            reply = self._runtime_tool("reply_codex_task", **args)
+            self.assertTrue(reply["ok"], reply)
+            reply_id = reply["run_id"]
+            self.assertEqual((reply["thread_group_id"], reply["parent_run_id"], reply["turn_index"]), (run_id, run_id, 2))
+            second = mcp_server.RunManager(self.data_dir, self.codex_home)
+            self.addCleanup(second.shutdown)
+            self.assertEqual(second.reply_run(**args)["run_id"], reply_id)
+            self.assertEqual(second.reply_run(**{**args, "prompt": "different"})["reason_code"], "idempotency_conflict")
+            self.assertEqual(second.reply_run(**{**args, "request_id": "reply-2"})["reason_code"], "stale_head")
+            self.manager.wait_runs([reply_id], timeout=10)
+            snapshot = self._runtime_tool("show_codex_progress", run_ids=[run_id, reply_id], conversation_id="conv-a")
+            self.assertEqual(set(snapshot), {"conversation_id", "requested_run_ids", "items", "running_count",
+                                             "done_count", "attention_count", "sidecar_ready", "updated_at"})
+            self.assertEqual([(item["run_id"], item["turn_count"]) for item in snapshot["items"]], [(reply_id, 2)])
+            self.assertEqual(self._runtime_tool("get_progress_snapshot", run_ids=[run_id])["items"][0]["head_run_id"], reply_id)
+            argv = json.loads(Path(reply["output_file"]).with_name("worker-argv.json").read_text(encoding="utf-8"))
+            staged = Path(reply["output_file"]).parent / "images" / "img_01.png"
+            self.assertEqual(argv["args"][-5:], ["resume", "-i", str(staged), root["session_id"], "-"])
+            self.assertIn("--search", argv["args"])
+            self.assertIn("--add-dir", argv["args"])
+            self.assertEqual(reply["timeout_sec"], 9)
+            close = self._runtime_tool("close_codex_task", run_id=run_id)
+            self.assertEqual(set(close["closed_ids"]), {run_id, reply_id})
+            closed = self._runtime_tool("reply_codex_task", run_id=reply_id, prompt="closed", request_id="closed")
+            self.assertEqual(closed["reason_code"], "closed")
+        self.assertNotIn(str(png.resolve()), (self.data_dir / "stats-ledger.jsonl").read_text(encoding="utf-8"))
+        self.assertNotIn('"images"', (self.data_dir / "stats-ledger.jsonl").read_text(encoding="utf-8"))
+        history = self._runtime_tool("get_history")
+        self.assertEqual(history["groups"][0]["head_run_id"], reply_id)
+        self.assertEqual(len(history["runs"]), 2)
+
+    def test_reply_rejects_user_thread_and_unowned_uuid_even_while_paused(self) -> None:
+        user = self._runtime_tool("start_user_task", prompt="User thread", cwd=str(self.workdir))
+        sid = self.manager.wait_runs([user["run_id"]], timeout=10)["session_id"]
+        self.manager.save_workbench_config({"enabled": False})
+        args = {"run_id": user["run_id"], "prompt": "Not yours", "request_id": "model"}
+        rejection = self._runtime_tool("reply_codex_task", **args)
+        self.assertEqual(rejection["reason_code"], "user_thread_forbidden")
+        self.assertIn("error", self._call_tool_raw(252, "reply_codex_task", {**args, "conversation_id": "forged"}))
+        self.assertEqual(self._runtime_tool("start_codex_task", prompt="Not yours", session_id=sid)["reason_code"], "user_thread_forbidden")
+        self.assertIn("error", self._call_tool_raw(252, "start_codex_task", {"prompt": "unowned", "session_id": "--last"}))
+        unowned = self._runtime_tool("start_codex_task", prompt="unowned", session_id="018f11a0-1234-7654-8000-000000000001")
+        self.assertEqual(unowned["reason_code"], "session_scope_mismatch")
+        follow = self._runtime_tool("send_followup", run_id=user["run_id"], prompt="User follow-up", request_id="user-req")
+        self.assertTrue(follow["ok"], follow)
+        self.assertEqual(follow["origin"], "user")
+
+    def test_trusted_thread_owner_is_not_model_supplied_and_missing_scope_fails_closed(self) -> None:
+        scope = {"ANTIGRAVITY_CONVERSATION_ID": "conv-b"}
+        with mock.patch.dict(os.environ, scope):
+            root = self._completed_runtime_run(conversation_id="conv-a")
+            old = self._completed_runtime_run(conversation_id="legacy-display")
+        path = self.data_dir / "thread-groups.json"
+        groups = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(groups[root["run_id"]]["trusted_owner_session_id"], "conv-b")
+        self.assertEqual(root["parent_session_id"], "conv-a")
+        groups[old["run_id"]].pop("trusted_owner_session_id")
+        path.write_text(json.dumps(groups), encoding="utf-8")
+
+        def model_replies(run, host):
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": host}):
+                return (
+                    self._runtime_tool("reply_codex_task", run_id=run["run_id"], prompt="continue", request_id="reply"),
+                    self._runtime_tool("start_codex_task", session_id=run["session_id"], prompt="continue"),
+                )
+
+        for run, host in ((root, ""), (root, "conv-a"), (old, "conv-b")):
+            with self.subTest(run=run["run_id"], host=host):
+                self.assertEqual([res["reason_code"] for res in model_replies(run, host)], ["session_scope_mismatch"] * 2)
+        with mock.patch.dict(os.environ, scope):
+            reply = self._runtime_tool("start_codex_task", session_id=root["session_id"], prompt="same owner")
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["parent_session_id"], "conv-a")
+        self.manager.wait_runs([reply["run_id"]], timeout=10)
+
+    def test_actual_mcp_access_override_changes_frozen_policy_without_plaintext(self) -> None:
+        cfg = self.codex_home / "config.toml"
+        original = cfg.read_text(encoding="utf-8")
+        mcp = ('\n[mcp_servers.safety]\ncommand = "external-mcp"\n[mcp_servers.safety.env]\n'
+               'ACCESS_MODE = "readonly"\nSYNTHETIC_TOKEN = "do-not-persist-mcp-key"\n')
+        self.manager.save_workbench_config({"mapping": {"forwarded_mcp_servers": ["safety"]}})
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "owner"}):
+            for mode in ("isolated", "inherit"):
+                with self.subTest(config_mode=mode):
+                    if mode == "inherit":
+                        self.manager.save_workbench_config({"mapping": {"subagent_storage_mode": "shared"}})
+                    cfg.write_text(original + mcp, encoding="utf-8", newline="\n")
+                    run = self._completed_runtime_run(config_mode=mode, persist=True)
+                    base = self.manager.runs_dir / run["run_id"]
+                    for file in (base / "state.json", base / "launch-spec.json"):
+                        text = file.read_text(encoding="utf-8")
+                        for value in ("raw_overrides", "do-not-persist-mcp-key", "readonly"):
+                            self.assertNotIn(value, text)
+                    cfg.write_text(original + mcp.replace('"readonly"', '"write"'), encoding="utf-8", newline="\n")
+                    reply = self._runtime_tool("reply_codex_task", run_id=run["run_id"], prompt="follow up", request_id="policy")
+                    retry = self._runtime_tool("retry_run", run_id=run["run_id"], request_id="retry-policy", allow_in_place=True)
+                    self.assertEqual((reply["reason_code"], retry["reason_code"]), ("policy_changed", "policy_changed"))
+
+    def test_interrupted_registration_keeps_original_head_and_replay_never_fakes_success(self) -> None:
+        root = self._completed_runtime_run()
+        rid = root["run_id"]
+        groups_path = self.manager._groups_path
+
+        def crash_after_registration(_thread):
+            groups = json.loads(groups_path.read_text(encoding="utf-8"))
+            next_run = self.manager.runs_dir / groups[rid]["head_run_id"]
+            self.assertNotEqual(next_run.name, rid)
+            for name in ("state.json", "launch-spec.json", "prompt.txt"):
+                self.assertTrue((next_run / name).is_file())
+            raise KeyboardInterrupt("simulated process interruption")
+
+        with (mock.patch.object(threading.Thread, "start", autospec=True, side_effect=crash_after_registration),
+              self.assertRaises(KeyboardInterrupt)):
+            self.manager.send_followup(rid, "reply text", request_id="crash")
+        fresh = mcp_server.RunManager(self.data_dir, self.codex_home)
+        self.addCleanup(fresh.shutdown)
+        with fresh._locked_groups() as groups:
+            self.assertEqual(groups[rid]["head_run_id"], rid)
+            self.assertNotIn("crash", groups[rid]["request_ids"])
+            for offset, reason in ((0, "launch_failed"), (90000, "expired")):
+                groups[rid]["request_ids"][reason] = {
+                    "run_id": "20260101-000000-missing", "created_at": time.time() - offset,
+                    "payload_hash": fresh._hash_payload(["reply", rid, "reply text", []]),
+                }
+            fresh._write_groups(groups)
+        for reason in ("launch_failed", "expired"):
+            result = fresh.send_followup(rid, "reply text", request_id=reason)
+            self.assertEqual((result["ok"], result["reason_code"]), (False, reason))
+        reply = fresh.send_followup(rid, "reply text", request_id="crash")
+        self.assertTrue(reply["ok"], reply)
+        fresh.wait_runs([reply["run_id"]], timeout=10)
+
+    def test_reply_optimistic_lock_is_cross_process(self) -> None:
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "race-owner"}):
+            root = self._completed_runtime_run(mode="write")
+        gate = self.root / "go"
+        program = """
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from mcp_server import RunManager
+run_id, data, home, gate = sys.argv[2:]
+manager = RunManager(Path(data), Path(home))
+try:
+    deadline = time.monotonic() + 10
+    while not Path(gate).is_file():
+        if time.monotonic() > deadline:
+            raise RuntimeError("test gate not opened")
+        time.sleep(.01)
+    reply = manager.reply_run(run_id, "same request in separate servers", "race-request")
+    if reply["ok"]:
+        manager.wait_runs([reply["run_id"]], timeout=10)
+    print(json.dumps({k: reply.get(k) for k in ("ok", "run_id", "replayed", "turn_index")}))
+finally:
+    manager.shutdown()
+"""
+        argv = [sys.executable, "-B", "-c", program, str(SERVER_DIR), root["run_id"], str(self.data_dir),
+                str(self.codex_home), str(gate)]
+        results = []
+        env = {**os.environ, "ANTIGRAVITY_CONVERSATION_ID": "race-owner"}
+        with (subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as first,
+              subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as second):
+            gate.touch()
+            for child in (first, second):
+                stdout, stderr = child.communicate(timeout=15)
+                self.assertEqual(child.returncode, 0, stderr)
+                results.append(json.loads(stdout))
+        self.assertTrue(all(result["ok"] and result["turn_index"] == 2 for result in results), results)
+        self.assertEqual(len({result["run_id"] for result in results}), 1)
+        self.assertEqual(sum(bool(result["replayed"]) for result in results), 1)
+        registry = json.loads((self.data_dir / "thread-groups.json").read_text(encoding="utf-8"))
+        self.assertEqual(registry[root["run_id"]]["turns"], [root["run_id"], results[0]["run_id"]])
+
+    def test_reply_launch_failure_rolls_back_request_and_keeps_original_worktree(self) -> None:
+        if not codex_run.find_git_bin(codex_run.build_exec_env()):
+            self.skipTest("Git is not installed")
+        for args in (["init"], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "base"]):
+            result = codex_run.run_git(self.workdir, args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        root = self._completed_runtime_run(worktree="resume-tree")
+        run_id, tree = root["run_id"], Path(root["cwd"])
+        previous_popen = subprocess.Popen
+
+        def cannot_launch(args, *rest, **kwargs):
+            if "resume" in args and "-o" in args:
+                raise OSError("simulated CLI spawn failure")
+            return previous_popen(args, *rest, **kwargs)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=cannot_launch):
+            failure = self.manager.send_followup(run_id, "try again", request_id="same-request")
+        self.assertEqual(failure["reason_code"], "launch_failed")
+        self.assertTrue(tree.is_dir())
+        groups = json.loads((self.data_dir / "thread-groups.json").read_text(encoding="utf-8"))
+        self.assertEqual(groups[run_id]["head_run_id"], run_id)
+        self.assertNotIn("same-request", groups[run_id]["request_ids"])
+        with mock.patch.object(self.manager, "_read_launch_spec", return_value=None):
+            self.assertEqual(self.manager.send_followup(run_id, "try again", request_id="same-request")["reason_code"], "expired")
+        reply = self.manager.send_followup(run_id, "try again", request_id="same-request")
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["cwd"], root["cwd"])
+        self.assertEqual(reply["turn_index"], 2)
+        self.manager.wait_runs([reply["run_id"]], timeout=10)
+        result = codex_run.run_git(tree, ["switch", "--detach", "HEAD"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.manager.send_followup(reply["run_id"], "branch changed", request_id="third")["reason_code"], "worktree_missing")
+
+    def test_retry_worktree_and_clone_contract(self) -> None:
+        prompt = "Original editable prompt: " + "long input " * 30
+        first = self._completed_runtime_run(prompt=prompt, context_files=["docs/design.md"],
+                                            acceptance_criteria=["keep full contract"], non_goals=["no unrelated edits"])
+        rid = first["run_id"]
+        blocked = self._runtime_tool("retry_run", run_id=rid, request_id="non-git")
+        self.assertEqual(blocked["reason_code"], "non_git_write_retry_requires_clone")
+        clone = self._runtime_tool("get_clone_draft", run_id=rid)["draft"]
+        self.assertEqual((clone["prompt"], clone["context_files"], clone["acceptance_criteria"], clone["non_goals"]),
+                         (prompt, ["docs/design.md"], ["keep full contract"], ["no unrelated edits"]))
+        self.assertEqual(clone["cloned_from_run_id"], rid)
+        new = self._runtime_tool("start_user_task", **clone)
+        self.assertEqual(new["cloned_from_run_id"], rid)
+        in_place = self._runtime_tool("retry_run", run_id=rid, request_id="yes-gitless", allow_in_place=True)
+        self.assertEqual((in_place["cwd"], in_place["retry_of_run_id"], in_place["turn_index"]), (str(self.workdir.resolve()), rid, 2))
+        self.assertEqual(self._runtime_tool("retry_run", run_id=rid, request_id="yes-gitless", allow_in_place=True)["run_id"],
+                         in_place["run_id"])
+        self.manager.wait_runs([in_place["run_id"], new["run_id"]], timeout=10)
+        records = {entry["run_id"]: entry for entry in mcp_server.codex_telemetry.read_ledger_records(self.data_dir)}
+        self.assertEqual(records[in_place["run_id"]]["retry_of_run_id"], rid)
+        self.assertEqual(records[new["run_id"]]["cloned_from_run_id"], rid)
+        read_only = self._completed_runtime_run(mode="read-only")
+        retry_read = self._runtime_tool("retry_run", run_id=read_only["run_id"], request_id="readonly", worktree="ignored")
+        self.assertEqual((retry_read["cwd"], retry_read["worktree"]), (str(self.workdir.resolve()), None))
+        if not codex_run.find_git_bin(codex_run.build_exec_env()):
+            return
+        for args in (["init"], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "base"]):
+            result = codex_run.run_git(self.workdir, args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        original = self._completed_runtime_run(worktree="original-tree")
+        retry = self._runtime_tool("retry_run", run_id=original["run_id"], request_id="git", worktree="new-tree")
+        self.assertTrue(retry["ok"], retry)
+        self.assertEqual(retry["worktree"]["branch"], "codex/new-tree")
+        self.assertNotEqual(retry["cwd"], original["cwd"])
+        done = self.manager.wait_runs([retry["run_id"]], timeout=10)
+        self.assertNotEqual(done["session_id"], original["session_id"])
+        self.assertEqual(self._runtime_tool("list_runs")["groups"][0]["head_run_id"], done["run_id"])
+
+    def test_retry_does_not_reuse_or_fork_a_worktree_on_another_branch(self) -> None:
+        if not codex_run.find_git_bin(codex_run.build_exec_env()):
+            self.skipTest("Git is not installed")
+        for args in (["init"], ["-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                 "commit", "--allow-empty", "-m", "base"]):
+            result = codex_run.run_git(self.workdir, args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for mode in ("read-only", "write"):
+            with self.subTest(mode=mode):
+                root = self._completed_runtime_run(mode=mode, worktree=f"old-{mode}")
+                tree = Path(root["cwd"])
+                result = codex_run.run_git(tree, ["checkout", "-b", f"other-{mode}"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with mock.patch.object(codex_run, "create_isolated_worktree") as create:
+                    reply = self.manager.retry_run(root["run_id"], "retry-tree")
+                self.assertEqual(reply["reason_code"], "worktree_missing")
+                create.assert_not_called()
+
+    def test_disk_turn_index_must_be_positive_int(self) -> None:
+        for index, raw in enumerate((False, 0, -1, "<div>", 2.0, None, 3)):
+            run_id = f"20260101-000000-turn{index}"
+            path = self.manager._state_path(run_id)
+            path.parent.mkdir()
+            path.write_text(json.dumps({"status": "done", "turn_index": raw}), encoding="utf-8")
+            self.assertEqual(self.manager._get_summary(run_id)["turn_index"], 3 if raw == 3 else 1)
+
+    def test_progress_tool_resource_and_layout_sidecar_gate(self) -> None:
+        run = self._completed_runtime_run(mode="read-only")
+        with mock.patch.object(mcp_server.codex_catalog, "read_install_receipt", return_value={"uiLayout": "sidecar-capsule"}):
+            response = self.server.handle_request({"jsonrpc": "2.0", "id": 254, "method": "tools/list"})
+        tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+        self.assertEqual(tools["show_codex_progress"]["_meta"], {"ui": {"resourceUri": mcp_server.PROGRESS_URI}})
+        self.assertEqual(tools["get_progress_snapshot"]["_meta"], {"ui": {"visibility": ["app"]}})
+        self.assertEqual([e["type"] for e in tools["open_codex_panel"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]], ["global"])
+        self.assertEqual(set(tools["reply_codex_task"]["inputSchema"]["properties"]), {"run_id", "prompt", "request_id", "images"})
+        self.assertFalse(tools["reply_codex_task"]["inputSchema"]["additionalProperties"])
+        with mock.patch.object(mcp_server, "load_progress_html", return_value="<!doctype html><title>Progress</title>"):
+            response = self.server.handle_request({"jsonrpc": "2.0", "id": 255, "method": "resources/read",
+                                                  "params": {"uri": mcp_server.PROGRESS_URI}})
+        self.assertIn("Progress", response["result"]["contents"][0]["text"])
+        for ready in (False, True):
+            with mock.patch.object(mcp_server.codex_catalog, "check_sidecar_ready", return_value={"ready": ready}) as check:
+                result = self._call_tool_raw(256, "show_codex_progress", {"run_ids": [run["run_id"]]})["result"]
+            self.assertEqual("sidecar://agy-codex/workbench/" in result["content"][0]["text"], ready)
+            check.assert_called_once_with(self.data_dir, pid_alive_fn=codex_run.is_pid_alive)
+
+    def test_start_summary_has_sidecar_readiness_and_progress_first_note(self) -> None:
+        for ready in (False, True):
+            with mock.patch.object(mcp_server.codex_catalog, "check_sidecar_ready", return_value={"ready": ready}):
+                result = self._call_tool_raw(257, "start_codex_task", {
+                    "cwd": str(self.workdir), "mode": "read-only", "prompt": "dispatch",
+                })["result"]
+            summary, brief = result["structuredContent"], result["content"][0]["text"]
+            self.assertIs(summary["sidecar_ready"], ready)
+            self.assertLess(summary["note"].index("show_codex_progress"), summary["note"].index("open_codex_panel"))
+            self.assertIn(summary["note"], brief)
+            self.assertEqual("sidecar://agy-codex/workbench/" in brief, ready)
+            self.manager.wait_runs([summary["run_id"]], timeout=10)
+
     def test_astra_rereview_unprobed_cli_cancel_flag_reap_and_unclaimed_updater_guard(self) -> None:
         # 1. When exec --help probe fails (probed=False), doctor must report codex_bin.ok=False
         #    and build_codex_command must refuse to launch.
@@ -1962,6 +2481,58 @@ class TestMcpServerAndRunner(unittest.TestCase):
         })["result"]["structuredContent"]
         self.assertTrue(st["error"])
         self.assertFalse((unknown_dir / "update-lock.guard").exists())
+
+    def test_astra_rereview_regressions_and_edge_hardening(self) -> None:
+        # 1. Root Popen failure must remain visible and retryable (not hidden as launch_rolled_back)
+        codex_run.probe_cli_capabilities(str(self.fake_bin))
+        with mock.patch.object(mcp_server.subprocess, "Popen", side_effect=OSError("spawn failed")):
+            root = self.manager.start_run({"prompt": "initial popen fail", "cwd": str(self.workdir), "mode": "read-only"})
+        self.assertTrue(root.done_event.wait(10))
+        self.assertFalse(root.launch_rolled_back)
+        self.assertEqual(root.status, "error")
+        visible_ids = [r["run_id"] for r in self.manager.list_runs(limit=20, include_closed=True)]
+        self.assertIn(root.run_id, visible_ids)
+        retried = self.manager.retry_run(root.run_id, request_id="retry-after-root-popen-fail")
+        self.assertTrue(retried["ok"], retried)
+        self.manager.wait_runs([retried["run_id"]], timeout=10)
+
+        # 2. Absolute image path redacts relative-to-cwd forms in work_digest before ledger write
+        abs_img = str(self.workdir / "sub" / "chart.png")
+        redacted = mcp_server.RunManager._redact_attachment_paths(
+            {"cwd": str(self.workdir), "images": [{"path": abs_img}], "work_digest": "See sub/chart.png and sub\\chart.png"},
+            [abs_img],
+        )
+        self.assertNotIn("sub/chart.png", redacted["work_digest"])
+        self.assertNotIn("sub\\chart.png", redacted["work_digest"])
+
+        # 3. Local reparse point targeting UNC path is rejected before Path.resolve()
+        fake_link = self.workdir / "link_to_net.png"
+        fake_lstat = mock.Mock(st_mode=0o120777, st_file_attributes=0x400)
+        orig_lstat = Path.lstat
+        def fake_lstat_fn(path_self):
+            if path_self == fake_link:
+                return fake_lstat
+            return orig_lstat(path_self)
+        with mock.patch.object(Path, "lstat", fake_lstat_fn), \
+             mock.patch.object(codex_run.os, "readlink", return_value=r"\\evil-server\share\leak.png"), \
+             mock.patch.object(Path, "resolve", side_effect=AssertionError("resolve must not run before reparse check")):
+            with self.assertRaisesRegex(ValueError, "network|UNC"):
+                codex_run.validate_image_attachments([fake_link.name], self.workdir)
+
+        # 4. Standalone CLI `resume` selects private CODEX_HOME consistently with `exec --persist`
+        captured_homes: list[Path] = []
+        def fake_run_codex(*args, **kwargs):
+            captured_homes.append(Path(kwargs["codex_home"]).resolve())
+            return {"ok": True, "status": "done", "session_id": "018f11a0-1234-7654-8000-000000000009"}
+        import contextlib, io
+        with mock.patch.object(codex_run, "run_codex", side_effect=fake_run_codex), \
+             mock.patch.object(codex_run.tempfile, "gettempdir", return_value=str(self.root / "cli_tmp")), \
+             mock.patch.object(sys, "argv", ["codex_run.py", "resume", "018f11a0-1234-7654-8000-000000000009",
+                                             "--cwd", str(self.workdir), "--prompt", "follow up", "--quiet"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc = codex_run.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured_homes, [mcp_server.codex_catalog.get_private_codex_home(self.data_dir).resolve()])
 
 
 if __name__ == "__main__":

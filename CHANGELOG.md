@@ -2,6 +2,13 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.6.0
+
+- Active Monitor and History show one entry per Codex thread and let you inspect each turn separately. From the workbench, reply to a resumable head, retry a frozen contract in a fresh Codex session, or edit the full contract before creating an independent thread. Write retries use a new Git Worktree; non-Git write tasks must use Edit and Create. Extra writable directories are never reused by a clone unless explicitly selected.
+- Agent-dispatched write tasks persist by default in the plugin-private `CODEX_HOME` and can use `reply_codex_task`. Agent-dispatched read-only tasks are ephemeral by default. The private home does not copy or link personal `auth.json` or write to personal Codex Desktop history. Unavailable private persistence falls back to temporary execution unless `persist=true` was explicitly requested; sharing the personal home is opt-in.
+- Local PNG/JPEG attachments are supported for dispatch, direct chat and replies. The workbench adds the forced read-only `adversarial-review` preset and controls to disable or re-enable built-in presets.
+- `show_codex_progress` adds a lightweight live MCP App card. The default installer layout remains `mcp-default`; `--ui-layout sidecar-capsule` optionally adds a native read-only sidecar for supported hosts. Python 3.11+ is the baseline.
+
 ## v1.5.0
 
 - **User-Direct Multi-Turn Codex Sessions (U2A Mode)**: Added app-only `start_user_task` MCP tool and an inline **「+ 新建对话」** composer drawer in Active Monitor (narrow 360px side pane and >=720px wide view) so users can chat directly with Codex without consuming Antigravity main chat context. Direct sessions default to `persist=true` and `raw=true` (natural Markdown replies), remain usable even while automatic Antigravity delegation is paused (`enabled=false`), support continuous multi-turn follow-ups (`send_followup` preserving `origin="user"` and `raw=true`), and offer one-click **「发给主 Agent 复核」** handoff back to Antigravity.

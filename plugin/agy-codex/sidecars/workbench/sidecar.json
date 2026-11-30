@@ -1,0 +1,23 @@
+{
+  "command": "python3",
+  "args": [
+    "../../server/sidecar_server.py"
+  ],
+  "restart_policy": "on-failure",
+  "display_name": "Agy Codex",
+  "description": "Read-only Agy Codex subagent progress monitor with native in-chat sidecar capsule support.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Agy Codex",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Agy Codex"
+      }
+    ]
+  }
+}

@@ -15,6 +15,7 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -41,10 +42,13 @@ def parse_args() -> argparse.Namespace:
 
 INSTALL_RECEIPT_FILENAME = ".agy-codex-install.json"
 DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
+PRIVATE_CODEX_HOME_MARKER = ".agy-codex-private-home.json"
 _DATA_FILES = (
     "workbench-config.json", "stats-ledger.jsonl", "telemetry-cache.json", "update-state.json",
     "update-check.json", "update.lock", "update-lock.guard", ".stats-ledger.lock", ".workbench-config.lock",
+    "sidecar-ready.json", "thread-groups.json", ".thread-groups.lock",
 )
+_DATA_DIRS = ("runs", "codex_home")
 
 
 def _safe_print(msg: str, *, error: bool = False) -> None:
@@ -121,6 +125,49 @@ def _valid_data_receipt(root: Path) -> bool:
         return False
 
 
+def _managed_private_home(home: Path) -> bool:
+    if _is_link_or_reparse_point(home) or not home.is_dir():
+        return False
+    marker = _read_marker(home / PRIVATE_CODEX_HOME_MARKER)
+    timestamp = marker.get("created_at")
+    if (marker.get("plugin") != "agy-codex" or marker.get("kind") != "private-codex-home"
+            or type(marker.get("schema")) is not int or marker["schema"] != 1
+            or not isinstance(timestamp, str) or not timestamp.endswith("Z")):
+        return False
+    try:
+        return datetime.fromisoformat(timestamp[:-1] + "+00:00").tzinfo is not None
+    except ValueError:
+        return False
+
+
+def _protect_personal_home_for_next_uninstall(data_dir: Path, *homes: Path | None) -> None:
+    if _is_link_or_reparse_point(data_dir):
+        return
+    private = data_dir / "codex_home"
+    if not _managed_private_home(private):
+        return
+    canonical = private.resolve()
+    if not any(home is not None and (home.resolve().is_relative_to(canonical)
+               or canonical.is_relative_to(home.resolve())) for home in homes):
+        return
+    if not _valid_data_receipt(data_dir):
+        raise ValueError("Cannot preserve personal Codex home ownership without a valid plugin data receipt.")
+    # 保留曾识别到的个人用途，不能在 --keep-data 移除安装收据后丢失这一保护。
+    receipt_path = data_dir / DATA_RECEIPT_FILENAME
+    receipt = _read_marker(receipt_path)
+    if receipt.get("protected_private_codex_home") is True:
+        return
+    receipt["protected_private_codex_home"] = True
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=data_dir, delete=False) as f:
+        temporary = Path(f.name)
+        json.dump(receipt, f)
+        f.write("\n")
+    try:
+        os.replace(temporary, receipt_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _default_data_dir() -> Path:
     return Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
 
@@ -130,11 +177,11 @@ def _validate_removable_dir(path: Path, *, kind: str, plugins_dir: Path, codex_h
         raise ValueError(f"Refusing to remove a symlink or reparse point as {kind}: {path}")
     resolved = path.resolve()
     plugins_dir = plugins_dir.resolve()
-    codex_home = codex_home.resolve()
+    codex_homes = (codex_home.resolve(), (Path.home() / ".codex").resolve())
     if (
         resolved == resolved.parent
         or resolved == Path.home().resolve()
-        or codex_home.is_relative_to(resolved)
+        or any(home.is_relative_to(resolved) for home in codex_homes)
         or plugins_dir.is_relative_to(resolved)
     ):
         raise ValueError(f"Refusing to remove a protected directory as {kind}: {path}")
@@ -142,7 +189,7 @@ def _validate_removable_dir(path: Path, *, kind: str, plugins_dir: Path, codex_h
         target_plugin = (plugins_dir / "agy-codex").resolve()
         if any(
             resolved.is_relative_to(protected) or protected.is_relative_to(resolved)
-            for protected in (target_plugin, plugins_dir, codex_home)
+            for protected in (target_plugin, plugins_dir, *codex_homes)
         ):
             raise ValueError(f"Refusing to remove a data directory overlapping the plugin or Codex home: {path}")
     if not resolved.exists():
@@ -205,14 +252,31 @@ def _has_worktrees(data_dir: Path) -> bool:
     )
 
 
-def _remove_managed_data(data_dir: Path, *, preserve_worktrees: bool) -> None:
+def _remove_managed_data(
+    data_dir: Path, *, preserve_worktrees: bool, codex_home: Path, installed_codex_home: Path | None,
+) -> None:
     for name in _DATA_FILES:
         item = data_dir / name
         if not _is_link_or_reparse_point(item) and item.is_file():
             item.unlink()
-    runs = data_dir / "runs"
-    if not _is_link_or_reparse_point(runs) and runs.is_dir() and runs.resolve().parent == data_dir:
-        shutil.rmtree(runs)
+    protect_private = _read_marker(data_dir / DATA_RECEIPT_FILENAME).get("protected_private_codex_home") is True
+    protected_homes = tuple(home.resolve() for home in (codex_home, installed_codex_home) if home is not None)
+    for name in _DATA_DIRS:
+        item = data_dir / name
+        safe_dir = not _is_link_or_reparse_point(item) and item.is_dir() and item.resolve().parent == data_dir
+        if name == "codex_home" and os.path.lexists(item):
+            if protect_private:
+                _safe_print(f"Preserved Codex home previously identified as personal: {item}")
+                continue
+            if not safe_dir or not _managed_private_home(item):
+                _safe_print(f"Preserved Codex home without a valid private ownership receipt: {item}")
+                continue
+        if not safe_dir:
+            continue
+        if any(home.is_relative_to(item.resolve()) or item.resolve().is_relative_to(home) for home in protected_homes):
+            _safe_print(f"Preserved directory overlapping a personal Codex home: {item}")
+            continue
+        shutil.rmtree(item)
     worktrees = data_dir / "worktrees"
     if preserve_worktrees:
         _safe_print(
@@ -225,7 +289,7 @@ def _remove_managed_data(data_dir: Path, *, preserve_worktrees: bool) -> None:
     if not _is_link_or_reparse_point(jobs) and jobs.is_dir() and not any(jobs.iterdir()):
         jobs.rmdir()
     # 保留归属收据，方便手动清理工作树或更新任务目录后再次卸载。
-    if not preserve_worktrees and not os.path.lexists(jobs) and _valid_data_receipt(data_dir):
+    if not preserve_worktrees and not protect_private and not os.path.lexists(jobs) and _valid_data_receipt(data_dir):
         (data_dir / DATA_RECEIPT_FILENAME).unlink()
     if any(data_dir.iterdir()):
         _safe_print(f"Preserved remaining files in plugin data directory: {data_dir}")
@@ -256,8 +320,28 @@ def main() -> int:
         plugins_dir / "agy-codex", kind="plugin directory", plugins_dir=plugins_dir, codex_home=codex_home
     )
     managed_files = _managed_plugin_paths(target_plugin) if target_plugin.exists() else None
+    installed_codex_home = None
+    installed_data_dir = None
     preserve_worktrees = False
-    if not args.keep_data:
+    if managed_files is not None:
+        install_receipt = _read_marker(target_plugin / INSTALL_RECEIPT_FILENAME)
+        home = install_receipt.get("codexHome")
+        if isinstance(home, str) and "\x00" not in home and Path(home).is_absolute():
+            installed_codex_home = Path(home).resolve()
+        raw_data_dir = install_receipt.get("dataDir")
+        if isinstance(raw_data_dir, str) and "\x00" not in raw_data_dir and Path(raw_data_dir).is_absolute():
+            installed_data_dir = Path(raw_data_dir)
+    if args.keep_data:
+        seen_data_dirs: set[Path] = set()
+        for candidate in (data_dir, installed_data_dir):
+            if candidate is None:
+                continue
+            key = candidate.absolute()
+            if key in seen_data_dirs:
+                continue
+            seen_data_dirs.add(key)
+            _protect_personal_home_for_next_uninstall(candidate, codex_home, installed_codex_home)
+    else:
         data_dir = _validate_removable_dir(data_dir, kind="data directory", plugins_dir=plugins_dir, codex_home=codex_home)
         preserve_worktrees = _has_worktrees(data_dir)
 
@@ -269,7 +353,8 @@ def main() -> int:
     if args.keep_data:
         _safe_print(f"Preserved plugin data directory: {data_dir}")
     elif data_dir.exists():
-        _remove_managed_data(data_dir, preserve_worktrees=preserve_worktrees)
+        _remove_managed_data(data_dir, preserve_worktrees=preserve_worktrees, codex_home=codex_home,
+                             installed_codex_home=installed_codex_home)
     else:
         _safe_print(f"Plugin data directory not present: {data_dir}")
 

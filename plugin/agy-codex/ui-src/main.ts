@@ -1,29 +1,33 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
 import type {
+  CloneDraftPayload,
   CloseRunPayload,
   CommandPreviewPayload,
   HistoryPayload,
   ListRunsPayload,
+  RetryRunPayload,
   RunSnapshot,
+  SendFollowupPayload,
   StartUserTaskPayload,
   StatsPayload,
+  ThreadGroupSummary,
   TimelineEvent,
   UpdateCheckPayload,
   UpdateStatusPayload,
   WorkbenchConfig,
   WorkbenchPayload,
 } from "./types";
-import { escapeHtml, formatDuration, getRunShortTitle, renderCodexToggleButton } from "./utils";
-import { renderHistoryView, type HistoryFilter } from "./views/history";
-import { isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning } from "./views/models";
-import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, type UserTaskDraft } from "./views/monitor";
+import { buildThreadGroups, createClientRequestId, escapeHtml, formatDuration, getRunShortTitle, groupRunning, MAX_RUN_IMAGES, renderCodexToggleButton, runThreadId } from "./utils";
+import { renderHistoryView, visibleHistorySessions, type HistoryFilter } from "./views/history";
+import { isBuiltinPreset, isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning } from "./views/models";
+import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, type PreservedCloneExtras, type UserTaskDraft } from "./views/monitor";
 import { renderStatsView } from "./views/stats";
-import { renderTraceView, type TraceViewState } from "./views/trace";
+import { canFollowup, renderTraceView, type FollowupDraft, type TraceViewState, type TransitionFeedback } from "./views/trace";
 
 const AuxPaneResponseSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const app = new App({ name: "Agy Codex", version: "1.5.0" }, {}, { autoResize: false });
+const app = new App({ name: "Agy Codex", version: "1.6.0" }, {}, { autoResize: false });
 
 if (typeof HTMLInputElement !== "undefined" && !("switch" in HTMLInputElement.prototype)) {
   document.documentElement.classList.add("no-native-switch");
@@ -50,6 +54,7 @@ let maxConcurrentRuns = 5;
 
 // Monitor / active trace state (strictly isolated from History!)
 let panelRuns: RunSnapshot[] = [];
+let monitorServerGroups: ThreadGroupSummary[] | undefined;
 let narrowPickerOpen = false;
 let activeRunId: string | null = null;
 let currentRun: RunSnapshot | null = null;
@@ -60,7 +65,14 @@ let monitorGroupOpenOverrides = new Map<string, boolean>();
 let traceExpandedOverrides = new Map<string, boolean>();
 let promptExpandedIds = new Set<string>();
 let provenanceExpandedIds = new Set<string>();
-let composerDrafts = new Map<string, string>();
+const followupDrafts = new Map<string, FollowupDraft>();
+// 响应丢失时复用幂等键，避免服务端重复创建轮次或 Worktree。
+const pendingRetryRequestIds = new Map<string, string>();
+const pendingFollowupRequestIds = new Map<string, { sig: string; requestId: string }>();
+let retrySending = false;
+let pendingWriteRetryRunId: string | null = null;
+let transitionFeedback: TransitionFeedback | null = null;
+let cloneLoading = false;
 let followupSending = false;
 let monitorUserPinnedToBottom = true;
 let monitorSavedScrollTop = 0;
@@ -77,6 +89,7 @@ let composerError: string | null = null;
 let composerCwdEdited = false;
 let composerDraft = blankUserTaskDraft();
 let composerTriggerId = "";
+let composerImageInput = "";
 
 // Timers & strict per-endpoint in-flight guards (zero polling when hidden!)
 let pollTimer: number | null = null;
@@ -282,6 +295,7 @@ function applyIncomingEvents(events: TimelineEvent[]): void {
 // 每次替换监控目标都使上一代请求失效，即使后来又切回同一任务。
 function resetMonitorSelection(runId: string | null, summary: RunSnapshot | null): number {
   const token = ++selectRunSeq;
+  if (activeRunId !== runId) pendingWriteRetryRunId = null;
   monitorSelectionPending = false;
   activeRunId = runId;
   currentRun = summary;
@@ -406,6 +420,10 @@ function getMonitorScopeInfo() {
   };
 }
 
+function getMonitorGroups(): ThreadGroupSummary[] {
+  return buildThreadGroups(panelRuns, monitorServerGroups);
+}
+
 function computeMonitorSnapshotSig(): string {
   const runsSig = panelRuns
     .map((r) => {
@@ -416,7 +434,8 @@ function computeMonitorSnapshotSig(): string {
       return `${r.run_id}:${r.status}:${r.closed ? 1 : 0}:${r.tokens_used ?? 0}:${seqOrBucket}:${runAlertSignature(r)}`;
     })
     .join(",");
-  return `${runsSig}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}|cwd=${defaultCwd}`;
+  const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}`).join(",");
+  return `${runsSig}|g=${groupSig}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}|cwd=${defaultCwd}`;
 }
 
 async function fetchIncrementalEvents(): Promise<void> {
@@ -474,6 +493,7 @@ async function fetchIncrementalEvents(): Promise<void> {
 function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configReadSeq?: number): void {
   if (Array.isArray(data.runs)) {
     panelRuns = data.runs;
+    monitorServerGroups = data.groups;
   }
   if (typeof data.active_runs === "number") {
     activeRunsCount = data.active_runs;
@@ -536,13 +556,17 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
     if (res?.isError || !Array.isArray(data?.runs)) {
       throw new Error(extractToolErrorMessage(res, "任务列表接口返回空数据"));
     }
-    // 新建或追问已返回更新的列表时，不让旧的列表请求覆盖它。
-    if (listReadSeq === monitorRunMutationSeq) {
-      applyRunListMetadata(data, configReadSeq);
-      if (data.scope_session_id === (parentSid ?? null) && typeof data.default_cwd === "string") {
-        setDefaultCwd(data.default_cwd);
-      }
+    // 列表请求期间如果发生续接、归档或范围切换，不覆盖较新的本地状态。
+    if (listReadSeq !== monitorRunMutationSeq) return;
+    const oldHeadGroup = getMonitorGroups().find((group) => group.head_run_id === activeRunId);
+    applyRunListMetadata(data, configReadSeq);
+    if (data.scope_session_id === (parentSid ?? null) && typeof data.default_cwd === "string") {
+      setDefaultCwd(data.default_cwd);
     }
+    const groups = getMonitorGroups();
+    const nextHeadGroup = oldHeadGroup && groups.find((group) => group.thread_group_id === oldHeadGroup.thread_group_id);
+    const followedId = nextHeadGroup && oldHeadGroup && nextHeadGroup.head_run_id !== oldHeadGroup.head_run_id
+      ? nextHeadGroup.head_run_id : null;
 
     let focusedChanged = false;
     if (panelRuns.length === 0) {
@@ -551,12 +575,13 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
       }
       if (focusedChanged) resetMonitorSelection(null, null);
       narrowPickerOpen = false;
-    } else if (!activeRunId || !panelRuns.some((r) => r.run_id === activeRunId)) {
+    } else if (followedId || !activeRunId || !panelRuns.some((r) => r.run_id === activeRunId)) {
+      const nextId = followedId || groups[0].head_run_id;
       if (force || activeTab === "subagents") {
-        await selectRun(panelRuns[0].run_id, force);
+        await selectRun(nextId, force);
         return;
       }
-      resetMonitorSelection(panelRuns[0].run_id, panelRuns[0]);
+      resetMonitorSelection(nextId, panelRuns.find((run) => run.run_id === nextId) ?? null);
       focusedChanged = true;
     } else if (force) {
       await selectRun(activeRunId, true);
@@ -626,6 +651,7 @@ async function selectRun(runId: string, force = false): Promise<void> {
 }
 
 function applyArchiveResult(data: CloseRunPayload, closedIds: string[]): void {
+  monitorRunMutationSeq++;
   const closed = new Set(closedIds);
   applyRunListMetadata({ ...data, runs: (data.runs ?? panelRuns).filter((run) => !closed.has(run.run_id)) });
   if (typeof data.closed_24h_count !== "number") closed24hCount += closed.size;
@@ -646,9 +672,9 @@ async function handleCloseRun(runId: string): Promise<void> {
       throw new Error(extractToolErrorMessage(res, "服务端未确认此任务已归档"));
     }
     applyArchiveResult(data, data.closed_ids);
-    if (activeRunId === runId) {
+    if (!panelRuns.some((r) => r.run_id === activeRunId)) {
       if (panelRuns.length > 0) {
-        await selectRun(panelRuns[0].run_id);
+        await selectRun(getMonitorGroups()[0].head_run_id);
       } else {
         resetMonitorSelection(null, null);
         syncPollingTimers();
@@ -668,7 +694,7 @@ async function handleCloseRun(runId: string): Promise<void> {
 }
 
 async function handleCloseAllFinished(): Promise<void> {
-  const finishedCount = panelRuns.filter((r) => r.status !== "running").length;
+  const finishedCount = getMonitorGroups().filter((group) => !groupRunning(group)).length;
   if (finishedCount === 0) {
     showToast("当前没有已完成的子 Agent 需要归档");
     return;
@@ -687,7 +713,7 @@ async function handleCloseAllFinished(): Promise<void> {
     const closedCount = data.closed_ids.length;
     if (!panelRuns.some((r) => r.run_id === activeRunId)) {
       if (panelRuns.length > 0) {
-        await selectRun(panelRuns[0].run_id);
+        await selectRun(getMonitorGroups()[0].head_run_id);
       } else {
         resetMonitorSelection(null, null);
         syncPollingTimers();
@@ -712,12 +738,16 @@ async function handleReopenRun(runId: string): Promise<void> {
       arguments: { run_id: runId },
     });
     const run = res?.structuredContent as RunSnapshot | undefined;
+    if (res?.isError) throw new Error(extractToolErrorMessage(res, "服务端未确认恢复"));
     activeTab = "subagents";
     if (run?.run_id) {
+      monitorRunMutationSeq++;
+      revealMonitorRunScope(run);
       panelRuns = [run, ...panelRuns.filter((r) => r.run_id !== run.run_id)];
       activeRunsCount = panelRuns.filter((r) => r.status === "running").length;
       await selectRun(run.run_id);
       showToast(`已将「${getRunShortTitle(run)}」恢复到活跃监控标签栏`);
+      void refreshMonitorRuns();
     } else {
       await refreshMonitorRuns();
       await selectRun(runId);
@@ -835,7 +865,7 @@ async function loadHistory(focusRunId?: string): Promise<void> {
       if (typeof data.retention_hours === "number") {
         retentionHours = data.retention_hours;
       }
-      const sessions = data.sessions || [];
+      const sessions = visibleHistorySessions(data, historyFilter);
       if (openSessionIds.size === 0 && sessions.length > 0) {
         openSessionIds.add(sessions[0].session_id);
       }
@@ -847,7 +877,7 @@ async function loadHistory(focusRunId?: string): Promise<void> {
       }
       const flatRuns = sessions.flatMap((s) => s.runs || []);
       if (!historySelectedRunId || !flatRuns.some((r) => r.run_id === historySelectedRunId)) {
-        historySelectedRunId = flatRuns[0]?.run_id || null;
+        historySelectedRunId = sessions[0]?.groups[0]?.head_run_id ?? null;
       }
       if (historySelectedRunId) {
         const target = flatRuns.find((r) => r.run_id === historySelectedRunId) || null;
@@ -874,8 +904,9 @@ async function loadHistory(focusRunId?: string): Promise<void> {
 
 async function loadHistoryRunDetail(runId: string): Promise<void> {
   const detailToken = ++historyDetailSeq;
+  if (historySelectedRunId !== runId) pendingWriteRetryRunId = null;
   historySelectedRunId = runId;
-  const flatRuns = (historyPayload?.sessions || []).flatMap((s) => s.runs || []);
+  const flatRuns = visibleHistorySessions(historyPayload, historyFilter).flatMap((s) => s.runs);
   const summaryRun = flatRuns.find((r) => r.run_id === runId) || null;
   if (historyTimelineRunId !== runId) {
     historySelectedRunDetail = summaryRun;
@@ -898,8 +929,8 @@ async function loadHistoryRunDetail(runId: string): Promise<void> {
     if (detailToken !== historyDetailSeq || historySelectedRunId !== runId) return;
     const detail = res?.structuredContent as RunSnapshot | undefined;
     if (detail?.run_id === runId) {
-      historySelectedRunDetail = detail;
-      populateHistoryTimelineFromRun(detail);
+      historySelectedRunDetail = { ...summaryRun, ...detail };
+      populateHistoryTimelineFromRun(historySelectedRunDetail);
     } else {
       historySelectedRunDetail = summaryRun;
       populateHistoryTimelineFromRun(summaryRun);
@@ -1009,7 +1040,8 @@ async function handleManualRefresh(): Promise<void> {
   try {
     if (tab === "subagents") {
       await refreshMonitorRuns(true);
-      message = `已刷新活跃监控 (${panelRuns.length} 个任务 | ${activeRunsCount} 运行中)`;
+      const groups = getMonitorGroups();
+      message = `已刷新活跃监控 (${groups.length} 个线程 | ${groups.filter(groupRunning).length} 运行中)`;
     } else if (tab === "history") {
       await refreshHistory(undefined, true);
       if (historyLoadError) throw new Error(historyLoadError);
@@ -1036,7 +1068,10 @@ async function handleManualRefresh(): Promise<void> {
 }
 
 function blankUserTaskDraft(): UserTaskDraft {
-  return { prompt: "", cwd: "", model: "", effort: "", mode: "write", worktree: "", persist: true };
+  return {
+    prompt: "", cwd: "", model: "", effort: "", mode: "write", worktree: "", persist: true,
+    preset: "", images: [], cloned_from_run_id: null, preservedExtras: {}, clonedAddDirs: [], allowClonedAddDirs: false,
+  };
 }
 
 function setDefaultCwd(cwd: string): void {
@@ -1052,14 +1087,18 @@ function getComposerModels() {
   return (workbenchData?.models ?? []).filter((model) => !model.excluded && !model.orchestrator_excluded);
 }
 
-function openComposer(trigger: HTMLElement): void {
+function getComposerPresets() {
+  return workbenchData?.presets ?? {};
+}
+
+function openComposer(trigger?: HTMLElement): void {
   if (composerOpen) {
     document.getElementById("composer-prompt")?.focus();
     return;
   }
   narrowPickerOpen = false;
   composerOpen = true;
-  composerTriggerId = trigger.id;
+  composerTriggerId = trigger?.id ?? "";
   render();
   document.getElementById("composer-prompt")?.focus();
   if (!workbenchData) {
@@ -1087,11 +1126,17 @@ async function submitUserTask(): Promise<void> {
   const cwd = draft.cwd.trim();
   const normalizedCwd = cwd.replace(/\\/g, "/");
   const isAbsolute = cwd.startsWith("/") || /^[A-Za-z]:[/]/.test(normalizedCwd) || /^[/]{2}[^/]+[/][^/]+/.test(normalizedCwd);
-  const unavailableModel = Boolean(draft.model) && !getComposerModels().some((model) => model.slug === draft.model);
-  if (!prompt || !isAbsolute || unavailableModel) {
-    composerError = !prompt ? "请输入任务指令。" : !isAbsolute ? "请输入有效的工作目录绝对路径。" : "当前模型已不可用，请重新选择。";
+  // 冻结契约可能包含目录列表中没有的显式模型；沿用时由后端重新核验策略。
+  const unavailableModel = !draft.cloned_from_run_id && Boolean(draft.model) && !getComposerModels().some((model) => model.slug === draft.model);
+  const unavailablePreset = Boolean(draft.preset) && !Object.prototype.hasOwnProperty.call(getComposerPresets(), draft.preset);
+  if (!prompt || !isAbsolute || unavailableModel || unavailablePreset) {
+    const [field, message] = !prompt ? ["prompt", "请输入任务指令。"]
+      : !isAbsolute ? ["cwd", "请输入有效的工作目录绝对路径。"]
+      : unavailableModel ? ["model", "当前模型已不可用，请重新选择。"]
+      : ["preset", "原角色预设不可用，请选择其他预设或继承默认。"];
+    composerError = message;
     render();
-    document.getElementById(!prompt ? "composer-prompt" : !isAbsolute ? "composer-cwd" : "composer-model")?.focus();
+    document.getElementById(`composer-${field}`)?.focus();
     return;
   }
 
@@ -1100,12 +1145,19 @@ async function submitUserTask(): Promise<void> {
   render();
   let started = false;
   try {
-    const parentSid = activeScopeParentSessionId();
+    const parentSid = draft.conversation_id ?? activeScopeParentSessionId();
+    const parentTitle = draft.conversation_title ?? (parentSid === scopeSessionId ? scopeSessionTitle : null);
+    const extras = Object.fromEntries(Object.entries(draft.preservedExtras).filter(([, value]) => value != null));
     const res = await app.callServerTool({
       name: "start_user_task",
       arguments: {
-        prompt, cwd, mode: draft.mode, persist: draft.persist, raw: true,
-        ...(parentSid ? { conversation_id: parentSid, ...(scopeSessionTitle ? { conversation_title: scopeSessionTitle } : {}) } : {}),
+        ...extras,
+        prompt, cwd, mode: draft.preset === "adversarial-review" ? "read-only" : draft.mode, persist: draft.persist, raw: true,
+        ...(parentSid ? { conversation_id: parentSid, ...(parentTitle ? { conversation_title: parentTitle } : {}) } : {}),
+        ...(draft.preset ? { preset: draft.preset } : {}),
+        ...(draft.images.length ? { images: draft.images } : {}),
+        ...(draft.cloned_from_run_id ? { cloned_from_run_id: draft.cloned_from_run_id } : {}),
+        ...(draft.allowClonedAddDirs && draft.clonedAddDirs.length ? { add_dir: draft.clonedAddDirs } : {}),
         ...(draft.model ? { model: draft.model } : {}),
         ...(draft.effort ? { effort: draft.effort } : {}),
         ...(draft.worktree.trim() ? { worktree: draft.worktree.trim() } : {}),
@@ -1121,22 +1173,28 @@ async function submitUserTask(): Promise<void> {
       global_active_runs,
       total_unclosed_runs,
       other_sessions_runs,
-      scope_session_id: _scopeSid,
+      groups,
+      scope_session_id: resultScopeSid,
       ...newRun
     } = data;
     composerOpen = false;
     composerCwdEdited = false;
     composerDraft = blankUserTaskDraft();
+    composerImageInput = "";
     activeTab = "subagents";
     monitorRunMutationSeq++;
-    panelRuns = Array.isArray(runs) && runs.some((run) => run.run_id === newRun.run_id)
-      ? runs.map((run) => run.run_id === newRun.run_id ? { ...run, ...newRun } : run)
-      : [newRun, ...(runs ?? panelRuns).filter((run) => run.run_id !== newRun.run_id)];
-    activeRunsCount = active_runs;
+    revealMonitorRunScope(newRun);
+    const matchingScope = (resultScopeSid ?? null) === (activeScopeParentSessionId() ?? null);
+    if (matchingScope) monitorServerGroups = groups;
+    const scopedRuns = matchingScope ? runs : undefined;
+    panelRuns = Array.isArray(scopedRuns) && scopedRuns.some((run) => run.run_id === newRun.run_id)
+      ? scopedRuns.map((run) => run.run_id === newRun.run_id ? { ...run, ...newRun } : run)
+      : [newRun, ...(scopedRuns ?? panelRuns).filter((run) => run.run_id !== newRun.run_id)];
+    activeRunsCount = matchingScope ? active_runs : panelRuns.filter((run) => run.status === "running").length;
     if (typeof global_active_runs === "number") globalActiveRuns = global_active_runs;
     else globalActiveRuns = Math.max(globalActiveRuns, active_runs);
     if (typeof total_unclosed_runs === "number") totalUnclosedRuns = total_unclosed_runs;
-    if (typeof other_sessions_runs === "number") otherSessionsRuns = other_sessions_runs;
+    if (matchingScope && typeof other_sessions_runs === "number") otherSessionsRuns = other_sessions_runs;
     maxConcurrentRuns = max_concurrent_runs;
     resetMonitorSelection(newRun.run_id, newRun);
     resetRunTimeline(newRun);
@@ -1147,8 +1205,19 @@ async function submitUserTask(): Promise<void> {
   } finally {
     composerSending = false;
     render();
-    if (started) showToast("已发起 Codex 直连会话");
+    if (started) {
+      showToast("已发起 Codex 直连会话");
+      void refreshMonitorRuns();
+    }
   }
+}
+
+function addRunImage(images: string[], value: string): string[] {
+  const path = value.trim();
+  if (!path || /^(?:https?:|data:|file:)/i.test(path)) throw new Error("请输入本地图片路径，而不是 URL。");
+  if (images.length >= MAX_RUN_IMAGES) throw new Error(`最多只能添加 ${MAX_RUN_IMAGES} 张图片。`);
+  if (images.includes(path)) throw new Error("此图片路径已添加。");
+  return [...images, path];
 }
 
 function bindComposer(): void {
@@ -1165,14 +1234,51 @@ function bindComposer(): void {
   for (const eventType of ["input", "change"]) {
     form.addEventListener(eventType, (event) => {
       if (event.target === cwd) composerCwdEdited = true;
-      composerDraft = {
+      const preset = read<HTMLSelectElement>("preset");
+      const presetChanged = event.target === preset && eventType === "change";
+      const lockMode = preset.value === "adversarial-review" ||
+        (presetChanged && getComposerPresets()[preset.value]?.mode === "read-only");
+      Object.assign(composerDraft, {
         prompt: prompt.value, cwd: cwd.value, model: read("model").value,
-        effort: read("effort").value, worktree: read("worktree").value,
-        mode: read("mode").value === "read-only" ? "read-only" : "write",
+        effort: read("effort").value, worktree: read("worktree").value, preset: preset.value,
+        mode: lockMode || read("mode").value === "read-only" ? "read-only" : "write",
         persist: read<HTMLInputElement>("persist").checked,
-      };
+        allowClonedAddDirs: form.querySelector<HTMLInputElement>("#composer-allow-add-dirs")?.checked === true,
+      });
+      if (presetChanged) render();
     });
   }
+  const imageInput = read<HTMLInputElement>("image-input");
+  imageInput.addEventListener("input", () => { composerImageInput = imageInput.value; });
+  const addImage = () => {
+    if (!imageInput.value.trim() || composerSending) return;
+    try {
+      composerDraft.images = addRunImage(composerDraft.images, imageInput.value);
+      composerImageInput = "";
+      composerError = null;
+    } catch (err) {
+      composerError = errorText(err);
+    }
+    render();
+    document.getElementById("composer-image-input")?.focus();
+  };
+  document.getElementById("composer-add-image-btn")?.addEventListener("click", addImage);
+  imageInput.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    addImage();
+  });
+  form.querySelectorAll<HTMLElement>("[data-composer-del-image]").forEach((button) => {
+    button.addEventListener("click", () => {
+      composerDraft.images = composerDraft.images.filter((_, index) => index !== Number(button.dataset.composerDelImage));
+      render();
+      document.getElementById("composer-image-input")?.focus();
+    });
+  });
+  document.getElementById("composer-clear-extras")?.addEventListener("click", () => {
+    composerDraft.preservedExtras = {};
+    render();
+  });
   prompt.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
       event.preventDefault();
@@ -1184,6 +1290,215 @@ function bindComposer(): void {
     void submitUserTask();
   });
   document.getElementById("cancel-user-task-btn")?.addEventListener("click", closeComposer);
+}
+
+function revealMonitorRunScope(run: RunSnapshot): void {
+  if (activeScopeParentSessionId() && activeScopeParentSessionId() !== run.parent_session_id) {
+    scopeMode = "all";
+    setDefaultCwd("");
+  }
+}
+
+function focusTransitionRun(run: RunSnapshot): void {
+  activeTab = "subagents";
+  narrowPickerOpen = false;
+  revealMonitorRunScope(run);
+  monitorRunMutationSeq++;
+  const oldGroup = getMonitorGroups().find((group) => group.thread_group_id === runThreadId(run));
+  panelRuns = [run, ...panelRuns.filter((previous) => previous.run_id !== run.run_id)];
+  // 本地先合并新 head，保留截断列表中的总轮数，随后从服务端对账。
+  if (run.thread_group_id) {
+    const group = buildThreadGroups(panelRuns).find((item) => item.thread_group_id === run.thread_group_id)!;
+    const replacement = { ...group, turn_count: Math.max(group.turn_count, oldGroup?.turn_count ?? 0, run.turn_index ?? 1) };
+    monitorServerGroups = [...(monitorServerGroups ?? []).filter((item) => item.thread_group_id !== group.thread_group_id), replacement];
+  }
+  activeRunsCount = panelRuns.filter((item) => item.status === "running").length;
+  resetMonitorSelection(run.run_id, run);
+  resetRunTimeline(run);
+  syncPollingTimers();
+  void refreshMonitorRuns(true).catch((err) => showToast(`新轮次已启动，刷新失败: ${errorText(err)}`));
+}
+
+function findActionRun(runId: string): RunSnapshot | undefined {
+  if (activeTab === "history") {
+    if (historySelectedRunDetail?.run_id === runId) return historySelectedRunDetail;
+    return visibleHistorySessions(historyPayload, historyFilter).flatMap((session) => session.runs)
+      .find((run) => run.run_id === runId);
+  }
+  return currentRun?.run_id === runId ? currentRun : panelRuns.find((run) => run.run_id === runId);
+}
+
+async function submitFollowup(run: RunSnapshot, draft: FollowupDraft): Promise<void> {
+  const group = getMonitorGroups().find((item) => item.runs.some((turn) => turn.run_id === run.run_id));
+  const prompt = draft.prompt.trim();
+  if (followupSending || !prompt || activeRunId !== run.run_id || !canFollowup(run, group)) return;
+  const images = draft.images;
+  const sig = JSON.stringify([prompt, images]);
+  const pending = pendingFollowupRequestIds.get(run.run_id);
+  const requestId = pending?.sig === sig ? pending.requestId : createClientRequestId();
+  pendingFollowupRequestIds.set(run.run_id, { sig, requestId });
+  followupSending = true;
+  transitionFeedback = null;
+  render();
+  try {
+    const res = await app.callServerTool({ name: "send_followup", arguments: {
+      run_id: run.run_id, prompt, request_id: requestId,
+      ...(images.length ? { images } : {}),
+    } });
+    const result = res?.structuredContent as SendFollowupPayload | undefined;
+    if (typeof result?.ok === "boolean") pendingFollowupRequestIds.delete(run.run_id);
+    if (result?.ok === false && result.reason_code === "idempotency_conflict") {
+      throw new Error(`${result.error} 请再次点击「原线程回复」。`);
+    }
+    if (res?.isError || result?.ok !== true || !result.run_id) {
+      throw new Error(extractToolErrorMessage(res, "服务端未返回新轮次"));
+    }
+    if (!resourcesActive || viewMode !== "panel") return;
+    const { ok: _ok, active_runs, max_concurrent_runs, ...snapshot } = result;
+    if (typeof active_runs === "number") globalActiveRuns = active_runs;
+    if (typeof max_concurrent_runs === "number") maxConcurrentRuns = max_concurrent_runs;
+    followupDrafts.delete(runThreadId(run));
+    focusTransitionRun({ origin: run.origin, raw: run.raw, ...snapshot });
+    showToast("已在原 Codex 线程发起新轮次");
+  } catch (err) {
+    transitionFeedback = { runId: run.run_id, error: `原线程回复失败: ${errorText(err)}` };
+  } finally {
+    followupSending = false;
+    render();
+  }
+}
+
+async function submitRetry(runId: string, confirmed: boolean): Promise<void> {
+  const run = findActionRun(runId);
+  if (retrySending || !run || run.expired || run.status === "running") return;
+  if (run.mode !== "read-only" && (!confirmed || pendingWriteRetryRunId !== runId)) {
+    pendingWriteRetryRunId = runId;
+    transitionFeedback = null;
+    render();
+    return;
+  }
+  const requestId = pendingRetryRequestIds.get(runId) ?? createClientRequestId();
+  pendingRetryRequestIds.set(runId, requestId);
+  pendingWriteRetryRunId = null;
+  transitionFeedback = null;
+  retrySending = true;
+  render();
+  try {
+    const res = await app.callServerTool({ name: "retry_run", arguments: { run_id: runId, request_id: requestId } });
+    const result = res?.structuredContent as RetryRunPayload | undefined;
+    if (typeof result?.ok === "boolean") pendingRetryRequestIds.delete(runId);
+    if (result?.ok === false && result.reason_code === "idempotency_conflict") {
+      throw new Error(`${result.error} 请再次点击「原参数重试」。`);
+    }
+    if (result?.ok === false && result.reason_code === "non_git_write_retry_requires_clone") {
+      transitionFeedback = { runId, error: `非 Git 工作目录不能安全地独立重试。${result.error}`, offerClone: true };
+      return;
+    }
+    if (res?.isError || result?.ok !== true || !result.run_id) throw new Error(extractToolErrorMessage(res, "服务端未返回重试轮次"));
+    if (!resourcesActive || viewMode !== "panel") return;
+    focusTransitionRun(result);
+    showToast("已按原参数发起重试");
+  } catch (err) {
+    transitionFeedback = { runId, error: `原参数重试失败: ${errorText(err)}` };
+  } finally {
+    retrySending = false;
+    render();
+  }
+}
+
+async function loadCloneDraft(runId: string): Promise<void> {
+  const sourceRun = findActionRun(runId);
+  if (cloneLoading || composerSending || sourceRun?.expired) return;
+  cloneLoading = true;
+  transitionFeedback = null;
+  try {
+    const res = await app.callServerTool({ name: "get_clone_draft", arguments: { run_id: runId } });
+    const result = res?.structuredContent as CloneDraftPayload | undefined;
+    if (res?.isError || !result?.ok || !result.draft) throw new Error(extractToolErrorMessage(res, "服务端未返回冻结契约"));
+    if (!resourcesActive || viewMode !== "panel" || composerSending) return;
+    const draft = result.draft;
+    const preservedExtras: PreservedCloneExtras = {
+      provider: draft.provider, config_mode: draft.config_mode, search: draft.search, timeout: draft.timeout,
+      title: draft.title, role: draft.role, context_files: draft.context_files,
+      acceptance_criteria: draft.acceptance_criteria, non_goals: draft.non_goals,
+    };
+    composerDraft = {
+      ...blankUserTaskDraft(),
+      prompt: draft.prompt ?? "", cwd: draft.cwd ?? "", model: draft.model ?? "", effort: draft.effort ?? "",
+      mode: draft.mode ?? (sourceRun?.mode === "read-only" ? "read-only" : "write"),
+      worktree: draft.worktree ?? "", persist: typeof draft.persist === "boolean" ? draft.persist : true,
+      preset: draft.preset ?? "", images: Array.isArray(draft.images) ? draft.images.slice(0, MAX_RUN_IMAGES) : [],
+      cloned_from_run_id: draft.cloned_from_run_id || runId, preservedExtras,
+      clonedAddDirs: Array.isArray(draft.add_dir) ? [...draft.add_dir] : [], allowClonedAddDirs: false,
+      conversation_id: draft.conversation_id, conversation_title: draft.conversation_title,
+    };
+    composerCwdEdited = true;
+    composerImageInput = "";
+    composerError = null;
+    composerOpen = false;
+    pendingWriteRetryRunId = null;
+    const wasHistory = activeTab === "history";
+    activeTab = "subagents";
+    if (wasHistory && activeRunId) void selectRun(activeRunId);
+    syncPollingTimers();
+    openComposer();
+  } catch (err) {
+    transitionFeedback = { runId, error: `加载新建草稿失败: ${errorText(err)}` };
+    render();
+  } finally {
+    cloneLoading = false;
+  }
+}
+
+function bindFollowup(): void {
+  const form = document.querySelector<HTMLFormElement>("[data-followup-form]");
+  const runId = form?.dataset.followupForm;
+  const run = runId ? findActionRun(runId) : undefined;
+  if (!form || !run) return;
+  const key = runThreadId(run);
+  const saveDraft = (update: Partial<FollowupDraft>) => {
+    const draft = followupDrafts.get(key) ?? { prompt: "", images: [] };
+    const next = { ...draft, ...update };
+    followupDrafts.set(key, next);
+    return next;
+  };
+  const prompt = form.querySelector<HTMLInputElement>("[data-followup-input]")!;
+  prompt.addEventListener("input", () => saveDraft({ prompt: prompt.value }));
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void submitFollowup(run, saveDraft({ prompt: prompt.value }));
+  });
+  const imageInput = form.querySelector<HTMLInputElement>("#followup-image-input");
+  imageInput?.addEventListener("input", () => saveDraft({ imageInput: imageInput.value }));
+  document.getElementById("followup-toggle-images")?.addEventListener("click", () => {
+    const draft = saveDraft({ imagesOpen: !followupDrafts.get(key)?.imagesOpen });
+    render();
+    if (draft.imagesOpen) document.getElementById("followup-image-input")?.focus();
+  });
+  const addImage = () => {
+    if (followupSending || !imageInput?.value.trim()) return;
+    try {
+      saveDraft({ images: addRunImage(followupDrafts.get(key)?.images ?? [], imageInput.value), imageInput: "" });
+      transitionFeedback = null;
+    } catch (err) {
+      transitionFeedback = { runId: run.run_id, error: errorText(err) };
+    }
+    render();
+    document.getElementById("followup-image-input")?.focus();
+  };
+  document.getElementById("followup-add-image")?.addEventListener("click", addImage);
+  imageInput?.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    addImage();
+  });
+  form.querySelectorAll<HTMLElement>("[data-followup-del-image]").forEach((button) => {
+    button.addEventListener("click", () => {
+      saveDraft({ images: (followupDrafts.get(key)?.images ?? []).filter((_, index) => index !== Number(button.dataset.followupDelImage)) });
+      render();
+      document.getElementById("followup-image-input")?.focus();
+    });
+  });
 }
 
 type UpdateCheckArgs = {
@@ -1439,6 +1754,9 @@ function syncDraftFromDom(): void {
       workbenchDraft.defaults.config_mode = cm;
     }
 
+    const storageMode = val("cfg-map-storage-mode");
+    workbenchDraft.mapping.subagent_storage_mode = storageMode === "shared" ? "shared" : "private";
+
     const catMode = val("cfg-map-catalog-mode");
     if (catMode === "auto" || catMode === "custom" || catMode === "off") {
       workbenchDraft.mapping.catalog_mode = catMode;
@@ -1490,7 +1808,7 @@ function syncDraftFromDom(): void {
   document.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-preset-field]").forEach((el) => {
     const pname = el.getAttribute("data-preset-name");
     const field = el.getAttribute("data-preset-field");
-    if (!pname || !field || !workbenchDraft?.presets[pname]) return;
+    if (el.disabled || !pname || !field || !workbenchDraft?.presets[pname]) return;
     const v = el.value.trim();
     if (field === "model") workbenchDraft.presets[pname].model = v || null;
     else if (field === "provider") workbenchDraft.presets[pname].provider = v || null;
@@ -1544,6 +1862,7 @@ async function openFileInAuxPane(filePath: string): Promise<void> {
 
 function switchTab(tab: PanelTab, focusHistoryRunId?: string): void {
   const wasMonitoring = activeTab === "subagents";
+  pendingWriteRetryRunId = null;
   activeTab = tab;
   if (tab !== "subagents") narrowPickerOpen = false;
   if (tab === "history") {
@@ -1572,7 +1891,10 @@ function getMonitorTraceViewState(): TraceViewState {
     traceExpandedOverrides,
     promptExpandedIds,
     provenanceExpandedIds,
-    composerDrafts,
+    followupDrafts,
+    retrySending,
+    pendingWriteRetryRunId,
+    transitionFeedback,
     followupSending,
     userPinnedToBottom: monitorUserPinnedToBottom,
     canSendMessage: canSendMessage(),
@@ -1590,7 +1912,10 @@ function getHistoryTraceViewState(): TraceViewState {
     traceExpandedOverrides,
     promptExpandedIds,
     provenanceExpandedIds,
-    composerDrafts,
+    followupDrafts,
+    retrySending,
+    pendingWriteRetryRunId,
+    transitionFeedback,
     followupSending: false,
     userPinnedToBottom: false,
     canSendMessage: false,
@@ -1810,6 +2135,10 @@ function render(): void {
   const composerFocus = wasFocused && composerBox?.contains(wasFocused) ? wasFocused.id : "";
   const composerSelection = composerFocus && (wasFocused instanceof HTMLInputElement || wasFocused instanceof HTMLTextAreaElement)
     ? [wasFocused.selectionStart, wasFocused.selectionEnd] : null;
+  const turnStripFocus = wasFocused?.closest(".turn-strip") instanceof HTMLElement;
+  const followupFocus = wasFocused?.closest("[data-followup-form]") ? wasFocused.id : "";
+  const followupSelection = followupFocus && wasFocused instanceof HTMLInputElement
+    ? [wasFocused.selectionStart, wasFocused.selectionEnd] : null;
   const switcherFocusId = wasFocused?.closest(".narrow-agent-switcher-bar") ? wasFocused.id : "";
   const wideTabFocusId = wasFocused?.closest("#wide-agent-tablist") ? wasFocused.id : "";
   const pickerScroll = document.getElementById("narrow-agent-popover")?.scrollTop ?? 0;
@@ -1835,7 +2164,7 @@ function render(): void {
       bindInteractions();
       return;
     }
-    root.innerHTML = renderTraceView(currentRun, getMonitorTraceViewState(), { readOnly: false });
+    root.innerHTML = renderTraceView(currentRun, getMonitorTraceViewState(), { inline: true });
     bindInteractions();
     restoreTimelineScroll();
     return;
@@ -1849,7 +2178,8 @@ function render(): void {
     models: "模型与配置",
   };
 
-  const wideTablistHtml = renderMonitorTablist(panelRuns, activeRunId, "wide", retentionHours);
+  const groups = getMonitorGroups();
+  const wideTablistHtml = renderMonitorTablist(groups, activeRunId, "wide", retentionHours);
 
   const scopeInfo = getMonitorScopeInfo();
   const narrowScopePillHtml = isMonitor && scopeSessionId
@@ -1876,7 +2206,7 @@ function render(): void {
   const topbarHtml = `<div class="topbar">
     <div class="narrow-subpage-bar">
       ${isMonitor
-        ? `<span class="narrow-monitor-title">${subTitleMap.subagents}</span><span class="tab-count-pill tabular-nums" title="当前视图任务数量">${panelRuns.length}</span>${narrowScopePillHtml}`
+        ? `<span class="narrow-monitor-title">${subTitleMap.subagents}</span><span class="tab-count-pill tabular-nums" title="当前视图线程组数量">${groups.length}</span>${narrowScopePillHtml}`
         : `<button type="button" id="narrow-back-btn" class="btn btn-sm">← 返回监控</button><span class="narrow-subpage-title">${subTitleMap[activeTab]}</span>`}
     </div>
 
@@ -1953,7 +2283,7 @@ function render(): void {
   let bodyHtml = "";
   if (activeTab === "subagents") {
     bodyHtml = renderMonitorView({
-      runs: panelRuns,
+      groups,
       activeRunId,
       currentRun,
       traceState: getMonitorTraceViewState(),
@@ -1962,6 +2292,9 @@ function render(): void {
       composer: composerOpen ? {
         draft: getComposerDraft(),
         models: getComposerModels(),
+        presets: getComposerPresets(),
+        efforts: workbenchData?.standard_efforts ?? ["low", "medium", "high", "xhigh"],
+        imageInput: composerImageInput,
         sending: composerSending,
         error: composerError,
       } : null,
@@ -2007,7 +2340,7 @@ function render(): void {
     });
   }
 
-  const narrowSwitcherHtml = isMonitor ? renderNarrowAgentSwitcher(panelRuns, activeRunId, narrowPickerOpen, scopeInfo) : "";
+  const narrowSwitcherHtml = isMonitor ? renderNarrowAgentSwitcher(groups, activeRunId, narrowPickerOpen, scopeInfo) : "";
   root.innerHTML = `${topbarHtml}<div id="panel-update-region">${renderUpdateBanner()}</div>${narrowSwitcherHtml}${pausedBannerHtml}${wideStripHtml}<div class="panel-body">${bodyHtml}</div>`;
   bindInteractions();
   restoreTimelineScroll();
@@ -2024,6 +2357,14 @@ function render(): void {
         composerSelection && composerSelection[0] !== null && composerSelection[1] !== null) {
       field.setSelectionRange(composerSelection[0], composerSelection[1]);
     }
+  } else if (turnStripFocus) {
+    document.querySelector<HTMLElement>(".turn-strip .turn-pill.is-active")?.focus({ preventScroll: true });
+  } else if (followupFocus && trace?.dataset.traceRun === activeRunId) {
+    const field = document.getElementById(followupFocus);
+    field?.focus({ preventScroll: true });
+    if (field instanceof HTMLInputElement && followupSelection?.[0] != null && followupSelection[1] != null) {
+      field.setSelectionRange(followupSelection[0], followupSelection[1]);
+    }
   } else if (switcherFocusId) {
     const button = document.getElementById(switcherFocusId) ??
       (narrowPickerOpen ? document.querySelector<HTMLElement>('#narrow-agent-options [aria-selected="true"]') : null) ??
@@ -2038,7 +2379,8 @@ function restoreTimelineScroll(): void {
   const box = document.getElementById("timeline-box");
   if (!box) return;
   if (viewMode === "panel" && activeTab === "history") {
-    box.scrollTop = historySavedScrollTop;
+    const displayedRunId = box.closest<HTMLElement>(".trace-shell")?.dataset.traceRun;
+    box.scrollTop = displayedRunId === historySelectedRunId ? historySavedScrollTop : 0;
   } else if (monitorUserPinnedToBottom && currentRun?.status === "running" && (viewMode === "inline" || activeTab === "subagents")) {
     box.scrollTop = box.scrollHeight;
     monitorSavedScrollTop = box.scrollTop;
@@ -2121,8 +2463,8 @@ function bindInteractions(): void {
       void refreshMonitorRuns(true).then(() => {
         showToast(
           scopeMode === "session"
-            ? `已按本对话隔离显示 (${panelRuns.length} 个任务)`
-            : `已切换为显示全部并行对话 (${panelRuns.length} 个任务)`,
+            ? `已按本对话隔离显示 (${getMonitorGroups().length} 个线程)`
+            : `已切换为显示全部并行对话 (${getMonitorGroups().length} 个线程)`,
         );
       }).catch((err) => showToast(`切换会话过滤失败: ${errorText(err)}`));
     });
@@ -2137,11 +2479,12 @@ function bindInteractions(): void {
     }
   });
   const stepAgent = (offset: number) => {
-    if (panelRuns.length < 2) return;
-    const index = Math.max(0, panelRuns.findIndex((run) => run.run_id === activeRunId));
-    const target = panelRuns[(index + offset + panelRuns.length) % panelRuns.length];
+    const groups = getMonitorGroups();
+    if (groups.length < 2) return;
+    const index = Math.max(0, groups.findIndex((group) => group.runs.some((run) => run.run_id === activeRunId)));
+    const target = groups[(index + offset + groups.length) % groups.length];
     setNarrowPickerOpen(false);
-    void selectRun(target.run_id);
+    void selectRun(target.head_run_id);
   };
   document.getElementById("narrow-agent-prev")?.addEventListener("click", () => stepAgent(-1));
   document.getElementById("narrow-agent-next")?.addEventListener("click", () => stepAgent(1));
@@ -2349,47 +2692,28 @@ function bindInteractions(): void {
     }
   });
 
-  document.querySelectorAll<HTMLInputElement>("[data-followup-input]").forEach((inp) => {
-    inp.addEventListener("input", () => {
-      const id = inp.getAttribute("data-followup-input");
-      if (id) composerDrafts.set(id, inp.value);
+  bindFollowup();
+  document.querySelectorAll<HTMLElement>("[data-select-turn]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const id = button.dataset.selectTurn;
+      if (id && id !== activeRunId) void selectRun(id);
     });
   });
-
-  document.querySelectorAll<HTMLFormElement>("[data-followup-form]").forEach((form) => {
-    form.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const id = form.getAttribute("data-followup-form");
-      if (!id || followupSending) return;
-      const prompt = (composerDrafts.get(id) || "").trim();
-      if (!prompt) return;
-      const previousRun = currentRun?.run_id === id ? currentRun : panelRuns.find((run) => run.run_id === id);
-      followupSending = true;
+  document.querySelectorAll<HTMLElement>("[data-retry-run], [data-confirm-retry-run]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const id = button.dataset.confirmRetryRun ?? button.dataset.retryRun;
+      if (id) void submitRetry(id, Boolean(button.dataset.confirmRetryRun));
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-cancel-retry-run]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (pendingWriteRetryRunId === button.dataset.cancelRetryRun) pendingWriteRetryRunId = null;
       render();
-      try {
-        const res = await app.callServerTool({
-          name: "send_followup",
-          arguments: { run_id: id, prompt },
-        });
-        const snapshot = res?.structuredContent as RunSnapshot | undefined;
-        if (res?.isError || !snapshot?.run_id) throw new Error(extractToolErrorMessage(res, "服务端未返回追问任务"));
-        if (!resourcesActive) return;
-        const newRun = { origin: previousRun?.origin, raw: previousRun?.raw, ...snapshot };
-        composerDrafts.delete(id);
-        monitorRunMutationSeq++;
-        panelRuns = [newRun, ...panelRuns.filter((r) => r.run_id !== newRun.run_id)];
-        activeRunsCount = panelRuns.filter((r) => r.status === "running").length;
-        activeTab = "subagents";
-        resetMonitorSelection(newRun.run_id, newRun);
-        resetRunTimeline(newRun);
-        syncPollingTimers();
-        showToast(`已发起追问，切换至新执行「${getRunShortTitle(newRun)}」`);
-      } catch (err) {
-        showToast(`追问发送失败: ${String(err)}`);
-      } finally {
-        followupSending = false;
-        render();
-      }
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-clone-run]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (button.dataset.cloneRun) void loadCloneDraft(button.dataset.cloneRun);
     });
   });
 
@@ -2404,8 +2728,18 @@ function bindInteractions(): void {
     btn.addEventListener("click", () => {
       const id = btn.getAttribute("data-jump-active");
       if (id) {
+        const run = findActionRun(id);
+        if (run) {
+          revealMonitorRunScope(run);
+          if (!panelRuns.some((item) => item.run_id === id)) {
+            monitorRunMutationSeq++;
+            panelRuns = [run, ...panelRuns];
+          }
+        }
         activeTab = "subagents";
+        pendingWriteRetryRunId = null;
         void selectRun(id);
+        void refreshMonitorRuns();
       }
     });
   });
@@ -2436,6 +2770,7 @@ function bindInteractions(): void {
       const f = btn.getAttribute("data-hfilter") as HistoryFilter | null;
       if (!f) return;
       historyFilter = f;
+      pendingWriteRetryRunId = null;
       historyInspecting = false;
       void refreshHistory(undefined, true);
     });
@@ -2561,6 +2896,7 @@ function bindInteractions(): void {
           custom_models: workbenchDraft.custom_models,
           excluded_models: workbenchDraft.excluded_models,
           presets: workbenchDraft.presets,
+          disabled_presets: workbenchDraft.disabled_presets ?? [],
         },
       });
       const data = res?.structuredContent as (WorkbenchPayload & { saved?: WorkbenchConfig }) | undefined;
@@ -2598,6 +2934,30 @@ function bindInteractions(): void {
       configErrorMsg = String(err);
       render();
     }
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-preset-enabled]").forEach((input) => {
+    input.addEventListener("change", () => {
+      const key = input.dataset.presetEnabled;
+      if (!workbenchDraft || !key || configWritePending ||
+          (!isBuiltinPreset(key) && !Object.prototype.hasOwnProperty.call(workbenchDraft.presets, key))) return;
+      syncDraftFromDom();
+      const disabled = new Set(workbenchDraft.disabled_presets);
+      if (input.checked) disabled.delete(key);
+      else disabled.add(key);
+      workbenchDraft.disabled_presets = [...disabled];
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-del-preset]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const key = button.dataset.delPreset;
+      if (!workbenchDraft || !key || isBuiltinPreset(key) || configWritePending) return;
+      syncDraftFromDom();
+      delete workbenchDraft.presets[key];
+      workbenchDraft.disabled_presets = workbenchDraft.disabled_presets?.filter((name) => name !== key);
+      render();
+    });
   });
 
   document.getElementById("add-preset-btn")?.addEventListener("click", () => {
@@ -2739,6 +3099,7 @@ app.ontoolresult = (result) => {
         : "subagents";
     monitorRunMutationSeq++;
     panelRuns = Array.isArray(sc.runs) ? (sc.runs as RunSnapshot[]) : [];
+    monitorServerGroups = Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined;
     const incomingScopeId = typeof sc.scope_session_id === "string" && sc.scope_session_id.trim()
       ? sc.scope_session_id.trim() : null;
     scopeSessionId = incomingScopeId;
@@ -2758,7 +3119,7 @@ app.ontoolresult = (result) => {
     const targetId =
       typeof sc.selected_run_id === "string" && sc.selected_run_id
         ? sc.selected_run_id
-        : panelRuns[0]?.run_id || null;
+        : getMonitorGroups()[0]?.head_run_id ?? null;
 
     resetMonitorSelection(targetId, panelRuns.find((r) => r.run_id === targetId) ?? null);
     if (activeTab === "history") {

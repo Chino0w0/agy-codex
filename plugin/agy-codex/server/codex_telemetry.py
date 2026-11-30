@@ -635,12 +635,14 @@ def _normalize_ledger_record(run_summary: dict[str, Any]) -> dict[str, Any]:
         "closed_by": run_summary.get("closed_by"),
         "error": run_summary.get("error"),
     }
-    for key in ("origin", "thread_group_id", "parent_run_id"):
+    for key in ("origin", "thread_group_id", "parent_run_id", "retry_of_run_id", "cloned_from_run_id",
+                "persist_fallback_reason", "codex_home_mode"):
         value = run_summary.get(key)
         if isinstance(value, str):
             record[key] = value
-    if isinstance(run_summary.get("raw"), bool):
-        record["raw"] = run_summary["raw"]
+    for key in ("raw", "resumable"):
+        if isinstance(run_summary.get(key), bool):
+            record[key] = run_summary[key]
     if type(run_summary.get("turn_index")) is int:
         record["turn_index"] = run_summary["turn_index"]
     if "timeout_sec" in run_summary:

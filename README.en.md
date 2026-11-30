@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-**A native Antigravity 2.0 ↔ OpenAI Codex CLI multi-model subagent workbench plugin.**
+**A native Antigravity 2.0 ↔ OpenAI Codex CLI multi-model subagent workbench plugin (v1.6.0).**
 
 > Forked from [Silhouette-my/codex-in-anti](https://github.com/Silhouette-my/codex-in-anti) under the MIT License. **Agy Codex** upgrades the whitelist-isolated MCP App architecture into a **true out-of-the-box** Antigravity plugin: default Codex subagent routing on install, 4-source model discovery, instant Codex/native switching, and a clean 4-tab native workbench.
 
@@ -14,26 +14,39 @@ Let **Antigravity** act as orchestrator, code reviewer, and final verifier while
 
 - **True Out-of-the-Box Default Codex Routing (Switchable Anytime)**:
   - Bundled **`hooks.json` (`SessionStart` + `PreToolUse`)** works immediately after install: whenever the **Codex Linkage** switch is ON (enabled by default), general subagent delegations (coding, refactoring, debugging, review, research, parallel tasks) route to `agy-codex` MCP automatically without requiring you to mention "Codex" manually in chat;
-  - High-contrast **Codex Linkage** toggle buttons sit in the persistent topbar and every view, restoring native Antigravity subagents immediately when turned OFF;
+  - A high-contrast **Codex Linkage** toggle sits in the persistent topbar, restoring native Antigravity subagents immediately when turned OFF;
   - Smart passthrough & fail-open safety: Antigravity-exclusive subagents (`browser`, `image-generator`, etc.) and explicit user overrides always pass through natively, and if Codex CLI is not installed or logged in yet, the hook checks readiness in `<5ms` and fails open to native subagents without blocking new users;
   - **Compliant Default Model Inheritance**: automatically resolves `chat-explicit -> preset.model -> workbench defaults.model -> compliant ~/.codex/config.toml default model` (filtered by Orchestrator guard and exclusion list) so new users can run tasks immediately with zero UI setup.
 - **4-Source Flexible Model Mapping & Orchestrator Guard**:
   - Merges models from `custom_models` (UI-editable) > `model_catalog_json` (`auto`/`custom`/`off`) > `~/.codex/models_cache.json` > `config.toml`, plus freeform model strings anywhere;
   - Whitelist-isolated (`--ignore-user-config`) execution skips heavy desktop plugins, MCP servers, hooks, and memories while forwarding model, provider, proxy, Windows sandbox settings, exact validated-workspace `safe.directory`, and opted-in MCP namespaces;
   - Dual Orchestrator protection (`exclude_orchestrator_models`), extended reasoning efforts (`none / minimal / low / medium / high / xhigh / max / ultra` and custom catalog levels), and configurable **`catalog_mode`**, **`effort_policy`**, **`context_window_policy`**, **`native_passthrough_subagents`**, and **`excluded_models`**.
-- **Concurrent Subagent Orchestration, Conversation Isolation & Health Watchdog (`v1.5.0`)**:
+- **Concurrent Subagent Orchestration, Conversation Isolation & Health Watchdog**:
   - Model-visible MCP tools: `list_codex_models`, `start_codex_task` (with `context_files`, `acceptance_criteria`, `non_goals`, default `timeout=0` unlimited runtime backed by live stall/doom-loop health monitoring and stderr root-cause extraction), `get_codex_task_status`, `wait_codex_task` (`run_ids` + `wait_mode="any"|"all"`, safely capped at 120s per poll to avoid MCP transport timeouts), `stop_codex_task`, `close_codex_task`, and `open_codex_panel`;
   - **Multi-Conversation Isolation**: When running multiple Antigravity conversations in parallel, the right `aux_pane` automatically scopes Active Monitor and batch archiving to the current conversation (`conversation_id` / `parent_session_id`), with a one-click toggle to inspect all parallel conversations when needed;
   - Concise model-facing dispatch briefs cut MCP text payload size by ~90%, hardened `run_id` path boundaries, cross-process OS kernel-locked `stats-ledger.jsonl` upserts, and staged rollback-safe cross-platform installers;
-  - Concurrent non-blocking `serve_stdio` JSON-RPC server, cross-process `pid` liveness checks, ephemeral `--ephemeral --thread-source subagent` execution, Windows stdio pipe deadlock fixes, and accurate `partial` handoff detection;
-  - Ships a concise always-on `rules/AGENTS.md`, three progressive-disclosure skills (`codex-dispatch`, `codex-parallel-worktree`, `codex-second-opinion`), and 6 customizable role presets.
+  - Concurrent non-blocking `serve_stdio` JSON-RPC server, cross-process `pid` liveness checks, support for ephemeral execution, Windows stdio pipe deadlock fixes, and accurate `partial` handoff detection;
+  - Ships a concise always-on `rules/AGENTS.md`, three progressive-disclosure skills (`codex-dispatch`, `codex-parallel-worktree`, `codex-second-opinion`), and seven customizable built-in role presets with enable/disable controls.
 - **Native 4-Tab MCP App Workbench (Direct Multi-Turn Chat + Online Update Sync)**:
   - Uses Antigravity's official **MCP App** surfaces (sidebar `plugins` entry, right `aux_pane`, and inline chat card) with zero Electron CDP injection;
-  - **Active Monitor & User-Direct Multi-Turn Chat (U2A)**: Single persistent Codex linkage switch and spinning force-refresh button with toast feedback in the topbar; narrow side-pane uses a full-width capsule popover switcher (`< >` stepping, background alert dots, and conversation scope pill); click **+ New Chat** to message Codex directly (`persist=true`, `raw=true`, works even when auto-delegation is paused) with continuous multi-turn follow-ups and one-click handoff to Antigravity for review;
-  - **History**: Grouped strictly by Antigravity parent session in clean 4-row cards (status + title, role/archive badges, 2-line digest, compact telemetry line) with configurable 1 to 168h retention (24h default) and reopen support;
+  - **Active Monitor**: One wide tab or narrow capsule option per Codex thread, with a turn selector and separate logs for each turn. **+ New Chat** opens a direct conversation with Codex even when automatic delegation is paused, and you can send the result to Antigravity for review.
+  - **History**: One card per Codex thread within each parent Antigravity session, with a visible/total turn badge when filtered. Inspect individual turns in read-only mode, reopen a thread, or retry or clone an unexpired turn. Log retention defaults to 24 hours and is configurable from 1 to 168 hours.
   - **Usage Stats**: Tracks Antigravity-dispatched runs via permanent compact `stats-ledger.jsonl` (tokens, cache hit rate, daily trend, model/role/provider/effort breakdowns, copyable error snippets, no cost estimation);
-  - **Models & Config + Online Update Sync**: Built-in pure-stdlib **GitHub Online Update & Sync** card (GitHub Releases + `main` fallback, 12h cache, strict host/size/Zip-Slip verification, and atomic in-place sync via `install.py`, plus topbar badge dot and dismissible banner); selective `?` help tooltips, instant toggles, forwarded MCP checkboxes, presets editor, **Dry-Run Redacted Command Preview**, and `doctor` diagnostics.
+  - **Models & Config + Online Update Sync**: Built-in pure-stdlib **GitHub Online Update & Sync** card (GitHub Releases + `main` fallback, 12h cache, strict host/size/Zip-Slip verification, and atomic in-place sync via `install.py`, plus topbar badge dot and dismissible banner); selective `?` help tooltips, instant toggles, forwarded MCP checkboxes, preset enable/disable controls, private or shared session storage, **Dry-Run Redacted Command Preview**, and `doctor` diagnostics.
 - **Zero-Bloat Packaging**: 100% Python stdlib backend + pre-bundled single-file `assets/app.html` (no Node.js required for end users), with one-step CLI or Agent-driven install and clean uninstall.
+
+### Turn actions and tools
+
+**Reply in Thread** continues the original Codex session from its latest resumable turn. **Retry Original Parameters** starts a fresh Codex session with the frozen contract; a write retry requires inline confirmation and creates a separate Git Worktree. Use **Edit and Create** for a non-Git write task, or whenever you need to change the contract. This opens the full prompt and settings in a new composer; extra writable directories (`add_dir`) are carried over only if you opt in.
+
+| Tool or input | Purpose |
+| :--- | :--- |
+| `reply_codex_task(run_id, prompt, request_id, images?)` | Continue the head of a plugin-owned agent thread in the current Antigravity conversation. Continue user-direct threads in the workbench. |
+| `show_codex_progress(run_ids, conversation_id?)` | Open a lightweight read-only MCP progress card that follows the latest turn of each requested thread. |
+| `preset="adversarial-review"` | Force a read-only adversarial review focused on counterexamples, failure conditions, and hidden risks. |
+| `images` | Attach up to four local PNG/JPEG files in authorized working directories to dispatches, direct chats, or replies. The execution host reads the paths and sends the images to the selected provider; URLs and uploads are not accepted. |
+
+Delegated read-only tasks use `--ephemeral` by default. Write tasks persist in the plugin-private `CODEX_HOME` by default so they can be resumed. Private mode does not copy or link personal `auth.json` or write to personal Codex Desktop history. If private persistence is unavailable, default persistence falls back to temporary execution; an explicit `persist=true` returns an error. Direct chat explicitly requests persistence by default; clear that checkbox to run temporarily. To store persistent sessions in your personal Codex directory, explicitly set `mapping.subagent_storage_mode` to `shared`.
 
 ---
 
@@ -69,6 +82,8 @@ cd agy-codex
 sh ./install.sh
 ```
 
+The default `mcp-default` layout installs the MCP workbench and progress card. On hosts that support native Sidecars, run `python install.py --ui-layout sidecar-capsule` with your Python 3.11+ interpreter to add the read-only capsule; use the MCP workbench for actions. Pass the same flag when upgrading to retain that layout.
+
 ### CLI Helpers
 
 ```bash
@@ -103,8 +118,8 @@ sh ./uninstall.sh
 
 ## Quick Start (Out-of-the-Box Usage)
 
-1. **Zero-Config Default Routing**: With **Codex Linkage** ON by default (`enabled=true`), just ask Antigravity to split modules, implement features, fix bugs, review diffs, or investigate code. Built-in `hooks.json` routes general subagent tasks to Codex CLI automatically and opens the live side-pane monitor.
-2. **Switch Between Codex & Native Anytime**: Use the high-contrast **Codex Linkage** button in the persistent topbar or inside any of the 4 workbench views to pause or resume Codex dispatch immediately, or type "without Codex / use native subagent" in chat for a single-turn bypass.
+1. **Zero-Config Default Routing**: With **Codex Linkage** ON by default (`enabled=true`), just ask Antigravity to split modules, implement features, fix bugs, review diffs, or investigate code. Built-in `hooks.json` routes general subagent tasks to Codex CLI automatically; use `open_codex_panel` to open the live side-pane monitor.
+2. **Switch Between Codex & Native Anytime**: Use the high-contrast **Codex Linkage** button in the persistent topbar to pause or resume Codex dispatch immediately, or type "without Codex / use native subagent" in chat for a single-turn bypass.
 3. **Compliant Default Model Resolution**: Resolves in order `chat-explicit -> preset.model -> workbench defaults.model -> compliant ~/.codex/config.toml default`. When `exclude_orchestrator_models=true` leaves no compliant default, Antigravity calls `list_codex_models` and lets you pick first.
 4. **Session-Grouped History & Usage Stats**: Closed task tabs are organized cleanly under their parent Antigravity conversation in **History** (default 24h TTL, configurable 1 to 168h), while **Usage Stats** reads the permanent `stats-ledger.jsonl` for call counts, success rates, and token cache hit trends (zero cost estimation).
 
@@ -121,6 +136,8 @@ Editable in **Models & Config Center** and persisted at `~/.gemini/antigravity/p
 | `exclude_orchestrator_models` | `true` | Dual anti-nesting guard excluding `orchestrator` models from Codex subagent selection |
 | `defaults.model` | `null` | Pinned default Codex model (`null` inherits compliant `~/.codex/config.toml` default) |
 | `mapping.native_passthrough_subagents` | `["browser", "image-generator"]` | Native-only subagents always allowed natively |
+| `mapping.subagent_storage_mode` | `private` | Store persistent sessions in the plugin-private home, or explicitly select `shared` to use the personal Codex home. |
+| `disabled_presets` | `[]` | Built-in role presets disabled in the workbench; they can be re-enabled there. |
 | `mapping.retention_hours` | `24` | Hours to retain full archived run event logs (`1` to `168`) |
 | `mapping.forwarded_mcp_servers` | `[]` | Opt-in allowlist of Codex MCP servers to forward into isolated worker runs |
 
@@ -151,7 +168,7 @@ agy-codex/
 │   └── worker.config.toml                      # Lightweight Codex worker config template
 ├── plugin/
 │   └── agy-codex/                              # Native Antigravity plugin bundle
-│       ├── plugin.json                         # Plugin manifest (v1.5.0)
+│       ├── plugin.json                         # Plugin manifest (v1.6.0)
 │       ├── mcp_config.json                     # MCP server entrypoint
 │       ├── hooks.json                          # SessionStart / PreToolUse default routing hooks
 │       ├── assets/

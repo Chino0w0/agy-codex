@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -732,6 +733,207 @@ url = "{endpoint}"
             self.skipTest(f"Symlinks not available: {exc}")
         self.assertEqual(codex_catalog.read_install_receipt(self.root), {})
 
+    def test_install_receipt_validates_optional_ui_layout(self) -> None:
+        path = self.root / ".agy-codex-install.json"
+        for layout in ("mcp-default", "sidecar-capsule", "sidecar", " sidecar-capsule", None, {}, 42):
+            with self.subTest(layout=layout):
+                receipt = {"product": "agy-codex", "uiLayout": layout}
+                path.write_text(json.dumps(receipt), encoding="utf-8")
+                expected = receipt if layout in ("mcp-default", "sidecar-capsule") else {}
+                self.assertEqual(codex_catalog.read_install_receipt(self.root), expected)
+
+    def _sidecar_heartbeat(self) -> dict:
+        fingerprint = hashlib.sha256(str(self.data_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+        self.assertEqual(codex_catalog.data_dir_fingerprint(self.data_dir), fingerprint)
+        return {
+            "product": "agy-codex", "layout": "sidecar-capsule", "data_dir_hash": fingerprint,
+            "updated_at": 1000, "ttl_sec": 120, "pid": 123, "instance_id": "test-instance",
+        }
+
+    def test_sidecar_heartbeat_requires_fresh_same_root_metadata_and_live_pid(self) -> None:
+        path = self.data_dir / codex_catalog.SIDECAR_READY_FILENAME
+        check = codex_catalog.check_sidecar_ready
+        missing = check(self.data_dir, now=1000)
+        self.assertFalse(missing["ready"])
+        self.assertIsNone(missing["link"])
+        self.assertTrue(missing["reason"])
+        heartbeat = self._sidecar_heartbeat()
+        path.write_text(json.dumps({**heartbeat, "token": "fixture-secret", "port": 9876}), encoding="utf-8")
+        alive = mock.Mock(return_value=True)
+        self.assertEqual(check(self.data_dir, now=1120, pid_alive_fn=alive), {
+            "ready": True, "reason": None, "instance_id": "test-instance", "age_sec": 120.0,
+            "link": "[打开 Agy Codex](sidecar://agy-codex/workbench/)",
+        })
+        alive.assert_called_once_with(123)
+        self.assertEqual(check(self.data_dir, now=1000)["age_sec"], 0.0)
+        other_root = self.root / "other-data"
+        other_root.mkdir()
+        (other_root / path.name).write_bytes(path.read_bytes())
+        self.assertFalse(check(other_root, now=1000)["ready"])
+        for now, pid_alive_fn in ((999.9, None), (1120.1, None), (1000, lambda _: False),
+                                  (1000, mock.Mock(side_effect=ProcessLookupError))):
+            with self.subTest(now=now, predicate=pid_alive_fn):
+                result = check(self.data_dir, now=now, pid_alive_fn=pid_alive_fn)
+                self.assertFalse(result["ready"])
+                self.assertIsNone(result["link"])
+                self.assertTrue(result["reason"])
+        for field, invalid in (
+            ("product", "other"), ("layout", "mcp-default"), ("pid", 0), ("pid", True), ("pid", 1.5),
+            ("updated_at", "1000"), ("updated_at", True), ("updated_at", float("inf")),
+            ("ttl_sec", 121), ("ttl_sec", -1), ("ttl_sec", True), ("ttl_sec", "120"),
+        ):
+            with self.subTest(field=field, invalid=invalid):
+                path.write_text(json.dumps({**heartbeat, field: invalid}), encoding="utf-8")
+                result = check(self.data_dir, now=1000)
+                self.assertFalse(result["ready"])
+                self.assertIsNone(result["link"])
+        path.write_text("{", encoding="utf-8")
+        self.assertFalse(check(self.data_dir, now=1000)["ready"])
+
+    def test_sidecar_heartbeat_rejects_link(self) -> None:
+        target = self.root / "heartbeat.json"
+        target.write_text(json.dumps(self._sidecar_heartbeat()), encoding="utf-8")
+        try:
+            (self.data_dir / codex_catalog.SIDECAR_READY_FILENAME).symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"Symlinks not available: {exc}")
+        self.assertFalse(codex_catalog.check_sidecar_ready(self.data_dir, now=1000)["ready"])
+
+    def test_adversarial_review_preset_is_read_only_and_appends_instructions(self) -> None:
+        resolved = codex_catalog.resolve_effective_run_config(self.codex_home, self.data_dir, preset="adversarial-review")
+        self.assertEqual(resolved["effective"]["effort"], "high")
+        self.assertEqual(resolved["effective"]["mode"], "read-only")
+        instructions = codex_catalog.ADVERSARIAL_REVIEW_INSTRUCTIONS
+        self.assertEqual(resolved["preset_instructions"], instructions)
+        self.assertTrue(instructions.startswith("[ADVERSARIAL REVIEW v1]"))
+        self.assertIn("status='done'", instructions)
+        self.assertIsNone(codex_catalog.resolve_effective_run_config(self.codex_home, self.data_dir)["preset_instructions"])
+        self.assertEqual(codex_catalog.build_worker_developer_instructions({}, extra_instructions="First\n second"),
+                         codex_catalog.DEFAULT_DEVELOPER_INSTRUCTIONS + " First second")
+        for extra in ("Check local invariants.\nRecord evidence.", instructions):
+            overrides, _ = codex_catalog.collect_isolated_overrides(
+                self.codex_home, self.data_dir, preset="adversarial-review", extra_instructions=extra,
+            )
+            values = dict(overrides)
+            self.assertEqual(values["sandbox_mode"], "read-only")
+            self.assertIn(" ".join(extra.split()), values["developer_instructions"])
+            self.assertNotIn("\n", values["developer_instructions"])
+            self.assertEqual(values["developer_instructions"].count(instructions), 1)
+        codex_catalog.save_workbench_config({"presets": {"adversarial-review": {"mode": "write"}}}, self.data_dir)
+        resolved = codex_catalog.resolve_effective_run_config(self.codex_home, self.data_dir, preset="adversarial-review")
+        self.assertEqual(resolved["mode"], "read-only")
+        with self.assertRaisesRegex(ValueError, "Preset 'adversarial-review' is strictly read-only"):
+            codex_catalog.resolve_effective_run_config(
+                self.codex_home, self.data_dir, preset="adversarial-review", cli_mode="write",
+            )
+
+    def test_nonempty_legacy_presets_receive_new_defaults_and_keep_overrides(self) -> None:
+        codex_catalog.ensure_data_receipt(self.data_dir)
+        path = self.data_dir / "workbench-config.json"
+        legacy = {"presets": {"coding": {"label": "Custom coding", "effort": "low"}, "audit": {"model": "sample"}}}
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+        loaded = codex_catalog.load_workbench_config(self.data_dir)
+        self.assertEqual(loaded["presets"]["adversarial-review"], codex_catalog.DEFAULT_PRESETS["adversarial-review"])
+        self.assertEqual(loaded["presets"]["coding"]["label"], "Custom coding")
+        self.assertEqual(loaded["presets"]["coding"]["effort"], "low")
+        self.assertEqual(loaded["presets"]["audit"]["model"], "sample")
+        path.write_text(json.dumps({**legacy, "disabled_presets": ["adversarial-review", "fast"]}), encoding="utf-8")
+        for config in (codex_catalog.load_workbench_config(self.data_dir),
+                       codex_catalog.save_workbench_config({"enabled": False}, self.data_dir)):
+            self.assertIn("adversarial-review", config["presets"])
+            self.assertIn("fast", config["presets"])
+            self.assertNotIn("adversarial-review", codex_catalog.active_presets(config))
+            self.assertNotIn("fast", codex_catalog.active_presets(config))
+            self.assertIn("audit", config["presets"])
+        restored = codex_catalog.save_workbench_config({"disabled_presets": ["debug"]}, self.data_dir)
+        self.assertIn("adversarial-review", restored["presets"])
+        self.assertNotIn("debug", codex_catalog.active_presets(restored))
+        explicit = codex_catalog.save_workbench_config(
+            {"disabled_presets": ["review"], "presets": {"review": {"label": "Explicit review"}}}, self.data_dir,
+        )
+        self.assertEqual(explicit["presets"]["review"]["label"], "Explicit review")
+        for invalid in ("review", None, [1], ["review", False]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "disabled_presets"):
+                codex_catalog.save_workbench_config({"disabled_presets": invalid}, self.data_dir)
+
+    def test_disabled_preset_keeps_custom_definition_and_cannot_dispatch(self) -> None:
+        customized = {"model": "sample", "effort": "low", "provider": "gateway"}
+        codex_catalog.save_workbench_config({"presets": {"review": customized}}, self.data_dir)
+        disabled = codex_catalog.save_workbench_config({"disabled_presets": ["review", " review "]}, self.data_dir)
+        self.assertEqual(disabled["disabled_presets"], ["review"])
+        catalog = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir)
+        self.assertNotIn("review", catalog["presets"])
+        self.assertNotIn("review", codex_catalog.active_presets(disabled))
+        self.assertEqual(catalog["workbench_config"]["presets"]["review"], disabled["presets"]["review"])
+        with self.assertRaisesRegex(ValueError, "Unknown preset"):
+            codex_catalog.resolve_effective_run_config(self.codex_home, self.data_dir, preset="review")
+        restored = codex_catalog.save_workbench_config({"disabled_presets": []}, self.data_dir)
+        active = codex_catalog.active_presets(restored)["review"]
+        self.assertEqual({key: active[key] for key in customized}, customized)
+
+    def test_private_home_receipt_does_not_claim_overlapping_or_nonempty_directory(self) -> None:
+        catalog = codex_catalog
+        catalog.ensure_data_receipt(self.data_dir)
+        private = catalog.get_private_codex_home(self.data_dir)
+        for source in (private, private / "personal", self.data_dir):
+            with self.subTest(source=source):
+                expected = "Private CODEX_HOME overlaps personal CODEX_HOME."
+                self.assertEqual(catalog.can_use_private_codex_home(source, self.data_dir), (False, expected))
+                with self.assertRaisesRegex(ValueError, "overlaps"):
+                    catalog.ensure_private_codex_home(self.data_dir, source)
+        private.mkdir()
+        personal = private / "auth.json"
+        personal.write_text("do not claim", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "valid ownership receipt"):
+            catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
+        self.assertFalse(catalog.is_managed_private_codex_home(private))
+        personal.unlink()
+        self.assertEqual(catalog.ensure_private_codex_home(self.data_dir, self.codex_home), private.resolve())
+        self.assertTrue(catalog.is_managed_private_codex_home(private))
+        self.assertEqual(catalog.ensure_private_codex_home(self.data_dir, self.codex_home), private.resolve())
+
+    def test_private_codex_home_eligibility_uses_active_provider_and_copies_nothing(self) -> None:
+        catalog = codex_catalog
+        self.assertEqual(catalog.load_workbench_config(self.data_dir)["mapping"]["subagent_storage_mode"], "private")
+        saved = catalog.save_workbench_config({"mapping": {"subagent_storage_mode": "shared"}}, self.data_dir)
+        self.assertEqual(saved["mapping"]["subagent_storage_mode"], "shared")
+        self.assertEqual(catalog.load_workbench_config(self.data_dir)["mapping"]["subagent_storage_mode"], "shared")
+        private_home = catalog.get_private_codex_home(str(self.data_dir))
+        self.assertEqual(private_home, self.data_dir / "codex_home")
+        login = self.codex_home / "auth.json"
+        oauth = '{"tokens": {"access_token": "fixture-personal-oauth"}}'
+        login.write_text(oauth, encoding="utf-8")
+        config = self.codex_home / "config.toml"
+        gateway = 'model_provider = "relay"\n[model_providers.relay]\nbase_url = "https://relay.invalid"\n'
+        for text, env, source in (
+            (gateway + 'env_key = "RELAY_KEY"\n', {"RELAY_KEY": "fixture-env"}, "provider_env_key"),
+            (gateway + 'experimental_bearer_token = "fixture-token"\n', {}, "experimental_bearer_token"),
+            (gateway + 'api_key = "fixture-apikey"\n', {}, "api_key"),
+            (gateway + 'requires_openai_auth = false\n', {}, "anonymous_endpoint"),
+            ("", {"CODEX_API_KEY": "fixture-codex"}, "CODEX_API_KEY"),
+            ("", {"OPENAI_API_KEY": "fixture-openai"}, "OPENAI_API_KEY"),
+        ):
+            with self.subTest(source=source):
+                config.write_text(text, encoding="utf-8")
+                resolved = catalog.resolve_effective_run_config(self.codex_home, self.data_dir)
+                self.assertEqual(catalog.can_use_private_codex_home(self.codex_home, self.data_dir, cfg=resolved, env=env),
+                                 (True, f"private_isolated:{source}"))
+        config.write_text("", encoding="utf-8")
+        ok, reason = catalog.can_use_private_codex_home(self.codex_home, self.data_dir, env={})
+        self.assertFalse(ok)
+        self.assertIn("auth.json", reason)
+        self.assertIn("shared", reason)
+        self.assertNotIn("fixture-personal-oauth", reason)
+        self.assertFalse(private_home.exists())
+        self.assertEqual(login.read_text(encoding="utf-8"), oauth)
+        login.write_text("{}", encoding="utf-8")
+        config.write_text('cli_auth_credentials_store = "keyring"\n', encoding="utf-8")
+        ok, reason = catalog.can_use_private_codex_home(self.codex_home, self.data_dir, env={})
+        self.assertFalse(ok)
+        self.assertIn("keyring", reason)
+        config.write_text(gateway + 'env_key = "RELAY_KEY"\n', encoding="utf-8")
+        self.assertFalse(catalog.can_use_private_codex_home(self.codex_home, self.data_dir, env={})[0])
+
     def test_workbench_rejects_same_invalid_enums_on_load_and_save(self) -> None:
         codex_catalog.ensure_data_receipt(self.data_dir)
         path = self.data_dir / "workbench-config.json"
@@ -739,6 +941,8 @@ url = "{endpoint}"
             ("defaults", "mode", "readonly"), ("defaults", "config_mode", "isolated-profile"),
             ("mapping", "catalog_mode", "automatic"), ("mapping", "effort_policy", "clamp"),
             ("mapping", "context_window_policy", "forward"), ("defaults", "mode", None),
+            ("mapping", "subagent_storage_mode", "personal"), ("mapping", "subagent_storage_mode", " shared"),
+            ("mapping", "subagent_storage_mode", False), ("mapping", "subagent_storage_mode", None),
         ):
             with self.subTest(field=f"{section}.{key}", value=value):
                 bad = {section: {key: value}}
@@ -763,6 +967,7 @@ url = "{endpoint}"
                          b'{"defaults": {"model": 7}}', b'{"mapping": {"allow_nested_subagents": "false"}}',
                          b'{"mapping": {"auto_check_updates": "false"}}', b'{"excluded_models": [9]}',
                          b'{"mapping": {"native_passthrough_subagents": [false]}}',
+                         b'{"disabled_presets": "review"}', b'{"disabled_presets": [42]}',
                          b'{"unknown": NaN}', bytes([255])):
             with self.subTest(contents=contents):
                 path.write_bytes(contents)

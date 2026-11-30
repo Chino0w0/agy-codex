@@ -44,6 +44,16 @@ _SINGLE_PASS_PRECHECK = (
     "有独立可验收成果报 `partial`，结束本轮待父级统一裁决。"
 )
 
+_WORKFLOW_GUIDANCE = (
+    "单个任务或一批任务派发后，只调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)` "
+    "显示单张紧凑内联进度卡；用 `wait_codex_task(..., timeout=120)` 等待验收，不刷新进度卡。"
+    "仅当 `start_codex_task` 或 `show_codex_progress` 明确回报 `sidecar_ready=true` 时，才在回复附上工具返回的「打开 Agy Codex」胶囊。"
+    "收到 `blocked` 或 `partial` 的编号裁决单时，用 `reply_codex_task(run_id, prompt, request_id, images?)` "
+    "在原线程一次回应全部编号；同一问题无新证据或无进展则由主 Agent 接管，禁止盲目 R3 或销毁重起。"
+    "启动和续聊的 `images` 可传本地 PNG/JPEG 路径；`write` 模式默认使用私有 CODEX_HOME 自动持久化，"
+    "认证不支持时回退临时模式，不复制或链接个人 auth.json。反方审查预设可用时选用只读 `preset=\"adversarial-review\"`。"
+)
+
 _NATIVE_TARGET = r"(?:(?:(?:the\s+)?Antigravity\s+)?native\s+subagents?|invoke_subagent)\b"
 _CHINESE_NATIVE_TARGET = r"(?:Antigravity\s*)?原生(?:子代理|子\s*agent|agent)?"
 USER_NATIVE_OVERRIDE_RE = re.compile(
@@ -180,6 +190,7 @@ def handle_session_start(
                         "systemMessage": (
                             "[Agy Codex 路由状态] Codex 联动已启用，默认接管开关为按需模式 "
                             "(intercept_native_subagents=false)。仅在需要 Codex 特定模型或显式指定时调用 `agy-codex` MCP。"
+                            + _WORKFLOW_GUIDANCE
                         )
                     }
                 }
@@ -191,7 +202,7 @@ def handle_session_start(
     if default_model:
         model_hint = (
             f"当前合规默认模型为 `{default_model}`（并发槽位上限 {max_conc}），"
-            "常规委派可直接调用 `start_codex_task(prompt=..., cwd=..., preset='coding|explore|frontend|review|debug|fast')`，"
+            "常规委派可直接调用 `start_codex_task(prompt=..., cwd=..., preset=...)`，"
             "无需先调 `list_codex_models` 或打断询问用户；`start_codex_task` 可省略 `timeout`，未配置时不限总时长，"
             "轮询等待用 `wait_codex_task(..., timeout=120)`（超时返回 `wait_timed_out=true` 时继续等待，勿重复派发）。"
         )
@@ -212,9 +223,9 @@ def handle_session_start(
                     "systemMessage": (
                         "[Agy Codex 默认路由已激活] 联动开关已开启 (enabled=true, intercept_native_subagents=true)："
                         "凡通用子任务（编码实现、重构、排障、代码审查、代码调研、并行拆分）默认一律通过 `agy-codex` MCP "
-                        "（`start_codex_task` -> `open_codex_panel(tab='subagents')` -> `wait_codex_task` -> `close_codex_task`）派发，"
+                        "派发，验收归档时调用 `close_codex_task`。"
                         "`browser`、`image-generator` 等原生专有子代理、未知类型或用户明确要求使用原生时继续走 `invoke_subagent`。"
-                        + model_hint + " " + _SINGLE_PASS_PRECHECK
+                        + model_hint + " " + _WORKFLOW_GUIDANCE + " " + _SINGLE_PASS_PRECHECK
                     )
                 }
             }
@@ -308,10 +319,9 @@ def handle_pre_tool_use(
         "decision": "deny",
         "reason": (
             f"当前「Codex 联动」处于开启状态，通用子代理 {sub_label} 已由 Agy Codex 默认接管。"
-            f"请改用 `agy-codex` MCP 的 `start_codex_task` 派发（可省略 `timeout`，未配置时不限总时长）{model_guidance}，并在紧接着调用 "
-            "`open_codex_panel(tab=\"subagents\", run_id=...)` 展示进度，完成后通过 "
-            "`wait_codex_task(..., timeout=120)` 验收并在结束时调用 `close_codex_task`。"
-            "若用户需要改回原生子代理，可在插件顶部随时关闭「Codex 联动」开关。 "
+            f"请改用 `agy-codex` MCP 的 `start_codex_task` 派发（可省略 `timeout`，未配置时不限总时长）{model_guidance}。"
+            + _WORKFLOW_GUIDANCE
+            + "验收归档时调用 `close_codex_task`。若用户需要改回原生子代理，可在插件顶部随时关闭「Codex 联动」开关。 "
             + _SINGLE_PASS_PRECHECK
         ),
     }

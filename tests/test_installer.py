@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -53,6 +54,7 @@ class TestInstaller(unittest.TestCase):
             "plugin.json", "hooks.json", "mcp_config.json", "rules/AGENTS.md",
             "skills/codex-dispatch/SKILL.md", "server/routing_hook.py", "server/codex_run.py",
             "server/codex_catalog.py", "server/codex_telemetry.py",
+            "server/sidecar_server.py", "sidecars/workbench/sidecar.json",
         ):
             dest = self.source_plugin / name
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -119,6 +121,8 @@ class TestInstaller(unittest.TestCase):
         ):
             self.assertTrue((self.installed / name).is_file(), name)
         self.assertFalse((self.installed / "ui-src").exists())
+        self.assertFalse((self.installed / "sidecars").exists())
+        self.assertEqual(self._receipt()["uiLayout"], "mcp-default")
         self.assertIn("custom user worker", existing_worker.read_text(encoding="utf-8"))
         self.assertEqual(self._receipt()["profileMeta"], {"path": str(existing_worker), "managed": False})
 
@@ -208,6 +212,60 @@ class TestInstaller(unittest.TestCase):
         cfg = json.loads((self.installed / "mcp_config.json").read_bytes())["mcpServers"]["codex"]
         self.assertEqual(cfg["command"], str(py))
         self.assertEqual(cfg["env"]["CODEX_HOME"], str(self.codex_home))
+
+    def _assert_sidecar(self, py: Path, data: Path) -> dict:
+        relative = "sidecars/workbench/sidecar.json"
+        payload = (self.installed / relative).read_bytes()
+        config = json.loads(payload)
+        receipt = self._receipt()
+        script = self.installed / "server" / "sidecar_server.py"
+        self.assertEqual(receipt["uiLayout"], "sidecar-capsule")
+        self.assertEqual(receipt["dataDir"], str(data.resolve()))
+        self.assertTrue(Path(config["command"]).is_absolute())
+        self.assertEqual(config["command"], str(py))
+        self.assertEqual(config["args"], [str(script), "--data-dir", str(data.resolve())])
+        self.assertEqual(
+            [item["sha256"] for item in receipt["files"] if item["path"] == relative],
+            [hashlib.sha256(payload).hexdigest()],
+        )
+        if os.name != "nt":
+            self.assertTrue(os.access(script, os.X_OK))
+        return config
+
+    def test_sidecar_capsule_layout_switch_rebind_and_receipt_hash(self) -> None:
+        self.data_dir = self.root / "Data with spaces"
+        self._assert_ok(self._install())
+        self.assertFalse((self.installed / "sidecars").exists())
+        self._assert_ok(self._install("--ui-layout", "sidecar-capsule"))
+        config = self._assert_sidecar(Path(sys.executable), self.data_dir)
+        venv_root = self.root / "Capsule Python"
+        venv.create(venv_root, with_pip=False)
+        py = venv_root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        self._assert_ok(self._install("--rebind-python", "--python", str(py)))
+        self.assertEqual(self._assert_sidecar(py, self.data_dir), {**config, "command": str(py)})
+        self._assert_ok(self._install("--ui-layout", "mcp-default"))
+        self.assertFalse((self.installed / "sidecars").exists())
+        receipt = self._receipt()
+        self.assertEqual(receipt["uiLayout"], "mcp-default")
+        self.assertFalse(any(item["path"].startswith("sidecars/") for item in receipt["files"]))
+
+    def test_sidecar_capsule_uses_default_data_root_without_override(self) -> None:
+        self.env.pop("AGY_CODEX_DATA_DIR")
+        self._assert_ok(self._run(
+            "install.py", "--plugins-dir", str(self.plugins_dir), "--codex-home", str(self.codex_home),
+            "--skip-doctor", "--ui-layout", "sidecar-capsule",
+        ))
+        data = self.home / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+        self._assert_sidecar(Path(sys.executable), data)
+        self.assertTrue(codex_catalog.is_valid_data_receipt(data))
+
+    def test_sidecar_capsule_uses_environment_data_root_without_cli_override(self) -> None:
+        self._assert_ok(self._run(
+            "install.py", "--plugins-dir", str(self.plugins_dir), "--codex-home", str(self.codex_home),
+            "--skip-doctor", "--ui-layout", "sidecar-capsule",
+        ))
+        self._assert_sidecar(Path(sys.executable), self.data_dir)
+        self.assertTrue(codex_catalog.is_valid_data_receipt(self.data_dir))
 
     def test_commit_sha_receipt_prefers_explicit_value(self) -> None:
         receipt = self.installed / ".agy-codex-install.json"
@@ -536,6 +594,59 @@ class TestInstaller(unittest.TestCase):
         self.assertTrue(unrelated.is_file())
         self.assertEqual(self._receipt(), install_receipt)
 
+    def test_uninstall_removes_sidecar_data_but_not_user_codex_home(self) -> None:
+        self._assert_ok(self._install("--ui-layout", "sidecar-capsule"))
+        names = ("sidecar-ready.json", "thread-groups.json", ".thread-groups.lock")
+        for name in names:
+            (self.data_dir / name).touch()
+        home = codex_catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
+        private = home / "sessions"
+        private.mkdir()
+        (private / "session.jsonl").touch()
+        user = self.codex_home / "config.toml"
+        user.write_bytes(b"user Codex configuration")
+        self._assert_ok(self._uninstall("--keep-data"))
+        self.assertTrue(private.is_dir())
+        self.assertTrue(all((self.data_dir / name).is_file() for name in names))
+        self._assert_ok(self._uninstall())
+        self.assertFalse(self.data_dir.exists())
+        self.assertEqual(user.read_bytes(), b"user Codex configuration")
+
+    def test_second_uninstall_preserves_unmarked_private_named_directory(self) -> None:
+        self._assert_ok(self._install())
+        unmarked = self.data_dir / "codex_home"
+        unmarked.mkdir()
+        private_data = unmarked / "history.jsonl"
+        private_data.write_bytes(b"personal history")
+        self._assert_ok(self._uninstall("--keep-data"))
+        self.env.pop("CODEX_HOME")
+        result = self._uninstall()
+        self._assert_ok(result)
+        self.assertIn("without a valid private ownership receipt", result.stdout)
+        self.assertEqual(private_data.read_bytes(), b"personal history")
+
+    def test_uninstall_preserves_explicit_user_codex_home_under_plugin_data(self) -> None:
+        personal = self.data_dir / "codex_home"
+        self._assert_ok(self._install("--codex-home", str(personal)))
+        user_config = personal / "config.toml"
+        user_config.write_bytes(b"user config must remain")
+        self._assert_ok(self._uninstall())
+        self.assertEqual(user_config.read_bytes(), b"user config must remain")
+        self.assertFalse(self.installed.exists())
+
+    def test_keep_data_remembers_personal_use_of_previously_managed_private_home(self) -> None:
+        self._assert_ok(self._install())
+        private = codex_catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
+        personal = private / "nested-personal-home"
+        self._assert_ok(self._install("--codex-home", str(personal)))
+        (personal / "auth.json").write_bytes(b"personal credential")
+        self._assert_ok(self._uninstall("--keep-data"))
+        self.env.pop("CODEX_HOME")
+        result = self._uninstall()
+        self._assert_ok(result)
+        self.assertIn("previously identified as personal", result.stdout)
+        self.assertEqual((personal / "auth.json").read_bytes(), b"personal credential")
+
     def test_uninstall_cleans_update_artifacts_but_preserves_nonempty_jobs(self) -> None:
         self._assert_ok(self._install())
         for name in ("update-check.json", "update-state.json", "update-lock.guard", "update.lock"):
@@ -591,7 +702,9 @@ class TestInstaller(unittest.TestCase):
     def test_windows_in_place_rolls_back_until_profile_and_receipt_commit(self) -> None:
         stale = self.source_plugin / "assets" / "stale.txt"
         stale.write_bytes(b"old stale")
-        self._assert_ok(self._install())
+        self._assert_ok(self._install("--ui-layout", "sidecar-capsule"))
+        sidecar = self.installed / "sidecars/workbench/sidecar.json"
+        old_sidecar = sidecar.read_bytes()
         profile = self.codex_home / "worker.config.toml"
         old_profile = profile.read_bytes()
         template = self.repo / "profiles" / "worker.config.toml"
@@ -637,10 +750,12 @@ class TestInstaller(unittest.TestCase):
                     self.assertEqual(profile.read_bytes(), old_profile)
                     self.assertEqual((self.installed / "assets" / "app.html").read_bytes(), old_app)
                     self.assertEqual((self.installed / "assets" / stale.name).read_bytes(), b"old stale")
+                    self.assertEqual(sidecar.read_bytes(), old_sidecar)
                     self.assertFalse((self.installed / "assets" / new_file.name).exists())
                 else:
                     self.assertEqual(self._receipt()["profileMeta"]["sha256"], installer.sha256_file(profile))
                     self.assertFalse((self.installed / "assets" / stale.name).exists())
+                    self.assertFalse((self.installed / "sidecars").exists())
                     self.assertEqual((self.installed / "assets" / new_file.name).read_bytes(), b"new file")
 
     @unittest.skipUnless(os.name == "nt", "Windows directory CWD lock behavior only")
@@ -674,6 +789,35 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse(managed_pyc.exists())
         self.assertTrue(third_party_pyc.is_file())
         self.assertEqual(third_party_pyc.read_bytes(), b"keep-third-party")
+
+    def test_keep_data_uninstall_protects_receipt_data_dir_personal_home_even_when_env_omitted(self) -> None:
+        custom_data = self.root / "custom_data"
+        personal_inside = custom_data / "codex_home"
+        # First install cleanly creates the valid data receipt in custom_data while pointing codexHome inside it
+        self._assert_ok(self._install("--codex-home", str(personal_inside), "--data-dir", str(custom_data)))
+        personal_inside.mkdir(parents=True, exist_ok=True)
+        (personal_inside / "auth.json").write_text('{"tokens":{"access_token":"keep"}}', encoding="utf-8")
+        # Simulate a previously plugin-created private marker inside a directory later used as personal CODEX_HOME
+        (personal_inside / ".agy-codex-private-home.json").write_text(
+            json.dumps({"plugin": "agy-codex", "schema": 1, "kind": "private-codex-home", "created_at": "2026-11-30T00:00:00Z"}),
+            encoding="utf-8",
+        )
+        # First uninstall uses --keep-data WITHOUT passing --data-dir or AGY_CODEX_DATA_DIR
+        other_env = {**os.environ, "CODEX_HOME": str(self.codex_home)}
+        other_env.pop("AGY_CODEX_DATA_DIR", None)
+        proc1 = subprocess.run(
+            [sys.executable, str(self.repo / "uninstall.py"), "--plugins-dir", str(self.plugins_dir), "--keep-data"],
+            env=other_env, capture_output=True, text=True,
+        )
+        self._assert_ok(proc1)
+        # Second uninstall explicitly targets custom_data WITHOUT receipt and WITHOUT CODEX_HOME pointing inside it
+        proc2 = subprocess.run(
+            [sys.executable, str(self.repo / "uninstall.py"), "--plugins-dir", str(self.plugins_dir),
+             "--data-dir", str(custom_data)],
+            env=other_env, capture_output=True, text=True,
+        )
+        self._assert_ok(proc2)
+        self.assertTrue((personal_inside / "auth.json").is_file())
 
 
 if __name__ == "__main__":
