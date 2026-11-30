@@ -33,7 +33,7 @@
   - **历史对话**：严格按 Antigravity 大会话分组折叠，4 行清晰卡片层次（状态标题 + 角色/归档徽章 + 工作摘要 + 模型耗时指标），支持 1 至 168h 可配归档留存（默认 24h）与一键恢复；
   - **统计面板**：专注统计 Antigravity 与 Codex 联动任务（永久紧凑账本 `stats-ledger.jsonl`，不含费用估算），展示累计派发、成功率、缓存命中趋势、模型/角色/Provider/档位分布与报错一键复制；
   - **模型与配置 + 在线更新同步**：内置纯 Python 标准库 **GitHub 在线更新同步卡片**（支持 Releases 与 `main` 分支检测、12h 缓存、安全校验下载与原子热同步安装，带顶栏角标和可忽略通知条）；带选择性 `?` 说明气泡，支持随时开关 Codex 联动、默认原生接管路由与 Orchestrator 保护，按需透传 MCP、原生放行白名单、预设路由、**Dry-Run 脱敏命令预览**与 `doctor` 体检。
-- **零门槛部署**：纯 Python 3.10+ 标准库 + 预打包单文件 `assets/app.html`，终端用户**无需安装 Node.js**、无需管理员权限；支持命令行或交给 Agent 一句话自动安装与卸载。
+- **零门槛部署**：纯 Python 3.11+ 标准库 + 预打包单文件 `assets/app.html`，终端用户**无需安装 Node.js**、无需管理员权限；支持命令行或交给 Agent 一句话自动安装与卸载。
 
 ---
 
@@ -41,7 +41,7 @@
 
 - **Antigravity 2.0**（自动发现 `~/.gemini/config/plugins/` 下的插件）
 - **OpenAI Codex CLI**（已安装并完成 `codex login` 或配置好自定义 Provider）
-- **Python 3.10+**（推荐 **Python 3.11+** 以启用标准库 `tomllib` 白名单隔离；终端用户无需 Node.js）
+- **Python 3.11+**（使用标准库 `tomllib` 读取配置；终端用户无需 Node.js）
 
 ---
 
@@ -69,6 +69,8 @@ cd agy-codex
 sh ./install.sh
 ```
 
+安装时可加 `--python <path>` 指定 MCP Server 和路由钩子使用的 Python 3.11+ 解释器。解释器迁移后，在上述安装命令末尾加 `--rebind-python --python <path>`，可重新绑定现有插件而不重装。
+
 ### CLI 工具命令（安装后立即可用）
 
 ```bash
@@ -85,7 +87,7 @@ python ~/.gemini/config/plugins/agy-codex/server/codex_run.py preview --preset d
 ### 升级与热刷新
 
 ```bash
-# 在仓库目录拉取最新代码后直接覆盖安装（会保留 ~/.codex/worker.config.toml 与现有插件配置/历史）
+# 在仓库目录拉取最新代码后直接覆盖安装（只刷新未被手动修改的托管 Worker 配置，保留现有插件配置和历史）
 git pull --ff-only
 ```
 
@@ -104,6 +106,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 # macOS / Linux
 sh ./uninstall.sh
 ```
+
+卸载只清理插件管理的数据文件，保留其他文件和仍包含工作树的 `worktrees/`。请先用 `git worktree remove` 清理工作树，再运行卸载。对于自定义 `--data-dir`，非空目录必须有有效的 Agy Codex 数据收据才会被清理。
 
 ---
 
