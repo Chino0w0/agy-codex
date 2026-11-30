@@ -1,61 +1,82 @@
+<div align="center">
+
+<img src="plugin/agy-codex/assets/logo.svg" width="84" height="84" alt="Agy Codex Logo" />
+
 # Agy Codex (`agy-codex`)
 
-[简体中文](README.md) | [English](README.en.md)
+**Antigravity 2.0 ↔ OpenAI Codex CLI 原生多模型子 Agent 协同与监控工作台插件**
 
-**Antigravity 2.0 ↔ OpenAI Codex CLI 原生多模型子 Agent 协同与监控工作台插件。**
+[简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
 
-> 本项目 Fork 自 [Silhouette-my/codex-in-anti](https://github.com/Silhouette-my/codex-in-anti)（保留 MIT 协议与上游版权声明），在其白名单隔离与 MCP App 架构基础上，升级为**真正开箱即用**的一体化 Antigravity 原生插件：**安装即激活默认 Codex 子代理路由、四源模型发现、一键切换 Codex 与原生引擎、以及 4 视图监控工作台**。
+[![Platform](https://img.shields.io/badge/Antigravity-2.0%20Native%20Plugin-58A6FF?style=flat-square)](https://antigravity.google)
+[![Python](https://img.shields.io/badge/Python-3.11%2B%20Stdlib%20Only-3FB950?style=flat-square)](https://www.python.org/)
+[![Node Free](https://img.shields.io/badge/End--User%20Node.js-Not%20Required-A371F7?style=flat-square)](#环境要求)
+[![License](https://img.shields.io/badge/License-MIT-F0883E?style=flat-square)](LICENSE)
+
+</div>
+
+> 本项目 Fork 自 [Silhouette-my/codex-in-anti](https://github.com/Silhouette-my/codex-in-anti)（保留 MIT 协议与上游版权声明），在其白名单隔离与 MCP App 架构基础上，升级为**真正开箱即用、跨机安全加固**的 Antigravity 原生插件：安装即自动路由通用子代理、四源模型映射与防嵌套保护、多会话隔离、直连多轮对话、真实统计 v2 与纯标准库在线更新同步。
 
 ---
 
-## 核心特性
+## 工作原理
 
-让 **Antigravity** 担任架构规划、任务拆解、Code Review 与最终验收者，将本机 **Codex CLI** 变成安装后默认接管通用子任务的执行引擎：
+让 **Antigravity** 专注架构规划、任务拆解、Code Review 与最终验收；把本机 **OpenAI Codex CLI** 变成开箱即接管通用子任务的隔离执行引擎：
 
-- **真正开箱即用（默认接管通用子代理，开关实时切换）**：
-  - 安装即启用内置 **`hooks.json`（`SessionStart` + `PreToolUse`）**：只要「Codex 联动」开关处于开启状态（默认开启），Antigravity 派发通用子任务（编码实现、重构、排障、代码审查、代码调研、并行拆分）时**无需在对话里手动点名**，默认一律走 Codex；
-  - 顶部栏与全部 4 个视图均提供高对比度 **「Codex 联动」** 一键开关，随时关闭即可立即 100% 切回 Antigravity 原生子代理；
-  - 内置智能放行白名单与兜底降级：`browser`（内置浏览器）、`image-generator`（生图）等 Antigravity 专有能力自动放行；用户当轮明确说「不用 Codex / 用原生子代理」时自动放行；若本机尚未安装或登录 Codex CLI，钩子毫秒级**自动降级放行原生**，绝不阻塞使用；
-  - **合规默认模型优先沿用**：依次读取「用户显式指定 -> 角色预设 -> 工作台默认模型 -> `~/.codex/config.toml` 合规默认模型」（经 Orchestrator 防嵌套保护与排除清单过滤），免配置即可直接开跑。
-- **四源灵活模型映射与 Orchestrator 防嵌套保护**：
-  - 按 `custom_models`（面板自定义） > `model_catalog_json`（自动/自定义/禁用可配） > `~/.codex/models_cache.json` > `config.toml` 自动合并模型，且全局支持手输任意模型名；
-  - 默认 `isolated` 白名单隔离模式（`--ignore-user-config`）跳过桌面端重型插件、MCP、Hooks 与 Memories，按需透传模型、Provider、代理、Windows 沙箱、`safe.directory=*`（仅子进程环境）与指定 MCP 命名空间；
-  - 支持 **`exclude_orchestrator_models`** 双重防嵌套保护、全范围推理档位（`none / minimal / low / medium / high / xhigh / max / ultra` 及自定义档位）与可配置 `catalog_mode` / `effort_policy` / `context_window_policy` / `native_passthrough_subagents` / `excluded_models`。
-- **高效并行子 Agent 编排、会话隔离与健康检测（`v1.5.0`）**：
-  - 模型可见 MCP 工具：`list_codex_models`、`start_codex_task`（支持 `context_files`、`acceptance_criteria`、`non_goals`，默认 `timeout=0` 不限总时长，由实时静默/死循环预警与 stderr 报错根因提炼护航）、`get_codex_task_status`、`wait_codex_task`（支持 `run_ids` + `wait_mode="any"|"all"` 滚动验收，单次轮询封顶 120s 规避 MCP 传输超时）、`stop_codex_task`、`close_codex_task` 与 `open_codex_panel`；
-  - **多对话自动隔离**：多个 Antigravity 大对话并行运行时，右侧 `aux_pane` 自动按 `conversation_id` / `parent_session_id` 隔离当前对话的子任务，批量清理互不干扰，并支持一键在「本对话 / 全部对话」之间切换；
-  - `list_codex_models` 与任务生命周期工具返回精简可读的模型调度简报（体积缩减约 90%），并强化 `run_id` 路径边界、跨进程 OS 内核锁 `stats-ledger.jsonl` 原位去重与暂存回滚式跨平台安装器；
-  - 并发无阻塞 `serve_stdio` JSON-RPC 调度与跨进程 `pid` 存活识别，`--ephemeral --thread-source subagent` 用后即销毁不污染 Codex Desktop，并修复 Windows 下子进程管道死锁与 `partial` 交接状态识别；
-  - 内置精简常驻 `rules/AGENTS.md` + 3 个按需披露 Skill（`codex-dispatch`、`codex-parallel-worktree`、`codex-second-opinion`）与 6 套可定制角色预设。
-- **4 视图原生 MCP App 工作台（直连多轮对话 + 在线更新同步）**：
-  - 基于 Antigravity 官方 **MCP App** 原生入口（左侧「插件 -> Agy Codex」全屏页 + 右侧 `aux_pane` 分屏 + 对话内联卡片），不做 CDP 页面注入，升级 Antigravity 客户端不失效；
-  - **活跃监控与用户直连多轮会话（U2A）**：顶栏保留唯一全局联动开关与带旋转反馈的强制刷新按钮；窄侧边栏采用全宽胶囊下拉切换器（支持 `< >` 步进与后台异常微点提示）和「本对话 / 全部」隔离切换；支持点击 **「+ 新建对话」** 直接发起 `persist=true` / `raw=true` 的 Codex 多轮对话（暂停自动委派时也可用），支持连续追问与一键「发给主 Agent 复核」；
-  - **历史对话**：严格按 Antigravity 大会话分组折叠，4 行清晰卡片层次（状态标题 + 角色/归档徽章 + 工作摘要 + 模型耗时指标），支持 1 至 168h 可配归档留存（默认 24h）与一键恢复；
-  - **统计面板**：专注统计 Antigravity 与 Codex 联动任务（永久紧凑账本 `stats-ledger.jsonl`，不含费用估算），展示累计派发、成功率、缓存命中趋势、模型/角色/Provider/档位分布与报错一键复制；
-  - **模型与配置 + 在线更新同步**：内置纯 Python 标准库 **GitHub 在线更新同步卡片**（支持 Releases 与 `main` 分支检测、12h 缓存、安全校验下载与原子热同步安装，带顶栏角标和可忽略通知条）；带选择性 `?` 说明气泡，支持随时开关 Codex 联动、默认原生接管路由与 Orchestrator 保护，按需透传 MCP、原生放行白名单、预设路由、**Dry-Run 脱敏命令预览**与 `doctor` 体检。
-- **零门槛部署**：纯 Python 3.11+ 标准库 + 预打包单文件 `assets/app.html`，终端用户**无需安装 Node.js**、无需管理员权限；支持命令行或交给 Agent 一句话自动安装与卸载。
+```mermaid
+flowchart LR
+    U["用户对话 / 主 Agent (Antigravity)"] --> H{"hooks.json\nSessionStart + PreToolUse"}
+    H -- "专有能力 (browser / image-generator)\n或联动关闭 / 未就绪" --> N["Antigravity 原生子代理"]
+    H -- "通用子任务\n(编码 / 重构 / 审查 / 排障 / 并行)" --> M["agy-codex MCP Server\n(并发 stdio + 会话隔离)"]
+    M --> W["Codex CLI Isolated Worker\n--ignore-user-config + 精确 Worktree"]
+    M --> UI["4 视图原生 MCP App 工作台\n活跃监控 | 历史对话 | 统计 v2 | 模型与更新"]
+```
+
+---
+
+## 核心特性一览
+
+| 维度 | 核心能力 |
+| :--- | :--- |
+| **开箱即用路由** | 安装即激活 `hooks.json`，默认接管通用子任务；顶栏高对比度 **「Codex 联动」** 一键开关实时切回原生；官方 `Subagents` 批量参数自动识别并放行 `browser` / `image-generator` 等专有代理；Codex 未安装/未登录或配置损坏时毫秒级保守放行原生，绝不锁死对话。 |
+| **四源模型与防嵌套** | 按 `custom_models` > `model_catalog_json` > `models_cache.json` > `config.toml` 四源自动合并；原生兼容官方 ChatGPT OAuth 零目录账号默认模型直派；支持 `exclude_orchestrator_models` 双重防嵌套保护、`excluded_models` 硬拦截与全范围推理档位（`none` 至 `ultra`）。 |
+| **安全隔离与跨机加固** | `isolated` 白名单模式跳过桌面端重型插件、MCP、Hooks 与 Memories；代理 URL 与敏感头全量脱敏；仅对当前验证工作区注入精确 `safe.directory`；内置 CLI 能力探针（按可执行文件缓存）、Win32/POSIX 进程所有权核验与独立 `cancel.flag` 取消哨兵；安装/卸载引入产品收据（`.agy-codex-install.json` / `.agy-codex-data.json`），绝不误删源码树或用户未知文件。 |
+| **并行编排与熔断** | 支持多分支独立 Git Worktree 并行与 `wait_codex_task(wait_mode="any"\|"all", timeout<=120)` 滚动验收；默认 `timeout=0` 不限总时长，由实时静默/循环检测与 stderr 根因提炼护航；内置 `[SINGLE-PASS PRECHECK]` 规则引导 Worker 先通读白名单锚点、一次性编号交全疑点。 |
+| **4 视图原生工作台** | 零 CDP 注入，基于官方 MCP App（左侧插件全屏页 + 右侧 `aux_pane` 分屏）：支持多 Antigravity 大会话自动隔离、**「+ 新建对话」** 直连 Codex 多轮对话（暂停自动委派也可用）、真实 **统计面板 v2**（执行可靠率 + 状态四分 + 一次直通谱系）与纯标准库 **GitHub 在线更新同步**。 |
+
+---
+
+## 4 视图原生 MCP App 工作台
+
+| 视图 | 你能看到与操控什么 |
+| :--- | :--- |
+| **活跃监控 (Active Monitor)** | 多对话自动隔离（`本对话 / 全部` 一键切换，带 `+N` 角标）；窄侧栏全宽胶囊下拉切换器 + `< >` 步进与后台异常提示点；点击 **「+ 新建对话」** 直接发起 `persist=true` / `raw=true` 的 Codex 多轮对话，支持连续追问与一键「发给主 Agent 复核」；带旋转加载反馈的强制刷新按钮。 |
+| **历史对话 (History)** | 严格按 Antigravity 大会话分组折叠，4 行层次清晰卡片（状态标题 + 角色/归档徽章 + 工作摘要 + 模型耗时指标）；支持 `1` 至 `168` 小时可配归档留存（默认 `24h`）与一键恢复。 |
+| **统计面板 v2 (Usage Stats)** | 基于永久紧凑账本 `stats-ledger.jsonl`（逐行坏数据容错，不做费用估算）：透明展示 **执行可靠率**（`done+blocked+partial / 有效终态`）、**任务完成与一次直通分布**（显式谱系 + 分子分母，零分母标「无样本」）、每日缓存命中趋势、模型/角色/Provider/档位分布，并将「最近技术报错」与「需裁决/部分完成」分栏展示。 |
+| **模型与配置 (Models & Config)** | 内置纯标准库 **GitHub 在线更新同步**（支持 Releases 资产校验与 `main` Atom 零限流回退、离线 5 分钟退避、「自动检查在线更新」开关与原子热更新）；可视化切换联动开关、模型排除、按需透传 MCP、原生放行白名单、角色预设、**Dry-Run 脱敏命令预览**与 `doctor` 体检。 |
 
 ---
 
 ## 环境要求
 
-- **Antigravity 2.0**（自动发现 `~/.gemini/config/plugins/` 下的插件）
-- **OpenAI Codex CLI**（已安装并完成 `codex login` 或配置好自定义 Provider）
-- **Python 3.11+**（使用标准库 `tomllib` 读取配置；终端用户无需 Node.js）
+- **Antigravity 2.0**：自动发现 `~/.gemini/config/plugins/` 下的全局插件
+- **OpenAI Codex CLI**：已安装并完成 `codex login` 或配置好 `OPENAI_API_KEY` / `CODEX_API_KEY` / 自定义 Provider
+- **Python 3.11+**：纯标准库后端（依赖标准库 `tomllib`；终端用户**无需安装 Node.js**，无需管理员权限）
 
 ---
 
-## 安装与卸载
+## 快速安装
 
-### 方式一：复制提示词交给 Agent 自动安装（推荐）
+### 方式一：一句话交给 Agent 自动安装（推荐）
+
+直接复制下面这段提示词发给 Antigravity 或其他编码 Agent：
 
 > 请帮我安装 Agy Codex：https://github.com/Chino0w0/agy-codex 。先阅读 README.md 和 docs/INSTALL_AGENT.md，使用项目自带的跨平台安装脚本完成安装并运行环境自检（doctor），保留我现有的其他插件、Codex 配置与聊天记录，不要强制退出当前客户端。安装完成后告诉我自检结果和生效方式。
 
-详细步骤见 [Agent 安装指南](docs/INSTALL_AGENT.md)。
-
-### 方式二：命令行手动安装
+### 方式二：命令行一键安装
 
 #### Windows（PowerShell）
+
 ```powershell
 git clone https://github.com/Chino0w0/agy-codex.git
 cd agy-codex
@@ -63,42 +84,46 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 #### macOS / Linux
+
 ```bash
 git clone https://github.com/Chino0w0/agy-codex.git
 cd agy-codex
 sh ./install.sh
 ```
 
-安装时可加 `--python <path>` 指定 MCP Server 和路由钩子使用的 Python 3.11+ 解释器。解释器迁移后，在上述安装命令末尾加 `--rebind-python --python <path>`，可重新绑定现有插件而不重装。
+> 提示：安装脚本在写盘前会严格校验 Python 3.11+；可通过 `--python <path>` 绑定稳定解释器，后续升级/迁移 Python 环境时追加 `--rebind-python --python <path>` 即可就地重绑而不重装。
 
-### CLI 工具命令（安装后立即可用）
-
-```bash
-# 环境体检（校验 Python / Codex CLI / 凭据 / Schema / Git / Hooks）
-python ~/.gemini/config/plugins/agy-codex/server/codex_run.py doctor
-
-# 查看已发现的模型、Provider 与预设（支持按关键词过滤或隐藏 excluded 模型）
-python ~/.gemini/config/plugins/agy-codex/server/codex_run.py models --query gpt --exclude-filtered
-
-# 干跑预览实际生成的脱敏命令行与告警
-python ~/.gemini/config/plugins/agy-codex/server/codex_run.py preview --preset debug
-```
+<details>
+<summary><strong>升级、重绑 Python、CLI 体检命令与安全卸载</strong></summary>
 
 ### 升级与热刷新
 
+- **面板在线更新（推荐）**：打开 **Agy Codex -> 模型与配置 -> 插件版本与在线更新同步**，一键检测并原子更新（支持 GitHub Releases 与 `main` 分支）。
+- **命令行更新**：
+  ```bash
+  git pull --ff-only
+  # Windows: powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+  # macOS / Linux: sh ./install.sh
+  ```
+  未手工改动过的托管 `worker.config.toml` 会自动刷新，手工定制内容与插件配置/历史完整保留。如 Antigravity 正在运行，在设置 **MCP Servers** 中刷新 `agy-codex`（或重启客户端）即可生效。
+
+### CLI 诊断工具
+
 ```bash
-# 在仓库目录拉取最新代码后直接覆盖安装（只刷新未被手动修改的托管 Worker 配置，保留现有插件配置和历史）
-git pull --ff-only
+# 全项体检（Python 3.11+ / Codex CLI 能力探针 / 活动 Provider 认证 / Schema / Git）
+python ~/.gemini/config/plugins/agy-codex/server/codex_run.py doctor
+
+# 查看已发现的模型、Provider 与预设
+python ~/.gemini/config/plugins/agy-codex/server/codex_run.py models --query gpt --exclude-filtered
+
+# Dry-Run 预览实际生成的脱敏命令行与告警
+python ~/.gemini/config/plugins/agy-codex/server/codex_run.py preview --preset debug
 ```
 
-- **Windows**：`powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
-- **macOS / Linux**：`sh ./install.sh`
-- 如 Antigravity 正在运行，安装完成后在设置中的 **MCP Servers** 刷新 `agy-codex`（或重启客户端）即可生效。
-
-### 卸载
+### 安全卸载
 
 ```powershell
-# Windows（保留配置与历史可加 --keep-data）
+# Windows（保留配置与历史统计可加 --keep-data）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
@@ -107,82 +132,84 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 sh ./uninstall.sh
 ```
 
-卸载只清理插件管理的数据文件，保留其他文件和仍包含工作树的 `worktrees/`。请先用 `git worktree remove` 清理工作树，再运行卸载。对于自定义 `--data-dir`，非空目录必须有有效的 Agy Codex 数据收据才会被清理。
+卸载严格按 `.agy-codex-install.json` 与 `.agy-codex-data.json` 清单清理，自动保护源码目录、保留用户未知文件及非空 `worktrees/`（请先 `git worktree remove` 后重跑卸载），绝不触碰 `~/.codex/config.toml`、Codex 历史会话与其他插件。
+
+</details>
 
 ---
 
-## 开箱即用：快速上手
+## 核心配置速查
 
-1. **装完即走 Codex（免配置默认生效）**：只要处于开启状态（默认 `enabled=true`），在新对话里直接让 Antigravity 拆模块写代码、排查 Bug、Code Review 或调研代码，内置 `hooks.json` 会自动把通用子任务导流给 Codex CLI，并在右侧分屏打开实时追踪面板。
-2. **随时一键切换 Codex / 原生子代理**：在左侧 **插件 -> Agy Codex** 全屏页、右侧分屏的顶部栏与四个视图右上角都有高对比度 **「Codex 联动」** 开关，点关闭立刻切回 Antigravity 原生子代理；也可在对话中直接说「不用 Codex / 用原生子代理」单轮放行。
-3. **自动沿用合规默认模型**：按「对话显式指定 -> 角色 `preset.model` -> 工作台 `defaults.model` -> `~/.codex/config.toml` 默认模型」解析；如已开启 `exclude_orchestrator_models=true`（默认开启）且均未解析出合规模型，则会先列出可用模型清单让你选定。
-4. **查看分组历史与用量统计**：已关闭的任务卡片会按 Antigravity 大会话自动归类在 **「历史对话」** 中留存（默认 24h，可在 1 到 168h 间调整），**「统计面板」** 则通过 `stats-ledger.jsonl` 永久记录 Antigravity 与 Codex 联动的调用次数、成功率和 Token 缓存命中趋势（不做费用估算）。
-
----
-
-## 核心配置与开关速查
-
-可在 **「模型与配置」** 页面可视化修改（持久化于 `~/.gemini/antigravity/plugin_data/agy-codex/workbench-config.json`）：
+可在 **「模型与配置」** 页面可视化编辑，持久化于 `~/.gemini/antigravity/plugin_data/agy-codex/workbench-config.json`（文件损坏时自动安全降级停止接管并保留原文件）：
 
 | 配置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `enabled` | `true` | 全局 **Codex 联动** 开关（可随时关闭，立即切回 Antigravity 原生子代理） |
-| `intercept_native_subagents` | `true` | 开启联动后自动拦截并重定向通用 `invoke_subagent` 调用至 `agy-codex` |
+| `enabled` | `true` | 全局 **Codex 联动** 总开关（关闭即刻 100% 切回 Antigravity 原生子代理） |
+| `intercept_native_subagents` | `true` | 联动开启时通过 `PreToolUse` 自动将通用 `invoke_subagent` 导流至 `agy-codex` |
 | `exclude_orchestrator_models` | `true` | 双重防嵌套保护：从 Codex 候选中排除 `orchestrator` 类编排模型 |
-| `defaults.model` | `null` | 固定默认派发模型（留空则优先沿用 `~/.codex/config.toml` 合规默认模型） |
-| `mapping.native_passthrough_subagents` | `["browser", "image-generator"]` | 原生专有子代理放行白名单（内置已额外兜底放行无障碍检查与诊断专有代理） |
-| `mapping.retention_hours` | `24` | 归档任务完整时间线日志的保留小时数（支持范围 `1` 至 `168`） |
-| `mapping.forwarded_mcp_servers` | `[]` | 按需白名单透传给 Codex Worker 的 MCP 服务名（默认全关以加速隔离启动） |
+| `defaults.model` | `null` | 固定默认派发模型（留空自动沿用合规默认模型，OAuth 零目录支持账号默认模型） |
+| `mapping.native_passthrough_subagents` | `["browser", "image-generator"]` | 原生专有子代理放行白名单（内置额外放行无障碍审计与诊断专有代理） |
+| `mapping.auto_check_updates` | `true` | 打开工作台时是否自动检查 GitHub 更新（离线/受管网络可一键关闭） |
+| `mapping.retention_hours` | `24` | 已关闭任务完整事件时间线留存小时数（支持 `1` 至 `168` 小时） |
+| `mapping.forwarded_mcp_servers` | `[]` | 按需白名单透传给隔离 Codex Worker 的 MCP 服务名 |
 
 ---
 
-## 常见问题排障 (FAQ)
+<details>
+<summary><strong>常见问题排障 (FAQ)</strong></summary>
 
-- **还没配置或登录 Codex CLI 会不会把 Antigravity 原生子代理也锁死？**
-  不会。`PreToolUse` 钩子每次都会在 5ms 内纯本地校验 `codex` 可执行文件及登录/自定义 Provider 凭据；若尚未就绪，会自动降级放行 Antigravity 原生子代理，并在会话启动时给出提示。
-- **为什么用浏览器操作或生成图片时仍然走 Antigravity 原生？**
-  内置浏览器交互与图像生成等专有子代理属于 Codex CLI 无法替代的能力，默认在放行白名单内；你也可在 `mapping.native_passthrough_subagents` 中增减放行条目。
-- **如何快速定位环境或路径问题？**
-  运行 `python ~/.gemini/config/plugins/agy-codex/server/codex_run.py doctor` 检查 `python`、`codex_bin`、`config`、`auth`、`schema` 与 `git` 六项健康状态；Windows 下工作区子任务还会自动在子进程环境中注入 `safe.directory=*` 以兼容隔离 Git worktree。
+- **还没安装或登录 Codex CLI 会不会锁死 Antigravity 原生子代理？**
+  不会。`PreToolUse` 钩子纯本地校验 `codex` 可执行文件、活动 Provider 凭据与数据目录可写性；未就绪或配置异常时自动放行原生子代理，绝不阻塞主流程。
+- **官方 ChatGPT OAuth 账号没有 `models-catelog.local.json` 能直接用吗？**
+  可以。零本地模型目录且无硬排除冲突时，插件允许直接省略 `-m` 沿用 Codex 账号默认模型，并在运行期记录实际观测模型。
+- **为什么浏览器操作或生图任务依然走 Antigravity 原生？**
+  `browser`、`image-generator` 等宿主专有能力在放行白名单内；批量 `Subagents` 调用中只要包含任意专有子代理也会整批保守放行。
+- **如何快速定位跨机环境、认证或 CLI 版本问题？**
+  运行 `python ~/.gemini/config/plugins/agy-codex/server/codex_run.py doctor` 检查 Python 3.11+、Codex CLI 必需标志能力探针、活动 Provider 认证来源、Schema 与 Git 状态。
 
----
+</details>
 
-## 目录结构
+<details>
+<summary><strong>项目目录结构</strong></summary>
 
 ```text
 agy-codex/
+├── .gitattributes                              # 强制 *.sh LF 行尾保护
 ├── CHANGELOG.md                                # 版本更新日志
 ├── docs/
 │   ├── INSTALL_AGENT.md                        # Agent 自动安装指南
 │   └── superpowers/specs/                      # 架构设计文档
-├── install.py / install.ps1 / install.sh       # 跨平台统一安装器
-├── uninstall.py / uninstall.ps1 / uninstall.sh # 跨平台统一卸载器
+├── install.py / install.ps1 / install.sh       # 跨平台事务式安装器 (Python 3.11+)
+├── uninstall.py / uninstall.ps1 / uninstall.sh # 清单驱动安全卸载器
 ├── profiles/
 │   └── worker.config.toml                      # Codex CLI Worker 轻量配置模板
 ├── plugin/
 │   └── agy-codex/                              # Antigravity 一体化原生插件
-│       ├── plugin.json                         # 插件元数据 (v1.4.0)
+│       ├── plugin.json                         # 插件元数据 (v1.5.0)
 │       ├── mcp_config.json                     # MCP Server 配置
-│       ├── hooks.json                          # SessionStart / PreToolUse 默认路由钩子
+│       ├── hooks.json                          # SessionStart / PreToolUse 路由钩子
 │       ├── assets/
 │       │   ├── app.html                        # 预构建单文件 MCP App 前端 UI
 │       │   └── logo.svg                        # 插件图标
 │       ├── rules/
-│       │   └── AGENTS.md                       # 常驻默认路由与六段式契约规范
+│       │   └── AGENTS.md                       # 常驻路由与六段式一次交全契约规范
 │       ├── skills/
 │       │   ├── codex-dispatch/SKILL.md         # 单任务精准委派与模型路由
 │       │   ├── codex-parallel-worktree/SKILL.md# 多分支并行 Worktree 滚动验收
 │       │   └── codex-second-opinion/SKILL.md   # 跨模型独立审查与会诊
 │       ├── server/
 │       │   ├── mcp_server.py                   # 并发 stdio Python MCP App 服务端
-│       │   ├── routing_hook.py                 # 生命周期路由与未就绪自动降级钩子
-│       │   ├── codex_run.py                    # 封装执行器 + doctor/models/preview CLI
-│       │   ├── codex_catalog.py                # 四源模型目录、预设与安全白名单引擎
-│       │   ├── codex_telemetry.py              # stats-ledger 持久化与归档清理引擎
+│       │   ├── routing_hook.py                 # 生命周期路由与批量放行钩子
+│       │   ├── codex_run.py                    # 执行器 + 能力探针 + doctor/models/preview
+│       │   ├── codex_catalog.py                # 四源目录、统一认证、脱敏与配置锁引擎
+│       │   ├── codex_telemetry.py              # stats v2 持久化与归档清理引擎
+│       │   ├── codex_updater.py                # 纯标准库 GitHub 在线更新与同步引擎
 │       │   └── handoff_schema.json             # 结构化交付 JSON Schema
 │       └── ui-src/                             # 前端 TypeScript 源码（仅二次开发打包用）
-└── tests/                                      # Python unittest 自动化测试套件 (含 hooks 与安装测试)
+└── tests/                                      # Python unittest 自动化测试套件 (154 项)
 ```
+
+</details>
 
 ---
 

@@ -19,7 +19,7 @@ Let **Antigravity** act as orchestrator, code reviewer, and final verifier while
   - **Compliant Default Model Inheritance**: automatically resolves `chat-explicit -> preset.model -> workbench defaults.model -> compliant ~/.codex/config.toml default model` (filtered by Orchestrator guard and exclusion list) so new users can run tasks immediately with zero UI setup.
 - **4-Source Flexible Model Mapping & Orchestrator Guard**:
   - Merges models from `custom_models` (UI-editable) > `model_catalog_json` (`auto`/`custom`/`off`) > `~/.codex/models_cache.json` > `config.toml`, plus freeform model strings anywhere;
-  - Whitelist-isolated (`--ignore-user-config`) execution skips heavy desktop plugins, MCP servers, hooks, and memories while forwarding model, provider, proxy, Windows sandbox settings, subprocess-scoped `safe.directory=*`, and opted-in MCP namespaces;
+  - Whitelist-isolated (`--ignore-user-config`) execution skips heavy desktop plugins, MCP servers, hooks, and memories while forwarding model, provider, proxy, Windows sandbox settings, exact validated-workspace `safe.directory`, and opted-in MCP namespaces;
   - Dual Orchestrator protection (`exclude_orchestrator_models`), extended reasoning efforts (`none / minimal / low / medium / high / xhigh / max / ultra` and custom catalog levels), and configurable **`catalog_mode`**, **`effort_policy`**, **`context_window_policy`**, **`native_passthrough_subagents`**, and **`excluded_models`**.
 - **Concurrent Subagent Orchestration, Conversation Isolation & Health Watchdog (`v1.5.0`)**:
   - Model-visible MCP tools: `list_codex_models`, `start_codex_task` (with `context_files`, `acceptance_criteria`, `non_goals`, default `timeout=0` unlimited runtime backed by live stall/doom-loop health monitoring and stderr root-cause extraction), `get_codex_task_status`, `wait_codex_task` (`run_ids` + `wait_mode="any"|"all"`, safely capped at 120s per poll to avoid MCP transport timeouts), `stop_codex_task`, `close_codex_task`, and `open_codex_panel`;
@@ -151,7 +151,7 @@ agy-codex/
 │   └── worker.config.toml                      # Lightweight Codex worker config template
 ├── plugin/
 │   └── agy-codex/                              # Native Antigravity plugin bundle
-│       ├── plugin.json                         # Plugin manifest (v1.4.0)
+│       ├── plugin.json                         # Plugin manifest (v1.5.0)
 │       ├── mcp_config.json                     # MCP server entrypoint
 │       ├── hooks.json                          # SessionStart / PreToolUse default routing hooks
 │       ├── assets/
@@ -168,7 +168,8 @@ agy-codex/
 │       │   ├── routing_hook.py                 # Lifecycle routing & fail-open readiness hook
 │       │   ├── codex_run.py                    # Runner wrapper + doctor/models/preview CLI
 │       │   ├── codex_catalog.py                # 4-source catalog, presets & whitelist engine
-│       │   ├── codex_telemetry.py              # stats-ledger persistence & archive pruning
+│       │   ├── codex_telemetry.py              # stats-ledger v2 persistence & archive pruning
+│       │   ├── codex_updater.py                # Pure-stdlib GitHub online update & sync engine
 │       │   └── handoff_schema.json             # Structured handoff JSON Schema
 │       └── ui-src/                             # Frontend TypeScript sources
 └── tests/                                      # Python unittest suite (including hooks & installer)
