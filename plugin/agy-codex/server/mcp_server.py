@@ -24,6 +24,7 @@ import json
 import os
 import queue
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -113,11 +114,12 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
     eff_effort = codex_catalog._clean_optional_str(eff.get("effort")) or "default"
     cfg_mode = codex_catalog._clean_optional_str(eff.get("config_mode")) or "isolated"
 
-    account_default = not payload.get("models") and eff_model is None and not payload.get("default_model_blocked")
+    default_blocked = bool(payload.get("default_model_blocked"))
+    account_default = payload.get("all_models_count") == 0 and eff_model is None and not default_blocked
     excluded_set = {str(m).strip() for m in (payload.get("excluded_models") or []) if str(m).strip()}
     excl_orch = bool(payload.get("exclude_orchestrator_models", True))
     compliant_default: str | None = None
-    if eff_model and eff_model not in excluded_set:
+    if not default_blocked and eff_model and eff_model not in excluded_set:
         if not (excl_orch and codex_catalog.is_orchestrator_model(eff_model)):
             compliant_default = eff_model
 
@@ -140,7 +142,8 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
             "-> close_codex_task(run_id=...)"
         ),
         "",
-        "Presets (omit model to inherit compliant default):",
+        ("Presets (choose a non-excluded model):" if default_blocked else
+         "Presets (omit model to inherit compliant default):" if compliant_default or account_default else "Presets:"),
     ]
 
     presets = payload.get("presets") or {}
@@ -193,6 +196,8 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
         lines.append("Excluded / Guarded (do not select): " + ", ".join(g_items))
 
     warnings = [str(w).strip() for w in (payload.get("warnings") or []) if str(w).strip()]
+    if default_blocked:
+        warnings.insert(0, "The default model is excluded. Choose another model or remove its exclusion.")
     if warnings:
         lines.append("")
         lines.append("Warnings: " + " | ".join(warnings))
@@ -390,7 +395,7 @@ class RunState:
     warnings: list[str] = field(default_factory=list)
     status: str = "running"  # running | done | partial | blocked | error | cancelled
     pid: int | None = None
-    process_create_time: int | None = None
+    process_create_time: int | str | None = None
     owner_instance_id: str | None = None
     started_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -594,6 +599,47 @@ class RunState:
         }
 
 
+_LEGACY_DATA_DIRS = frozenset({"runs", "worktrees", "update-jobs"})
+_LEGACY_DATA_FILES = frozenset({
+    codex_catalog.DATA_RECEIPT_FILENAME, "workbench-config.json", "stats-ledger.jsonl",
+    "telemetry-cache.json", "update-state.json", "update-check.json", "update.lock", "update-lock.guard",
+    ".stats-ledger.lock", ".workbench-config.lock",
+})
+
+
+def _data_path_is_link(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _can_claim_data_dir(data_dir: Path) -> bool:
+    if _data_path_is_link(data_dir):
+        return False
+    if not data_dir.exists():
+        return True
+    entries = list(data_dir.iterdir())
+    if not entries:
+        return True
+    receipt = data_dir / codex_catalog.DATA_RECEIPT_FILENAME
+    if _data_path_is_link(receipt):
+        return False
+    if codex_catalog._valid_data_receipt(codex_catalog._read_json_object(receipt, reject_symlink=True)):
+        return True
+    # 只允许默认目录迁移没有收据的旧版插件数据，自定义路径即使文件同名也不能自动认领。
+    default_dir = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+    return data_dir.resolve() == default_dir.resolve() and all(
+        not _data_path_is_link(entry) and (
+            (entry.name in _LEGACY_DATA_DIRS and entry.is_dir())
+            or (entry.name in _LEGACY_DATA_FILES and entry.is_file())
+        ) for entry in entries
+    )
+
+
 class RunManager:
     """Thread-safe manager for live and persisted Agy Codex runs."""
 
@@ -604,9 +650,16 @@ class RunManager:
         self.owner_instance_id = uuid.uuid4().hex
         self.storage_error: str | None = None
         try:
-            self.runs_dir.mkdir(parents=True, exist_ok=True)
-            codex_catalog.ensure_data_receipt(self.data_dir)
-        except OSError as exc:
+            if not _can_claim_data_dir(self.data_dir):
+                self.storage_error = (
+                    f"Refusing to claim non-empty directory without valid Agy Codex data receipt: {self.data_dir}"
+                )
+            else:
+                if _data_path_is_link(self.runs_dir):
+                    raise ValueError("Agy Codex runs directory must not be a symbolic link or reparse point.")
+                codex_catalog.ensure_data_receipt(self.data_dir)
+                self.runs_dir.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as exc:
             self.storage_error = str(exc)
         self._runs: dict[str, RunState] = {}
         self._summary_cache: dict[str, tuple[int, dict[str, Any]]] = {}
@@ -668,22 +721,26 @@ class RunManager:
     def _prompt_path(self, run_id: str) -> Path:
         return self._run_file(run_id, "prompt.txt")
 
-    def _persist_state(self, state: RunState, *, force: bool = False) -> None:
+    def _persist_state(self, state: RunState, *, force: bool = False, preserve_cancelled: bool = True) -> None:
         now_mono = time.monotonic()
         if not force and (now_mono - state._last_state_write) < 0.25:
             return
-        # 外部管理器已登记取消时，本地进度快照不能复活该任务。
-        if state.status != "cancelled" and self._persisted_cancellation(state.run_id):
-            return
         payload = state.to_summary_dict()
         payload["seq"] = state.seq
-        target = self._state_path(state.run_id)
-        codex_catalog.atomic_write_text(
-            target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        flag = codex_run.write_run_snapshot(
+            self._state_path(state.run_id), payload, preserve_cancelled=preserve_cancelled,
         )
+        # 跨进程取消可能只负责标记；进度线程仍需等待自己启动的子进程退出。
+        if flag is not None and state.status != "running":
+            state.status, state.error = payload["status"], payload["error"]
+            state.finished_at = state.updated_at = payload["finished_at"]
+            state.duration_sec = payload["duration_sec"]
         state._last_state_write = time.monotonic()
+        self._invalidate_summary(state.run_id)
+
+    def _invalidate_summary(self, run_id: str) -> None:
         with self._cache_lock:
-            self._summary_cache.pop(state.run_id, None)
+            self._summary_cache.pop(run_id, None)
 
     def _load_persisted_state(self, run_id: str) -> dict[str, Any] | None:
         path = self._state_path(run_id)
@@ -718,9 +775,17 @@ class RunManager:
             self._summary_cache[run_id] = (st.st_mtime_ns, summary)
         return copy.deepcopy(summary)
 
-    def _persisted_cancellation(self, run_id: str) -> dict[str, Any] | None:
-        data = self._load_persisted_state(run_id)
-        return data if data and data.get("status") == "cancelled" else None
+    def _apply_cancellation(self, data: dict[str, Any], run_id: str) -> bool:
+        flag = codex_run.read_run_cancellation(self._state_path(run_id))
+        if flag is None:
+            return False
+        codex_run.apply_run_cancellation(data, flag)
+        return True
+
+    def _live_summary(self, state: RunState) -> dict[str, Any]:
+        data = state.to_summary_dict()
+        self._apply_cancellation(data, state.run_id)
+        return data
 
     def _maybe_prune_expired(self, *, force: bool = False) -> None:
         now = time.time()
@@ -886,6 +951,8 @@ class RunManager:
             cli_effort=effort_str, preset=preset_str, cli_mode=mode_str,
             cli_config_mode=cfg_mode_str, workbench_config=wb_cfg,
         )
+        if not model_str and resolved.get("default_model_blocked"):
+            raise ValueError("The default Codex model is excluded. Specify another 'model' or remove its exclusion.")
         raw_cwd = codex_catalog._clean_optional_str(params.get("cwd"))
         if resolved["effective"]["mode"] == "write" and (not raw_cwd or not Path(raw_cwd).is_absolute()):
             raise ValueError("Write tasks require an explicit absolute 'cwd' directory.")
@@ -1290,7 +1357,7 @@ class RunManager:
             elif state.tokens_used is None and not state.resume_session_id and fallback.get("tokens_used"):
                 state.tokens_used = fallback["tokens_used"]
 
-            external_cancel = self._persisted_cancellation(state.run_id)
+            external_cancel = codex_run.read_run_cancellation(self._state_path(state.run_id))
             cancelled = state.status == "cancelled" or external_cancel is not None
             if state.status == "running" or cancelled:
                 error = state.error
@@ -1309,9 +1376,6 @@ class RunManager:
                     raw=state.raw, exit_code=state.exit_code, timed_out=timed_out,
                     cancelled=cancelled, parsed_result=parsed_result, error=error,
                 )
-                if external_cancel:
-                    state.error = external_cancel.get("error") or state.error
-                    state.seq = max(state.seq, int(external_cancel.get("seq") or 0))
             try:
                 if state.status == "error" and state.error:
                     self._append_event(state, {"kind": "error", "message": state.error})
@@ -1483,9 +1547,13 @@ class RunManager:
     def _normalize_persisted_state(
         self, data: dict[str, Any], run_id: str | None = None
     ) -> dict[str, Any]:
+        if run_id is not None:
+            self._apply_cancellation(data, run_id)
         if data.get("status") == "running":
             now = time.time()
-            if codex_run.has_process_identity(data.get("pid"), data.get("process_create_time")):
+            identity = codex_run.process_identity_status(data.get("pid"), data.get("process_create_time"))
+            data["process_verified"] = identity == "verified"
+            if identity in ("verified", "unverified"):
                 started_at = data.get("started_at")
                 elapsed = data.get("elapsed_sec")
                 if isinstance(started_at, (int, float)):
@@ -1508,7 +1576,8 @@ class RunManager:
                 data["ok"] = False
                 data["pid"] = None
                 data["remaining_timeout_sec"] = None
-                data["error"] = "Original CLI process exited or its identity could not be verified."
+                data["error"] = ("Original CLI process exited." if identity == "exited"
+                                 else "Original CLI process identity changed (PID reused).")
         now = time.time()
         last_activity = data.get("last_activity_at") or data.get("updated_at") or data.get("started_at")
         if not isinstance(last_activity, (int, float)):
@@ -1528,7 +1597,7 @@ class RunManager:
             state = self._runs.get(run_id)
         if state is not None:
             with state.lock:
-                return state.to_summary_dict()
+                return self._live_summary(state)
         persisted = self._load_persisted_state(run_id)
         if persisted is None:
             raise ValueError(f"Unknown run_id: {run_id}")
@@ -1664,7 +1733,7 @@ class RunManager:
             state = self._runs.get(run_id)
         if state is not None:
             with state.lock:
-                summary = state.to_summary_dict()
+                summary = self._live_summary(state)
                 summary["prompt"] = state.prompt
                 events = [ev for ev in state.events if int(ev.get("seq", 0)) > since_seq]
                 latest_seq = state.seq
@@ -1707,7 +1776,7 @@ class RunManager:
             active_states = list(self._runs.values())
         for state in active_states:
             with state.lock:
-                seen[state.run_id] = state.to_summary_dict()
+                seen[state.run_id] = self._live_summary(state)
 
         try:
             disk_entries = sorted(self.runs_dir.iterdir(), reverse=True)
@@ -1747,61 +1816,68 @@ class RunManager:
             )
         return items[:limit]
 
+    def _write_cancel_flag(self, run_id: str, reason: str, cancelled_at: float) -> dict[str, Any]:
+        flag = {"reason": reason, "cancelled_at": cancelled_at}
+        codex_catalog.atomic_write_text(self._run_file(run_id, "cancel.flag"), json.dumps(flag, ensure_ascii=False) + "\n")
+        return flag
+
     def cancel_run(self, run_id: str) -> dict[str, Any]:
+        self._require_writable_storage()
         run_id = self._validate_run_id(run_id)
         with self._lock:
             state = self._runs.get(run_id)
-        if state is None:
+        if state is not None:
+            return self._cancel_live_run(state)
+
+        # 确认任务存在后才创建锁文件；拿锁后重读，避免取消已完成的任务。
+        if self._load_persisted_state(run_id) is None:
+            raise ValueError(f"Unknown run_id: {run_id}")
+        path = self._state_path(run_id)
+        with codex_run.run_state_lock(path):
+            self._invalidate_summary(run_id)
             persisted = self._load_persisted_state(run_id)
             if persisted is None:
                 raise ValueError(f"Unknown run_id: {run_id}")
-            if persisted.get("status") == "running":
-                pid, create_time = persisted.get("pid"), persisted.get("process_create_time")
-                unverified_message = "无法核实原进程所有权，已标记取消且未向 PID 发送终止信号"
-                verified = codex_run.has_process_identity(pid, create_time)
-                message = "Cancelled by user." if verified else unverified_message
-                persisted["status"] = "cancelled"
-                persisted["ok"] = False
-                persisted["pid"] = None
-                persisted["remaining_timeout_sec"] = None
-                persisted["error"] = message
-                persisted.update(health="healthy", health_reason=None, idle_sec=None, in_flight_command=None)
-                now_ts = time.time()
-                persisted["finished_at"] = persisted.get("finished_at") or now_ts
-                persisted["updated_at"] = now_ts
-                next_seq = int(persisted.get("seq") or 0) + 1
-                persisted["seq"] = next_seq
-                path = self._state_path(run_id)
+            already_cancelled = self._apply_cancellation(persisted, run_id)
+            if already_cancelled or persisted.get("status") != "running":
+                persisted.pop("seq", None)
+                return persisted
 
-                def save_cancelled() -> None:
-                    codex_catalog.atomic_write_text(path, json.dumps(persisted, ensure_ascii=False, indent=2) + "\n")
-                    with self._cache_lock:
-                        self._summary_cache.pop(run_id, None)
+            pid, create_time = persisted.get("pid"), persisted.get("process_create_time")
+            unverified_message = "无法核实原进程所有权，已标记取消且未向 PID 发送终止信号"
+            verified = persisted.get("process_verified") is not False and codex_run.has_process_identity(pid, create_time)
+            message = "Cancelled by user." if verified else unverified_message
+            now_ts = time.time()
+            flag = self._write_cancel_flag(run_id, message, now_ts)
+            codex_run.apply_run_cancellation(persisted, flag)
+            next_seq = int(persisted.get("seq") or 0) + 1
+            persisted["seq"] = next_seq
+            codex_catalog.atomic_write_text(path, json.dumps(persisted, ensure_ascii=False, indent=2) + "\n")
+            self._invalidate_summary(run_id)
 
-                # 先登记取消，再发信号；原 worker 退出时可用同一终态优先级。
-                save_cancelled()
-                if verified and not codex_run.terminate_verified_process(pid, create_time):
-                    message = persisted["error"] = unverified_message
-                    save_cancelled()
-                err_ev = {
-                    "kind": "error",
-                    "message": message,
-                    "seq": next_seq,
-                    "ts": round(max(0.0, now_ts - float(persisted.get("started_at") or now_ts)), 2),
-                }
-                ev_path = self._events_path(run_id)
-                try:
-                    ev_path.parent.mkdir(parents=True, exist_ok=True)
-                    with ev_path.open("a", encoding="utf-8", newline="\n") as fh:
-                        fh.write(json.dumps(err_ev, ensure_ascii=False) + "\n")
-                except OSError:
-                    pass
-                codex_telemetry.append_ledger_record(self.data_dir, persisted)
-            persisted.pop("events", None)
-            persisted.pop("seq", None)
-            return persisted
-
-        return self._cancel_live_run(state)
+        if verified and not codex_run.terminate_verified_process(pid, create_time):
+            message = unverified_message
+            with codex_run.run_state_lock(path):
+                self._invalidate_summary(run_id)
+                persisted = self._load_persisted_state(run_id) or persisted
+                flag = self._write_cancel_flag(run_id, message, now_ts)
+                codex_run.apply_run_cancellation(persisted, flag)
+                codex_catalog.atomic_write_text(path, json.dumps(persisted, ensure_ascii=False, indent=2) + "\n")
+                self._invalidate_summary(run_id)
+        err_ev = {
+            "kind": "error",
+            "message": message,
+            "seq": next_seq,
+            "ts": round(max(0.0, now_ts - float(persisted.get("started_at") or now_ts)), 2),
+        }
+        try:
+            with self._events_path(run_id).open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(err_ev, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        codex_telemetry.append_ledger_record(self.data_dir, persisted)
+        persisted.pop("seq", None)
+        return persisted
 
     def _cancel_live_run(self, state: RunState) -> dict[str, Any]:
         proc = None
@@ -1809,17 +1885,23 @@ class RunManager:
         try:
             with state.lock:
                 if state.status != "running":
-                    return state.to_summary_dict()
-                proc = state.process
+                    return self._live_summary(state)
+                path = self._state_path(state.run_id)
+                with codex_run.run_state_lock(path):
+                    if codex_run.read_run_cancellation(path) is not None:
+                        return self._live_summary(state)
+                    now = time.time()
+                    self._write_cancel_flag(state.run_id, "Cancelled by user.", now)
+                proc = state.process  # 本管理器持有原始 Popen，不使用磁盘上的 PID 判断所有权。
                 should_notify = True
                 state.status = "cancelled"
                 state.pid = None
                 state.in_flight_command = None
                 state.error = "Cancelled by user."
-                state.finished_at = state.finished_at or time.time()
-                state.duration_sec = round(max(0.0, state.finished_at - state.started_at), 2)
+                state.finished_at = now
+                state.duration_sec = round(max(0.0, now - state.started_at), 2)
                 self._append_event(state, {"kind": "error", "message": state.error})
-                self._persist_state(state, force=True)
+                self._persist_state(state, force=True, preserve_cancelled=False)
                 summary = state.to_summary_dict()
         finally:
             if should_notify:
@@ -1858,6 +1940,7 @@ class RunManager:
         close_all_finished: bool = False,
         parent_session_id: str | None = None,
     ) -> dict[str, Any]:
+        self._require_writable_storage()
         skipped_running_ids: list[str] = []
         targets: list[str] = []
         run_ids = [self._validate_run_id(rid) for rid in run_ids]
@@ -1903,7 +1986,7 @@ class RunManager:
                     state.closed = True
                     state.closed_at = now
                     state.closed_by = closed_by
-                    self._persist_state(state, force=True)
+                    self._persist_state(state, force=True, preserve_cancelled=False)
                     summary = state.to_summary_dict()
             else:
                 persisted = self._load_persisted_state(rid)
@@ -1916,10 +1999,7 @@ class RunManager:
                 persisted["closed"] = True
                 persisted["closed_at"] = now
                 persisted["closed_by"] = closed_by
-                codex_catalog.atomic_write_text(
-                    self._state_path(rid),
-                    json.dumps(persisted, ensure_ascii=False, indent=2) + "\n",
-                )
+                codex_run.write_run_snapshot(self._state_path(rid), persisted, preserve_cancelled=False)
                 with self._cache_lock:
                     self._summary_cache.pop(rid, None)
                 summary = persisted
@@ -1935,6 +2015,7 @@ class RunManager:
         }
 
     def reopen_run(self, run_id: str) -> dict[str, Any]:
+        self._require_writable_storage()
         rid = self._validate_run_id(run_id)
 
         with self._lock:
@@ -1944,7 +2025,7 @@ class RunManager:
                 state.closed = False
                 state.closed_at = None
                 state.closed_by = None
-                self._persist_state(state, force=True)
+                self._persist_state(state, force=True, preserve_cancelled=False)
                 summary = state.to_summary_dict()
             codex_telemetry.append_ledger_record(self.data_dir, summary)
             return summary
@@ -1963,10 +2044,7 @@ class RunManager:
         persisted["closed_at"] = None
         persisted["closed_by"] = None
         persisted["expired"] = False
-        codex_catalog.atomic_write_text(
-            self._state_path(rid),
-            json.dumps(persisted, ensure_ascii=False, indent=2) + "\n",
-        )
+        codex_run.write_run_snapshot(self._state_path(rid), persisted, preserve_cancelled=False)
         with self._cache_lock:
             self._summary_cache.pop(rid, None)
         codex_telemetry.append_ledger_record(self.data_dir, persisted)
@@ -2512,7 +2590,10 @@ TOOLS_DEF: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
-            "properties": {"include_hidden": {"type": "boolean", "default": False}},
+            "properties": {
+                "include_hidden": {"type": "boolean", "default": False},
+                "parent_session_id": {"type": "string"},
+            },
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -2669,12 +2750,18 @@ class McpServer:
                     include_excluded=bool(arguments.get("include_excluded", True)),
                 )
             )
+            if "default_model_blocked" not in payload:
+                resolved = codex_catalog.resolve_effective_run_config(
+                    chome, ddir, enforce_orchestrator_guard=False, enforce_excluded_guard=False,
+                )
+                payload["default_model_blocked"] = bool(resolved.get("default_model_blocked"))
+            active_runs = self.manager.active_count()
+            brief = format_models_brief(payload, active_runs=active_runs)
             payload.pop("hidden_models_count", None)
             payload["all_models_count"] = payload["visible_models_count"]
-            active_runs = self.manager.active_count()
             payload["active_runs"] = active_runs
             payload["recommended_wait_timeout_sec"] = 120
-            return self._tool_ok(payload, text=format_models_brief(payload, active_runs=active_runs))
+            return self._tool_ok(payload, text=brief)
 
         if name == "start_codex_task":
             state = self.manager.start_run({**arguments, "origin": "agent"})
@@ -2841,6 +2928,7 @@ class McpServer:
             ))
 
         if name == "start_plugin_update":
+            self.manager._require_writable_storage()
             return self._tool_ok(codex_updater.start_plugin_update(
                 PLUGIN_ROOT, ddir, channel=arguments.get("channel", "auto"),
                 expected_version=arguments.get("expected_version"), codex_home=chome,
@@ -3018,9 +3106,10 @@ class McpServer:
                 chome, ddir, include_hidden=inc_hidden, include_excluded=True
             )
             doc = codex_run.doctor_report(chome, ddir)
+            session = codex_catalog._clean_optional_str(arguments.get("parent_session_id"))
             return self._tool_ok({
                 **disc, "doctor": doc,
-                "default_cwd": self.manager.infer_default_cwd(),
+                "default_cwd": self.manager.infer_default_cwd(parent_session_id=session) if session else "",
                 "plugin_version": codex_updater.read_local_install_info(PLUGIN_ROOT)["current_version"],
             })
 

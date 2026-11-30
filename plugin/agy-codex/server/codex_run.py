@@ -20,7 +20,8 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -242,7 +243,7 @@ def is_pid_alive(pid: int | None) -> bool:
         return False
 
 
-def get_process_create_time(pid: int) -> int | None:
+def get_process_create_time(pid: int) -> int | str | None:
     if type(pid) is not int or pid <= 0:
         return None
     if os.name == "nt":
@@ -261,16 +262,39 @@ def get_process_create_time(pid: int) -> int | None:
             stat_text = Path(f"/proc/{pid}/stat").read_bytes()
             return int(stat_text.rsplit(b")", 1)[1].split()[19])
         except (OSError, IndexError, ValueError):
+            return None
+    if os.name == "posix":
+        try:
+            proc = subprocess.run(
+                ["/bin/ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
+                encoding="ascii", errors="replace", env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, timeout=2,
+            )
+            if proc.returncode == 0:
+                started = " ".join(proc.stdout.split())
+                if re.fullmatch(r"[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}", started):
+                    return started
+        except (OSError, subprocess.TimeoutExpired):
             pass
     return None
 
 
-def has_process_identity(pid: int | None, create_time: int | None) -> bool:
-    return (type(pid) is int and type(create_time) is int and create_time >= 0
-            and is_pid_alive(pid) and get_process_create_time(pid) == create_time)
+def process_identity_status(pid: int | None, create_time: int | str | None) -> str:
+    """Distinguish an unverified live process from a known exit or PID reuse."""
+    if pid is None or not is_pid_alive(pid):
+        return "exited"
+    if not (type(create_time) is int and create_time >= 0 or isinstance(create_time, str) and create_time.strip()):
+        return "unverified"
+    current = get_process_create_time(pid)
+    if current is None:
+        return "unverified"
+    return "verified" if current == create_time else "reused"
 
 
-def terminate_verified_process(pid: int | None, create_time: int | None) -> bool:
+def has_process_identity(pid: int | None, create_time: int | str | None) -> bool:
+    return process_identity_status(pid, create_time) == "verified"
+
+
+def terminate_verified_process(pid: int | None, create_time: int | str | None) -> bool:
     if pid is None or not has_process_identity(pid, create_time):
         return False
     if os.name == "nt":
@@ -683,6 +707,7 @@ def sanitize_command_for_meta(cmd: list[str], has_prompt: bool) -> list[str]:
 _CLI_CAPABILITIES = frozenset({
     "ignore_user_config", "sandbox", "output_schema", "json", "ephemeral", "thread_source", "search", "image",
 })
+_DEFAULT_RUN_CAPABILITIES = frozenset({"ignore_user_config", "sandbox", "json", "output_schema", "ephemeral"})
 _CLI_PROBE_CACHE: dict[tuple[Path, int, int], dict[str, Any]] = {}
 _CLI_PROBE_LOCK = threading.Lock()
 _CLI_OPTION_RE = re.compile(r"^\s*(?:-[A-Za-z](?:,\s*|\s+))?--([a-z][a-z-]*)(?:[\s=,]|$)", re.M)
@@ -796,6 +821,8 @@ def build_codex_command(
             required.add("json")
         if structured:
             required.add("output_schema")
+        if allow_ephemeral and not persist:
+            required.add("ephemeral")
         missing = sorted("--" + name.replace("_", "-") for name in required - supported)
         if missing:
             raise RuntimeError("Incompatible Codex CLI; required flags are missing: " + ", ".join(missing))
@@ -899,13 +926,74 @@ def classify_terminal_result(
         return "error", error or f"codex exited with code {exit_code}"
     if raw:
         return "done", None
-    if isinstance(parsed_result, dict):
-        status, summary = parsed_result.get("status"), parsed_result.get("summary")
+    text_arrays = ("changed_files", "risks", "next_steps")
+    if isinstance(parsed_result, dict) and parsed_result.keys() == {*text_arrays, "status", "summary", "verification"}:
+        status, summary, checks = parsed_result["status"], parsed_result["summary"], parsed_result["verification"]
         if (status in ("done", "blocked", "partial") and isinstance(summary, str) and summary.strip()
-                and all(key not in parsed_result or isinstance(parsed_result[key], list)
-                        for key in ("changed_files", "risks", "next_steps", "verification"))):
+                and all(isinstance(parsed_result[key], list) and all(isinstance(item, str) for item in parsed_result[key])
+                        for key in text_arrays)
+                and isinstance(checks, list)
+                and all(isinstance(check, dict) and check.keys() == {"command", "passed", "notes"}
+                        and isinstance(check["command"], str) and isinstance(check["passed"], bool)
+                        and isinstance(check["notes"], str) for check in checks)):
             return status, truncate_text(summary, 300) if status != "done" else None
-    return "error", "Structured handoff output missing or invalid"
+    return "error", "Structured handoff output missing required fields or invalid schema"
+
+
+@contextmanager
+def run_state_lock(state_path: Path) -> Iterator[None]:
+    # 所有状态写入与取消登记共用同一把锁，避免检查哨兵后、原子替换前的竞态。
+    lock_path = state_path.with_name(".state.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if lock_path.is_symlink():
+        raise ValueError("Run state lock must not be a symbolic link.")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def read_run_cancellation(state_path: Path) -> dict[str, Any] | None:
+    flag_path = state_path.with_name("cancel.flag")
+    if flag_path.is_symlink() or not flag_path.is_file():
+        return None
+    return codex_catalog._read_json_object(flag_path, reject_symlink=True)
+
+
+def apply_run_cancellation(payload: dict[str, Any], flag: dict[str, Any]) -> None:
+    finished_at = flag.get("cancelled_at")
+    if type(finished_at) not in (int, float):
+        finished_at = time.time()
+    reason = flag.get("reason")
+    payload.update(status="cancelled", ok=False, pid=None, remaining_timeout_sec=None, in_flight_command=None,
+                   health="healthy", health_reason=None, idle_sec=None, finished_at=finished_at, updated_at=finished_at,
+                   error=reason if isinstance(reason, str) and reason else "Cancelled by user.")
+    if isinstance(started_at := payload.get("started_at"), (int, float)):
+        payload["duration_sec"] = payload["elapsed_sec"] = round(max(0.0, finished_at - started_at), 2)
+
+
+def write_run_snapshot(
+    state_path: Path, payload: dict[str, Any], *, preserve_cancelled: bool = True,
+) -> dict[str, Any] | None:
+    """Persist a snapshot without replacing a cancellation committed by another process."""
+    with run_state_lock(state_path):
+        flag = read_run_cancellation(state_path)
+        if flag is not None:
+            apply_run_cancellation(payload, flag)
+            if preserve_cancelled and codex_catalog._read_json_object(state_path).get("status") == "cancelled":
+                return flag
+        codex_catalog.atomic_write_text(state_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        return flag
 
 
 class PanelStateSyncer:
@@ -972,18 +1060,15 @@ class PanelStateSyncer:
         now_mono = time.monotonic()
         if not force and (now_mono - self._last_state_write) < 0.25:
             return
-        if self.was_cancelled_externally():
-            return
         try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
             if self.state["duration_sec"] is None:
                 self.state["elapsed_sec"] = round(max(0.0, time.time() - self.started_at), 2)
             payload = {**self.state, "seq": self.seq}
-            codex_catalog.atomic_write_text(
-                self.state_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-            )
+            if write_run_snapshot(self.state_path, payload) is not None:
+                payload.pop("seq")
+                self.state.update(payload)
             self._last_state_write = time.monotonic()
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def append_event(self, payload: dict[str, Any]) -> None:
@@ -999,13 +1084,7 @@ class PanelStateSyncer:
             pass
 
     def was_cancelled_externally(self) -> bool:
-        try:
-            if not self.state_path.is_file():
-                return False
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
-            return isinstance(data, dict) and data.get("status") == "cancelled"
-        except Exception:
-            return False
+        return read_run_cancellation(self.state_path) is not None
 
 
 def emit_progress(quiet: bool, message: str) -> None:
@@ -1336,6 +1415,7 @@ def run_codex(
             }
         )
         syncer.write(force=True)
+        final_status, err_msg = syncer.state["status"], syncer.state["error"]
 
     summary: dict[str, Any] = {
         "ok": final_status == "done",
@@ -1414,7 +1494,7 @@ def doctor_report(
 
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     checks["python"] = {
-        "ok": sys.version_info >= (3, 10),
+        "ok": sys.version_info >= (3, 11),
         "required": True,
         "version": py_ver,
         "tomllib_available": codex_catalog.tomllib is not None,
@@ -1425,8 +1505,14 @@ def doctor_report(
     try:
         codex_bin = find_codex_bin()
         capabilities = probe_cli_capabilities(codex_bin, env=build_worker_env(chome, ddir))
+        missing_required = sorted(_DEFAULT_RUN_CAPABILITIES - set(capabilities["flags"]))
+        capabilities = {
+            **capabilities,
+            "default_run_supported": capabilities["probed"] and not missing_required,
+            "missing_required": missing_required,
+        }
         checks["codex_bin"] = {
-            "ok": capabilities["version_ok"],
+            "ok": capabilities["version_ok"] and (not capabilities["probed"] or not missing_required),
             "required": True,
             "path": codex_bin,
             "version": capabilities["version"],
