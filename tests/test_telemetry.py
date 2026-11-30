@@ -716,6 +716,25 @@ class TestTelemetry(unittest.TestCase):
             stats = codex_telemetry.compute_stats(runs, self.codex_home, self.data_dir, time_range="7d", **filters)
             self.assertEqual(stats["overview"]["first_pass"], expected, filters)
 
+    def test_stats_v2_first_pass_excludes_explicit_followups_without_parents(self) -> None:
+        def run(group, run_id, ts, status="done", **extra):
+            return dict(thread_group_id=group, run_id=run_id, started_at=ts, status=status, **extra)
+
+        followup = run("mixed", "archived-followup", 300, turn_index=2)
+        codex_telemetry.append_ledger_record(self.data_dir, followup)
+        runs = [
+            run("second-only", "second", 200, turn_index=2),
+            run("mixed", "unindexed-root", 100),
+            run("explicit-first", "unindexed-early", 100),
+            run("explicit-first", "first", 200, status="blocked", turn_index=1),
+            run("legacy", "root", 100),
+            run("legacy", "child", 200, status="error", parent_run_id="root"),
+        ]
+        stats = codex_telemetry.compute_stats(runs, self.codex_home, self.data_dir, time_range="all")
+        self.assertEqual(stats["overview"]["first_pass"], {
+            "numerator": 1, "denominator": 2, "pct": 50.0, "unknown_groups": 0,
+        })
+
     def test_stats_v2_deduplicates_archived_and_active_threads_across_time_window(self) -> None:
         now = time.time()
         old_ts = now - 8 * 86400

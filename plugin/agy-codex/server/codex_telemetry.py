@@ -920,18 +920,23 @@ def _is_structured_delegation(run: dict[str, Any]) -> bool:
 
 def _first_turns_by_group(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     first_turns: dict[str, dict[str, Any]] = {}
-    first_keys: dict[str, tuple[int, float]] = {}
+    first_times: dict[str, float] = {}
+    # 任一轮带显式序号时，不从缺失序号的记录推断首轮。
+    indexed_groups = {_structured_group_id(run) for run in runs if "turn_index" in run}
     for run in runs:
         group_id = _structured_group_id(run)
         if not group_id or not _is_structured_delegation(run):
             continue
-        explicit_first = run.get("turn_index") == 1 and run.get("turn_index") is not True
-        if not explicit_first and run.get("parent_run_id"):
+        if group_id in indexed_groups:
+            index = run.get("turn_index")
+            if type(index) is not int or index != 1:
+                continue
+        elif run.get("parent_run_id"):
             continue
-        key = (0 if explicit_first else 1, float(run.get("started_at") or 0))
-        if group_id not in first_keys or key < first_keys[group_id]:
+        started_at = float(run.get("started_at") or 0)
+        if group_id not in first_times or started_at < first_times[group_id]:
             first_turns[group_id] = run
-            first_keys[group_id] = key
+            first_times[group_id] = started_at
     return first_turns
 
 

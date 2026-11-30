@@ -447,6 +447,8 @@ export interface UpdateCheckPayload {
   remote_short_commit?: string | null;
   latest_id?: string | null;
   update_available: boolean;
+  comparable?: boolean;
+  comparison_reason?: string | null;
   dismissed_version?: string | null;
   is_dismissed: boolean;
   release_url?: string | null;

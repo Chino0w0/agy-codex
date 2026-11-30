@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import stat
@@ -22,6 +23,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -211,7 +214,7 @@ def _write_json(path: Path, payload: Any) -> None:
 def _build_plugin(
     repo_root: Path, src_plugin: Path, stage: Path, target_plugin: Path, *, py_cmd: str,
     profile_meta: dict[str, Any], codex_home: Path | None, data_dir: Path | None, commit_sha: str | None,
-) -> None:
+) -> dict[str, Any]:
     plugin_meta = json.loads((src_plugin / "plugin.json").read_text(encoding="utf-8"))
     shutil.copy2(src_plugin / "plugin.json", stage / "plugin.json")
 
@@ -261,7 +264,7 @@ def _build_plugin(
         receipt["codexHome"] = str(codex_home)
     if data_dir is not None:
         receipt["dataDir"] = str(data_dir)
-    _write_json(stage / INSTALL_RECEIPT_FILENAME, receipt)
+    return receipt
 
 
 def _clean_temp_tree(path: Path) -> None:
@@ -277,56 +280,151 @@ def _clean_temp_tree(path: Path) -> None:
         time.sleep(0.1)
 
 
-def _sync_staged_in_place(stage: Path, target_plugin: Path) -> None:
-    """Atomically sync verified staged files into an in-use target folder (e.g. Windows CWD lock)."""
+def _unlink_temp_file(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        _safe_print(f"Warning: Could not clean temporary file {path}: {exc}", error=True)
+
+
+def _copy_file_atomically(src: Path, dst: Path) -> None:
+    fd, name = tempfile.mkstemp(prefix=f".{dst.name}-", dir=dst.parent)
+    temp = Path(name)
+    try:
+        os.close(fd)
+        shutil.copy2(src, temp)
+        os.replace(temp, dst)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _stale_managed_path(target: Path, relative: str) -> Path | None:
+    parts = relative.split("/")
+    if any(not part or part in (".", "..") or any(c in part for c in "\\:\x00") for part in parts):
+        return None
+    if Path(relative) == Path(INSTALL_RECEIPT_FILENAME):
+        return None
+    path = target
+    for part in parts:
+        path /= part
+        if _is_link_or_reparse_point(path):
+            return None
+    return path if path.is_file() and path.resolve().is_relative_to(target.resolve()) else None
+
+
+@contextmanager
+def _sync_staged_in_place(stage: Path, target_plugin: Path, backup: Path) -> Iterator[None]:
+    """保留原地同步的回滚副本，直到 profile 和安装收据全部提交。"""
     old_files = _read_install_receipt(target_plugin).get("files")
     old_managed = {
-        item["path"] for item in old_files if isinstance(item, dict) and isinstance(item.get("path"), str)
-    } if isinstance(old_files, list) else set()
-    old_receipt_path = target_plugin / INSTALL_RECEIPT_FILENAME
-    new_managed: set[str] = set()
-    staged_receipt = stage / INSTALL_RECEIPT_FILENAME
-    for root, _, files in os.walk(stage):
-        rel_root = Path(root).relative_to(stage)
-        dst_dir = target_plugin / rel_root
-        if _is_link_or_reparse_point(dst_dir):
-            raise ValueError(f"Refusing to sync into symlink or reparse point: {dst_dir}")
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        for fname in files:
-            src_file = Path(root) / fname
-            if src_file == staged_receipt:
-                continue
-            rel_posix = (rel_root / fname).as_posix()
-            new_managed.add(rel_posix)
-            dst_file = dst_dir / fname
-            if _is_link_or_reparse_point(dst_file):
-                raise ValueError(f"Refusing to overwrite symlink or reparse point: {dst_file}")
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{fname}-", dir=dst_dir)
-            tmp_path = Path(tmp_name)
+        Path(item["path"]): item["path"] for item in old_files
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and "\x00" not in item["path"]
+    } if isinstance(old_files, list) else {}
+    new_managed: set[Path] = set()
+    changes: list[tuple[Path, Path | None]] = []
+    new_dirs: list[Path] = []
+    backup.mkdir()
+    keep_backup = False
+
+    def snapshot(dst: Path) -> Path | None:
+        if not dst.exists():
+            return None
+        saved = backup / dst.relative_to(target_plugin)
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(dst, saved)
+        return saved
+
+    try:
+        for root, _, files in os.walk(stage):
+            rel_root = Path(root).relative_to(stage)
+            dst_dir = target_plugin / rel_root
+            if _is_link_or_reparse_point(dst_dir):
+                raise ValueError(f"Refusing to sync into symlink or reparse point: {dst_dir}")
+            if not dst_dir.is_dir():
+                dst_dir.mkdir()
+                new_dirs.append(dst_dir)
+            for fname in files:
+                dst = dst_dir / fname
+                if _is_link_or_reparse_point(dst):
+                    raise ValueError(f"Refusing to overwrite symlink or reparse point: {dst}")
+                saved = snapshot(dst)
+                _copy_file_atomically(Path(root) / fname, dst)
+                changes.append((dst, saved))
+                new_managed.add(rel_root / fname)
+
+        for relative in sorted(old_managed.keys() - new_managed):
+            stale = _stale_managed_path(target_plugin, old_managed[relative])
+            if stale is not None:
+                saved = snapshot(stale)
+                stale.unlink()
+                changes.append((stale, saved))
+        yield
+    except BaseException:
+        errors = []
+        for dst, saved in reversed(changes):
             try:
+                if saved is None:
+                    dst.unlink(missing_ok=True)
+                else:
+                    os.replace(saved, dst)
+            except OSError as exc:
+                errors.append(str(exc))
+        for directory in reversed(new_dirs):
+            try:
+                directory.rmdir()
+            except OSError as exc:
+                errors.append(str(exc))
+        if errors:
+            keep_backup = True
+            raise OSError(f"In-place install rollback failed; check backup at {backup}: {'; '.join(errors)}")
+        raise
+    finally:
+        if not keep_backup:
+            _clean_temp_tree(backup)
+
+
+def _commit_profile_and_receipt(
+    target: Path, receipt: dict[str, Any], staged_profile: Path | None,
+    profile: Path, original_hash: str | None, *, force: bool,
+) -> None:
+    # 先准备收据和 profile 的回滚副本，最后才让新安装收据可见。
+    receipt_path = target / INSTALL_RECEIPT_FILENAME
+    if _is_link_or_reparse_point(receipt_path):
+        raise ValueError(f"Refusing to overwrite a linked install receipt: {receipt_path}")
+    fd, name = tempfile.mkstemp(prefix=".receipt-", dir=target)
+    pending_receipt = Path(name)
+    saved_profile = None
+    profile_committed = False
+    try:
+        os.close(fd)
+        _write_json(pending_receipt, receipt)
+        if staged_profile is not None:
+            _check_profile_unchanged(profile, original_hash, force=force)
+            if profile.is_file():
+                fd, name = tempfile.mkstemp(prefix=f".{profile.name}-backup-", dir=profile.parent)
+                saved_profile = Path(name)
                 os.close(fd)
-                shutil.copy2(src_file, tmp_path)
-                os.replace(tmp_path, dst_file)
-            finally:
-                tmp_path.unlink(missing_ok=True)
-
-    for stale_rel in sorted(old_managed - new_managed):
-        stale_path = (target_plugin / stale_rel).resolve()
-        try:
-            if stale_path.is_relative_to(target_plugin.resolve()) and stale_path.is_file():
-                stale_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    if staged_receipt.is_file():
-        fd, tmp_name = tempfile.mkstemp(prefix=".receipt-", dir=target_plugin)
-        tmp_path = Path(tmp_name)
-        try:
-            os.close(fd)
-            shutil.copy2(staged_receipt, tmp_path)
-            os.replace(tmp_path, old_receipt_path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+                shutil.copy2(profile, saved_profile)
+            _check_profile_unchanged(profile, original_hash, force=force)
+            os.replace(staged_profile, profile)
+            profile_committed = True
+        os.replace(pending_receipt, receipt_path)
+    except BaseException:
+        if profile_committed:
+            if saved_profile is None:
+                profile.unlink()
+            else:
+                try:
+                    os.replace(saved_profile, profile)
+                except OSError as exc:
+                    recovery = saved_profile
+                    saved_profile = None
+                    raise OSError(f"Profile rollback failed; check backup at {recovery}: {exc}") from exc
+        raise
+    finally:
+        _unlink_temp_file(pending_receipt)
+        if saved_profile is not None:
+            _unlink_temp_file(saved_profile)
 
 
 def install_plugin(
@@ -349,6 +447,10 @@ def install_plugin(
             "Run `npm install && npm run build` inside plugin/agy-codex/ui-src first."
         )
 
+    if data_dir is not None:
+        _ensure_data_receipt(data_dir, src_plugin)
+        data_dir = data_dir.resolve()
+
     plugins_dir.mkdir(parents=True, exist_ok=True)
     stage_prefix = ".agy-codex-stage-"
     stage = Path(tempfile.mkdtemp(prefix=f"{stage_prefix}{os.getpid()}-", dir=plugins_dir))
@@ -366,56 +468,57 @@ def install_plugin(
             if staged_profile is not None:
                 profile_meta.update(managed=True, sha256=sha256_file(staged_profile))
         source_commit = commit_sha if commit_sha is not None else _detect_git_commit(repo_root)
-        _build_plugin(
+        receipt = _build_plugin(
             repo_root, src_plugin, stage, target_plugin, py_cmd=py_cmd or sys.executable,
             profile_meta=profile_meta, codex_home=codex_home, data_dir=data_dir, commit_sha=source_commit,
         )
         _validate_plugin_target(target_plugin, src_plugin)
         if staged_profile is not None:
             _check_profile_unchanged(profile_path, original_profile_hash, force=force)
+
+        def commit() -> None:
+            _commit_profile_and_receipt(
+                target_plugin, receipt, staged_profile, profile_path, original_profile_hash, force=force,
+            )
+
         # 暂存全部完成后才移动旧版本；切换失败时恢复原安装。
         had_old_plugin = target_plugin.exists()
-        synced_in_place = False
         if had_old_plugin:
             if os.path.lexists(backup):
                 raise FileExistsError(f"Plugin backup path is already occupied: {backup}")
             try:
                 os.replace(target_plugin, backup)
             except OSError as exc:
-                if os.name == "nt" and getattr(exc, "winerror", None) in (5, 32):
-                    _sync_staged_in_place(stage, target_plugin)
-                    _safe_print(
-                        "  -> Target folder is in use by a running process; updated plugin files atomically in place."
-                    )
-                    synced_in_place = True
-                else:
+                if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32):
                     raise
+                with _sync_staged_in_place(stage, target_plugin, backup):
+                    commit()
+                _safe_print(
+                    "  -> Target folder is in use by a running process; updated plugin files atomically in place."
+                )
+                return target_plugin / "server" / "codex_run.py"
         switched = False
         try:
-            if not synced_in_place:
-                os.replace(stage, target_plugin)
-                switched = True
-            if staged_profile is not None:
-                _check_profile_unchanged(profile_path, original_profile_hash, force=force)
-                os.replace(staged_profile, profile_path)
-        except (OSError, ValueError):
-            if not synced_in_place:
-                try:
-                    if switched:
-                        os.replace(target_plugin, stage)
-                    if had_old_plugin:
-                        if os.path.lexists(target_plugin):
-                            raise FileExistsError(f"Plugin destination is already occupied: {target_plugin}")
-                        os.replace(backup, target_plugin)
-                except OSError as exc:
-                    recovery = f"; check backup at {backup}" if had_old_plugin else ""
-                    raise OSError(f"Install rollback failed{recovery}: {exc}") from exc
+            os.replace(stage, target_plugin)
+            switched = True
+            commit()
+        except BaseException:
+            try:
+                if switched:
+                    os.replace(target_plugin, stage)
+                if had_old_plugin:
+                    if os.path.lexists(target_plugin):
+                        raise FileExistsError(f"Plugin destination is already occupied: {target_plugin}")
+                    os.replace(backup, target_plugin)
+            except OSError as exc:
+                recovery = f"; check backup at {backup}" if had_old_plugin else ""
+                raise OSError(f"Install rollback failed{recovery}: {exc}") from exc
             raise
-        if had_old_plugin and not synced_in_place:
+        if had_old_plugin:
             _clean_temp_tree(backup)
     finally:
         if staged_profile is not None:
-            staged_profile.unlink(missing_ok=True)
+            _unlink_temp_file(staged_profile)
         if stage.exists():
             _clean_temp_tree(stage)
     return target_plugin / "server" / "codex_run.py"
@@ -467,22 +570,10 @@ def _codex_home(explicit_path: str | None = None) -> Path:
     return Path(explicit_path or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
 
 
-def _ensure_data_receipt(path: Path) -> None:
-    marker = path / DATA_RECEIPT_FILENAME
-    if not _is_link_or_reparse_point(path):
-        if _read_object(marker).get("product") == "agy-codex":
-            return
-        if not path.exists() or (path.is_dir() and not any(path.iterdir())):
-            path.mkdir(parents=True, exist_ok=True)
-            try:
-                with marker.open("x", encoding="utf-8", newline="\n") as stream:
-                    json.dump({"product": "agy-codex"}, stream)
-                    stream.write("\n")
-                return
-            except FileExistsError:
-                if _read_object(marker).get("product") == "agy-codex":
-                    return
-    _safe_print(f"Warning: Data directory is not empty or not owned by Agy Codex; no receipt written: {path}", error=True)
+def _ensure_data_receipt(path: Path, src_plugin: Path) -> None:
+    # 使用同一份运行时策略；仅加载本次安装的可信源码，不加载目标目录内的模块。
+    catalog = runpy.run_path(str(src_plugin / "server" / "codex_catalog.py"))
+    catalog["ensure_data_receipt"](path)
 
 
 def _rebind_python(target: Path, source: Path, py_cmd: str) -> None:
@@ -555,8 +646,7 @@ def main() -> int:
         return 0
 
     codex_home = _codex_home(args.codex_home)
-    data_path = Path(args.data_dir).expanduser().absolute() if args.data_dir is not None else None
-    data_dir = data_path.resolve() if data_path is not None else None
+    data_dir = Path(args.data_dir).expanduser().absolute() if args.data_dir is not None else None
     target_profile = codex_home / "worker.config.toml"
     total_steps = 2 + (0 if args.skip_doctor else 1)
 
@@ -567,8 +657,6 @@ def main() -> int:
         target_profile=target_profile, force=args.force,
         codex_home=codex_home if args.codex_home is not None else None, data_dir=data_dir,
     )
-    if data_path is not None:
-        _ensure_data_receipt(data_path)
 
     legacy_plugin = plugins_dir / "codex-in-anti"
     if legacy_plugin.is_dir():
@@ -586,7 +674,7 @@ def main() -> int:
     env["CODEX_HOME"] = str(codex_home)
     env["PYTHONIOENCODING"] = f"{sys.stdout.encoding or 'utf-8'}:replace"
     if data_dir is not None:
-        env["AGY_CODEX_DATA_DIR"] = str(data_dir)
+        env["AGY_CODEX_DATA_DIR"] = str(data_dir.resolve())
     proc = subprocess.run([py_cmd, str(codex_run_path), "doctor"], env=env)
     return proc.returncode
 
