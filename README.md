@@ -4,7 +4,7 @@
 
 # Agy Codex (`agy-codex`)
 
-**Antigravity 2.0 ↔ OpenAI Codex CLI 原生多模型子 Agent 协同与监控工作台插件（v1.6.0）**
+**Antigravity 2.0 ↔ OpenAI Codex CLI 原生多模型子 Agent 协同与监控工作台插件（v1.6.1）**
 
 [简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
 
@@ -29,7 +29,7 @@ flowchart LR
     H -- "专有能力 (browser / image-generator)\n或联动关闭 / 未就绪" --> N["Antigravity 原生子代理"]
     H -- "通用子任务\n(编码 / 重构 / 审查 / 排障 / 并行)" --> M["agy-codex MCP Server\n(并发 stdio + 会话隔离)"]
     M --> W["Codex CLI Isolated Worker\n--ignore-user-config + 精确 Worktree"]
-    M --> UI["4 视图原生 MCP App 工作台\n活跃监控 | 历史对话 | 统计 v2 | 模型与更新"]
+    M --> UI["4 视图交互工作台\n活跃监控 | 历史对话 | 统计 v2 | 模型与更新"]
 ```
 
 ---
@@ -39,18 +39,18 @@ flowchart LR
 | 维度 | 核心能力 |
 | :--- | :--- |
 | **开箱即用路由** | 安装即激活 `hooks.json`，默认接管通用子任务；顶栏高对比度 **「Codex 联动」** 一键开关实时切回原生；官方 `Subagents` 批量参数自动识别并放行 `browser` / `image-generator` 等专有代理；Codex 未安装/未登录或配置损坏时毫秒级保守放行原生，绝不锁死对话。 |
-| **四源模型与防嵌套** | 按 `custom_models` > `model_catalog_json` > `models_cache.json` > `config.toml` 四源自动合并；原生兼容官方 ChatGPT OAuth 零目录账号默认模型直派；支持 `exclude_orchestrator_models` 双重防嵌套保护、`excluded_models` 硬拦截与全范围推理档位（`none` 至 `ultra`）。 |
+| **四源模型与防嵌套** | 模型来自自定义条目、模型目录、缓存和本机默认配置；已加载模型目录时，缓存模型可按需开启；原生兼容官方 ChatGPT OAuth 零目录账号默认模型直派；支持 `exclude_orchestrator_models` 双重防嵌套保护、`excluded_models` 硬拦截与全范围推理档位（`none` 至 `ultra`）。 |
 | **安全隔离与跨机加固** | `isolated` 白名单模式跳过桌面端重型插件、MCP、Hooks 与 Memories；代理 URL 与敏感头全量脱敏；仅对当前验证工作区注入精确 `safe.directory`；内置 CLI 能力探针（按可执行文件缓存）、Win32/POSIX 进程所有权核验与独立 `cancel.flag` 取消哨兵；安装/卸载引入产品收据（`.agy-codex-install.json` / `.agy-codex-data.json`），绝不误删源码树或用户未知文件。 |
 | **并行编排与熔断** | 支持多分支独立 Git Worktree 并行与 `wait_codex_task(wait_mode="any"\|"all", timeout<=120)` 滚动验收；默认 `timeout=0` 不限总时长，由实时静默/循环检测与 stderr 根因提炼护航；内置 `[SINGLE-PASS PRECHECK]` 规则引导 Worker 先通读白名单锚点、一次性编号交全疑点。 |
-| **4 视图原生工作台** | 零 CDP 注入，基于官方 MCP App（左侧插件全屏页 + 右侧 `aux_pane` 分屏）：支持多 Antigravity 大会话自动隔离、**「+ 新建对话」** 直连 Codex 多轮对话（暂停自动委派也可用）、真实 **统计面板 v2**（执行可靠率 + 状态四分 + 一次直通谱系）与纯标准库 **GitHub 在线更新同步**。 |
+| **4 视图原生工作台** | 零 CDP 注入，从主对话胶囊直接打开右侧 Sidecar 工作台，也可使用 MCP App：支持多 Antigravity 大会话自动隔离、**「+ 新建对话」** 直连 Codex 多轮对话（暂停自动委派也可用）、真实 **统计面板 v2**（执行可靠率 + 状态四分 + 一次直通谱系）与纯标准库 **GitHub 在线更新同步**。 |
 
 ---
 
-## 4 视图原生 MCP App 工作台
+## 4 视图交互工作台
 
 | 视图 | 你能看到与操控什么 |
 | :--- | :--- |
-| **活跃监控 (Active Monitor)** | 按 Codex 线程合并宽屏标签和窄屏胶囊；通过轮次条逐轮查看独立日志。支持「+ 新建对话」直连、原线程回复、原参数重试和编辑后新建，以及本对话/全部对话切换和一键复核。 |
+| **活跃监控 (Active Monitor)** | 按 Codex 线程合并宽屏标签和窄屏胶囊；通过轮次条逐轮查看独立日志。支持「+ 新建对话」直连、原线程回复、原参数重试和编辑后新建，以及本对话/全部对话切换和一键复核（仅 MCP App 支持）。 |
 | **历史对话 (History)** | 按 Antigravity 大会话组织，每个 Codex 线程一张卡片；筛选后显示可见轮数与总轮数。可逐轮只读追溯、一键恢复到活跃监控，或从未过期轮次重试和编辑后新建。 |
 | **统计面板 v2 (Usage Stats)** | 基于永久紧凑账本 `stats-ledger.jsonl`（逐行坏数据容错，不做费用估算）：透明展示 **执行可靠率**（`done+blocked+partial / 有效终态`）、**任务完成与一次直通分布**（显式谱系 + 分子分母，零分母标「无样本」）、每日缓存命中趋势、模型/角色/Provider/档位分布，并将「最近技术报错」与「需裁决/部分完成」分栏展示。 |
 | **模型与配置 (Models & Config)** | 内置纯标准库 **GitHub 在线更新同步**（支持 Releases 资产校验与 `main` Atom 零限流回退、离线 5 分钟退避、「自动检查在线更新」开关与原子热更新）；可视化切换联动开关、模型排除、按需透传 MCP、原生放行白名单、内置角色预设启停、私有或共享存储、**Dry-Run 脱敏命令预览**与 `doctor` 体检。 |
@@ -66,7 +66,7 @@ flowchart LR
 | `preset="adversarial-review"` | 强制只读的反方审查预设，适合查找反证、失败条件和隐藏风险。 |
 | `images` | `start_codex_task`、`reply_codex_task` 和工作台直连支持最多 4 张授权工作目录内的本地 PNG/JPEG。路径由执行机读取并发给所选 Provider，不接受上传控件或 URL。 |
 
-委派的只读任务默认以 `--ephemeral` 运行，可写任务默认写入插件私有 `CODEX_HOME` 以支持续接。私有模式不复制、不链接个人 `auth.json`，也不向个人 Codex Desktop 写入会话；默认私有留存不可用时自动降级为临时运行，显式要求 `persist=true` 时则报错。工作台直连默认勾选持久化，在私有留存不可用的环境可取消勾选。只有主动将 `mapping.subagent_storage_mode` 设为 `shared`，才使用个人 Codex 目录存储持久会话。
+委派的只读任务默认以 `--ephemeral` 运行，可写任务默认写入插件私有 `CODEX_HOME` 以支持续接。私有模式不复制、不链接个人 `auth.json`，也不向个人 Codex Desktop 写入会话；默认私有留存不可用时自动降级为临时运行，显式要求 `persist=true` 时则报错。工作台直连默认勾选多轮续聊；仅使用 ChatGPT 账号登录且私有留存不可用时会提示并自动启动临时会话。只有主动将 `mapping.subagent_storage_mode` 设为 `shared`，才使用个人 Codex 目录存储持久会话。
 
 ---
 
@@ -104,7 +104,7 @@ cd agy-codex
 sh ./install.sh
 ```
 
-默认安装 `mcp-default`（MCP 工作台和进度卡）。宿主支持原生 Sidecar 时，可使用同一 Python 3.11+ 解释器运行 `python install.py --ui-layout sidecar-capsule`，额外启用只读胶囊入口；操作仍在 MCP 工作台进行。升级时重传此参数可保留该布局。
+默认安装启用主对话中的 **「打开 Agy Codex」** 胶囊。点击后，在支持 Sidecar 的 Antigravity 中直接打开右侧完整交互工作台（活跃监控、历史对话、统计面板、模型与配置），无需再跳转到其他页面。MCP 工作台和进度卡仍可使用。仅需 MCP 时，使用 Python 3.11+ 运行 `python install.py --ui-layout mcp-only`。
 
 > 提示：安装脚本在写盘前会严格校验 Python 3.11+；可通过 `--python <path>` 绑定稳定解释器，后续升级/迁移 Python 环境时追加 `--rebind-python --python <path>` 即可就地重绑而不重装。
 
@@ -202,7 +202,7 @@ agy-codex/
 │   └── worker.config.toml                      # Codex CLI Worker 轻量配置模板
 ├── plugin/
 │   └── agy-codex/                              # Antigravity 一体化原生插件
-│       ├── plugin.json                         # 插件元数据 (v1.6.0)
+│       ├── plugin.json                         # 插件元数据 (v1.6.1)
 │       ├── mcp_config.json                     # MCP Server 配置
 │       ├── hooks.json                          # SessionStart / PreToolUse 路由钩子
 │       ├── assets/

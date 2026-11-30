@@ -101,7 +101,7 @@ export function renderStatsView(st: StatsViewState): string {
   ];
 
   const headerHtml = `<div class="stats-header">
-    <div class="trace-muted">仅统计 Antigravity 与 Codex 联动及直连对话数据（永久账本 stats-ledger.jsonl，不含费用估算）</div>
+    <div class="trace-muted">统计 Antigravity 联动与直连会话数据（不含费用估算）</div>
     <div class="stats-header-right">
       <div class="seg-group" role="group" aria-label="统计周期">
         ${ranges

@@ -234,7 +234,20 @@ export interface HistoryPayload {
   groups?: ThreadGroupSummary[];
 }
 
-export interface ListRunsPayload {
+export interface RuntimeVersion {
+  server_version?: string | null;
+  server_commit?: string | null;
+  disk_version?: string | null;
+  disk_commit?: string | null;
+}
+
+export interface PrivatePersistence {
+  subagent_storage_mode?: "private" | "shared";
+  private_persist_eligible?: boolean;
+  private_persist_reason?: string | null;
+}
+
+export interface ListRunsPayload extends RuntimeVersion, PrivatePersistence {
   default_cwd?: string;
   runs: RunSnapshot[];
   scope_session_id?: string | null;
@@ -422,6 +435,7 @@ export interface WorkbenchConfig {
   mapping: {
     catalog_mode: "auto" | "custom" | "off";
     catalog_path_override?: string | null;
+    include_models_cache?: boolean;
     effort_policy: "clamp_with_warning" | "passthrough";
     context_window_policy: "same_model_only" | "always_forward" | "never_forward";
     extra_whitelist_keys: string[];
@@ -465,7 +479,7 @@ export interface DoctorReport {
   checks: Record<string, DoctorCheckItem>;
 }
 
-export interface WorkbenchPayload {
+export interface WorkbenchPayload extends RuntimeVersion, PrivatePersistence {
   default_cwd?: string;
   plugin_version?: string;
   models: CatalogModel[];
@@ -552,7 +566,7 @@ export interface UpdateCheckPayload {
   error?: string | null;
 }
 
-export interface UpdateStatusPayload {
+export interface UpdateStatusPayload extends RuntimeVersion {
   status: "idle" | "checking" | "downloading" | "verifying" | "installing" | "completed" | "failed";
   phase_label: string;
   current_version: string;

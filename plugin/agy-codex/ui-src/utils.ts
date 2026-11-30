@@ -104,6 +104,28 @@ export function formatInlineMarkdown(text: string): string {
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
 }
 
+export function renderSafeReleaseNotesHtml(markdown: string): string {
+  const inline = (text: string) => text.replace(/`([^`]+)`|\*\*([^*]+)\*\*/g,
+    (_match, code: string | undefined, bold: string | undefined) =>
+      code !== undefined ? `<code>${code}</code>` : `<strong>${bold}</strong>`);
+  const html: string[] = [];
+  let inList = false;
+  for (const raw of markdown.split(/\r?\n/)) {
+    const line = escapeHtml(raw.trim());
+    const list = line.startsWith("- ");
+    if (list !== inList) {
+      html.push(list ? "<ul>" : "</ul>");
+      inList = list;
+    }
+    if (list) html.push(`<li>${inline(line.slice(2))}</li>`);
+    else if (line.startsWith("### ")) html.push(`<h4>${inline(line.slice(4))}</h4>`);
+    else if (line.startsWith("## ")) html.push(`<h3>${inline(line.slice(3))}</h3>`);
+    else if (line) html.push(`<p>${inline(line)}</p>`);
+  }
+  if (inList) html.push("</ul>");
+  return html.join("");
+}
+
 export function formatDuration(sec: number): string {
   const s = Math.max(0, Math.round(sec));
   if (s < 60) return `${s}s`;

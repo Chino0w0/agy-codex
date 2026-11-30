@@ -1,4 +1,4 @@
-import type { CatalogModel, CloneDraftContract, PresetEntry, RunSnapshot, ThreadGroupSummary } from "../types";
+import type { CatalogModel, CloneDraftContract, PrivatePersistence, PresetEntry, RunSnapshot, ThreadGroupSummary } from "../types";
 import {
   groupHead,
   groupRunning,
@@ -61,6 +61,9 @@ export interface MonitorViewState {
     imageInput: string;
     sending: boolean;
     error: string | null;
+    subagentStorageMode: PrivatePersistence["subagent_storage_mode"];
+    privatePersistEligible: PrivatePersistence["private_persist_eligible"];
+    privatePersistReason: PrivatePersistence["private_persist_reason"];
   } | null;
 }
 
@@ -186,7 +189,9 @@ export function renderNarrowAgentSwitcher(
   </div>`;
 }
 
-function renderComposer({ draft, models, presets, efforts, imageInput, sending, error }: NonNullable<MonitorViewState["composer"]>): string {
+function renderComposer({ draft, models, presets, efforts, imageInput, sending, error,
+  subagentStorageMode, privatePersistEligible, privatePersistReason }: NonNullable<MonitorViewState["composer"]>): string {
+  const needsTemporarySession = subagentStorageMode !== "shared" && privatePersistEligible === false;
   const option = (value: string, label: string, selected: string) =>
     `<option value="${escapeHtml(value)}"${value === selected ? " selected" : ""}>${escapeHtml(label)}</option>`;
   const locked = draft.preset === "adversarial-review";
@@ -249,7 +254,8 @@ function renderComposer({ draft, models, presets, efforts, imageInput, sending, 
           <label class="composer-persist"><input id="composer-allow-add-dirs" type="checkbox"${draft.allowClonedAddDirs ? " checked" : ""} /> 允许沿用额外可写目录 (add_dir)</label>
           <ul>${draft.clonedAddDirs.map((dir) => `<li><code>${escapeHtml(dir)}</code></li>`).join("")}</ul>
         </div>` : ""}
-        <label class="composer-persist"><input id="composer-persist" type="checkbox"${draft.persist ? " checked" : ""} /> 多轮续聊 (persist=true)</label>
+        <label class="composer-persist"><input id="composer-persist" type="checkbox"${draft.persist ? " checked" : ""}${needsTemporarySession ? ' aria-describedby="composer-persist-note"' : ""} /> 多轮续聊</label>
+        ${needsTemporarySession ? `<div id="composer-persist-note" class="trace-muted composer-persist-note"${privatePersistReason ? ` title="${escapeHtml(privatePersistReason)}"` : ""}>当前为纯账号登录，私有目录暂不支持持久化，发起时将自动转为临时会话；如需多轮续聊可在配置页切换为「共享个人目录」。</div>` : ""}
       </fieldset>
       ${error ? `<div class="banner-warn" role="alert">${escapeHtml(error)}</div>` : ""}
       <div class="composer-actions">
