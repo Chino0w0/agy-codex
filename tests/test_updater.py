@@ -176,7 +176,9 @@ class TestUpdater(unittest.TestCase):
         self.assertEqual(json.loads(state_path.read_bytes()), {"status": "completed", "existing": True})
 
     def test_auto_check_opt_out_does_not_block_manual_or_forced_check(self) -> None:
-        self.write_json(self.data / "workbench-config.json", {"mapping": {"auto_check_updates": False}})
+        (self.data / "workbench-config.json").write_text(
+            json.dumps({"mapping": {"auto_check_updates": False}}), encoding="utf-8-sig",
+        )
         fetch = self.fetcher({self.latest_url: (200, {"tag_name": "v1.6.0"})})
         result = updater.check_for_updates(self.plugin, self.data, respect_auto_check=True, fetcher=fetch)
         self.assertTrue(result["ok"])
@@ -344,7 +346,10 @@ class TestUpdater(unittest.TestCase):
     def make_archive(self, version: str) -> bytes:
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for name in ("install.py", "profiles/worker.config.toml", "plugin/agy-codex/mcp_config.json"):
+            for name in (
+                "install.py", "profiles/worker.config.toml", "plugin/agy-codex/mcp_config.json",
+                "plugin/agy-codex/server/codex_catalog.py",
+            ):
                 archive.write(REPO_ROOT / name, f"fixture/{name}")
             archive.writestr("fixture/plugin/agy-codex/plugin.json", json.dumps({**self.metadata, "version": version}))
             archive.writestr("fixture/plugin/agy-codex/assets/app.html", "<html>new</html>")
@@ -370,6 +375,8 @@ class TestUpdater(unittest.TestCase):
         self.assertEqual(manifest["version"], version)
         receipt = json.loads((self.plugin / ".agy-codex-install.json").read_text(encoding="utf-8"))
         self.assertEqual(receipt["commitSha"], self.commit)
+        self.assertEqual(receipt["codexHome"], str(codex_home))
+        self.assertTrue(updater.read_local_install_info(self.plugin)["can_self_update"])
         state = json.loads((self.data / "update-state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["status"], "completed")
         self.assertFalse(result["check"]["update_available"])
@@ -395,6 +402,29 @@ class TestUpdater(unittest.TestCase):
         self.assertFalse(updater.read_local_install_info(wrong_name)["can_self_update"])
         fetch.assert_not_called()
         self.assertFalse((self.data / "update.lock").exists())
+
+    def test_same_version_main_without_local_commit_is_not_comparable(self) -> None:
+        fetch = self.fetcher({
+            self.commit_url: (200, {"sha": self.commit}),
+            self.manifest_url: (200, {"version": self.metadata["version"]}),
+        })
+        result = updater.check_for_updates(self.plugin, self.data, channel="main", fetcher=fetch)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["update_available"])
+        self.assertIs(result["comparable"], False)
+        self.assertIn("SHA", result["comparison_reason"])
+        cached = updater.check_for_updates(self.plugin, self.data, channel="main", fetcher=fetch)
+        self.assertTrue(cached["from_cache"])
+        self.assertEqual(cached["comparison_reason"], result["comparison_reason"])
+
+    def test_update_rejects_unowned_nonempty_custom_data_before_creating_locks(self) -> None:
+        (self.data / "runs").mkdir()
+        fetch = mock.Mock()
+        result = updater.start_plugin_update(self.plugin, self.data, fetcher=fetch, sync=True)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("Refusing to claim non-empty directory", result["error"])
+        self.assertEqual(list(self.data.iterdir()), [self.data / "runs"])
+        fetch.assert_not_called()
 
     def test_release_prefers_matching_asset_and_ignores_other_asset_digests(self) -> None:
         tag, version = "v1.6.0", "1.6.0"

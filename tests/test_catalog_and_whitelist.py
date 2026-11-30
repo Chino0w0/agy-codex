@@ -636,12 +636,23 @@ url = "{endpoint}"
         blocked = codex_catalog.resolve_effective_run_config(self.codex_home, self.data_dir)
         self.assertIsNone(blocked["effective"]["model"])
         self.assertIs(blocked["default_model_blocked"], True)
+        discovered = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir)
+        self.assertIs(discovered["default_model_blocked"], True)
+        self.assertIs(discovered["catalog_empty"], False)
+        no_catalog = codex_catalog.discover_models_and_config(self.root / "empty-home", self.data_dir)
+        self.assertEqual(no_catalog["models"], [])
+        self.assertIs(no_catalog["catalog_empty"], True)
+        codex_catalog.save_workbench_config({"custom_models": [{"slug": "selectable"}]}, self.data_dir)
+        filtered = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir, query="no-match")
+        self.assertEqual(filtered["models"], [])
+        self.assertIs(filtered["catalog_empty"], False)
 
     def test_data_receipt_atomic_creation_and_valid_receipt_preservation(self) -> None:
         data_dir = self.root / "new-data"
         path = codex_catalog.ensure_data_receipt(data_dir)
         self.assertEqual(path, data_dir / ".agy-codex-data.json")
         receipt = json.loads(path.read_text(encoding="utf-8"))
+        self.assertTrue(codex_catalog.is_valid_data_receipt(data_dir))
         self.assertEqual(set(receipt), {"product", "schema_version", "created_at"})
         self.assertEqual(receipt["product"], "agy-codex")
         self.assertIs(type(receipt["schema_version"]), int)
@@ -655,6 +666,30 @@ url = "{endpoint}"
         self.assertEqual(codex_catalog.ensure_data_receipt(data_dir), path)
         self.assertEqual(path.read_bytes(), original)
         self.assertTrue((data_dir / ".workbench-config.lock").is_file())
+
+    def test_only_known_default_data_entries_allow_legacy_receipt_migration(self) -> None:
+        home = self.root / "home"
+        default = home / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+        custom = self.root / "agy-codex"
+        for directory in (default, custom):
+            (directory / "runs").mkdir(parents=True)
+            (directory / "update-check.json").touch()
+            (directory / "update-lock.guard").touch()
+        unknown = default / "unknown.txt"
+        unknown.touch()
+        with mock.patch.object(Path, "home", return_value=home):
+            for directory in (default, custom):
+                with self.assertRaisesRegex(ValueError, "Refusing to claim non-empty directory"):
+                    codex_catalog.ensure_data_receipt(directory)
+                self.assertFalse((directory / ".workbench-config.lock").exists())
+                self.assertFalse((directory / codex_catalog.DATA_RECEIPT_FILENAME).exists())
+            unknown.unlink()
+            self.assertTrue(codex_catalog.ensure_data_receipt(default).is_file())
+            self.assertTrue(codex_catalog.is_valid_data_receipt(default))
+            self.assertFalse(codex_catalog.is_valid_data_receipt(custom))
+            with self.assertRaisesRegex(ValueError, "Refusing to claim non-empty directory"):
+                codex_catalog.save_workbench_config({}, custom)
+            self.assertFalse((custom / ".workbench-config.lock").exists())
 
     def test_data_receipt_rejects_symlinks(self) -> None:
         path = self.data_dir / codex_catalog.DATA_RECEIPT_FILENAME
@@ -672,7 +707,12 @@ url = "{endpoint}"
     def test_read_install_receipt_valid_and_invalid_formats(self) -> None:
         path = self.root / ".agy-codex-install.json"
         self.assertEqual(codex_catalog.read_install_receipt(self.root), {})
-        for invalid in ('{', '[]', '{"dataDir": 9}'):
+        for invalid in (
+            '{', '[]', '{"dataDir": 9}', '{}', '{"name": "other"}', '{"product": "other"}',
+            '{"product": "agy-codex", "dataDir": "relative/directory"}',
+            '{"product": "agy-codex", "codexHome": " "}',
+            '{"product": "agy-codex", "codexHome": null}',
+        ):
             with self.subTest(invalid=invalid):
                 path.write_text(invalid, encoding="utf-8")
                 self.assertEqual(codex_catalog.read_install_receipt(self.root), {})
@@ -682,7 +722,42 @@ url = "{endpoint}"
         with mock.patch.object(codex_catalog, "__file__", str(self.root / "server" / "codex_catalog.py")):
             self.assertEqual(codex_catalog.read_install_receipt(), receipt)
 
+    def test_read_install_receipt_rejects_linked_receipt(self) -> None:
+        path = self.root / ".agy-codex-install.json"
+        target = self.root / "elsewhere.json"
+        target.write_text(json.dumps({"product": "agy-codex"}), encoding="utf-8")
+        try:
+            path.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"Symlinks not available: {exc}")
+        self.assertEqual(codex_catalog.read_install_receipt(self.root), {})
+
+    def test_workbench_rejects_same_invalid_enums_on_load_and_save(self) -> None:
+        codex_catalog.ensure_data_receipt(self.data_dir)
+        path = self.data_dir / "workbench-config.json"
+        for section, key, value in (
+            ("defaults", "mode", "readonly"), ("defaults", "config_mode", "isolated-profile"),
+            ("mapping", "catalog_mode", "automatic"), ("mapping", "effort_policy", "clamp"),
+            ("mapping", "context_window_policy", "forward"), ("defaults", "mode", None),
+        ):
+            with self.subTest(field=f"{section}.{key}", value=value):
+                bad = {section: {key: value}}
+                encoded = json.dumps(bad).encode()
+                path.write_bytes(encoded)
+                loaded = codex_catalog.load_workbench_config(self.data_dir)
+                self.assertFalse(loaded["enabled"])
+                self.assertFalse(loaded["intercept_native_subagents"])
+                self.assertIn(f"{section}.{key}", loaded["_config_error"])
+                with self.assertRaisesRegex(ValueError, "repair it before saving"):
+                    codex_catalog.save_workbench_config({"enabled": True}, self.data_dir)
+                self.assertEqual(path.read_bytes(), encoded)
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, f"Invalid {section}.{key}"):
+                    codex_catalog.save_workbench_config(bad, self.data_dir)
+                self.assertFalse(path.exists())
+
     def test_workbench_corrupt_configs_are_preserved_and_bom_supported(self) -> None:
+        codex_catalog.ensure_data_receipt(self.data_dir)
         path = self.data_dir / "workbench-config.json"
         for contents in (b'{', b'[]', b'null', b'{"mapping": []}', b'{"enabled": "false"}',
                          b'{"defaults": {"model": 7}}', b'{"mapping": {"allow_nested_subagents": "false"}}',
@@ -812,17 +887,26 @@ catalog.save_workbench_config(json.loads(sys.argv[3]), data_dir)
         select_worker(token_lines.split('\n', 1)[1])
         check("ready", "api_key", {"CODEX_API_KEY": env["CODEX_API_KEY"]})
         select_worker('requires_openai_auth = false\n')
-        check("ready", "CODEX_API_KEY", {"CODEX_API_KEY": env["CODEX_API_KEY"]})
-        check("ready", "auth.json", {"OPENAI_API_KEY": env["OPENAI_API_KEY"]})
-        login.write_text('{"tokens": {"access_token": " "}, "auth_mode": "chatgpt"}', encoding="utf-8")
-        check("ready", "auth_not_required")
+        check("unconfigured", "missing_env:WORKER_KEY", {"CODEX_API_KEY": env["CODEX_API_KEY"]})
+        check("unconfigured", "missing_env:WORKER_KEY", {"OPENAI_API_KEY": env["OPENAI_API_KEY"]})
         select_worker('requires_openai_auth = true\n')
+        check("unconfigured", "missing_env:WORKER_KEY", {"BASE_KEY": "fake-base-secret"})
+
+        base.write_text(base.read_text(encoding="utf-8").replace('env_key = "BASE_KEY"\n', ''), encoding="utf-8")
+        worker.write_text('[model_providers.selected]\nrequires_openai_auth = false\n', encoding="utf-8")
+        check("ready", "anonymous_endpoint", env)
+        worker.write_text('[model_providers.selected]\nrequires_openai_auth = true\n', encoding="utf-8")
+        check("ready", "CODEX_API_KEY", env)
+        check("ready", "OPENAI_API_KEY", {"OPENAI_API_KEY": env["OPENAI_API_KEY"]})
+        check("ready", "auth.json")
         for invalid in ('{', '[]', '{}', '{"tokens": {}}', '{"OPENAI_API_KEY": " ", "token": false}', '{"auth_mode": "chatgpt"}'):
             with self.subTest(invalid=invalid):
                 login.write_text(invalid, encoding="utf-8")
-                check("unknown", "keyring", {"OPENAI_API_KEY": env["OPENAI_API_KEY"], "BASE_KEY": "fake-base-secret"})
+                check("unknown", "keyring")
         base.write_text(base.read_text(encoding="utf-8").replace('"keyring"', '"file"'), encoding="utf-8")
-        check("unconfigured", "none", {"OPENAI_API_KEY": env["OPENAI_API_KEY"]})
+        check("unconfigured", "none")
+        worker.write_text('', encoding="utf-8")
+        check("unconfigured", "none", env)
         base.write_text('', encoding="utf-8")
         check("ready", "OPENAI_API_KEY", {"OPENAI_API_KEY": env["OPENAI_API_KEY"]})
         login.write_text('{"OPENAI_API_KEY": "fake-login-key"}', encoding="utf-8-sig")
@@ -846,8 +930,18 @@ catalog.save_workbench_config(json.loads(sys.argv[3]), data_dir)
             with self.subTest(section=section):
                 self.assertEqual(codex_catalog.redact_value_for_key(f"config.{section}", {
                     "generic": "raw", "hidden_url": web, "env_key": "ENV_NAME", "nested": {"value": 42},
-                }), {"generic": "<redacted>", "hidden_url": "<redacted>", "env_key": "ENV_NAME",
+                }), {"generic": "<redacted>", "hidden_url": "<redacted>", "env_key": "<redacted>",
                      "nested": {"value": "<redacted>"}})
+        provider = codex_catalog.redact_value_for_key("model_providers.example-api-key", {
+            "env_key": "ENV_NAME", "requires_openai_auth": False,
+            "http_headers": {"env_key": "opaque", "requires_openai_auth": "secret"},
+        })
+        self.assertEqual(provider, {
+            "env_key": "ENV_NAME", "requires_openai_auth": False,
+            "http_headers": {"env_key": "<redacted>", "requires_openai_auth": "<redacted>"},
+        })
+        self.assertEqual(codex_catalog.redact_value_for_key("shell_environment_policy.set.env_key", "opaque"),
+                         "<redacted>")
         (self.codex_home / "config.toml").write_text(
             f'[shell_environment_policy.set]\nHTTPS_PROXY = "{proxy}"\n', encoding="utf-8"
         )

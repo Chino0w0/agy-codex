@@ -41,7 +41,7 @@ Let **Antigravity** act as orchestrator, code reviewer, and final verifier while
 
 - **Antigravity 2.0** (discovers global plugins under `~/.gemini/config/plugins/`)
 - **OpenAI Codex CLI** installed and configured (official login or custom provider)
-- **Python 3.10+** (**Python 3.11+** recommended for stdlib `tomllib`; end users do not need Node.js)
+- **Python 3.11+** (for stdlib `tomllib`; end users do not need Node.js)
 
 ---
 

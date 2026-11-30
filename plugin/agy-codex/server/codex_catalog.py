@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
@@ -31,6 +32,18 @@ EXTRA_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
 _WORKBENCH_CONFIG_FILENAME = "workbench-config.json"
 _WORKBENCH_LOCK_FILENAME = ".workbench-config.lock"
+_LEGACY_DATA_ENTRIES = frozenset({
+    _WORKBENCH_CONFIG_FILENAME, _WORKBENCH_LOCK_FILENAME, "stats-ledger.jsonl", "telemetry-cache.json",
+    "runs", "worktrees", "update.lock", "update-lock.guard", "update-jobs", ".stats-ledger.lock",
+})
+_WORKBENCH_ENUMS = {
+    "defaults": {"mode": ("write", "read-only"), "config_mode": ("isolated", "profile", "inherit")},
+    "mapping": {
+        "catalog_mode": ("auto", "custom", "off"),
+        "effort_policy": ("clamp_with_warning", "passthrough"),
+        "context_window_policy": ("same_model_only", "always_forward", "never_forward"),
+    },
+}
 _TIMEOUT_FIELDS = ("worker_timeout_sec", "idle_timeout_sec")
 _WORKBENCH_TOGGLES = ("enabled", "intercept_native_subagents", "exclude_orchestrator_models")
 _MAPPING_TOGGLES = ("allow_nested_subagents", "auto_check_updates")
@@ -288,10 +301,10 @@ def atomic_write_text(path: Path, text: str) -> None:
 @contextmanager
 def _workbench_config_lock(data_dir: Path) -> Iterator[None]:
     """在稳定的锁文件上做跨进程互斥，避免原子替换配置文件时丢失锁。"""
-    data_dir.mkdir(parents=True, exist_ok=True)
     path = data_dir / _WORKBENCH_LOCK_FILENAME
-    if data_dir.is_symlink() or path.is_symlink():
+    if _is_link_or_reparse_point(data_dir) or _is_link_or_reparse_point(path):
         raise ValueError("Workbench lock and data directory must not be symbolic links.")
+    data_dir.mkdir(parents=True, exist_ok=True)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags, 0o600)
     try:
@@ -312,14 +325,25 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant: {value}.")
 
 
+def _is_link_or_reparse_point(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def _read_json_object(path: Path, *, reject_symlink: bool = False) -> dict[str, Any]:
     try:
-        if (reject_symlink and path.is_symlink()) or not path.is_file():
+        if (reject_symlink and _is_link_or_reparse_point(path)) or not path.is_file():
             return {}
         data = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=_reject_json_constant)
     except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
+
 
 def _valid_data_receipt(data: dict[str, Any]) -> bool:
     created_at = data.get("created_at")
@@ -333,13 +357,40 @@ def _valid_data_receipt(data: dict[str, Any]) -> bool:
     return timestamp.tzinfo is not None
 
 
+def is_valid_data_receipt(data_dir: Path) -> bool:
+    """Whether this data directory has a valid, non-linked ownership receipt."""
+    try:
+        return not _is_link_or_reparse_point(data_dir) and _valid_data_receipt(
+            _read_json_object(data_dir / DATA_RECEIPT_FILENAME, reject_symlink=True)
+        )
+    except OSError:
+        return False
+
+
 def ensure_data_receipt(data_dir: Path) -> Path:
-    """Atomically mark a persistent data directory without overwriting a valid receipt."""
+    """Atomically mark an empty directory or migrate a known default installation."""
     path = data_dir / DATA_RECEIPT_FILENAME
+    if _is_link_or_reparse_point(data_dir) or _is_link_or_reparse_point(path):
+        raise ValueError("Data directory and receipt must not be a symbolic link or reparse point.")
+    if is_valid_data_receipt(data_dir):
+        return path
+
+    default_dir = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+    if data_dir.exists():
+        if not data_dir.is_dir():
+            raise ValueError(f"Data path is not a directory: {data_dir}")
+        entries = {item.name for item in data_dir.iterdir()}
+        if entries and not (
+            data_dir.resolve() == default_dir.resolve()
+            and all(name in _LEGACY_DATA_ENTRIES or fnmatchcase(name, "update-*.json") for name in entries)
+        ) and not is_valid_data_receipt(data_dir):
+            raise ValueError(f"Refusing to claim non-empty directory without valid Agy Codex data receipt: {data_dir}")
+
+    # 目录归属通过检查后，才允许创建锁及数据收据。
     with _workbench_config_lock(data_dir):
-        if path.is_symlink():
-            raise ValueError("Data receipt must not be a symbolic link.")
-        if not _valid_data_receipt(_read_json_object(path)):
+        if _is_link_or_reparse_point(path):
+            raise ValueError("Data receipt must not be a symbolic link or reparse point.")
+        if not is_valid_data_receipt(data_dir):
             receipt = {
                 "product": "agy-codex",
                 "schema_version": 1,
@@ -352,9 +403,22 @@ def ensure_data_receipt(data_dir: Path) -> Path:
 def read_install_receipt(plugin_root: Path | None = None) -> dict[str, Any]:
     """Return the installed plugin's receipt, or an empty mapping for unusable data."""
     root = plugin_root if plugin_root is not None else Path(__file__).resolve().parent.parent
-    data = _read_json_object(root / ".agy-codex-install.json", reject_symlink=True)
-    if any(key in data and not _clean_optional_str(data[key]) for key in ("codexHome", "dataDir")):
+    try:
+        if _is_link_or_reparse_point(root):
+            return {}
+    except OSError:
         return {}
+    data = _read_json_object(root / ".agy-codex-install.json", reject_symlink=True)
+    if data.get("product") != "agy-codex" and data.get("name") != "agy-codex":
+        return {}
+    for key in ("codexHome", "dataDir"):
+        if key in data:
+            path = data[key]
+            try:
+                if not isinstance(path, str) or not path.strip() or "\0" in path or not Path(path).expanduser().is_absolute():
+                    return {}
+            except (RuntimeError, ValueError):
+                return {}
     return data
 
 
@@ -397,12 +461,17 @@ def _key_path_parts(key_path: str) -> list[str]:
 
 
 def _is_sensitive_path(parts: list[str]) -> bool:
-    if not parts or parts[-1] in NON_SECRET_KEYS:
+    if not parts:
         return False
     ancestors = parts[:-1]
     if (_SENSITIVE_MAP_KEYS.intersection(ancestors)
             or any(pair == ("shell_environment_policy", "set") for pair in zip(ancestors, ancestors[1:]))):
         return True
+    if parts[-1] in NON_SECRET_KEYS and (
+        len(parts) == 1 or (len(parts) == 3 and parts[0] == "model_providers"
+                            and parts[-1] in {"env_key", "requires_openai_auth"})
+    ):
+        return False
     return any(SENSITIVE_KEY_PATTERN.search(part) for part in parts)
 
 
@@ -649,6 +718,17 @@ def _validate_workbench_types(raw: Any) -> None:
             raise ValueError(f"'{key}' must contain only strings.")
 
 
+def _validate_workbench_enums(raw: dict[str, Any]) -> None:
+    for section_name, fields in _WORKBENCH_ENUMS.items():
+        section = raw.get(section_name, {})
+        for key, values in fields.items():
+            if key in section and section[key] not in values:
+                raise ValueError(f"Invalid {section_name}.{key}: {section[key]!r}")
+    effort = raw.get("defaults", {}).get("effort")
+    if effort not in (None, "") and not EFFORT_RE.fullmatch(effort.strip()):
+        raise ValueError(f"Invalid default effort: {effort!r}")
+
+
 def load_workbench_config(data_dir: Path | str | None = None) -> dict[str, Any]:
     """Load the workbench config without rewriting damaged or unreadable files."""
     path = get_plugin_data_dir(data_dir) / _WORKBENCH_CONFIG_FILENAME
@@ -657,6 +737,7 @@ def load_workbench_config(data_dir: Path | str | None = None) -> dict[str, Any]:
             raise ValueError("Workbench config must be a regular file.")
         raw = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=_reject_json_constant)
         _validate_workbench_types(raw)
+        _validate_workbench_enums(raw)
         return _normalize_workbench_config(raw)
     except FileNotFoundError:
         return copy.deepcopy(DEFAULT_WORKBENCH_CONFIG)
@@ -669,6 +750,7 @@ def load_workbench_config(data_dir: Path | str | None = None) -> dict[str, Any]:
 def save_workbench_config(payload: dict[str, Any], data_dir: Path | str | None = None) -> dict[str, Any]:
     """Validate, merge if partial, and atomically save `${PLUGIN_DATA}/workbench-config.json`."""
     _validate_workbench_types(payload)
+    _validate_workbench_enums(payload)
     ddir = get_plugin_data_dir(data_dir)
     ensure_data_receipt(ddir)
     with _workbench_config_lock(ddir):
@@ -691,32 +773,7 @@ def _save_workbench_config(payload: dict[str, Any], data_dir: Path) -> dict[str,
         if key in payload:
             merged[key] = payload[key]
 
-    # Validate explicit enum fields before normalizing so invalid inputs fail loudly
-    raw_defaults = merged.get("defaults") or {}
-    if raw_defaults.get("effort") not in (None, ""):
-        eff = str(raw_defaults["effort"]).strip()
-        if not EFFORT_RE.match(eff):
-            raise ValueError(f"Invalid default effort: {eff!r}")
-    if raw_defaults.get("config_mode") not in (None, "", "isolated", "profile", "inherit"):
-        raise ValueError(f"Invalid config_mode: {raw_defaults.get('config_mode')!r}")
-    if raw_defaults.get("mode") not in (None, "", "write", "read-only"):
-        raise ValueError(f"Invalid mode: {raw_defaults.get('mode')!r}")
-
-    raw_mapping = merged.get("mapping") or {}
-    if raw_mapping.get("catalog_mode") not in (None, "", "auto", "custom", "off"):
-        raise ValueError(f"Invalid catalog_mode: {raw_mapping.get('catalog_mode')!r}")
-    if raw_mapping.get("effort_policy") not in (None, "", "clamp_with_warning", "passthrough"):
-        raise ValueError(f"Invalid effort_policy: {raw_mapping.get('effort_policy')!r}")
-    if raw_mapping.get("context_window_policy") not in (
-        None,
-        "",
-        "same_model_only",
-        "always_forward",
-        "never_forward",
-    ):
-        raise ValueError(
-            f"Invalid context_window_policy: {raw_mapping.get('context_window_policy')!r}"
-        )
+    raw_mapping = merged["mapping"]
     for field_key, label in (
         ("extra_whitelist_keys", "extra whitelist key"),
         ("forwarded_mcp_servers", "forwarded_mcp_servers entry"),
@@ -1074,6 +1131,8 @@ def discover_models_and_config(
         "retention_hours": int((wb_cfg.get("mapping") or {}).get("retention_hours", 24)),
         "models": filtered,
         "all_models_count": len(all_models),
+        "catalog_empty": len(all_models) == 0,
+        "default_model_blocked": bool(resolved.get("default_model_blocked", False)),
         "visible_models_count": visible_count,
         "hidden_models_count": hidden_count,
         "excluded_models": wb_cfg.get("excluded_models", []),
@@ -1321,8 +1380,17 @@ def check_active_provider_auth(
     for key in ("experimental_bearer_token", "api_key"):
         if _clean_optional_str(provider_cfg.get(key)):
             return result("ready", key, "The active provider has a configured credential.")
+    if provider != "openai":
+        if "env_key" in provider_cfg:
+            return result("unconfigured", f"missing_env:{env_key or 'env_key'}",
+                          "The active provider's environment credential is not set.")
+        requires_openai_auth = provider_cfg.get("requires_openai_auth")
+        if requires_openai_auth is False and _clean_optional_str(provider_cfg.get("base_url")):
+            return result("ready", "anonymous_endpoint", "The active endpoint explicitly allows anonymous access.")
+        if requires_openai_auth is not True:
+            return result("unconfigured", "none", "No credential was detected for the active provider.")
     for key in ("CODEX_API_KEY", "OPENAI_API_KEY"):
-        if (key != "OPENAI_API_KEY" or provider == "openai") and _clean_optional_str(environment.get(key)):
+        if _clean_optional_str(environment.get(key)):
             return result("ready", key, "A Codex environment credential is set.")
 
     auth = _read_json_object(codex_home / "auth.json")
@@ -1332,8 +1400,6 @@ def check_active_provider_auth(
                    for entry in (auth, tokens) if isinstance(entry, dict)
                    for key in ("access_token", "refresh_token", "id_token"))):
         return result("ready", "auth.json", "Codex has a stored login credential.")
-    if provider_cfg.get("requires_openai_auth") is False and _clean_optional_str(provider_cfg.get("base_url")):
-        return result("ready", "auth_not_required", "The active endpoint explicitly does not require OpenAI authentication.")
     credential_store = (_clean_optional_str(worker_cfg.get("cli_auth_credentials_store"))
                         or _clean_optional_str(base_cfg.get("cli_auth_credentials_store")))
     if credential_store == "keyring":

@@ -24,6 +24,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from codex_catalog import ensure_data_receipt, read_install_receipt
+
 DEFAULT_REPO = "Chino0w0/agy-codex"
 DEFAULT_CHECK_TTL_SEC = 12 * 3600
 FAILED_CHECK_BACKOFF_SEC = 300
@@ -37,7 +39,6 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset({
 _CHECK_FILE = "update-check.json"
 _STATE_FILE = "update-state.json"
 _LOCK_FILE = "update.lock"
-_INSTALL_RECEIPT = ".agy-codex-install.json"
 _FAILURE_KEYS = ("last_failed_check_at", "last_error")
 _CHANNELS = ("auto", "release", "main")
 _ACTIVE = frozenset({"checking", "downloading", "verifying", "installing"})
@@ -94,7 +95,7 @@ def _as_object(value: Any) -> dict[str, Any]:
 
 def _read_json(path: Path) -> dict[str, Any]:
     try:
-        return _as_object(json.loads(path.read_text(encoding="utf-8")))
+        return _as_object(json.loads(path.read_text(encoding="utf-8-sig")))
     except (OSError, ValueError):
         return {}
 
@@ -127,10 +128,7 @@ def read_local_install_info(plugin_root: Path) -> dict[str, Any]:
     linked_root = _is_link_or_reparse_point(plugin_root)
     plugin_root = plugin_root.resolve()
     metadata = _read_json(plugin_root / "plugin.json")
-    receipt_path = plugin_root / _INSTALL_RECEIPT
-    receipt = _read_json(receipt_path) if not _is_link_or_reparse_point(receipt_path) and receipt_path.is_file() else {}
-    if receipt.get("product") != "agy-codex" and receipt.get("name") != "agy-codex":
-        receipt = {}
+    receipt = read_install_receipt(plugin_root) if not linked_root else {}
     source_root = plugin_root.parent.parent
     reason = None
     if plugin_root.parent.name == "plugin" and ((source_root / ".git").exists() or (source_root / "install.py").is_file()):
@@ -678,7 +676,6 @@ def start_plugin_update(
     fetcher: Fetcher | None = None, sync: bool = False,
 ) -> dict[str, Any]:
     _validate_channel(channel)
-    data_dir = data_dir.resolve()
     initial = _status_payload(plugin_root, data_dir, {})
     if not initial["can_self_update"]:
         return _with_phase(initial, "failed", error=initial["self_update_blocked_reason"])
@@ -689,8 +686,13 @@ def start_plugin_update(
     if not target_info["can_self_update"]:
         return _with_phase(initial, "failed", error=target_info["self_update_blocked_reason"])
     target_home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
-    if data_dir.is_relative_to(target_plugin):
+    if data_dir.resolve().is_relative_to(target_plugin):
         return _with_phase(initial, "failed", error="更新数据目录不能位于目标插件目录内")
+    try:
+        ensure_data_receipt(data_dir)
+    except (OSError, ValueError) as exc:
+        return _with_phase(initial, "failed", error=str(exc))
+    data_dir = data_dir.resolve()
 
     lock = data_dir / _LOCK_FILE
     state_path = data_dir / _STATE_FILE

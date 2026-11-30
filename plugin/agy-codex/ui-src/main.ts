@@ -16,7 +16,7 @@ import type {
 } from "./types";
 import { escapeHtml, formatDuration, getRunShortTitle, renderCodexToggleButton } from "./utils";
 import { renderHistoryView, type HistoryFilter } from "./views/history";
-import { isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason } from "./views/models";
+import { isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning } from "./views/models";
 import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, type UserTaskDraft } from "./views/monitor";
 import { renderStatsView } from "./views/stats";
 import { renderTraceView, type TraceViewState } from "./views/trace";
@@ -504,7 +504,6 @@ function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configRea
   if (configReadSeq === configMutationSeq && !configWritePending) {
     applyConfigFlags(data as Partial<ConfigFlags>);
   }
-  if ("default_cwd" in data && typeof data.default_cwd === "string") defaultCwd = data.default_cwd.trim();
   if ("retention_hours" in data && typeof data.retention_hours === "number") {
     retentionHours = data.retention_hours;
   }
@@ -538,7 +537,12 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
       throw new Error(extractToolErrorMessage(res, "任务列表接口返回空数据"));
     }
     // 新建或追问已返回更新的列表时，不让旧的列表请求覆盖它。
-    if (listReadSeq === monitorRunMutationSeq) applyRunListMetadata(data, configReadSeq);
+    if (listReadSeq === monitorRunMutationSeq) {
+      applyRunListMetadata(data, configReadSeq);
+      if (data.scope_session_id === (parentSid ?? null) && typeof data.default_cwd === "string") {
+        setDefaultCwd(data.default_cwd);
+      }
+    }
 
     let focusedChanged = false;
     if (panelRuns.length === 0) {
@@ -963,7 +967,6 @@ async function loadWorkbenchConfig(keepDraft: boolean): Promise<void> {
     if ((res as { isError?: boolean } | undefined)?.isError || !data || !data.workbench_config) {
       modelsLoadError = extractToolErrorMessage(res, "配置服务返回空数据");
     } else {
-      if (typeof data.default_cwd === "string") defaultCwd = data.default_cwd.trim();
       const freshConfig = configReadSeq === configMutationSeq && !configWritePending;
       if (freshConfig || !workbenchData) workbenchData = data;
       if (freshConfig) {
@@ -1034,6 +1037,11 @@ async function handleManualRefresh(): Promise<void> {
 
 function blankUserTaskDraft(): UserTaskDraft {
   return { prompt: "", cwd: "", model: "", effort: "", mode: "write", worktree: "", persist: true };
+}
+
+function setDefaultCwd(cwd: string): void {
+  defaultCwd = cwd.trim();
+  if (!composerCwdEdited) composerDraft.cwd = defaultCwd;
 }
 
 function getComposerDraft(): UserTaskDraft {
@@ -1212,8 +1220,8 @@ async function checkForUpdates(args: UpdateCheckArgs, announce = false): Promise
     updateCheck = data;
     if (announce) {
       const label = remoteUpdateLabel(data);
-      showToast(args.dismiss_version ? "已忽略此版本" : data.update_available
-        ? `发现更新${label ? `: ${label}` : ""}` : "当前已是最新版本");
+      showToast(updateComparisonWarning(data) ?? (args.dismiss_version ? "已忽略此版本" : data.update_available
+        ? `发现更新${label ? `: ${label}` : ""}` : "当前已是最新版本"));
     }
   } catch (err) {
     if (seq !== updateCheckSeq || !resourcesActive || viewMode !== "panel") return;
@@ -2106,6 +2114,7 @@ function bindInteractions(): void {
     btn.addEventListener("click", () => {
       if (!scopeSessionId) return;
       scopeMode = scopeMode === "session" ? "all" : "session";
+      setDefaultCwd("");
       narrowPickerOpen = false;
       monitorRunMutationSeq++;
       render();
@@ -2736,7 +2745,7 @@ app.ontoolresult = (result) => {
     scopeSessionTitle = typeof sc.scope_session_title === "string" && sc.scope_session_title.trim()
       ? sc.scope_session_title.trim() : null;
     scopeMode = incomingScopeId && sc.scope_mode !== "all" ? "session" : "all";
-    defaultCwd = typeof sc.default_cwd === "string" ? sc.default_cwd.trim() : "";
+    setDefaultCwd(typeof sc.default_cwd === "string" ? sc.default_cwd : "");
     activeRunsCount = Number(sc.active_runs ?? panelRuns.filter((r) => r.status === "running").length);
     globalActiveRuns = Number(sc.global_active_runs ?? activeRunsCount);
     totalUnclosedRuns = Number(sc.total_unclosed_runs ?? panelRuns.length);
