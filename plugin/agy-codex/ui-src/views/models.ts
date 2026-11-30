@@ -35,7 +35,7 @@ export function remoteUpdateLabel(check: UpdateCheckPayload): string {
 
 export const MCP_REFRESH_GUIDANCE = "请在 Antigravity 设置 -> MCP Servers 中刷新 agy-codex（或重启客户端）生效。";
 
-export function renderUpdateCard(st: PluginUpdateViewState): string {
+export function renderUpdateCard(st: PluginUpdateViewState, autoCheckUpdates?: boolean): string {
   const { check, status, checking, starting } = st;
   const running = isUpdateRunning(status);
   const blocked = updateBlockReason(st);
@@ -64,6 +64,9 @@ export function renderUpdateCard(st: PluginUpdateViewState): string {
       <div><dt>上次检查</dt><dd>${escapeHtml(formatTimestamp(check?.checked_at))}${check?.from_cache ? "（缓存）" : ""}</dd></div>
       <div><dt>GitHub 仓库</dt><dd>${repoLink}</dd></div>
     </dl>
+    ${autoCheckUpdates === undefined ? "" : `<label>
+      <input id="cfg-auto-check-updates" type="checkbox"${autoCheckUpdates ? " checked" : ""} /> 自动检查在线更新
+    </label>`}
     <div class="section-actions update-actions">
       <button type="button" class="btn btn-sm" id="check-updates-btn"${busy || checking ? " disabled" : ""}>${checking ? "检查中…" : "检查更新"}</button>
       <button type="button" class="btn btn-sm" id="check-main-updates-btn"${busy || checking ? " disabled" : ""}>检查 main 最新提交</button>
@@ -97,7 +100,7 @@ export interface ModelsViewState {
 }
 
 export function renderModelsView(st: ModelsViewState): string {
-  const updateCard = renderUpdateCard(st.update);
+  const updateCard = renderUpdateCard(st.update, st.draft ? st.draft.mapping.auto_check_updates !== false : undefined);
   if (!st.data || !st.draft) {
     return `<div class="scroll-y custom-scroll config-view-root">
       <div class="page-stack">
