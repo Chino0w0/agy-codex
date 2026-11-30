@@ -20,11 +20,13 @@ import argparse
 import concurrent.futures
 import copy
 import hashlib
+import hmac
 import json
 import os
 import posixpath
 import queue
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -46,6 +48,20 @@ import codex_catalog  # noqa: E402
 import codex_run  # noqa: E402
 import codex_telemetry  # noqa: E402
 import codex_updater  # noqa: E402
+
+SERVER_VERSION = "1.6.1"
+STARTUP_COMMIT = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
+
+
+def _runtime_version_meta() -> dict[str, Any]:
+    local = codex_updater.read_local_install_info(PLUGIN_ROOT)
+    return {
+        "server_version": SERVER_VERSION,
+        "server_commit": STARTUP_COMMIT,
+        "disk_version": local.get("current_version"),
+        "disk_commit": local.get("current_commit"),
+    }
+
 
 APP_URI = "ui://agy-codex/app.html"
 PROGRESS_URI = "ui://agy-codex/progress.html"
@@ -93,16 +109,6 @@ def load_progress_html() -> str:
         return (PLUGIN_ROOT / "assets" / "progress.html").read_text(encoding="utf-8")
     except FileNotFoundError:
         return "<!doctype html><html lang='zh-CN'><p>进度卡资源尚未安装。</p></html>"
-
-
-def safe_parse_handoff(raw_text: str) -> Any:
-    stripped = raw_text.strip()
-    if not stripped:
-        return ""
-    try:
-        return json.loads(stripped)
-    except json.JSONDecodeError:
-        return stripped
 
 
 def _fmt_ctx_window(ctx: Any) -> str:
@@ -264,6 +270,8 @@ def format_start_brief(summary: dict[str, Any]) -> str:
     warnings = [str(w).strip() for w in (summary.get("warnings") or []) if str(w).strip()]
     if warnings:
         lines.append("Warnings: " + "; ".join(warnings))
+    if token := summary.get("reply_token"):
+        lines.append(f"Reply token: {token} (pass as reply_token when replying to this thread)")
     lines.append(summary.get("note") or _start_progress_note(run_id, bool(summary.get("sidecar_ready"))))
     return "\n".join(lines)
 
@@ -702,7 +710,7 @@ def _can_claim_data_dir(data_dir: Path) -> bool:
 class RunManager:
     """Thread-safe manager for live and persisted Agy Codex runs."""
 
-    def __init__(self, data_dir: Path, codex_home: Path | None = None) -> None:
+    def __init__(self, data_dir: Path, codex_home: Path | None = None, *, claim_storage: bool = True) -> None:
         self.data_dir = data_dir
         self.codex_home = codex_home
         self.runs_dir = data_dir / "runs"
@@ -711,6 +719,8 @@ class RunManager:
         try:
             if _data_path_is_link(self.runs_dir):
                 raise ValueError("Agy Codex runs directory must not be a symbolic link or reparse point.")
+            if not claim_storage:
+                raise ValueError("The Sidecar requires an existing Agy Codex data receipt.")
             codex_catalog._assert_claimable_data_dir(self.data_dir)
             codex_catalog.ensure_data_receipt(self.data_dir)
             self.runs_dir.mkdir(parents=True, exist_ok=True)
@@ -1023,9 +1033,28 @@ class RunManager:
             )
         if usable:
             return True, "private", codex_catalog.get_private_codex_home(self.data_dir), None
-        if explicit is True:
+        if origin == "agent" and explicit is True:
             raise ValueError(f"Cannot use persist=True: {reason}")
         return False, "temporary", source_home, reason
+
+    def persistence_meta(self, source_home: Path, wb_cfg: dict[str, Any]) -> dict[str, Any]:
+        mapping = wb_cfg.get("mapping") or {}
+        try:
+            if wb_cfg.get("_config_error"):
+                raise ValueError(wb_cfg["_config_error"])
+            resolved = codex_catalog.resolve_effective_run_config(
+                source_home, self.data_dir, workbench_config=wb_cfg, enforce_orchestrator_guard=False,
+            )
+            if codex_run.resolve_config_mode(resolved["effective"]["config_mode"], False, True) != "isolated":
+                eligible, reason = False, "Private CODEX_HOME persistence requires config_mode='isolated'"
+            else:
+                eligible, reason = codex_catalog.can_use_private_codex_home(
+                    source_home, self.data_dir, cfg=resolved, env=os.environ,
+                )
+        except (OSError, ValueError, RuntimeError) as exc:
+            eligible, reason = False, str(exc)
+        return {"subagent_storage_mode": mapping.get("subagent_storage_mode", "private"),
+                "private_persist_eligible": eligible, "private_persist_reason": reason}
 
     @staticmethod
     def _hash_payload(payload: Any) -> str:
@@ -1048,6 +1077,7 @@ class RunManager:
     def start_run(
         self, params: dict[str, Any], *, bypass_enabled_check: bool = False,
         transition: dict[str, Any] | None = None,
+        reply_credentials: dict[str, str] | None = None,
     ) -> RunState:
         with self._lock:
             if self._shutting_down:
@@ -1094,6 +1124,7 @@ class RunManager:
         search = bool(params.get("search", False))
         raw = bool(params.get("raw", False))
         origin = "user" if params.get("origin") == "user" else "agent"
+        raw_reply_token = secrets.token_urlsafe(24) if origin == "agent" and transition is None else None
         raw_add_dir = params.get("add_dir") or []
         add_dir = [str(d) for d in raw_add_dir if isinstance(d, str) and d.strip()]
         mapping = wb_cfg.get("mapping") or {}
@@ -1183,7 +1214,7 @@ class RunManager:
                 try:
                     runtime_home = codex_catalog.ensure_private_codex_home(self.data_dir, codex_home)
                 except (OSError, ValueError) as exc:
-                    if params.get("persist") is True:
+                    if origin == "agent" and params.get("persist") is True:
                         raise ValueError(f"Cannot use persist=True: {exc}") from exc
                     persist_reason = str(exc)
                     persist, home_mode, runtime_home = False, "temporary", codex_home
@@ -1197,7 +1228,7 @@ class RunManager:
             eff = meta["effective"]
             warnings = list(meta.get("warnings") or [])
             if persist_reason:
-                warnings.append(persist_reason)
+                warnings.append(f"Private CODEX_HOME persistence unavailable ({persist_reason}); running as temporary session.")
             if origin == "agent" and eff.get("mode") == "write" and len(prompt) < 80 and not context_files:
                 warnings.append(
                     "Write task prompt is short (< 80 chars) without context_files; consider providing reference files and acceptance_criteria to avoid guesswork."
@@ -1323,6 +1354,8 @@ class RunManager:
                     "trusted_owner_session_id": trusted_id, "origin": origin, "closed": False, "closed_at": None, "closed_by": None,
                     "turns": [], "request_ids": {},
                 })
+                if raw_reply_token is not None and old_group is None:
+                    group["reply_token_hash"] = hashlib.sha256(raw_reply_token.encode("ascii")).hexdigest()
                 group.update(head_run_id=run_id, session_id=resume_sid_str, codex_home_mode=home_mode,
                              codex_home_path=str(runtime_home))
                 group["turns"].append(run_id)
@@ -1396,6 +1429,8 @@ class RunManager:
                 if isinstance(exc, OSError):
                     raise self._storage_write_error(str(exc)) from exc
                 raise
+            if raw_reply_token is not None and reply_credentials is not None:
+                reply_credentials["reply_token"] = raw_reply_token
             return state
         finally:
             if run_dir_created and staging_dir is not None and (state is None or not state.launch_confirmed):
@@ -1449,7 +1484,7 @@ class RunManager:
         stderr_tail: deque[str] = deque(maxlen=12)
         log_head: list[str] = []
         log_tail: deque[str] = deque(maxlen=128)
-        parsed_result = None
+        raw_output = ""
         fallback: dict[str, Any] = {}
 
         def enqueue(stderr: bool, line: str | None) -> None:
@@ -1535,12 +1570,22 @@ class RunManager:
                 active_pipes.add(proc.stdin)
 
             open_pipes = 2
+            next_cancel_poll = 0.0
+            state_path = self._state_path(state.run_id)
             abort_at: float | None = None
             piped_exit_at: float | None = None
             log_file = self._run_file(state.run_id, log_file.name)
             with log_file.open("w", encoding="utf-8", newline='\n', buffering=1) as log:
                 while open_pipes or proc.poll() is None:
                     now = time.monotonic()
+                    if now >= next_cancel_poll and proc.poll() is None:
+                        next_cancel_poll = now + 0.4
+                        if flag := codex_run.read_run_cancellation(state_path):
+                            with state.lock:
+                                state.status = "cancelled"
+                                state.error = flag.get("reason") or "Cancelled by user."
+                                state.finished_at = flag.get("cancelled_at") or time.time()
+                            break  # The owner reaps its own Popen in finally.
                     with state.lock:
                         aborting = timed_out or state.status == "cancelled"
                     if aborting:
@@ -1570,17 +1615,10 @@ class RunManager:
                 with state.lock:
                     finishing = True
 
-            output_file = self._run_file(state.run_id, output_file.name)
-            raw_output = output_file.read_text(encoding="utf-8").strip() if output_file.is_file() else ""
-            if state.origin == "user" and state.raw:
-                parsed_result = raw_output or (state.last_agent_message.strip() if not timed_out else "") or None
-            else:
-                parsed_result = safe_parse_handoff(raw_output) if raw_output else None
-                if parsed_result is None and state.last_agent_message:
-                    candidate = safe_parse_handoff(state.last_agent_message.strip())
-                    if not timed_out or (isinstance(candidate, dict) and "status" in candidate):
-                        parsed_result = candidate
-            fallback = codex_run.parse_telemetry("".join([*log_head, *log_tail]))
+            if state.status != "cancelled":
+                output_file = self._run_file(state.run_id, output_file.name)
+                raw_output = output_file.read_text(encoding="utf-8").strip() if output_file.is_file() else ""
+                fallback = codex_run.parse_telemetry("".join([*log_head, *log_tail]))
         except Exception as exc:
             with state.lock:
                 if state.status == "running" and not timed_out:
@@ -1617,7 +1655,7 @@ class RunManager:
                 state.launch_event.set()
                 try:
                     self._finish_worker(
-                        state, proc, timeout, timed_out, idle_timeout_error, parsed_result, fallback, stderr_tail
+                        state, proc, timeout, timed_out, idle_timeout_error, raw_output, fallback, stderr_tail
                     )
                 finally:
                     self._notify_done(state)
@@ -1648,7 +1686,7 @@ class RunManager:
 
     def _finish_worker(
         self, state: RunState, proc: subprocess.Popen[str] | None, timeout: int, timed_out: bool,
-        idle_timeout_error: str | None, parsed_result: Any, fallback: dict[str, Any],
+        idle_timeout_error: str | None, raw_output: str | None, fallback: dict[str, Any],
         stderr_tail: deque[str],
     ) -> None:
         with state.lock:
@@ -1659,7 +1697,6 @@ class RunManager:
             state.updated_at = state.finished_at
             state.duration_sec = round(max(0.0, state.finished_at - state.started_at), 2)
             state.exit_code = 124 if timed_out else (proc.returncode if proc and proc.returncode is not None else 1)
-            state.result = parsed_result
             for key in ("model", "effort"):
                 if fallback.get(key) and not state.observed.get(key):
                     state.observed[key] = fallback[key]
@@ -1674,6 +1711,11 @@ class RunManager:
 
             external_cancel = codex_run.read_run_cancellation(self._state_path(state.run_id))
             cancelled = state.status == "cancelled" or external_cancel is not None
+            state.result, handoff_warnings = codex_run.resolve_handoff_output(
+                raw_output or "", state.last_agent_message, raw=state.raw, exit_code=state.exit_code,
+                timed_out=timed_out, cancelled=cancelled,
+            )
+            state.warnings.extend(handoff_warnings)
             if state.status == "running" or cancelled:
                 error = state.error
                 if timed_out:
@@ -1689,7 +1731,7 @@ class RunManager:
                     )
                 state.status, state.error = codex_run.classify_terminal_result(
                     raw=state.raw, exit_code=state.exit_code, timed_out=timed_out,
-                    cancelled=cancelled, parsed_result=parsed_result, error=error,
+                    cancelled=cancelled, parsed_result=state.result, error=error,
                 )
             try:
                 if state.status == "error" and state.error:
@@ -2171,33 +2213,38 @@ class RunManager:
             message = "Cancelled by user." if verified else unverified_message
             now_ts = time.time()
             flag = self._write_cancel_flag(run_id, message, now_ts)
+            deadline = time.monotonic() + 0.6
             codex_run.apply_run_cancellation(persisted, flag)
             next_seq = int(persisted.get("seq") or 0) + 1
             persisted["seq"] = next_seq
             codex_catalog.atomic_write_text(path, json.dumps(persisted, ensure_ascii=False, indent=2) + "\n")
             self._invalidate_summary(run_id)
 
-        if verified and not codex_run.terminate_verified_process(pid, create_time):
-            message = unverified_message
-            with codex_run.run_state_lock(path):
-                self._invalidate_summary(run_id)
-                persisted = self._load_persisted_state(run_id) or persisted
-                flag = self._write_cancel_flag(run_id, message, now_ts)
-                codex_run.apply_run_cancellation(persisted, flag)
-                codex_catalog.atomic_write_text(path, json.dumps(persisted, ensure_ascii=False, indent=2) + "\n")
-                self._invalidate_summary(run_id)
-        err_ev = {
-            "kind": "error",
-            "message": message,
-            "seq": next_seq,
-            "ts": round(max(0.0, now_ts - float(persisted.get("started_at") or now_ts)), 2),
-        }
-        try:
-            with self._events_path(run_id).open("a", encoding="utf-8", newline="\n") as fh:
-                fh.write(json.dumps(err_ev, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
-        self._append_ledger(persisted)
+            err_ev = {
+                "kind": "error", "message": message, "seq": next_seq,
+                "ts": round(max(0.0, now_ts - float(persisted.get("started_at") or now_ts)), 2),
+            }
+            try:
+                with self._events_path(run_id).open("a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(json.dumps(err_ev, ensure_ascii=False) + "\n")
+                self._append_ledger(persisted)
+            except (OSError, UnicodeError):
+                pass
+
+        if verified:
+            while codex_run.has_process_identity(pid, create_time):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if not codex_run.terminate_verified_process(pid, create_time) and codex_run.has_process_identity(pid, create_time):
+                        with codex_run.run_state_lock(path):
+                            self._invalidate_summary(run_id)
+                            persisted = self._load_persisted_state(run_id) or persisted
+                            flag = self._write_cancel_flag(run_id, unverified_message, now_ts)
+                            codex_run.apply_run_cancellation(persisted, flag)
+                            codex_catalog.atomic_write_text(path, json.dumps(persisted, ensure_ascii=False, indent=2) + "\n")
+                            self._invalidate_summary(run_id)
+                    break
+                time.sleep(min(0.05, remaining))
         persisted.pop("seq", None)
         return persisted
 
@@ -2471,7 +2518,7 @@ class RunManager:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _reply_locked(self, groups, run_id, prompt, request_id, images, *, model_visible):
+    def _reply_locked(self, groups, run_id, prompt, request_id, images, *, reply_token=None, model_visible=True):
         group_id, group = self._group_for_run(groups, run_id)
         fail = lambda reason, error: self._transition_error(run_id, group_id, reason, error)
         if model_visible and group and group.get("origin") != "agent":
@@ -2480,10 +2527,22 @@ class RunManager:
         if not enabled and (model_visible or not group or group.get("origin") != "user"):
             return fail("disabled", "Codex subagent dispatch is paused (enabled=false).")
         if model_visible:
-            scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+            trusted_scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
             owner = codex_catalog._clean_optional_str((group or {}).get("trusted_owner_session_id"))
-            if not scope or not owner or scope != owner:
-                return fail("session_scope_mismatch", "Cannot verify conversation ownership for model-visible reply.")
+            if trusted_scope and owner:
+                if trusted_scope != owner:
+                    return fail("session_scope_mismatch", "Cannot verify conversation ownership for model-visible reply.")
+            else:
+                expected_hash = codex_catalog._clean_optional_str((group or {}).get("reply_token_hash"))
+                presented = codex_catalog._clean_optional_str(reply_token)
+                try:
+                    presented_hash = hashlib.sha256(presented.encode("utf-8")).hexdigest() if presented else None
+                except UnicodeEncodeError:
+                    presented_hash = None
+                if not (expected_hash and expected_hash.isascii() and presented_hash
+                        and hmac.compare_digest(presented_hash, expected_hash)):
+                    return fail("session_scope_mismatch", "Provide the thread's reply_token from start_codex_task "
+                                "to reply when host conversation isolation is unavailable.")
         if not group:
             return fail("not_resumable", "The run has no plugin-owned thread group.")
         payload_hash = self._hash_payload(["reply", run_id, prompt, images or []])
@@ -2525,16 +2584,17 @@ class RunManager:
             return fail(reason, error)
         return {**state.to_summary_dict(), "ok": True, "resumable": True, "reason_code": None}
 
-    def reply_run(self, run_id, prompt, request_id, images=None, *, model_visible=True):
+    def reply_run(self, run_id, prompt, request_id, images=None, *, reply_token=None, model_visible=True):
         run_id = self._validate_run_id(run_id)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("'prompt' is required.")
         request_id = self._request_id(request_id)
         self._maybe_prune_expired()
         with self._locked_groups() as groups:
-            return self._reply_locked(groups, run_id, prompt.strip(), request_id, images, model_visible=model_visible)
+            return self._reply_locked(groups, run_id, prompt.strip(), request_id, images,
+                                      reply_token=reply_token, model_visible=model_visible)
 
-    def reply_session(self, session_id, prompt, images=None):
+    def reply_session(self, session_id, prompt, images=None, *, reply_token=None):
         session_id = codex_run.normalize_session_uuid(session_id)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("'prompt' is required.")
@@ -2543,7 +2603,7 @@ class RunManager:
             for group in groups.values():
                 if group.get("session_id") == session_id:
                     return self._reply_locked(groups, group["head_run_id"], prompt.strip(), uuid.uuid4().hex,
-                                              images, model_visible=True)
+                                              images, reply_token=reply_token)
         return self._transition_error(None, None, "session_scope_mismatch",
                                       "Cannot verify conversation ownership for model-visible reply.")
 
@@ -2814,10 +2874,14 @@ _PROGRESS_SCHEMA = {
     "properties": {"run_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                    "conversation_id": {"type": ["string", "null"]}},
 }
+_REPLY_TOKEN_SCHEMA = {
+    "type": "string",
+    "description": "Per-thread reply token returned by start_codex_task (required when host conversation env is unavailable).",
+}
 _REPLY_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["run_id", "prompt", "request_id"],
     "properties": {"run_id": {"type": "string"}, "prompt": {"type": "string"},
-                   "request_id": {"type": "string"}, "images": _IMAGES_SCHEMA},
+                   "request_id": {"type": "string"}, "images": _IMAGES_SCHEMA, "reply_token": _REPLY_TOKEN_SCHEMA},
 }
 
 TOOLS_DEF: list[dict[str, Any]] = [
@@ -2885,6 +2949,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "additionalProperties": False,
             "required": ["prompt"],
             "properties": {
+                "reply_token": _REPLY_TOKEN_SCHEMA,
                 "prompt": {"type": "string", "description": "Self-contained bounded task contract for Codex."},
                 "cwd": {"type": "string", "description": "Absolute working directory path."},
                 "context_files": {
@@ -3346,7 +3411,7 @@ class McpServer:
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
                     },
-                    "serverInfo": {"name": "agy-codex", "version": "1.6.0"},
+                    "serverInfo": {"name": "agy-codex", "version": SERVER_VERSION},
                 }
             elif method == "ping":
                 result = {}
@@ -3430,7 +3495,8 @@ class McpServer:
                 raise ValueError(f"Unexpected argument(s): {', '.join(sorted(unexpected))}")
         if name == "reply_codex_task":
             return self._tool_ok(self.manager.reply_run(arguments.get("run_id"), arguments.get("prompt"),
-                                                        arguments.get("request_id"), arguments.get("images")))
+                                                        arguments.get("request_id"), arguments.get("images"),
+                                                        reply_token=arguments.get("reply_token")))
         if name == "retry_run":
             return self._tool_ok(self.manager.retry_run(arguments.get("run_id"), arguments.get("request_id"),
                 worktree=arguments.get("worktree"), allow_in_place=arguments.get("allow_in_place", False)))
@@ -3447,12 +3513,14 @@ class McpServer:
             return self._tool_ok(payload, text=brief)
         if name == "start_codex_task":
             if "session_id" in arguments:
-                summary = self.manager.reply_session(arguments["session_id"], arguments.get("prompt"), arguments.get("images"))
+                summary = self.manager.reply_session(arguments["session_id"], arguments.get("prompt"),
+                                                     arguments.get("images"), reply_token=arguments.get("reply_token"))
                 if not summary.get("ok"):
                     return self._tool_ok(summary)
             else:
-                state = self.manager.start_run({**arguments, "origin": "agent"})
-                summary = state.to_summary_dict()
+                reply_credentials: dict[str, str] = {}
+                state = self.manager.start_run({**arguments, "origin": "agent"}, reply_credentials=reply_credentials)
+                summary = {**state.to_summary_dict(), **reply_credentials}
             wb_cfg = codex_catalog.load_workbench_config(ddir)
             summary["active_runs"] = self.manager.active_count()
             summary["max_concurrent_runs"] = int(
@@ -3538,6 +3606,8 @@ class McpServer:
             global_active = sum(1 for r in all_unclosed if r.get("status") == "running")
             other_sessions = max(0, total_unclosed - len(runs)) if scope_sid else 0
             payload = {
+                **_runtime_version_meta(),
+                **self.manager.persistence_meta(chome, wb_cfg),
                 "view": "panel",
                 "tab": tab,
                 "runs": runs,
@@ -3631,6 +3701,7 @@ class McpServer:
             if self.manager.storage_error:
                 local = codex_updater.read_local_install_info(PLUGIN_ROOT)
                 return self._tool_ok({
+                    **_runtime_version_meta(),
                     "status": "idle",
                     "phase_label": "未初始化",
                     "message": self.manager.storage_error,
@@ -3639,7 +3710,7 @@ class McpServer:
                     "check": None,
                     **{k: local[k] for k in ("current_version", "current_commit", "can_self_update", "self_update_blocked_reason")},
                 })
-            return self._tool_ok(codex_updater.get_update_status(PLUGIN_ROOT, ddir))
+            return self._tool_ok({**codex_updater.get_update_status(PLUGIN_ROOT, ddir), **_runtime_version_meta()})
 
         if name == "get_run_events":
             run_id = str(arguments.get("run_id") or "").strip()
@@ -3676,6 +3747,8 @@ class McpServer:
             )
             return self._tool_ok(
                 {
+                    **_runtime_version_meta(),
+                    **self.manager.persistence_meta(chome, wb_cfg),
                     "runs": runs,
                     "groups": self.manager.group_summaries(runs),
                     "scope_session_id": scope_sid,
@@ -3813,10 +3886,13 @@ class McpServer:
             )
             doc = codex_run.doctor_report(chome, ddir)
             session = codex_catalog._clean_optional_str(arguments.get("parent_session_id"))
+            version_meta = _runtime_version_meta()
             return self._tool_ok({
                 **disc, "doctor": doc,
+                **self.manager.persistence_meta(chome, disc["workbench_config"]),
+                **version_meta,
                 "default_cwd": self.manager.infer_default_cwd(parent_session_id=session) if session else "",
-                "plugin_version": codex_updater.read_local_install_info(PLUGIN_ROOT)["current_version"],
+                "plugin_version": version_meta["disk_version"],
             })
 
         if name == "save_workbench_config":

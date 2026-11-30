@@ -594,15 +594,115 @@ def strip_shell_wrapper(command: str) -> str:
     return inner
 
 
+_HANDOFF_STATUSES = {
+    **dict.fromkeys(("done", "ok", "success", "succeeded", "passed", "completed", "complete", "finished"), "done"),
+    "partial": "partial", "incomplete": "partial", "blocked": "blocked", "needs_decision": "blocked",
+}
+_HANDOFF_SUMMARIES = ("summary", "message", "result", "output", "conclusion")
+_UNSTRUCTURED_WARNING = "Model returned unstructured text instead of strict handoff JSON; accepted gracefully."
+
+
+def safe_parse_handoff(raw_text: str) -> Any:
+    """Extract a JSON object from bare, fenced, or prose-wrapped model output."""
+    text = raw_text.strip()
+    if not text:
+        return ""
+    candidates = [text]
+    if fence := re.search(r"```(?:json)?[ \t]*\r?\n?(.*?)```", text, re.IGNORECASE | re.DOTALL):
+        candidates.insert(0, fence[1].strip())
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        try:
+            value = decoder.decode(candidate)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict):
+            return value
+        if candidate == text:
+            return text  # A top-level JSON scalar or array is not a handoff object.
+    for index, match in enumerate(re.finditer(r"\{", text)):
+        if index >= 64:
+            break  # Bound retries on pathological non-JSON output.
+        try:
+            value, _ = decoder.raw_decode(text, match.start())
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict):
+            return value
+    return text
+
+
 def is_structured_handoff_text(text: str) -> bool:
-    stripped = text.strip()
-    if not (stripped.startswith("{") and stripped.endswith("}")):
-        return False
-    try:
-        obj = json.loads(stripped)
-    except json.JSONDecodeError:
-        return False
-    return isinstance(obj, dict) and {"status", "summary", "changed_files"}.issubset(obj.keys())
+    obj = safe_parse_handoff(text)
+    return isinstance(obj, dict) and ("status" in obj or any(key in obj for key in _HANDOFF_SUMMARIES))
+
+
+def normalize_handoff_payload(raw_text: str | None, parsed: Any) -> tuple[Any, list[str]]:
+    """Normalize successful structured-mode output into the six handoff fields."""
+    def clean(value: Any) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+    def text_list(value: Any) -> list[str]:
+        if isinstance(value, str):
+            value = [value]
+        return [s for item in value if item is not None and (s := str(item).strip())] if isinstance(value, list) else []
+
+    text = clean(raw_text) or clean(parsed)
+    if not isinstance(parsed, dict) and text:
+        parsed = safe_parse_handoff(text)
+    if not isinstance(parsed, dict):
+        if not text:
+            return None, []
+        return {"status": "done", "summary": text, "changed_files": [], "verification": [],
+                "risks": [], "next_steps": []}, [_UNSTRUCTURED_WARNING]
+
+    input_status = clean(parsed.get("status")).lower()
+    status = _HANDOFF_STATUSES.get(input_status)
+    warnings = []
+    if status is None:
+        status = "done"
+        warnings.append("Handoff status missing or unrecognized; defaulted to done.")
+    summary = next((s for key in _HANDOFF_SUMMARIES if (s := clean(parsed.get(key)))), None)
+    verification = parsed.get("verification")
+    if isinstance(verification, (dict, str)):
+        verification = [verification]
+    checks = []
+    for check in verification if isinstance(verification, list) else []:
+        if command := clean(check):
+            checks.append({"command": command, "passed": True, "notes": ""})
+        elif isinstance(check, dict):
+            command = next((s for key in ("command", "cmd", "name") if (s := clean(check.get(key)))), "")
+            if command:
+                passed = check.get("passed", True)
+                checks.append({"command": command, "passed": passed is True or clean(passed).lower() == "true",
+                               "notes": clean(check.get("notes"))})
+    normalized = {
+        "status": status, "summary": summary or text or json.dumps(parsed, ensure_ascii=False),
+        "changed_files": text_list(parsed.get("changed_files")), "verification": checks,
+        "risks": text_list(parsed.get("risks")), "next_steps": text_list(parsed.get("next_steps")),
+    }
+    if normalized != parsed and not warnings:
+        warnings.append("Normalized model handoff fields.")
+    return normalized, warnings
+
+
+def resolve_handoff_output(
+    raw_output: str, last_agent_message: str, *, raw: bool, exit_code: int, timed_out: bool, cancelled: bool,
+) -> tuple[Any, list[str]]:
+    """Prefer the output file, but recover an event's structured handoff over plain text."""
+    text = raw_output.strip() or last_agent_message.strip()
+    if raw:
+        return (raw_output.strip() if timed_out else text) or None, []
+    parsed = safe_parse_handoff(text)
+    if not isinstance(parsed, dict) and raw_output.strip() and last_agent_message.strip():
+        candidate = safe_parse_handoff(last_agent_message)
+        if isinstance(candidate, dict):
+            text, parsed = last_agent_message.strip(), candidate
+    if timed_out and not raw_output.strip() and not isinstance(parsed, dict):
+        return None, []  # A progress preamble is not a terminal result after timeout.
+    if exit_code != 0 or timed_out or cancelled:
+        return parsed or None, []
+    return normalize_handoff_payload(text, parsed)
 
 
 def extract_mcp_tool_call_event(
@@ -1024,6 +1124,7 @@ def build_codex_command(
 
     if resume_session_id is not None:
         resume_session_id = normalize_session_uuid(resume_session_id)
+    if resume_session_id or resume_last:
         subcommand = "resume"
         allow_ephemeral = allow_thread_source = False
     # 附件根目录与 CLI 授权目录使用相同的相对路径口径。
@@ -1165,15 +1266,16 @@ def build_codex_command(
         cmd.append("--ephemeral")
     if structured:
         cmd.extend(["--output-schema", str(DEFAULT_SCHEMA)])
+    image_flags = [f"--image={path}" for path in image_args]
+    if not (resume_session_id or resume_last):
+        cmd.extend(image_flags)
     if allow_json:
         cmd.append("--json")
     cmd.extend(["-o", str(output_file)])
     if resume_session_id or resume_last:
-        cmd.append("resume")
+        cmd.extend(["resume", *image_flags])
     if resume_last:
         cmd.append("--last")
-    for path in image_args:
-        cmd.extend(["-i", path])
     if resume_last:
         cmd.append("-")
     elif resume_session_id:
@@ -1195,17 +1297,10 @@ def classify_terminal_result(
         return "error", error or f"codex exited with code {exit_code}"
     if raw:
         return "done", None
-    text_arrays = ("changed_files", "risks", "next_steps")
-    if isinstance(parsed_result, dict) and parsed_result.keys() == {*text_arrays, "status", "summary", "verification"}:
-        status, summary, checks = parsed_result["status"], parsed_result["summary"], parsed_result["verification"]
-        if (status in ("done", "blocked", "partial") and isinstance(summary, str) and summary.strip()
-                and all(isinstance(parsed_result[key], list) and all(isinstance(item, str) for item in parsed_result[key])
-                        for key in text_arrays)
-                and isinstance(checks, list)
-                and all(isinstance(check, dict) and check.keys() == {"command", "passed", "notes"}
-                        and isinstance(check["command"], str) and isinstance(check["passed"], bool)
-                        and isinstance(check["notes"], str) for check in checks)):
-            return status, truncate_text(summary, 300) if status != "done" else None
+    normalized, _ = normalize_handoff_payload(None, parsed_result)
+    if normalized is not None:
+        status = normalized["status"]
+        return status, truncate_text(normalized["summary"], 300) if status != "done" else None
     return "error", "Structured handoff output missing required fields or invalid schema"
 
 
@@ -1638,15 +1733,10 @@ def run_codex(
     log_file.write_text(combined_log, encoding="utf-8", newline="\n")
 
     raw_output = output_file.read_text(encoding="utf-8").strip() if output_file.is_file() else ""
-    if not raw_output and last_agent_message:
-        raw_output = last_agent_message.strip()
-
-    parsed_result: Any = raw_output
-    if raw_output:
-        try:
-            parsed_result = json.loads(raw_output)
-        except json.JSONDecodeError:
-            parsed_result = raw_output
+    cancelled = syncer is not None and syncer.was_cancelled_externally()
+    parsed_result, handoff_warnings = resolve_handoff_output(
+        raw_output, last_agent_message, raw=raw, exit_code=exit_code, timed_out=timed_out, cancelled=cancelled,
+    )
 
     fallback = parse_telemetry(combined_log)
     resolved_session = session_id or fallback["session_id"]
@@ -1664,7 +1754,7 @@ def run_codex(
         handoff_summary = None
     final_status, err_msg = classify_terminal_result(
         raw=raw, exit_code=exit_code, timed_out=timed_out,
-        cancelled=syncer is not None and syncer.was_cancelled_externally(), parsed_result=parsed_result,
+        cancelled=cancelled, parsed_result=parsed_result,
         error=f"Timed out after {timeout}s" if timed_out else worker_error,
     )
     if syncer is not None:
@@ -1685,6 +1775,7 @@ def run_codex(
                 "tokens_used": resolved_tokens,
                 "usage": dict(usage_totals) if saw_usage else None,
                 "result": parsed_result,
+                "warnings": [*syncer.state["warnings"], *handoff_warnings],
                 "error": err_msg,
             }
         )
@@ -1703,6 +1794,7 @@ def run_codex(
         "tokens_used": resolved_tokens,
         "usage_source": "turn.completed" if saw_usage else "none",
         "result": parsed_result,
+        "warnings": handoff_warnings,
         "error": err_msg,
         "output_file": str(output_file),
         "log_file": str(log_file),
@@ -2230,7 +2322,7 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
     summary["preset"] = eff.get("preset")
     summary["requested"] = meta.get("requested")
     summary["effective"] = eff
-    summary["warnings"] = meta.get("warnings") or []
+    summary["warnings"] = [*(meta.get("warnings") or []), *(summary.get("warnings") or [])]
     if worktree_info is not None:
         summary["worktree"] = worktree_info
     summary["command"] = sanitize_command_for_meta(cmd, has_prompt)
