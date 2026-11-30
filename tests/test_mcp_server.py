@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import deque, namedtuple
 from pathlib import Path
 from unittest import mock
 
@@ -228,7 +229,8 @@ class TestMcpServerAndRunner(unittest.TestCase):
 
         for name in ("open_codex_panel", "list_runs", "get_workbench_config"):
             with self.subTest(name=name), mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "user-direct"}):
-                payload = self._call_tool_raw(7, name, {})["result"]["structuredContent"]
+                args = {"parent_session_id": "user-direct"} if name == "get_workbench_config" else {}
+                payload = self._call_tool_raw(7, name, args)["result"]["structuredContent"]
                 self.assertEqual(Path(payload["default_cwd"]).resolve(), self.workdir.resolve())
                 if name == "get_workbench_config":
                     self.assertEqual(payload["plugin_version"], "1.5.0")
@@ -245,6 +247,21 @@ class TestMcpServerAndRunner(unittest.TestCase):
                 self.assertEqual(self.manager.infer_default_cwd("one"), str(self.root.resolve()))
                 with mock.patch.dict(os.environ, {"ANTIGRAVITY_WORKSPACE_ROOT": str(self.workdir)}):
                     self.assertEqual(self.manager.infer_default_cwd("two"), str(self.workdir.resolve()))
+
+    def test_workbench_config_default_cwd_requires_explicit_session(self) -> None:
+        env = {"ANTIGRAVITY_WORKSPACE_ROOT": "", "WORKSPACE_FOLDER": "", "ANTIGRAVITY_CONVERSATION_ID": "one"}
+        with mock.patch.dict(os.environ, env):
+            run = self.manager.start_run({"prompt": "scoped", "cwd": str(self.workdir), "conversation_id": "one"})
+            self.assertTrue(run.done_event.wait(10))
+            tools = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+            tool = next(t for t in tools if t["name"] == "get_workbench_config")
+            self.assertEqual(tool["inputSchema"]["properties"]["parent_session_id"], {"type": "string"})
+            for args, expected in (({}, ""), ({"parent_session_id": " "}, ""),
+                                   ({"parent_session_id": "two"}, ""),
+                                   ({"parent_session_id": "one"}, str(self.workdir.resolve()))):
+                with self.subTest(args=args):
+                    reply = self._call_tool_raw(2, "get_workbench_config", args)
+                    self.assertEqual(reply["result"]["structuredContent"]["default_cwd"], expected)
 
     def test_run_cwd_validation_happens_before_creating_resources(self) -> None:
         base = {"prompt": "invalid cwd", "worktree": "not-created"}
@@ -340,6 +357,80 @@ class TestMcpServerAndRunner(unittest.TestCase):
             self.assertIn("not writable", result["error"]["message"])
             self.assertIn("AGY_CODEX_DATA_DIR", result["error"]["message"])
 
+    def test_unknown_data_directory_is_not_claimed(self) -> None:
+        catalog = mcp_server.codex_catalog
+        receipt_name = catalog.DATA_RECEIPT_FILENAME
+        valid = json.loads((self.data_dir / receipt_name).read_text(encoding="utf-8"))
+        invalid_receipts = (None, {"product": "agy-codex"}, {**valid, "schema_version": True},
+                            {**valid, "product": "another-product"}, {**valid, "created_at": "invalidZ"},
+                            {**valid, "created_at": "2026-05-01T01:23:45+00:00"})
+        for i, receipt in enumerate(invalid_receipts):
+            with self.subTest(receipt=receipt):
+                directory = self.root / f"unknown-{i}"
+                directory.mkdir()
+                (directory / "unrelated.txt").write_text("preserve", encoding="utf-8")
+                if receipt is not None:
+                    (directory / receipt_name).write_text(json.dumps(receipt), encoding="utf-8")
+                before = {f.name: f.read_bytes() for f in directory.iterdir()}
+                with mock.patch.object(catalog, "ensure_data_receipt") as ensure:
+                    manager = mcp_server.RunManager(directory, self.codex_home)
+                    ensure.assert_not_called()
+                self.assertEqual(manager.storage_error,
+                                 f"Refusing to claim non-empty directory without valid Agy Codex data receipt: {directory}")
+                with self.assertRaisesRegex(ValueError, "Refusing to claim"):
+                    manager.start_run({"prompt": "task", "cwd": str(self.workdir)})
+                self.server = mcp_server.McpServer(manager)
+                self.assertIn("result", self._call_tool_raw(2, "list_codex_models", {}))
+                self.assertEqual({f.name: f.read_bytes() for f in directory.iterdir()}, before)
+
+        owned = self.root / "owned"
+        owned.mkdir()
+        (owned / receipt_name).write_text(json.dumps(valid), encoding="utf-8")
+        (owned / "unrelated.txt").write_text("preserve", encoding="utf-8")
+        self.assertIsNone(mcp_server.RunManager(owned, self.codex_home).storage_error)
+        self.assertTrue((owned / "runs").is_dir())
+
+    def test_default_data_directory_only_migrates_known_files(self) -> None:
+        home = self.root / "legacy-home"
+        directory = home / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+        directory.mkdir(parents=True)
+        (directory / "workbench-config.json").write_text("{}", encoding="utf-8")
+        receipt = directory / mcp_server.codex_catalog.DATA_RECEIPT_FILENAME
+        with mock.patch.object(Path, "home", return_value=home):
+            unrelated = directory / "unrelated.txt"
+            unrelated.write_text("preserve", encoding="utf-8")
+            rejected = mcp_server.RunManager(directory, self.codex_home)
+            self.assertIn("Refusing to claim", rejected.storage_error)
+            self.assertFalse(receipt.exists())
+            self.assertFalse(rejected.runs_dir.exists())
+            unrelated.unlink()
+            self.assertIsNone(mcp_server.RunManager(directory, self.codex_home).storage_error)
+            self.assertTrue(receipt.is_file())
+
+    def test_doctor_rejects_python_310_and_incompatible_default_cli(self) -> None:
+        version = namedtuple("Version", "major minor micro")(3, 10, 0)
+        caps = dict(probed=True, version_ok=True, version="old CLI",
+                    flags=["ignore_user_config", "sandbox", "json", "output_schema"], resume_flags=[])
+        with (mock.patch.object(sys, "version_info", version),
+              mock.patch.object(codex_run, "probe_cli_capabilities", return_value=caps),
+              mock.patch("builtins.print")):
+            self.assertEqual(codex_run.run_doctor(), 1)
+            report = codex_run.doctor_report(self.codex_home, self.data_dir)
+        self.assertFalse(report["checks"]["python"]["ok"])
+        self.assertFalse(report["checks"]["codex_bin"]["ok"])
+        capabilities = report["checks"]["codex_bin"]["capabilities"]
+        self.assertTrue(capabilities["version_ok"])
+        self.assertFalse(capabilities["default_run_supported"])
+        self.assertEqual(capabilities["missing_required"], ["ephemeral"])
+        supported = {**caps, "flags": [*caps["flags"], "ephemeral"]}
+        with mock.patch.object(codex_run, "probe_cli_capabilities", return_value=supported):
+            report = codex_run.doctor_report(self.codex_home, self.data_dir)
+        self.assertTrue(report["checks"]["python"]["ok"])
+        self.assertTrue(report["checks"]["codex_bin"]["ok"])
+        capabilities = report["checks"]["codex_bin"]["capabilities"]
+        self.assertTrue(capabilities["default_run_supported"])
+        self.assertEqual(capabilities["missing_required"], [])
+
     def test_preflight_failure_leaves_no_run_or_worktree(self) -> None:
         base = {"prompt": "preflight", "cwd": str(self.workdir), "worktree": "not-created"}
         with mock.patch.object(codex_run, "find_codex_bin", side_effect=FileNotFoundError("missing CLI")):
@@ -351,12 +442,23 @@ class TestMcpServerAndRunner(unittest.TestCase):
         with mock.patch.object(codex_run, "probe_cli_capabilities", return_value=caps):
             with self.assertRaisesRegex(RuntimeError, "required flags.+--json"):
                 self.manager.start_run(base)
+        caps["flags"].extend(["json", "thread_source"])
+        with mock.patch.object(codex_run, "probe_cli_capabilities", return_value=caps):
+            with self.assertRaisesRegex(RuntimeError, r"required flags.+--ephemeral"):
+                self.manager.start_run(base)
+            for kwargs in ({"persist": True}, {"allow_ephemeral": False}):
+                cmd, _ = codex_run.build_codex_command(str(self.fake_bin), self.workdir, self.root / "out", **kwargs)
+                self.assertNotIn("--ephemeral", cmd)
         self.assertEqual(list(self.manager.runs_dir.iterdir()), [])
         self.assertFalse((self.data_dir / "worktrees").exists())
         cli_logs = self.root / "cli-logs"
         argv = ["codex_run.py", "exec", "-C", str(self.workdir), "--prompt", "test",
                 "--log-dir", str(cli_logs), "--worktree", "not-created", "--preset", "unknown"]
         with mock.patch.object(sys, "argv", argv), self.assertRaisesRegex(ValueError, "Unknown preset"):
+            codex_run.main()
+        with (mock.patch.object(sys, "argv", argv[:-2]),
+              mock.patch.object(codex_run, "probe_cli_capabilities", return_value=caps),
+              self.assertRaisesRegex(RuntimeError, r"required flags.+--ephemeral")):
             codex_run.main()
         self.assertFalse(cli_logs.exists())
         self.assertFalse((self.data_dir / "worktrees").exists())
@@ -391,23 +493,99 @@ class TestMcpServerAndRunner(unittest.TestCase):
         self.assertFalse(branches.stdout.strip())
 
     def test_persisted_pid_missing_or_reused_does_not_signal(self) -> None:
-        for index, created in enumerate((None, 123, True)):
-            run_id = f"external-{index}"
-            path = self.manager._state_path(run_id)
-            mcp_server.codex_catalog.atomic_write_text(path, json.dumps({
-                "run_id": run_id, "status": "running", "pid": 4242, "process_create_time": created,
-                "owner_instance_id": "previous-manager", "started_at": time.time(),
-            }))
-            with (mock.patch.object(codex_run, "is_pid_alive", return_value=True),
-                  mock.patch.object(codex_run, "get_process_create_time", return_value=456),
-                  mock.patch.object(codex_run, "terminate_process_tree") as terminate,
-                  mock.patch.object(os, "kill") as kill):
-                self.assertEqual(self.manager._get_summary(run_id)["status"], "error")
-                cancelled = self.manager.cancel_run(run_id)
-                self.assertEqual(cancelled["status"], "cancelled")
-                self.assertIn("无法核实原进程所有权", cancelled["error"])
-                terminate.assert_not_called()
-                kill.assert_not_called()
+        examples = ((None, 456, True, "running"), (123, None, True, "running"),
+                    (True, 456, True, "running"), (123, 456, True, "error"), (123, 123, False, "error"))
+        for index, (created, current, alive, status) in enumerate(examples):
+            with self.subTest(created=created, current=current, alive=alive):
+                run_id = f"external-{index}"
+                path = self.manager._state_path(run_id)
+                mcp_server.codex_catalog.atomic_write_text(path, json.dumps({
+                    "run_id": run_id, "status": "running", "pid": 4242, "process_create_time": created,
+                    "owner_instance_id": "previous-manager", "started_at": time.time(),
+                }))
+                with (mock.patch.object(codex_run, "is_pid_alive", return_value=alive),
+                      mock.patch.object(codex_run, "get_process_create_time", return_value=current),
+                      mock.patch.object(codex_run, "terminate_verified_process") as terminate,
+                      mock.patch.object(os, "kill") as kill):
+                    summary = self.manager._get_summary(run_id)
+                    self.assertEqual(summary["status"], status)
+                    self.assertIs(summary["process_verified"], False)
+                    cancelled = self.manager.cancel_run(run_id)
+                    self.assertEqual(cancelled["status"], "cancelled")
+                    self.assertIn("无法核实原进程所有权", cancelled["error"])
+                    flag = json.loads(path.with_name("cancel.flag").read_text(encoding="utf-8"))
+                    self.assertEqual(flag["reason"], cancelled["error"])
+                    self.assertEqual(flag["cancelled_at"], cancelled["finished_at"])
+                    terminate.assert_not_called()
+                    kill.assert_not_called()
+
+    def test_macos_process_start_time_uses_controlled_ps_and_matches_snapshot(self) -> None:
+        started = "Fri May 1 12:34:56 2026"
+        ps = subprocess.CompletedProcess([], 0, "  Fri  May  1 12:34:56 2026  " + chr(10), "")
+        with (mock.patch.object(codex_run.os, "name", "posix"), mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(codex_run, "is_pid_alive", return_value=True),
+              mock.patch.object(subprocess, "run", return_value=ps) as run):
+            self.assertEqual(codex_run.get_process_create_time(4242), started)
+            args, kwargs = run.call_args
+            self.assertEqual(args[0], ["/bin/ps", "-p", "4242", "-o", "lstart="])
+            self.assertEqual((kwargs["env"]["LC_ALL"], kwargs["env"]["TZ"], kwargs["timeout"]), ("C", "UTC", 2))
+            snapshot = {"status": "running", "pid": 4242, "process_create_time": started}
+            self.assertTrue(self.manager._normalize_persisted_state(snapshot)["process_verified"])
+            run.side_effect = subprocess.TimeoutExpired(args[0], 2)
+            self.assertIsNone(codex_run.get_process_create_time(4242))
+
+    def test_cancel_flag_wins_interleaved_worker_snapshots_in_mcp_and_cli(self) -> None:
+        external = mcp_server.RunManager(data_dir=self.data_dir, codex_home=self.codex_home)
+        self.addCleanup(external.shutdown)
+        writer = codex_run.write_run_snapshot
+        for source in ("mcp", "cli"):
+            for phase in ("running", "done"):
+                with self.subTest(source=source, phase=phase):
+                    run_id = f"race-{source}-{phase}"
+                    path = self.manager._state_path(run_id)
+                    if source == "mcp":
+                        state = mcp_server.RunState(run_id=run_id, cwd=str(self.workdir), mode="write",
+                                                    config_mode="isolated", model=None, provider=None,
+                                                    effort=None, preset=None, prompt="stale snapshot", raw=True)
+
+                        def progress():
+                            self.manager._persist_state(state, force=True)
+
+                        def finish():
+                            self.manager._finish_worker(state, mock.Mock(returncode=0), 0, False, None, None, {}, deque())
+                    else:
+                        syncer = codex_run.PanelStateSyncer(self.manager.runs_dir, {"run_id": run_id})
+                        state = syncer.state
+
+                        def progress():
+                            syncer.write(force=True)
+
+                        def finish():
+                            state.update(status="done", ok=True)
+                            syncer.write(force=True)
+
+                    progress()
+                    cancelled = []
+
+                    def interleave(target, payload, **kwargs):
+                        # 另一管理器在旧快照生成后、替换 state.json 前完成取消。
+                        self.assertEqual((target, payload["status"]), (path, phase))
+                        cancelled.append(external.cancel_run(run_id))
+                        self.assertTrue(path.with_name("cancel.flag").is_file())
+                        return writer(target, payload, **kwargs)
+
+                    with mock.patch.object(codex_run, "write_run_snapshot", side_effect=interleave):
+                        (progress if phase == "running" else finish)()
+                    self.assertEqual(len(cancelled), 1)
+                    if phase == "running":
+                        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "cancelled")
+                        progress()
+                        finish()
+                    final = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertEqual(final["status"], "cancelled")
+                    self.assertEqual(final["error"], cancelled[0]["error"])
+                    self.assertEqual(external._get_summary(run_id)["status"], "cancelled")
+                    self.assertEqual(state.status if source == "mcp" else state["status"], "cancelled")
 
     @unittest.skipUnless(os.name == "nt" or hasattr(os, "pidfd_open"), "requires race-safe cross-process termination")
     def test_persisted_verified_cancel_is_kept_by_original_worker(self) -> None:
@@ -444,14 +622,21 @@ class TestMcpServerAndRunner(unittest.TestCase):
 
     def test_structured_classifier_and_both_execution_paths_reject_missing_handoff(self) -> None:
         defaults = dict(raw=False, exit_code=0, timed_out=False, cancelled=False, parsed_result=None, error=None)
-        invalid = (None, "plain text", {"status": "done"}, {"status": "failed", "summary": "failed"},
-                   {"status": "done", "summary": " "}, {"status": "done", "summary": "ok", "verification": 3})
+        valid = {"status": "done", "summary": "ok", "changed_files": [], "risks": [], "next_steps": [],
+                 "verification": [{"command": "pytest -q", "passed": True, "notes": "ok"}]}
+        invalid = [None, "plain text", {**valid, "status": "failed"}, {**valid, "summary": " "},
+                   {**valid, "extra": True}, {**valid, "verification": 3}, {**valid, "verification": ["not object"]},
+                   {**valid, "verification": [{"command": "test", "passed": 1, "notes": "ok"}]},
+                   {**valid, "verification": [{"command": "test", "passed": True}]},
+                   {**valid, "verification": [{"command": "test", "passed": True, "notes": "ok", "extra": True}]}]
+        invalid.extend({k: v for k, v in valid.items() if k != key} for key in valid)
+        invalid.extend({**valid, key: [1]} for key in ("changed_files", "risks", "next_steps"))
         for payload in invalid:
             with self.subTest(payload=payload):
                 self.assertEqual(codex_run.classify_terminal_result(**{**defaults, "parsed_result": payload}),
-                                 ("error", "Structured handoff output missing or invalid"))
+                                 ("error", "Structured handoff output missing required fields or invalid schema"))
         for status in ("done", "partial", "blocked"):
-            result = codex_run.classify_terminal_result(**{**defaults, "parsed_result": {"status": status, "summary": "ok"}})
+            result = codex_run.classify_terminal_result(**{**defaults, "parsed_result": {**valid, "status": status}})
             self.assertEqual(result, (status, None if status == "done" else "ok"))
         cases = (({"raw": True}, "done"), ({"raw": True, "timed_out": True}, "error"),
                  ({"raw": True, "exit_code": 1}, "error"), ({"timed_out": True, "cancelled": True}, "cancelled"))
@@ -461,7 +646,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
         output = self.root / "missing-output"
         direct = codex_run.run_codex([sys.executable, "-c", "pass"], self.root / "direct.log", output, 0, quiet=True)
         self.assertEqual((direct["status"], direct["error"]),
-                         ("error", "Structured handoff output missing or invalid"))
+                         ("error", "Structured handoff output missing required fields or invalid schema"))
         build = codex_run.build_codex_command
 
         def no_output(*args, **kwargs):
@@ -484,11 +669,36 @@ class TestMcpServerAndRunner(unittest.TestCase):
                 self.assertIn("+5 more", report)
             else:
                 self.assertIn(risks[-1], report)
-        models = {"models": [], "effective_defaults": {"model": None}}
+        models = {"models": [], "all_models_count": 0, "effective_defaults": {"model": None}}
         report = mcp_server.format_models_brief(models)
         self.assertIn("直接调用 `start_codex_task`（省略 `model` 参数）", report)
         self.assertIn("实际模型身份以运行期观测为准", report)
         self.assertNotIn("省略 `model` 参数", mcp_server.format_models_brief({**models, "default_model_blocked": True}))
+
+    def test_model_brief_uses_unfiltered_count_and_start_blocks_excluded_default(self) -> None:
+        catalog = mcp_server.codex_catalog
+        payload = {"models": [], "all_models_count": 1, "visible_models_count": 0,
+                   "effective_defaults": {"model": None}, "default_model_blocked": False}
+        with (mock.patch.object(catalog, "discover_models_and_config", return_value=payload),
+              mock.patch.object(catalog, "resolve_effective_run_config") as resolve):
+            reply = self._call_tool_raw(2, "list_codex_models", {"query": "no match"})["result"]
+            self.assertNotIn("省略 `model` 参数", reply["content"][0]["text"])
+            resolve.assert_not_called()
+
+        self.manager.save_workbench_config({"excluded_models": ["demo/model-a"]})
+        reply = self._call_tool_raw(3, "list_codex_models", {})["result"]
+        self.assertTrue(reply["structuredContent"]["default_model_blocked"])
+        self.assertIn("Choose another model or remove its exclusion", reply["content"][0]["text"])
+        self.assertNotIn("省略 `model` 参数", reply["content"][0]["text"])
+        base = {"prompt": "blocked default", "cwd": str(self.workdir)}
+        with mock.patch.object(codex_run, "find_codex_bin") as find:
+            with self.assertRaisesRegex(ValueError, "default Codex model is excluded"):
+                self.manager.start_run(base)
+            find.assert_not_called()
+        self.assertEqual(list(self.manager.runs_dir.iterdir()), [])
+        explicit = self.manager.start_run({**base, "model": "demo/model-b"})
+        self.assertTrue(explicit.done_event.wait(10))
+        self.assertEqual(explicit.status, "done")
 
     def test_token_snapshots_prefer_last_usage_and_never_reuse_resume_total(self) -> None:
         def state(resume=None):
