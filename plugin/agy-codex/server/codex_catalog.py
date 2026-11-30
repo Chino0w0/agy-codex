@@ -7,13 +7,15 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import math
 import os
 import re
 import stat
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -30,6 +32,9 @@ EFFORT_RANK: list[str] = ["none", "minimal", "low", "medium", "high", "xhigh", "
 EFFORT_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 EXTRA_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
+PRIVATE_CODEX_HOME_DIRNAME = "codex_home"
+SIDECAR_READY_FILENAME = "sidecar-ready.json"
+VALID_UI_LAYOUTS = ("mcp-default", "sidecar-capsule")
 _WORKBENCH_CONFIG_FILENAME = "workbench-config.json"
 _WORKBENCH_LOCK_FILENAME = ".workbench-config.lock"
 _LEGACY_DATA_ENTRIES = frozenset({
@@ -42,6 +47,7 @@ _WORKBENCH_ENUMS = {
         "catalog_mode": ("auto", "custom", "off"),
         "effort_policy": ("clamp_with_warning", "passthrough"),
         "context_window_policy": ("same_model_only", "always_forward", "never_forward"),
+        "subagent_storage_mode": ("private", "shared"),
     },
 }
 _TIMEOUT_FIELDS = ("worker_timeout_sec", "idle_timeout_sec")
@@ -125,7 +131,7 @@ _LEGACY_HANDOFF_END = re.compile(
 
 
 def build_worker_developer_instructions(
-    worker_cfg: dict[str, Any], *, allow_nested: bool = False
+    worker_cfg: dict[str, Any], *, allow_nested: bool = False, extra_instructions: str | None = None
 ) -> str:
     """Build explicit subagent-scoped developer_instructions flattened to single line for Windows `.cmd` safety."""
     custom = _clean_optional_str(worker_cfg.get("developer_instructions"))
@@ -145,7 +151,7 @@ def build_worker_developer_instructions(
                     custom = flat[legacy_end.end():].strip()
                 else:
                     custom = custom.partition("\n")[2].strip()
-    return " ".join(f"{policy} {custom or ''}".split())
+    return " ".join(f"{policy} {custom or ''} {extra_instructions or ''}".split())
 
 _SENSITIVE_MAP_KEYS = frozenset({"http_headers", "env_http_headers", "env", "query_params"})
 _PROXY_ENV_KEYS = frozenset({"http_proxy", "https_proxy", "all_proxy"})
@@ -162,6 +168,14 @@ NON_SECRET_KEYS: set[str] = {
 SENSITIVE_KEY_PATTERN = re.compile(
     r"(api[-_]?key|bearer|secret|password|authorization|cookie|credential|(?:^|[-_])token$|^jwt$)",
     re.IGNORECASE,
+)
+
+ADVERSARIAL_REVIEW_INSTRUCTIONS = (
+    "[ADVERSARIAL REVIEW v1] Act as an independent adversarial reviewer looking for counter-evidence, "
+    "hidden bugs, security flaws, race conditions, and contract mismatches. Report findings ranked by severity "
+    "(Critical / Important / Minor) with exact file:line, failure trigger, impact, and concrete verification method. "
+    "Clearly separate verified facts from hypotheses; if no issues are found, explicitly state what was inspected "
+    "and any remaining coverage gaps. Returning findings still uses status='done' (review completed)."
 )
 
 DEFAULT_PRESETS: dict[str, dict[str, Any]] = {
@@ -197,6 +211,14 @@ DEFAULT_PRESETS: dict[str, dict[str, Any]] = {
         "mode": "read-only",
         "when_to_use": "跨模型只读 Code Review、风险核查与边界条件复核",
     },
+    "adversarial-review": {
+        "label": "反方审查",
+        "model": None,
+        "provider": None,
+        "effort": "high",
+        "mode": "read-only",
+        "when_to_use": "独立找反证、深挖隐藏风险、失败条件与边界缺陷的只读对抗式审查",
+    },
     "debug": {
         "label": "深度排障",
         "model": None,
@@ -231,6 +253,7 @@ DEFAULT_WORKBENCH_CONFIG: dict[str, Any] = {
         "catalog_path_override": None,
         "effort_policy": "clamp_with_warning",  # clamp_with_warning | passthrough
         "context_window_policy": "same_model_only",  # same_model_only | always_forward | never_forward
+        "subagent_storage_mode": "private",  # private | shared
         "extra_whitelist_keys": [],
         "forwarded_mcp_servers": [],
         "native_passthrough_subagents": ["browser", "image-generator"],
@@ -244,6 +267,7 @@ DEFAULT_WORKBENCH_CONFIG: dict[str, Any] = {
     "excluded_models": [],
     "custom_models": [],
     "presets": copy.deepcopy(DEFAULT_PRESETS),
+    "disabled_presets": [],
 }
 
 
@@ -270,6 +294,16 @@ def get_plugin_data_dir(explicit: Path | str | None = None) -> Path:
     if env_dir and env_dir.strip():
         return Path(env_dir).expanduser()
     return Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+
+
+def get_private_codex_home(data_dir: Path | str | None = None) -> Path:
+    """Return the worker-only CODEX_HOME path without creating it or populating credentials."""
+    return get_plugin_data_dir(data_dir) / PRIVATE_CODEX_HOME_DIRNAME
+
+
+def data_dir_fingerprint(data_dir: Path) -> str:
+    """Fingerprint the canonical data root used to scope a Sidecar heartbeat."""
+    return hashlib.sha256(str(Path(data_dir).expanduser().resolve()).encode("utf-8")).hexdigest()[:16]
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -343,6 +377,66 @@ def _read_json_object(path: Path, *, reject_symlink: bool = False) -> dict[str, 
     except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def check_sidecar_ready(
+    data_dir: Path, *, now: float | None = None, pid_alive_fn: Callable[[int], bool] | None = None
+) -> dict[str, Any]:
+    """Validate public heartbeat metadata and expose only the fixed Sidecar capsule link."""
+    result: dict[str, Any] = {
+        "ready": False, "reason": None, "instance_id": None, "age_sec": None, "link": None,
+    }
+
+    def not_ready(reason: str) -> dict[str, Any]:
+        return {**result, "reason": reason}
+
+    try:
+        root = Path(data_dir).expanduser()
+    except (OSError, RuntimeError, ValueError):
+        return not_ready("invalid_data_dir")
+    heartbeat = _read_json_object(root / SIDECAR_READY_FILENAME, reject_symlink=True)
+    if not heartbeat:
+        return not_ready("missing_or_invalid_heartbeat")
+    if heartbeat.get("product") != "agy-codex" or heartbeat.get("layout") != "sidecar-capsule":
+        return not_ready("invalid_product_or_layout")
+    try:
+        if heartbeat.get("data_dir_hash") != data_dir_fingerprint(root):
+            return not_ready("data_dir_mismatch")
+    except (OSError, RuntimeError, ValueError):
+        return not_ready("invalid_data_dir")
+
+    updated_at = heartbeat.get("updated_at")
+    ttl_sec = heartbeat.get("ttl_sec")
+    if type(updated_at) not in (int, float) or type(ttl_sec) not in (int, float) or not 0 <= ttl_sec <= 120:
+        return not_ready("invalid_timestamp_or_ttl")
+    try:
+        age = float(time.time() if now is None else now) - float(updated_at)
+    except (TypeError, ValueError, OverflowError):
+        return not_ready("invalid_timestamp_or_ttl")
+    if not math.isfinite(age):
+        return not_ready("invalid_timestamp_or_ttl")
+    result["age_sec"] = age
+    if age < 0:
+        return not_ready("heartbeat_from_future")
+    if age > ttl_sec:
+        return not_ready("heartbeat_expired")
+
+    pid = heartbeat.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return not_ready("invalid_pid")
+    if pid_alive_fn is not None:
+        try:
+            if not pid_alive_fn(pid):
+                return not_ready("pid_not_alive")
+        except (OSError, ValueError, OverflowError):
+            return not_ready("pid_not_alive")
+    # 只消费约定的公开字段，不转发原始心跳、端口或凭据。
+    return {
+        **result,
+        "ready": True,
+        "instance_id": _clean_optional_str(heartbeat.get("instance_id")),
+        "link": "[打开 Agy Codex](sidecar://agy-codex/workbench/)",
+    }
 
 
 def _valid_data_receipt(data: dict[str, Any]) -> bool:
@@ -447,6 +541,8 @@ def read_install_receipt(plugin_root: Path | None = None) -> dict[str, Any]:
         if product != "agy-codex":
             return {}
     elif data.get("name") != "agy-codex":
+        return {}
+    if "uiLayout" in data and data["uiLayout"] not in VALID_UI_LAYOUTS:
         return {}
     for key in ("codexHome", "dataDir"):
         if key in data:
@@ -629,6 +725,9 @@ def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
         cwp = _clean_optional_str(raw_mapping.get("context_window_policy"))
         if cwp in ("same_model_only", "always_forward", "never_forward"):
             cfg["mapping"]["context_window_policy"] = cwp
+        storage_mode = raw_mapping.get("subagent_storage_mode")
+        if storage_mode in _WORKBENCH_ENUMS["mapping"]["subagent_storage_mode"]:
+            cfg["mapping"]["subagent_storage_mode"] = storage_mode
         for field_key in _MAPPING_LISTS:
             if field_key not in raw_mapping:
                 continue
@@ -708,35 +807,34 @@ def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
             )
         cfg["custom_models"] = customs
 
+    disabled = raw.get("disabled_presets")
+    if isinstance(disabled, list):
+        cfg["disabled_presets"] = [name for name in disabled if isinstance(name, str)]
+    merged_presets = cfg["presets"]
+    # 老配置缺少新内置项时增量补齐；显式提供的预设仍优先于内置项。
+    for name in cfg["disabled_presets"]:
+        merged_presets.pop(name, None)
     raw_presets = raw.get("presets")
     if isinstance(raw_presets, dict):
-        merged_presets: dict[str, dict[str, Any]] = copy.deepcopy(DEFAULT_PRESETS)
-        # If caller explicitly provided a dict, allow modifying defaults or adding/removing custom keys;
-        # keep any built-in presets unless explicitly omitted only if a replacement map has keys.
-        if raw_presets:
-            merged_presets = {}
-            for name, pval in raw_presets.items():
-                pname = _clean_optional_str(name)
-                if not pname or not isinstance(pval, dict) or not EFFORT_RE.match(pname):
-                    continue
-                base_p = copy.deepcopy(DEFAULT_PRESETS.get(pname, {}))
-                effort = _clean_optional_str(pval.get("effort"))
-                if effort and not EFFORT_RE.match(effort):
-                    effort = base_p.get("effort")
-                mode = _clean_optional_str(pval.get("mode"))
-                if mode not in ("write", "read-only"):
-                    mode = base_p.get("mode") or "write"
-                merged_presets[pname] = {
-                    "label": _clean_optional_str(pval.get("label")) or base_p.get("label") or pname,
-                    "model": _clean_optional_str(pval.get("model")),
-                    "provider": _clean_optional_str(pval.get("provider")),
-                    "effort": effort,
-                    "mode": mode,
-                    "when_to_use": _clean_optional_str(pval.get("when_to_use"))
-                    or base_p.get("when_to_use")
-                    or "",
-                }
-        cfg["presets"] = merged_presets
+        for name, pval in raw_presets.items():
+            pname = _clean_optional_str(name)
+            if not pname or not isinstance(pval, dict) or not EFFORT_RE.fullmatch(pname):
+                continue
+            base_p = DEFAULT_PRESETS.get(pname, {})
+            effort = _clean_optional_str(pval.get("effort", base_p.get("effort")))
+            if effort and not EFFORT_RE.fullmatch(effort):
+                effort = base_p.get("effort")
+            mode = _clean_optional_str(pval.get("mode"))
+            if mode not in ("write", "read-only"):
+                mode = base_p.get("mode") or "write"
+            merged_presets[pname] = {
+                "label": _clean_optional_str(pval.get("label")) or base_p.get("label") or pname,
+                "model": _clean_optional_str(pval.get("model")),
+                "provider": _clean_optional_str(pval.get("provider")),
+                "effort": effort,
+                "mode": mode,
+                "when_to_use": _clean_optional_str(pval.get("when_to_use")) or base_p.get("when_to_use") or "",
+            }
 
     return cfg
 
@@ -751,12 +849,14 @@ def _validate_workbench_types(raw: Any) -> None:
                     raise ValueError(f"Invalid type for '{prefix}{key}'.")
 
     validate(raw, "", (bool, _WORKBENCH_TOGGLES), (dict, ("defaults", "mapping", "presets")),
-             (list, ("excluded_models", "custom_models")))
+             (list, ("excluded_models", "custom_models", "disabled_presets")))
     validate(raw.get("defaults", {}), "defaults.",
              ((str, type(None)), ("model", "provider", "effort", "config_mode", "mode")))
     mapping = raw.get("mapping", {})
     validate(mapping, "mapping.", (bool, _MAPPING_TOGGLES), (list, _MAPPING_LISTS))
-    for section, key in ((raw, "excluded_models"), *((mapping, k) for k in _MAPPING_LISTS)):
+    for section, key in (
+        (raw, "excluded_models"), (raw, "disabled_presets"), *((mapping, k) for k in _MAPPING_LISTS)
+    ):
         if any(not isinstance(item, str) for item in section.get(key, ())):
             raise ValueError(f"'{key}' must contain only strings.")
 
@@ -816,6 +916,7 @@ def _save_workbench_config(payload: dict[str, Any], data_dir: Path) -> dict[str,
     if merged.get("_config_error"):
         raise ValueError("Workbench config is damaged or unreadable; repair it before saving.")
 
+    previous_disabled = set(merged["disabled_presets"])
     for bool_key in _WORKBENCH_TOGGLES:
         if bool_key in payload:
             merged[bool_key] = payload[bool_key]
@@ -823,9 +924,14 @@ def _save_workbench_config(payload: dict[str, Any], data_dir: Path) -> dict[str,
     for key in ("defaults", "mapping"):
         if key in payload:
             merged[key].update(payload[key])
-    for key in ("excluded_models", "custom_models", "presets"):
+    for key in ("excluded_models", "custom_models", "presets", "disabled_presets"):
         if key in payload:
             merged[key] = payload[key]
+    if "disabled_presets" in payload and "presets" not in payload:
+        # 单独保存禁用名单时，移除本次新禁用的内置项，避免已物化的预设把它加回。
+        for name in set(payload["disabled_presets"]) - previous_disabled:
+            if name in DEFAULT_PRESETS:
+                merged["presets"].pop(name, None)
 
     raw_mapping = merged["mapping"]
     for field_key, label in (
@@ -1271,6 +1377,9 @@ def resolve_effective_run_config(
         if preset_name not in presets:
             raise ValueError(f"Unknown preset: {preset_name!r}")
         preset_obj = presets[preset_name]
+    adversarial_review = preset_name == "adversarial-review"
+    if adversarial_review and _clean_optional_str(cli_mode) == "write":
+        raise ValueError("Preset 'adversarial-review' is strictly read-only and cannot be combined with mode='write'.")
 
     wb_defaults = wb_cfg.get("defaults") or {}
 
@@ -1325,7 +1434,9 @@ def resolve_effective_run_config(
     if eff_effort and not EFFORT_RE.match(eff_effort):
         raise ValueError(f"Invalid reasoning effort: {eff_effort!r}")
 
-    eff_mode = pick(cli_mode, preset_obj.get("mode"), wb_defaults.get("mode"), "write") or "write"
+    eff_mode = "read-only" if adversarial_review else (
+        pick(cli_mode, preset_obj.get("mode"), wb_defaults.get("mode"), "write") or "write"
+    )
     eff_config_mode = (
         pick(cli_config_mode, wb_defaults.get("config_mode"), "isolated") or "isolated"
     )
@@ -1379,6 +1490,7 @@ def resolve_effective_run_config(
         "mode": eff_mode,
         "config_mode": eff_config_mode,
         "preset": preset_name,
+        "preset_instructions": ADVERSARIAL_REVIEW_INSTRUCTIONS if adversarial_review else None,
         "catalog_path": src_meta["catalog_path"],
         "matched_model": matched_model,
         "models": all_models,
@@ -1461,6 +1573,30 @@ def check_active_provider_auth(
     return result("unconfigured", "none", "No credential was detected for the active provider.")
 
 
+def can_use_private_codex_home(
+    source_codex_home: Path,
+    data_dir: Path,
+    *,
+    cfg: dict[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Check private persistence eligibility without copying or linking personal auth.json."""
+    auth = check_active_provider_auth(source_codex_home, data_dir, cfg=cfg, env=env)
+    source = auth["source"]
+    if source == "auth.json":
+        reason = "当前活动 provider 仅依赖个人 CODEX_HOME/auth.json，不会复制或链接个人凭据到私有目录。"
+    elif auth["status"] == "keyring" or source == "keyring":
+        reason = "无法确认当前活动 provider 的 keyring 凭据可用于私有 CODEX_HOME。"
+    elif auth["ok"] and source in {
+        "provider_env_key", "CODEX_API_KEY", "OPENAI_API_KEY", "env:CODEX_API_KEY", "env:OPENAI_API_KEY",
+        "experimental_bearer_token", "api_key", "anonymous_endpoint",
+    }:
+        return True, f"private_isolated:{source}"
+    else:
+        reason = "当前活动 provider 没有已确认且独立于个人 CODEX_HOME 的凭据。"
+    return False, reason + "自动持久化将退回临时模式，也可在设置中显式切换 shared 模式。"
+
+
 def collect_isolated_overrides(
     codex_home: Path | str | None = None,
     data_dir: Path | str | None = None,
@@ -1471,6 +1607,7 @@ def collect_isolated_overrides(
     preset: str | None = None,
     cli_mode: str | None = None,
     cli_config_mode: str | None = None,
+    extra_instructions: str | None = None,
 ) -> tuple[list[tuple[str, Any]], dict[str, Any]]:
     """Build whitelisted `(dotted_key, scalar_value)` overrides for `--ignore-user-config`."""
     resolved = resolve_effective_run_config(
@@ -1563,8 +1700,10 @@ def collect_isolated_overrides(
         overrides["features.multi_agent"] = False
         overrides["features.multi_agent_v2"] = False
 
+    instruction_parts = (extra_instructions, resolved["preset_instructions"])
     overrides["developer_instructions"] = build_worker_developer_instructions(
-        worker_cfg, allow_nested=allow_nested
+        worker_cfg, allow_nested=allow_nested,
+        extra_instructions=" ".join(dict.fromkeys(part for part in instruction_parts if part)),
     )
 
     # Active model provider table (scalars + 1-level string maps)

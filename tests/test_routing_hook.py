@@ -189,6 +189,23 @@ class TestRoutingHook(unittest.TestCase):
         result = routing_hook.handle_session_start({}, self.codex_home, data_dir or self.data_dir)
         return result["injectSteps"][0]["systemMessage"]["systemMessage"]
 
+    def test_v160_workflow_prompts_one_progress_card_and_same_thread_reply(self) -> None:
+        denied = self._decision_for_args({"TypeName": "implementer"})
+        self.assertEqual(denied["decision"], "deny")
+        for message in (self._session_message(), denied["reason"]):
+            self.assertIn("show_codex_progress(run_ids=[...], conversation_id=...)", message)
+            self.assertIn("单张紧凑内联进度卡", message)
+            self.assertIn("wait_codex_task(..., timeout=120)", message)
+            self.assertIn("reply_codex_task(run_id, prompt, request_id, images?)", message)
+            self.assertIn("原线程一次回应全部编号", message)
+            self.assertIn("禁止盲目 R3", message)
+            self.assertIn("adversarial-review", message)
+            self.assertIn("PNG/JPEG", message)
+            self.assertIn("私有 CODEX_HOME", message)
+            self.assertIn("明确回报 `sidecar_ready=true`", message)
+            self.assertNotIn("sidecar://", message)
+            self.assertNotIn("open_codex_panel", message)
+
     def test_unselected_provider_auth_fails_open(self) -> None:
         (self.codex_home / "auth.json").unlink()
         (self.codex_home / "config.toml").write_text(
