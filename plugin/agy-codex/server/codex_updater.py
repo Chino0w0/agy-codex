@@ -657,8 +657,15 @@ def _plugin_install(source: Path, plugins_dir: Path, codex_home: Path, data_dir:
     script = source / "install.py"
     args = [sys.executable, str(script), "--skip-doctor", "--plugins-dir", str(plugins_dir),
             "--codex-home", str(codex_home), "--data-dir", str(data_dir)]
-    if commit and "--commit-sha" in script.read_text(encoding="utf-8"):
+    installer = script.read_text(encoding="utf-8")
+    if commit and "--commit-sha" in installer:
         args += ["--commit-sha", commit]
+    layout = read_install_receipt(plugins_dir / "agy-codex").get("uiLayout")
+    if layout:
+        if "--ui-layout" in installer:
+            args += ["--ui-layout", layout]
+        elif layout != "mcp-default":
+            raise ValueError(f"The target installer cannot preserve UI layout {layout!r}.")
     result = subprocess.run(
         args, cwd=source, stdin=subprocess.DEVNULL, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=120,

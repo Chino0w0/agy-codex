@@ -384,6 +384,18 @@ class TestUpdater(unittest.TestCase):
         self.assertFalse((self.data / "update.lock").exists())
         self.assertEqual(list((self.data / "update-jobs").iterdir()), [])
 
+    def test_plugin_install_preserves_target_layout(self) -> None:
+        source = self.root / "source"
+        source.mkdir()
+        (source / "install.py").write_text("# Supports --commit-sha and --ui-layout\n", encoding="utf-8")
+        for layout in ("mcp-default", "sidecar-capsule"):
+            self.write_json(self.receipt, {"product": "agy-codex", "uiLayout": layout})
+            with mock.patch.object(updater.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+                updater._plugin_install(source, self.plugin.parent, self.root / "codex-home", self.data, self.commit)
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index("--ui-layout") + 1], layout)
+            self.assertEqual(command[command.index("--commit-sha") + 1], self.commit)
+
     def test_unmanaged_target_rejected_before_network_or_install(self) -> None:
         override = self.root / "override"
         unrelated = override / "agy-codex"
