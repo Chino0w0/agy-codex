@@ -69,37 +69,6 @@ def _run_health(status: str, last_activity_at: float, loop_reason: str | None,
     return "healthy", None, round(idle, 1)
 
 
-def _is_pid_alive(pid: int | None) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    if os.name == "nt":
-        try:
-            res = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=3,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            return str(pid) in (res.stdout or "")
-        except Exception:
-            try:
-                os.kill(pid, 0)
-                return True
-            except OSError:
-                return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return False
-
-
 def load_app_html() -> str:
     env_override = os.environ.get("AGY_CODEX_APP_HTML") or os.environ.get("CODEX_APP_HTML")
     candidates = [
@@ -144,6 +113,7 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
     eff_effort = codex_catalog._clean_optional_str(eff.get("effort")) or "default"
     cfg_mode = codex_catalog._clean_optional_str(eff.get("config_mode")) or "isolated"
 
+    account_default = not payload.get("models") and eff_model is None and not payload.get("default_model_blocked")
     excluded_set = {str(m).strip() for m in (payload.get("excluded_models") or []) if str(m).strip()}
     excl_orch = bool(payload.get("exclude_orchestrator_models", True))
     compliant_default: str | None = None
@@ -151,6 +121,9 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
         if not (excl_orch and codex_catalog.is_orchestrator_model(eff_model)):
             compliant_default = eff_model
 
+    default_label = compliant_default or (
+        "(Codex account default)" if account_default else "(none - ask user to pick from Available Models below)"
+    )
     lines = [
         "# Agy Codex Dispatch Brief",
         (
@@ -158,7 +131,7 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
             f"| slots={active_runs}/{max_conc} | worker_timeout=workbench (0=unlimited) | wait_timeout<=120s"
         ),
         (
-            f"Default: {compliant_default or '(none - ask user to pick from Available Models below)'} "
+            f"Default: {default_label} "
             f"(provider={eff_prov}, effort={eff_effort}, config_mode={cfg_mode})"
         ),
         (
@@ -189,7 +162,9 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
 
     lines.append("")
     lines.append(f"Available Models ({len(available)}):")
-    if not available:
+    if account_default:
+        lines.append("- 可直接调用 `start_codex_task`（省略 `model` 参数）沿用 Codex 账号默认模型，实际模型身份以运行期观测为准。")
+    elif not available:
         lines.append("- (none discovered - pass an explicit model slug or configure ~/.codex/config.toml)")
     else:
         for m in available:
@@ -289,20 +264,22 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
         summary_txt = codex_catalog._clean_optional_str(res.get("summary"))
         if summary_txt:
             out.append(f"  summary: {codex_run.truncate_text(summary_txt, 300)}")
-        changed = [str(p) for p in (res.get("changed_files") or []) if str(p).strip()]
+        changed = [str(p) for p in (res["changed_files"] if isinstance(res.get("changed_files"), list) else []) if str(p).strip()]
         if changed:
             shown = changed[:15]
             suffix = f" (+{len(changed) - 15} more)" if len(changed) > 15 else ""
             out.append("  changed_files: " + ", ".join(shown) + suffix)
-        verifs = [v for v in (res.get("verification") or []) if isinstance(v, dict)]
+        verifs = [v for v in (res["verification"] if isinstance(res.get("verification"), list) else []) if isinstance(v, dict)]
         if verifs:
             passed_cnt = sum(1 for v in verifs if v.get("passed"))
             failed_cmds = [str(v.get("command") or "") for v in verifs if not v.get("passed") and v.get("command")]
             fail_note = f" (failed: {', '.join(failed_cmds[:3])})" if failed_cmds else ""
             out.append(f"  verification: {passed_cnt}/{len(verifs)} passed{fail_note}")
-        risks = [str(rk).strip() for rk in (res.get("risks") or []) if str(rk).strip()]
+        risks = [str(rk).strip() for rk in (res["risks"] if isinstance(res.get("risks"), list) else []) if str(rk).strip()]
         if risks:
-            out.append("  risks: " + "; ".join(risks[:5]))
+            shown = risks if status in ("blocked", "partial") else risks[:10]
+            remaining = len(risks) - len(shown)
+            out.append("  risks: " + "; ".join(shown) + (f" (+{remaining} more)" if remaining else ""))
     elif isinstance(res, str) and res.strip():
         out.append(f"  output: {codex_run.truncate_text(res.strip(), 240)}")
 
@@ -369,6 +346,9 @@ def format_stop_or_close_brief(payload: dict[str, Any], *, action: str) -> str:
     if action == "stop":
         rid = payload.get("run_id") or ""
         status = payload.get("status") or "cancelled"
+        detail = payload.get("error")
+        if detail and detail != "Cancelled by user.":
+            return f"Codex task {rid} (status={status}): {detail}"
         return f"Stopped Codex task {rid} (status={status})."
     closed_ids = [str(x) for x in (payload.get("closed_ids") or [])]
     skipped = [str(x) for x in (payload.get("skipped_running_ids") or [])]
@@ -410,6 +390,8 @@ class RunState:
     warnings: list[str] = field(default_factory=list)
     status: str = "running"  # running | done | partial | blocked | error | cancelled
     pid: int | None = None
+    process_create_time: int | None = None
+    owner_instance_id: str | None = None
     started_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     finished_at: float | None = None
@@ -442,6 +424,7 @@ class RunState:
         }
     )
     saw_usage: bool = False
+    usage_source: str = "none"
     _snapshot_usage: dict[str, int] | None = field(default=None, repr=False)
     result: Any = None
     error: str | None = None
@@ -556,6 +539,8 @@ class RunState:
             "run_id": self.run_id,
             "source": "mcp",
             "pid": self.pid,
+            "process_create_time": self.process_create_time,
+            "owner_instance_id": self.owner_instance_id,
             "ok": self.status == "done" and (self.exit_code == 0 or self.exit_code is None),
             "status": self.status,
             "title": self.title or codex_run.derive_short_title(preview or self.prompt, 16),
@@ -600,6 +585,7 @@ class RunState:
             "session_id": self.session_id,
             "tokens_used": self.tokens_used,
             "usage": dict(usage) if usage is not None else None,
+            "usage_source": self.usage_source,
             "worktree": copy.deepcopy(self.worktree),
             "result": copy.deepcopy(self.result),
             "error": self.error,
@@ -615,7 +601,13 @@ class RunManager:
         self.data_dir = data_dir
         self.codex_home = codex_home
         self.runs_dir = data_dir / "runs"
-        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        self.owner_instance_id = uuid.uuid4().hex
+        self.storage_error: str | None = None
+        try:
+            self.runs_dir.mkdir(parents=True, exist_ok=True)
+            codex_catalog.ensure_data_receipt(self.data_dir)
+        except OSError as exc:
+            self.storage_error = str(exc)
         self._runs: dict[str, RunState] = {}
         self._summary_cache: dict[str, tuple[int, dict[str, Any]]] = {}
         self._last_prune_ts: float = 0.0
@@ -624,6 +616,26 @@ class RunManager:
         self._prune_lock = threading.Lock()
         self._any_done_cond = threading.Condition(self._lock)
         self._shutting_down = False
+
+    def _storage_write_error(self, detail: str) -> ValueError:
+        return ValueError(
+            f"Agy Codex data directory is not writable: {self.data_dir} ({detail}). "
+            "Set AGY_CODEX_DATA_DIR to a writable directory and restart the MCP server."
+        )
+
+    def _require_writable_storage(self) -> None:
+        if self.storage_error is not None:
+            raise self._storage_write_error(self.storage_error)
+        if not os.access(self.data_dir, os.W_OK):
+            raise self._storage_write_error("write access denied")
+
+    def save_workbench_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_writable_storage()
+        try:
+            return codex_catalog.save_workbench_config(payload, self.data_dir)
+        except OSError as exc:
+            raise self._storage_write_error(str(exc)) from exc
+
 
     def _validate_run_id(self, run_id: str) -> str:
         if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id) or ".." in run_id:
@@ -659,6 +671,9 @@ class RunManager:
     def _persist_state(self, state: RunState, *, force: bool = False) -> None:
         now_mono = time.monotonic()
         if not force and (now_mono - state._last_state_write) < 0.25:
+            return
+        # 外部管理器已登记取消时，本地进度快照不能复活该任务。
+        if state.status != "cancelled" and self._persisted_cancellation(state.run_id):
             return
         payload = state.to_summary_dict()
         payload["seq"] = state.seq
@@ -703,9 +718,13 @@ class RunManager:
             self._summary_cache[run_id] = (st.st_mtime_ns, summary)
         return copy.deepcopy(summary)
 
+    def _persisted_cancellation(self, run_id: str) -> dict[str, Any] | None:
+        data = self._load_persisted_state(run_id)
+        return data if data and data.get("status") == "cancelled" else None
+
     def _maybe_prune_expired(self, *, force: bool = False) -> None:
         now = time.time()
-        if not force and (now - self._last_prune_ts) < 900.0:
+        if self.storage_error is not None or (not force and (now - self._last_prune_ts) < 900.0):
             return
         with self._prune_lock:
             now = time.time()
@@ -744,49 +763,44 @@ class RunManager:
             return sum(1 for s in self._runs.values() if s.status == "running")
 
     def infer_default_cwd(self, parent_session_id: str | None = None) -> str:
-        worktrees_root = (self.data_dir / "worktrees").resolve()
+        worktrees_root = codex_run.get_worktree_root(self.data_dir)
 
-        def _pick_from(runs: list[dict[str, Any]]) -> str | None:
-            for item in runs:
-                if item.get("expired"):
-                    continue
-                wt = item.get("worktree")
-                candidates: list[Any] = []
-                if isinstance(wt, dict) and wt.get("base_repo"):
-                    candidates.append(wt.get("base_repo"))
-                candidates.append(item.get("cwd"))
-                for raw_cwd in candidates:
-                    if not isinstance(raw_cwd, str) or not raw_cwd.strip():
-                        continue
-                    try:
-                        p = Path(raw_cwd).resolve()
-                        if p.is_dir() and not p.is_relative_to(worktrees_root):
-                            return str(p)
-                    except (OSError, RuntimeError):
-                        continue
+        def validated_cwd(raw_cwd: Any, *, from_history: bool = False) -> str | None:
+            if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+                return None
+            try:
+                path = Path(raw_cwd.strip())
+                if path.is_absolute():
+                    resolved = path.resolve()
+                    if resolved.is_dir() and not (from_history and resolved.is_relative_to(worktrees_root)):
+                        return str(resolved)
+            except (OSError, RuntimeError, ValueError):
+                pass
             return None
 
-        if parent_session_id:
-            scoped = _pick_from(
-                self.list_runs(limit=10, include_closed=True, parent_session_id=parent_session_id)
-            )
-            if scoped:
-                return scoped
-        any_recent = _pick_from(self.list_runs(limit=10, include_closed=True))
-        if any_recent:
-            return any_recent
-        try:
-            cwd_path = Path.cwd()
-            if cwd_path.is_dir() and not cwd_path.resolve().is_relative_to(PLUGIN_ROOT):
-                return str(cwd_path)
-        except (OSError, RuntimeError):
-            pass
-        return str(Path.home())
+        for key in ("ANTIGRAVITY_WORKSPACE_ROOT", "WORKSPACE_FOLDER"):
+            if cwd := validated_cwd(os.environ.get(key)):
+                return cwd
+        session = codex_catalog._clean_optional_str(parent_session_id) or codex_catalog._clean_optional_str(
+            os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        )
+        # ws: 分组由目录名推断，不是会话身份，同名项目可能碰撞。
+        if session and session != "default" and not session.startswith("ws:"):
+            for item in self.list_runs(limit=10, include_closed=True, parent_session_id=session):
+                if item.get("expired"):
+                    continue
+                worktree = item.get("worktree")
+                if isinstance(worktree, dict) and (cwd := validated_cwd(worktree.get("base_repo"), from_history=True)):
+                    return cwd
+                if cwd := validated_cwd(item.get("cwd"), from_history=True):
+                    return cwd
+        return ""
 
     def start_run(self, params: dict[str, Any], *, bypass_enabled_check: bool = False) -> RunState:
         with self._lock:
             if self._shutting_down:
                 raise ValueError("The run manager is shutting down.")
+        self._require_writable_storage()
         self._maybe_prune_expired()
         wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
         if not bypass_enabled_check and not wb_cfg.get("enabled", True):
@@ -798,11 +812,6 @@ class RunManager:
         prompt = str(params.get("prompt") or "").strip()
         if not prompt:
             raise ValueError("'prompt' is required.")
-
-        raw_cwd = str(params.get("cwd") or ".").strip()
-        initial_cwd = Path(raw_cwd).expanduser().resolve()
-        if not initial_cwd.is_dir():
-            raise ValueError(f"Working directory does not exist: {initial_cwd}")
 
         mode_arg = params.get("mode")
         mode_str = str(mode_arg).strip() if isinstance(mode_arg, str) and mode_arg.strip() else None
@@ -871,28 +880,29 @@ class RunManager:
         else:
             effective_prompt = prompt
 
-        run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        run_dir = self.runs_dir / self._validate_run_id(run_id)
-        run_dir.mkdir(parents=True, exist_ok=False)
-        log_file = self._run_file(run_id, "codex.log")
-        output_file = self._run_file(run_id, "output.txt" if raw else "output.json")
-        codex_catalog.atomic_write_text(self._prompt_path(run_id), effective_prompt)
+        codex_home = codex_run.get_codex_home(self.codex_home)
+        resolved = codex_catalog.resolve_effective_run_config(
+            codex_home, self.data_dir, cli_model=model_str, cli_provider=provider_str,
+            cli_effort=effort_str, preset=preset_str, cli_mode=mode_str,
+            cli_config_mode=cfg_mode_str, workbench_config=wb_cfg,
+        )
+        raw_cwd = codex_catalog._clean_optional_str(params.get("cwd"))
+        if resolved["effective"]["mode"] == "write" and (not raw_cwd or not Path(raw_cwd).is_absolute()):
+            raise ValueError("Write tasks require an explicit absolute 'cwd' directory.")
+        if not raw_cwd:
+            raise ValueError("Read-only tasks require 'cwd' to point to an existing directory.")
+        initial_cwd = Path(raw_cwd).expanduser().resolve()
+        if not initial_cwd.is_dir():
+            raise ValueError(f"Working directory does not exist: {initial_cwd}")
 
         codex_bin = codex_run.find_codex_bin()
-        codex_home = codex_catalog.get_codex_home(self.codex_home)
-
+        run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        run_dir = self.runs_dir / self._validate_run_id(run_id)
+        log_file = self._run_file(run_id, "codex.log")
+        output_file = self._run_file(run_id, "output.txt" if raw else "output.json")
+        wants_worktree = worktree_arg is not None and not resume_sid_str
         worktree_info: dict[str, str] | None = None
         cwd = initial_cwd
-        if worktree_arg is not None and not resume_sid_str:
-            wt_name = (
-                str(worktree_arg).strip()
-                if isinstance(worktree_arg, str) and str(worktree_arg).strip()
-                else None
-            )
-            worktree_info = codex_run.create_isolated_worktree(
-                initial_cwd, wt_name, run_id, data_dir=self.data_dir
-            )
-            cwd = Path(worktree_info["path"])
 
         cmd, meta = codex_run.build_codex_command(
             codex_bin,
@@ -917,8 +927,9 @@ class RunManager:
             allow_extra_dirs=(resume_sid_str is None),
             allow_search=(resume_sid_str is None),
             allow_json=True,
-            check_git=True,
+            check_git=not wants_worktree,
             quiet=True,
+            resolved_config=resolved,
         )
         if resume_sid_str:
             cmd.extend(["resume", resume_sid_str, "-"])
@@ -960,6 +971,17 @@ class RunManager:
             codex_catalog._clean_optional_str(params.get("conversation_title")) or initial_cwd.name
         )
 
+        try:
+            run_dir.mkdir(parents=True, exist_ok=False)
+            codex_catalog.atomic_write_text(self._prompt_path(run_id), effective_prompt)
+        except OSError as exc:
+            raise self._storage_write_error(str(exc)) from exc
+        if wants_worktree:
+            wt_name = codex_catalog._clean_optional_str(worktree_arg)
+            worktree_info = codex_run.create_isolated_worktree(initial_cwd, wt_name, run_id, data_dir=self.data_dir)
+            cwd = Path(worktree_info["path"])
+            codex_run.relocate_command_cwd(cmd, initial_cwd, cwd)
+
         state = RunState(
             run_id=run_id,
             cwd=str(cwd),
@@ -993,12 +1015,23 @@ class RunManager:
             args=(state, cmd, log_file, output_file, timeout, effective_prompt),
             daemon=True,
         )
-        with self._lock:
-            if self._shutting_down:
-                raise ValueError("The run manager is shutting down.")
-            self._persist_state(state, force=True)
-            self._runs[run_id] = state
-            state.worker.start()
+        try:
+            with self._lock:
+                if self._shutting_down:
+                    raise ValueError("The run manager is shutting down.")
+                self._persist_state(state, force=True)
+                self._runs[run_id] = state
+                try:
+                    state.worker.start()
+                except RuntimeError:
+                    self._runs.pop(run_id, None)
+                    raise
+        except (OSError, ValueError, RuntimeError) as exc:
+            if worktree_info is not None and not codex_run.rollback_new_worktree(worktree_info):
+                raise RuntimeError(f"{exc}. Could not roll back the new worktree: {worktree_info['path']}") from exc
+            if isinstance(exc, OSError):
+                raise self._storage_write_error(str(exc)) from exc
+            raise
         return state
 
     def _append_event(self, state: RunState, event_payload: dict[str, Any]) -> None:
@@ -1091,7 +1124,9 @@ class RunManager:
                 "encoding": "utf-8",
                 "errors": "replace",
                 "bufsize": 1,
-                "env": codex_run.build_exec_env(),
+                "env": codex_run.build_worker_env(
+                    codex_run.get_codex_home(self.codex_home), self.data_dir, Path(state.cwd)
+                ),
             }
             if os.name == "nt":
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1103,6 +1138,8 @@ class RunManager:
                     return  # finally 负责回收 Popen 交接期间被取消的进程。
                 state.process = proc
                 state.pid = proc.pid
+                state.process_create_time = codex_run.get_process_create_time(proc.pid)
+                state.owner_instance_id = self.owner_instance_id
                 state.updated_at = time.time()
                 self._persist_state(state, force=True)
 
@@ -1179,6 +1216,11 @@ class RunManager:
                 if timer is not None:
                     timer.cancel()
                 stop_readers.set()
+                if proc is None and state.worktree is not None:
+                    if codex_run.rollback_new_worktree(state.worktree):
+                        state.worktree = None
+                    else:
+                        state.warnings.append(f"Could not roll back the new worktree: {state.worktree['path']}")
                 if proc is not None:
                     if proc.poll() is None or (os.name != "nt" and any(not p.closed for p in active_pipes)):
                         codex_run.terminate_process_tree(proc, force=True)
@@ -1243,39 +1285,33 @@ class RunManager:
                 state.model = state.observed["model"]
             if not state.session_id and fallback.get("session_id"):
                 state.session_id = fallback["session_id"]
-            if not state.saw_usage and state._snapshot_usage:
-                state.usage = dict(state._snapshot_usage)
-                state.saw_usage = True
             if state.saw_usage:
                 state.tokens_used = state.usage["input_tokens"] + state.usage["output_tokens"]
-            elif fallback.get("tokens_used"):
+            elif state.tokens_used is None and not state.resume_session_id and fallback.get("tokens_used"):
                 state.tokens_used = fallback["tokens_used"]
 
-            if state.status == "running":
-                handoff = parsed_result if isinstance(parsed_result, dict) else {}
-                status = handoff.get("status")
-                summary = codex_catalog._clean_optional_str(handoff.get("summary"))
+            external_cancel = self._persisted_cancellation(state.run_id)
+            cancelled = state.status == "cancelled" or external_cancel is not None
+            if state.status == "running" or cancelled:
+                error = state.error
                 if timed_out:
-                    state.status = "error"
-                    if idle_timeout_error:
-                        state.error = idle_timeout_error
-                    else:
-                        count = state.completed_commands
-                        state.error = (
-                            f"执行超时 ({timeout}s)，中止前已完成 {count} 条命令"
-                            "（完整过程日志已保存在 codex.log，可展开步骤查看）"
-                            if count else f"Timed out after {timeout}s"
-                        )
-                elif state.exit_code != 0:
-                    state.status = "error"
-                    state.error = state.error or (state.recent_errors[-1] if state.recent_errors else None) or (
-                        stderr_tail[-1] if stderr_tail else f"codex exited with code {state.exit_code}"
+                    count = state.completed_commands
+                    error = idle_timeout_error or (
+                        f"执行超时 ({timeout}s)，中止前已完成 {count} 条命令"
+                        "（完整过程日志已保存在 codex.log，可展开步骤查看）"
+                        if count else f"Timed out after {timeout}s"
                     )
-                elif status in ("blocked", "partial", "failed"):
-                    state.status = "error" if status == "failed" else status
-                    state.error = state.error or summary or f"Worker reported status={status}."
-                else:
-                    state.status = "done"
+                elif state.exit_code != 0:
+                    error = error or (state.recent_errors[-1] if state.recent_errors else None) or (
+                        stderr_tail[-1] if stderr_tail else None
+                    )
+                state.status, state.error = codex_run.classify_terminal_result(
+                    raw=state.raw, exit_code=state.exit_code, timed_out=timed_out,
+                    cancelled=cancelled, parsed_result=parsed_result, error=error,
+                )
+                if external_cancel:
+                    state.error = external_cancel.get("error") or state.error
+                    state.seq = max(state.seq, int(external_cancel.get("seq") or 0))
             try:
                 if state.status == "error" and state.error:
                     self._append_event(state, {"kind": "error", "message": state.error})
@@ -1379,9 +1415,10 @@ class RunManager:
                         state.observed["effort"] = obs_e
                     self._append_event(state, mcp_ev)
             elif etype == "turn.completed":
-                u = evt.get("usage") or {}
+                u = evt.get("usage")
                 if isinstance(u, dict):
                     state.saw_usage = True
+                    state.usage_source = "turn.completed"
                     in_t = int(u.get("input_tokens") or 0)
                     c_t = int(u.get("cached_input_tokens") or 0)
                     out_t = int(u.get("output_tokens") or 0)
@@ -1416,28 +1453,30 @@ class RunManager:
                 force_write = True
 
             if etype != "turn.completed" and not state.saw_usage:
+                payload_obj = evt.get("payload")
+                info_obj = payload_obj.get("info") if isinstance(payload_obj, dict) else None
                 snap_u = evt.get("usage")
-                if not isinstance(snap_u, dict):
-                    payload_obj = evt.get("payload")
-                    info_obj = payload_obj.get("info") if isinstance(payload_obj, dict) else None
-                    if isinstance(info_obj, dict):
-                        snap_u = info_obj.get("total_token_usage") or info_obj.get(
-                            "last_token_usage"
-                        )
-                if isinstance(snap_u, dict):
+                source = "last_token_usage"
+                if isinstance(info_obj, dict) and "last_token_usage" in info_obj:
+                    snap_u = info_obj["last_token_usage"]
+                elif not isinstance(snap_u, dict):
+                    if (not state.resume_session_id and state.usage_source != "last_token_usage"
+                            and isinstance(info_obj, dict)):
+                        snap_u = info_obj.get("total_token_usage")
+                        source = "total_token_usage"
+                if isinstance(snap_u, dict) and snap_u:
                     in_t = int(snap_u.get("input_tokens") or 0)
                     c_t = int(snap_u.get("cached_input_tokens") or 0)
                     out_t = int(snap_u.get("output_tokens") or 0)
                     r_t = int(snap_u.get("reasoning_output_tokens") or 0)
-                    tot_t = int(snap_u.get("total_tokens") or (in_t + out_t))
-                    if in_t or c_t or out_t or r_t or tot_t:
-                        state._snapshot_usage = {
-                            "input_tokens": in_t,
-                            "cached_input_tokens": c_t,
-                            "output_tokens": out_t,
-                            "reasoning_output_tokens": r_t,
-                        }
-                        state.tokens_used = (in_t + out_t) if (in_t or out_t) else tot_t
+                    state._snapshot_usage = {
+                        "input_tokens": in_t,
+                        "cached_input_tokens": c_t,
+                        "output_tokens": out_t,
+                        "reasoning_output_tokens": r_t,
+                    }
+                    state.usage_source = source
+                    state.tokens_used = (in_t + out_t) if (in_t or out_t) else int(snap_u.get("total_tokens") or 0)
 
             self._persist_state(state, force=force_write)
 
@@ -1445,21 +1484,8 @@ class RunManager:
         self, data: dict[str, Any], run_id: str | None = None
     ) -> dict[str, Any]:
         if data.get("status") == "running":
-            raw_pid = data.get("pid")
-            pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
-            rid = str(run_id or data.get("run_id") or "").strip()
             now = time.time()
-            recently_active = False
-            if rid:
-                cutoff = now - 45.0
-                for p in (self._events_path(rid), self._state_path(rid)):
-                    try:
-                        if p.is_file() and p.stat().st_mtime >= cutoff:
-                            recently_active = True
-                            break
-                    except OSError:
-                        pass
-            if _is_pid_alive(pid) or recently_active:
+            if codex_run.has_process_identity(data.get("pid"), data.get("process_create_time")):
                 started_at = data.get("started_at")
                 elapsed = data.get("elapsed_sec")
                 if isinstance(started_at, (int, float)):
@@ -1482,7 +1508,7 @@ class RunManager:
                 data["ok"] = False
                 data["pid"] = None
                 data["remaining_timeout_sec"] = None
-                data["error"] = "External CLI process exited unexpectedly."
+                data["error"] = "Original CLI process exited or its identity could not be verified."
         now = time.time()
         last_activity = data.get("last_activity_at") or data.get("updated_at") or data.get("started_at")
         if not isinstance(last_activity, (int, float)):
@@ -1683,8 +1709,12 @@ class RunManager:
             with state.lock:
                 seen[state.run_id] = state.to_summary_dict()
 
-        if self.runs_dir.is_dir():
-            for child in sorted(self.runs_dir.iterdir(), reverse=True):
+        try:
+            disk_entries = sorted(self.runs_dir.iterdir(), reverse=True)
+        except OSError:
+            disk_entries = []
+        if disk_entries:
+            for child in disk_entries:
                 if child.name in seen or not child.is_dir():
                     continue
                 try:
@@ -1726,28 +1756,39 @@ class RunManager:
             if persisted is None:
                 raise ValueError(f"Unknown run_id: {run_id}")
             if persisted.get("status") == "running":
-                pid = persisted.get("pid")
-                if isinstance(pid, int) and _is_pid_alive(pid):
-                    codex_run.terminate_process_tree(pid)
+                pid, create_time = persisted.get("pid"), persisted.get("process_create_time")
+                unverified_message = "无法核实原进程所有权，已标记取消且未向 PID 发送终止信号"
+                verified = codex_run.has_process_identity(pid, create_time)
+                message = "Cancelled by user." if verified else unverified_message
                 persisted["status"] = "cancelled"
                 persisted["ok"] = False
                 persisted["pid"] = None
                 persisted["remaining_timeout_sec"] = None
-                persisted["error"] = "Cancelled by user."
+                persisted["error"] = message
                 persisted.update(health="healthy", health_reason=None, idle_sec=None, in_flight_command=None)
                 now_ts = time.time()
                 persisted["finished_at"] = persisted.get("finished_at") or now_ts
                 persisted["updated_at"] = now_ts
                 next_seq = int(persisted.get("seq") or 0) + 1
+                persisted["seq"] = next_seq
+                path = self._state_path(run_id)
+
+                def save_cancelled() -> None:
+                    codex_catalog.atomic_write_text(path, json.dumps(persisted, ensure_ascii=False, indent=2) + "\n")
+                    with self._cache_lock:
+                        self._summary_cache.pop(run_id, None)
+
+                # 先登记取消，再发信号；原 worker 退出时可用同一终态优先级。
+                save_cancelled()
+                if verified and not codex_run.terminate_verified_process(pid, create_time):
+                    message = persisted["error"] = unverified_message
+                    save_cancelled()
                 err_ev = {
                     "kind": "error",
-                    "message": "Cancelled by user.",
+                    "message": message,
                     "seq": next_seq,
-                    "ts": round(
-                        max(0.0, now_ts - float(persisted.get("started_at") or now_ts)), 2
-                    ),
+                    "ts": round(max(0.0, now_ts - float(persisted.get("started_at") or now_ts)), 2),
                 }
-                persisted["seq"] = next_seq
                 ev_path = self._events_path(run_id)
                 try:
                     ev_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1755,12 +1796,6 @@ class RunManager:
                         fh.write(json.dumps(err_ev, ensure_ascii=False) + "\n")
                 except OSError:
                     pass
-                codex_catalog.atomic_write_text(
-                    self._state_path(run_id),
-                    json.dumps(persisted, ensure_ascii=False, indent=2) + "\n",
-                )
-                with self._cache_lock:
-                    self._summary_cache.pop(run_id, None)
                 codex_telemetry.append_ledger_record(self.data_dir, persisted)
             persisted.pop("events", None)
             persisted.pop("seq", None)
@@ -1789,7 +1824,8 @@ class RunManager:
         finally:
             if should_notify:
                 self._notify_done(state)
-                codex_run.terminate_process_tree(proc)
+                if proc is not None and proc.poll() is None:
+                    codex_run.terminate_process_tree(proc)
                 if proc is not None and state.worker is not None:
                     state.worker.join(timeout=4.0)
         return summary  # Worker 的 finally 负责更新账本和回收进程句柄。
@@ -1967,7 +2003,7 @@ class RunManager:
         return self.start_run(
             {
                 "prompt": followup_prompt,
-                "cwd": summary.get("cwd") or ".",
+                "cwd": summary.get("cwd"),
                 "model": summary.get("model"),
                 "provider": summary.get("provider"),
                 "effort": summary.get("effort"),
@@ -2303,6 +2339,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "additionalProperties": False,
             "properties": {
                 "force": {"type": "boolean", "default": False},
+                "respect_auto_check": {"type": "boolean"},
                 "channel": {"type": "string", "enum": ["auto", "release", "main"], "default": "auto"},
                 "dismiss_version": {"type": "string"},
             },
@@ -2618,7 +2655,7 @@ class McpServer:
             return self._error(req_id, -32000, str(exc))
 
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        chome = codex_catalog.get_codex_home(self.manager.codex_home)
+        chome = codex_run.get_codex_home(self.manager.codex_home)
         ddir = self.manager.data_dir
 
         if name == "list_codex_models":
@@ -2800,6 +2837,7 @@ class McpServer:
             return self._tool_ok(codex_updater.check_for_updates(
                 PLUGIN_ROOT, ddir, force=bool(arguments.get("force", False)),
                 channel=arguments.get("channel", "auto"), dismiss_version=arguments.get("dismiss_version"),
+                respect_auto_check=bool(arguments.get("respect_auto_check", False)),
             ))
 
         if name == "start_plugin_update":
@@ -2922,16 +2960,16 @@ class McpServer:
         if name == "toggle_codex_enabled":
             if "enabled" not in arguments or not isinstance(arguments.get("enabled"), bool):
                 raise ValueError("'enabled' boolean is required.")
-            saved = codex_catalog.save_workbench_config(
-                {"enabled": bool(arguments["enabled"])}, ddir
+            saved = self.manager.save_workbench_config(
+                {"enabled": bool(arguments["enabled"])}
             )
             return self._tool_ok({"enabled": bool(saved.get("enabled", True)), "saved": saved})
 
         if name == "toggle_exclude_orchestrator":
             if "enabled" not in arguments or not isinstance(arguments.get("enabled"), bool):
                 raise ValueError("'enabled' boolean is required.")
-            saved = codex_catalog.save_workbench_config(
-                {"exclude_orchestrator_models": bool(arguments["enabled"])}, ddir
+            saved = self.manager.save_workbench_config(
+                {"exclude_orchestrator_models": bool(arguments["enabled"])}
             )
             return self._tool_ok(
                 {
@@ -2945,8 +2983,8 @@ class McpServer:
         if name == "toggle_intercept_native_subagents":
             if "enabled" not in arguments or not isinstance(arguments.get("enabled"), bool):
                 raise ValueError("'enabled' boolean is required.")
-            saved = codex_catalog.save_workbench_config(
-                {"intercept_native_subagents": bool(arguments["enabled"])}, ddir
+            saved = self.manager.save_workbench_config(
+                {"intercept_native_subagents": bool(arguments["enabled"])}
             )
             return self._tool_ok(
                 {
@@ -2987,7 +3025,7 @@ class McpServer:
             })
 
         if name == "save_workbench_config":
-            saved = codex_catalog.save_workbench_config(arguments, ddir)
+            saved = self.manager.save_workbench_config(arguments)
             disc = codex_catalog.discover_models_and_config(chome, ddir, include_hidden=False)
             return self._tool_ok({"saved": saved, **disc})
 
@@ -3106,8 +3144,7 @@ def main() -> int:
             except Exception:
                 pass
     args = parse_args()
-    data_dir = codex_catalog.get_plugin_data_dir(args.data_dir)
-    data_dir.mkdir(parents=True, exist_ok=True)
+    data_dir = codex_run.get_plugin_data_dir(args.data_dir)
     manager = RunManager(data_dir=data_dir)
     server = McpServer(manager=manager)
     serve_stdio(server, sys.stdin, sys.stdout)
