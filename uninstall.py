@@ -44,7 +44,9 @@ DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
 _DATA_FILES = (
     "workbench-config.json", "stats-ledger.jsonl", "telemetry-cache.json", "update-state.json",
     "update-check.json", "update.lock", "update-lock.guard", ".stats-ledger.lock", ".workbench-config.lock",
+    "sidecar-ready.json", "thread-groups.json", ".thread-groups.lock",
 )
+_DATA_DIRS = ("runs", "codex_home")
 
 
 def _safe_print(msg: str, *, error: bool = False) -> None:
@@ -130,11 +132,11 @@ def _validate_removable_dir(path: Path, *, kind: str, plugins_dir: Path, codex_h
         raise ValueError(f"Refusing to remove a symlink or reparse point as {kind}: {path}")
     resolved = path.resolve()
     plugins_dir = plugins_dir.resolve()
-    codex_home = codex_home.resolve()
+    codex_homes = (codex_home.resolve(), (Path.home() / ".codex").resolve())
     if (
         resolved == resolved.parent
         or resolved == Path.home().resolve()
-        or codex_home.is_relative_to(resolved)
+        or any(home.is_relative_to(resolved) for home in codex_homes)
         or plugins_dir.is_relative_to(resolved)
     ):
         raise ValueError(f"Refusing to remove a protected directory as {kind}: {path}")
@@ -142,7 +144,7 @@ def _validate_removable_dir(path: Path, *, kind: str, plugins_dir: Path, codex_h
         target_plugin = (plugins_dir / "agy-codex").resolve()
         if any(
             resolved.is_relative_to(protected) or protected.is_relative_to(resolved)
-            for protected in (target_plugin, plugins_dir, codex_home)
+            for protected in (target_plugin, plugins_dir, *codex_homes)
         ):
             raise ValueError(f"Refusing to remove a data directory overlapping the plugin or Codex home: {path}")
     if not resolved.exists():
@@ -205,14 +207,21 @@ def _has_worktrees(data_dir: Path) -> bool:
     )
 
 
-def _remove_managed_data(data_dir: Path, *, preserve_worktrees: bool) -> None:
+def _remove_managed_data(
+    data_dir: Path, *, preserve_worktrees: bool, installed_codex_home: Path | None,
+) -> None:
     for name in _DATA_FILES:
         item = data_dir / name
         if not _is_link_or_reparse_point(item) and item.is_file():
             item.unlink()
-    runs = data_dir / "runs"
-    if not _is_link_or_reparse_point(runs) and runs.is_dir() and runs.resolve().parent == data_dir:
-        shutil.rmtree(runs)
+    for name in _DATA_DIRS:
+        item = data_dir / name
+        if _is_link_or_reparse_point(item) or not item.is_dir() or item.resolve().parent != data_dir:
+            continue
+        # 用户可显式把自己的 Codex home 放在数据根下；这不是插件私有目录。
+        if installed_codex_home is not None and installed_codex_home.is_relative_to(item.resolve()):
+            continue
+        shutil.rmtree(item)
     worktrees = data_dir / "worktrees"
     if preserve_worktrees:
         _safe_print(
@@ -256,8 +265,13 @@ def main() -> int:
         plugins_dir / "agy-codex", kind="plugin directory", plugins_dir=plugins_dir, codex_home=codex_home
     )
     managed_files = _managed_plugin_paths(target_plugin) if target_plugin.exists() else None
+    installed_codex_home = None
     preserve_worktrees = False
     if not args.keep_data:
+        if managed_files is not None:
+            home = _read_marker(target_plugin / INSTALL_RECEIPT_FILENAME).get("codexHome")
+            if isinstance(home, str) and "\x00" not in home and Path(home).is_absolute():
+                installed_codex_home = Path(home).resolve()
         data_dir = _validate_removable_dir(data_dir, kind="data directory", plugins_dir=plugins_dir, codex_home=codex_home)
         preserve_worktrees = _has_worktrees(data_dir)
 
@@ -269,7 +283,7 @@ def main() -> int:
     if args.keep_data:
         _safe_print(f"Preserved plugin data directory: {data_dir}")
     elif data_dir.exists():
-        _remove_managed_data(data_dir, preserve_worktrees=preserve_worktrees)
+        _remove_managed_data(data_dir, preserve_worktrees=preserve_worktrees, installed_codex_home=installed_codex_home)
     else:
         _safe_print(f"Plugin data directory not present: {data_dir}")
 
