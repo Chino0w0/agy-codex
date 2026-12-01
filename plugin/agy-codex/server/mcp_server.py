@@ -50,7 +50,8 @@ import codex_telemetry  # noqa: E402
 import codex_updater  # noqa: E402
 
 SERVER_VERSION = "1.6.1"
-STARTUP_COMMIT = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
+_raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
+STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 
 
 def _runtime_version_meta() -> dict[str, Any]:
@@ -482,6 +483,7 @@ class RunState:
         }
     )
     saw_usage: bool = False
+    saw_turn_failed: bool = False
     usage_source: str = "none"
     _snapshot_usage: dict[str, int] | None = field(default=None, repr=False)
     result: Any = None
@@ -1711,10 +1713,14 @@ class RunManager:
 
             external_cancel = codex_run.read_run_cancellation(self._state_path(state.run_id))
             cancelled = state.status == "cancelled" or external_cancel is not None
-            state.result, handoff_warnings = codex_run.resolve_handoff_output(
-                raw_output or "", state.last_agent_message, raw=state.raw, exit_code=state.exit_code,
-                timed_out=timed_out, cancelled=cancelled,
-            )
+            if state.saw_turn_failed and not cancelled and not timed_out:
+                state.result = None
+                handoff_warnings: list[str] = []
+            else:
+                state.result, handoff_warnings = codex_run.resolve_handoff_output(
+                    raw_output or "", state.last_agent_message, raw=state.raw, exit_code=state.exit_code,
+                    timed_out=timed_out, cancelled=cancelled,
+                )
             state.warnings.extend(handoff_warnings)
             if state.status == "running" or cancelled:
                 error = state.error
@@ -1725,14 +1731,21 @@ class RunManager:
                         "（完整过程日志已保存在 codex.log，可展开步骤查看）"
                         if count else f"Timed out after {timeout}s"
                     )
+                elif state.saw_turn_failed and not cancelled:
+                    state.status = "error"
+                    state.error = error or "Codex turn failed."
+                    error = state.error
                 elif state.exit_code != 0:
                     error = error or (state.recent_errors[-1] if state.recent_errors else None) or (
                         stderr_tail[-1] if stderr_tail else None
                     )
-                state.status, state.error = codex_run.classify_terminal_result(
-                    raw=state.raw, exit_code=state.exit_code, timed_out=timed_out,
-                    cancelled=cancelled, parsed_result=state.result, error=error,
-                )
+                elif state.result is None and handoff_warnings:
+                    error = error or handoff_warnings[-1]
+                if not (state.saw_turn_failed and not cancelled and not timed_out):
+                    state.status, state.error = codex_run.classify_terminal_result(
+                        raw=state.raw, exit_code=state.exit_code, timed_out=timed_out,
+                        cancelled=cancelled, parsed_result=state.result, error=error,
+                    )
             try:
                 if state.status == "error" and state.error:
                     self._append_event(state, {"kind": "error", "message": state.error})
@@ -1865,6 +1878,8 @@ class RunManager:
                         },
                     )
             elif etype in ("error", "turn.failed"):
+                if etype == "turn.failed":
+                    state.saw_turn_failed = True
                 err_obj = evt.get("error")
                 msg = (
                     evt.get("message")
@@ -2215,7 +2230,11 @@ class RunManager:
             flag = self._write_cancel_flag(run_id, message, now_ts)
             deadline = time.monotonic() + 0.6
             codex_run.apply_run_cancellation(persisted, flag)
-            next_seq = int(persisted.get("seq") or 0) + 1
+            max_event_seq = max(
+                (int(ev.get("seq", 0)) for ev in self._read_persisted_events(run_id)),
+                default=0,
+            )
+            next_seq = max(int(persisted.get("seq") or 0), max_event_seq) + 1
             persisted["seq"] = next_seq
             codex_catalog.atomic_write_text(path, json.dumps(persisted, ensure_ascii=False, indent=2) + "\n")
             self._invalidate_summary(run_id)
@@ -2529,8 +2548,8 @@ class RunManager:
         if model_visible:
             trusted_scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
             owner = codex_catalog._clean_optional_str((group or {}).get("trusted_owner_session_id"))
-            if trusted_scope and owner:
-                if trusted_scope != owner:
+            if trusted_scope or owner:
+                if not (trusted_scope and owner and trusted_scope == owner):
                     return fail("session_scope_mismatch", "Cannot verify conversation ownership for model-visible reply.")
             else:
                 expected_hash = codex_catalog._clean_optional_str((group or {}).get("reply_token_hash"))
@@ -3417,7 +3436,8 @@ class McpServer:
                 result = {}
             elif method == "tools/list":
                 tools = TOOLS_DEF
-                if codex_catalog.read_install_receipt(PLUGIN_ROOT).get("uiLayout") == "sidecar-capsule":
+                if (codex_catalog.read_install_receipt(PLUGIN_ROOT).get("uiLayout") == "sidecar-capsule"
+                        and (PLUGIN_ROOT / "sidecars" / "workbench" / "sidecar.json").is_file()):
                     tools = copy.deepcopy(TOOLS_DEF)
                     panel = next(tool for tool in tools if tool["name"] == "open_codex_panel")
                     entrypoints = panel["_meta"]["com.google.antigravity/ui"]["entrypoints"]

@@ -664,13 +664,14 @@ class TestMcpServerAndRunner(unittest.TestCase):
                   '"risks":[null,4],"verification":["python -B -m unittest",{"cmd":"pytest","passed":false}]}\n```\nEnd'
         self.assertTrue(codex_run.is_structured_handoff_text(wrapped))
         expected = {"status": "partial", "summary": "Braces } in a string", "changed_files": ["a.py"], "risks": ["4"],
-                    "next_steps": [], "verification": [{"command": "python -B -m unittest", "passed": True, "notes": ""},
-                                                         {"command": "pytest", "passed": False, "notes": ""}]}
-        self.assertEqual(codex_run.normalize_handoff_payload(wrapped, None)[0], expected)
+                    "next_steps": [], "verification": [{"command": "pytest", "passed": False, "notes": ""}]}
+        normalized_wrapped, wrapped_warnings = codex_run.normalize_handoff_payload(wrapped, None)
+        self.assertEqual(normalized_wrapped, expected)
+        self.assertTrue(any("Omitted unverified command string" in w for w in wrapped_warnings))
         self.assertEqual(codex_run.normalize_handoff_payload('Prefix {"output":"finished"} suffix', None)[0]["summary"], "finished")
-        check = codex_run.normalize_handoff_payload(None, {"conclusion": "finished", "verification": {"name": "check"}})
+        check = codex_run.normalize_handoff_payload(None, {"conclusion": "finished", "verification": {"name": "check", "exit_code": 0}})
         self.assertEqual(check[0]["verification"], [{"command": "check", "passed": True, "notes": ""}])
-        self.assertIn("defaulted to done", check[1][0])
+        self.assertTrue(any("defaulted to done" in w for w in check[1]))
         for status in ("done", "partial", "blocked"):
             result = codex_run.classify_terminal_result(**{**defaults, "parsed_result": {**valid, "status": status}})
             self.assertEqual(result, (status, None if status == "done" else "ok"))
@@ -2669,6 +2670,112 @@ finally:
             rc = codex_run.main()
         self.assertEqual(rc, 0)
         self.assertEqual(captured_homes, [mcp_server.codex_catalog.get_private_codex_home(self.data_dir).resolve()])
+
+    def test_v161_astra_review_hardening_invariants(self) -> None:
+        # 1. Mixed host-bound / unbound states must NEVER downgrade to reply_token
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-a"}):
+            bound_start = self._runtime_tool("start_codex_task", prompt="Host bound task", cwd=str(self.workdir), mode="write")
+            bound_waited = self.manager.wait_runs([bound_start["run_id"]], timeout=10)
+            self.assertEqual(bound_waited["status"], "done")
+            self.assertNotIn("reply_token", bound_waited)
+        bound_token = bound_start["reply_token"]
+        # Unbound caller with valid token cannot hijack host-bound thread
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": ""}):
+            rej1 = self._runtime_tool(
+                "reply_codex_task", run_id=bound_start["run_id"], prompt="hijack", request_id="r-mix-1", reply_token=bound_token,
+            )
+            self.assertEqual(rej1["reason_code"], "session_scope_mismatch")
+        # Unbound thread cannot be replied to by a host-bound caller via token fallback
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": ""}):
+            unbound_start = self._runtime_tool("start_codex_task", prompt="Unbound task", cwd=str(self.workdir), mode="write")
+            unbound_waited = self.manager.wait_runs([unbound_start["run_id"]], timeout=10)
+            self.assertEqual(unbound_waited["status"], "done")
+            self.assertNotIn("reply_token", unbound_waited)
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-z"}):
+            rej2 = self._runtime_tool(
+                "reply_codex_task", run_id=unbound_start["run_id"], prompt="mix", request_id="r-mix-2",
+                reply_token=unbound_start["reply_token"],
+            )
+            self.assertEqual(rej2["reason_code"], "session_scope_mismatch")
+        # Both sides unbound + valid reply_token succeeds
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": ""}):
+            ok_reply = self._runtime_tool(
+                "reply_codex_task", run_id=unbound_start["run_id"], prompt="valid token", request_id="r-tok-ok",
+                reply_token=unbound_start["reply_token"],
+            )
+            self.assertTrue(ok_reply["ok"], ok_reply)
+            self.manager.wait_runs([ok_reply["run_id"]], timeout=10)
+
+        # 2. Failed/error/unrecognized status & truncated JSON must NOT become done; verification never fabricates PASS
+        for bad_payload in (
+            {"status": "failed", "summary": "broken"},
+            {"status": "error", "summary": "crashed"},
+            {"status": "mystery_state", "summary": "huh"},
+            '{"status": "blocked", "summary": "cut off',
+            '```json\n{"status": "blocked",',
+        ):
+            st, _ = codex_run.classify_terminal_result(
+                raw=False, exit_code=0, timed_out=False, cancelled=False, parsed_result=bad_payload, error=None,
+            )
+            self.assertEqual(st, "error", f"Should reject {bad_payload!r}")
+        norm, warns = codex_run.normalize_handoff_payload(
+            None,
+            {
+                "status": "ok",
+                "summary": "checked",
+                "verification": [
+                    {"cmd": "pytest", "exit_code": 1},
+                    {"cmd": "ruff check", "exit_code": 0},
+                    {"cmd": "lint_only"},
+                    "echo bare",
+                ],
+            },
+        )
+        self.assertEqual(norm["status"], "done")
+        self.assertEqual(
+            norm["verification"],
+            [
+                {"command": "pytest", "passed": False, "notes": "exit_code=1"},
+                {"command": "ruff check", "passed": True, "notes": ""},
+            ],
+        )
+        self.assertTrue(any("without explicit pass/fail" in w for w in warns))
+
+        # 3. turn.failed event followed by exit_code=0 must NOT turn prior commentary into done
+        state = mcp_server.RunState(
+            run_id="20261130-230000-tf01",
+            cwd=str(self.workdir),
+            mode="read-only",
+            config_mode="isolated",
+            model=None,
+            provider=None,
+            effort=None,
+            preset=None,
+            prompt="check turn.failed",
+        )
+        (self.manager.runs_dir / state.run_id).mkdir(parents=True, exist_ok=True)
+        self.manager._handle_json_event(state, {"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "Working on it..."}})
+        self.manager._handle_json_event(state, {"type": "turn.failed", "error": {"message": "upstream 502"}})
+        self.manager._finish_worker(state, mock.Mock(returncode=0), 0, False, None, None, {}, deque())
+        self.assertEqual(state.status, "error")
+        self.assertIn("502", state.error or "")
+
+        # 4. Cross-process cancel event seq must exceed latest events.jsonl seq even when state.json snapshot lags
+        lag_id = "20261130-230000-seq1"
+        lag_dir = self.manager.runs_dir / lag_id
+        lag_dir.mkdir(parents=True, exist_ok=True)
+        (lag_dir / "state.json").write_text(json.dumps({
+            "run_id": lag_id, "status": "running", "pid": None, "process_create_time": None,
+            "started_at": time.time(), "seq": 2,
+        }), encoding="utf-8")
+        (lag_dir / "events.jsonl").write_text(
+            "\n".join(json.dumps({"seq": s, "kind": "log", "text": f"ev{s}"}) for s in (1, 2, 3)) + "\n",
+            encoding="utf-8",
+        )
+        self.manager.cancel_run(lag_id)
+        after = self.manager.get_run_events(lag_id, since_seq=3)
+        self.assertEqual(len(after["events"]), 1)
+        self.assertEqual(after["events"][0]["seq"], 4)
 
 
 if __name__ == "__main__":

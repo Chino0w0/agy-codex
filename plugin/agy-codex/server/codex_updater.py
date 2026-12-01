@@ -664,7 +664,8 @@ def _plugin_install(source: Path, plugins_dir: Path, codex_home: Path, data_dir:
     if installed:
         layout = installed.get("uiLayout", "mcp-default")  # Receipts predating the layout field were MCP-only.
         if "--ui-layout" in installer:
-            args += ["--ui-layout", layout]
+            target_layout = "mcp-default" if (layout == "mcp-only" and "mcp-only" not in installer) else layout
+            args += ["--ui-layout", target_layout]
         elif layout == "sidecar-capsule":
             raise ValueError(f"The target installer cannot preserve UI layout {layout!r}.")
     result = subprocess.run(

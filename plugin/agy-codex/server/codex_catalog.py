@@ -1041,7 +1041,7 @@ def parse_catalog_file(path: Path, source_label: str) -> tuple[list[dict[str, An
             continue
         vis = _clean_optional_str(item.get("visibility")) or "list"
         cw = item.get("context_window")
-        cw_int = int(cw) if isinstance(cw, (int, float)) and int(cw) > 0 else None
+        cw_int = int(cw) if isinstance(cw, (int, float)) and not isinstance(cw, bool) and math.isfinite(cw) and int(cw) > 0 else None
         def_eff = _clean_optional_str(item.get("default_reasoning_level"))
         if def_eff and not EFFORT_RE.match(def_eff):
             def_eff = None
@@ -1211,10 +1211,11 @@ def _collect_all_models(
         else:
             catalog_loaded = True
 
+    include_cache = not catalog_loaded or wb_cfg["mapping"].get("include_models_cache", False)
     cache_path = codex_home / "models_cache.json"
     cache_models: list[dict[str, Any]] = []
     models_cache_loaded = False
-    if cache_path.is_file():
+    if include_cache and cache_path.is_file():
         cache_models, cache_err = parse_catalog_file(cache_path, "models_cache")
         if cache_err:
             warnings.append(cache_err)
@@ -1225,7 +1226,6 @@ def _collect_all_models(
         {**m, "source": "custom"} for m in (wb_cfg.get("custom_models") or []) if isinstance(m, dict)
     ]
 
-    include_cache = not catalog_loaded or wb_cfg["mapping"].get("include_models_cache", False)
     by_slug: dict[str, dict[str, Any]] = {}
     for entries in (custom_models, catalog_models):
         for m in entries:

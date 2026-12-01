@@ -285,7 +285,7 @@ def _build_plugin(
         "files": receipt_files,
     }
     if commit_sha:
-        receipt["commitSha"] = commit_sha
+        receipt["commitSha"] = commit_sha.strip().lower()
     if codex_home is not None:
         receipt["codexHome"] = str(codex_home)
     if data_dir is not None:

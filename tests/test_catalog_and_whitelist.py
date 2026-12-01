@@ -93,20 +93,20 @@ class TestCatalogAndWhitelist(unittest.TestCase):
         codex_catalog.save_workbench_config({"defaults": {"model": "default"},
                                              "custom_models": [{"slug": "custom-2"}, {"slug": "custom-1"}]}, self.data_dir)
 
-        def discover():
+        def discover(expect_cache_loaded: bool):
             found = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir)
-            self.assertTrue(found["models_cache_loaded"])
+            self.assertEqual(found["models_cache_loaded"], expect_cache_loaded)
             return [model["slug"] for model in found["models"]]
 
         expected = ["default", "custom-2", "custom-1", "catalog-1", "catalog-2", "configured"]
-        self.assertEqual(discover(), expected)
+        self.assertEqual(discover(False), expected)
         codex_catalog.save_workbench_config({"mapping": {"include_models_cache": True}}, self.data_dir)
-        self.assertEqual(discover(), [*expected, "cached-2", "cached-1"])
+        self.assertEqual(discover(True), [*expected, "cached-2", "cached-1"])
         with self.assertRaisesRegex(ValueError, "mapping.include_models_cache"):
             codex_catalog.save_workbench_config({"mapping": {"include_models_cache": "true"}}, self.data_dir)
         (self.codex_home / "config.toml").write_text('model = "configured"\n', encoding="utf-8")
         codex_catalog.save_workbench_config({"mapping": {"include_models_cache": False}}, self.data_dir)
-        self.assertEqual(discover(), ["custom-2", "custom-1", "configured", "cached-2", "catalog-2", "cached-1"])
+        self.assertEqual(discover(True), ["custom-2", "custom-1", "configured", "cached-2", "catalog-2", "cached-1"])
 
     def test_custom_relay_provider_and_secret_redaction(self) -> None:
         (self.codex_home / "config.toml").write_text(
@@ -1260,6 +1260,25 @@ catalog.save_workbench_config(json.loads(sys.argv[3]), data_dir)
         (legacy_dir / "runs").mkdir()
         codex_catalog.ensure_data_receipt(legacy_dir)
         self.assertTrue(codex_catalog.is_valid_data_receipt(legacy_dir))
+
+    def test_disabled_models_cache_with_overflow_context_window_does_not_break_catalog(self) -> None:
+        cat_path = self.codex_home / "custom-cat.json"
+        cat_path.write_text(json.dumps({"models": [{"slug": "gw/clean", "context_window": 128000}]}), encoding="utf-8")
+        (self.codex_home / "config.toml").write_text(
+            f'model = "gw/clean"\nmodel_catalog_json = {json.dumps(str(cat_path))}\n', encoding="utf-8",
+        )
+        (self.codex_home / "models_cache.json").write_text(
+            '{"models": [{"slug": "legacy/bad", "context_window": 1e400}]}', encoding="utf-8",
+        )
+        # With include_models_cache=False (default), models_cache.json is skipped cleanly
+        disc = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir)
+        self.assertEqual([m["slug"] for m in disc["models"]], ["gw/clean"])
+        # Even when include_models_cache=True, non-finite 1e400 context_window must not crash with OverflowError
+        codex_catalog.save_workbench_config({"mapping": {"include_models_cache": True}}, self.data_dir)
+        disc_inc = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir)
+        by_slug = {m["slug"]: m for m in disc_inc["models"]}
+        self.assertIn("legacy/bad", by_slug)
+        self.assertIsNone(by_slug["legacy/bad"]["context_window"])
 
 
 if __name__ == "__main__":

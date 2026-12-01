@@ -40,7 +40,8 @@ import codex_updater  # noqa: E402
 import mcp_server  # noqa: E402
 
 SERVER_VERSION = "1.6.1"
-STARTUP_COMMIT = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
+_raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
+STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 SIDECAR_ALLOWED_TOOLS = frozenset({
     "open_codex_panel", "list_runs", "get_run_events", "get_history", "get_stats",
     "get_workbench_config", "save_workbench_config", "toggle_codex_enabled",

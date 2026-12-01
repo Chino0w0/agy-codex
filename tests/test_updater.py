@@ -487,3 +487,17 @@ class TestUpdater(unittest.TestCase):
         self.assertIn("SHA-256", result["error"])
         install.assert_not_called()
         self.assertEqual(fetch.call_args_list, [mock.call(url) for url in (self.latest_url, sha_url, zip_url)])
+
+    def test_mcp_only_downgrades_to_mcp_default_for_legacy_installer(self) -> None:
+        (self.plugin / ".agy-codex-install.json").write_text(
+            json.dumps({"product": "agy-codex", "name": "agy-codex", "uiLayout": "mcp-only"}), encoding="utf-8",
+        )
+        legacy_src = self.root / "legacy_src"
+        legacy_src.mkdir()
+        (legacy_src / "install.py").write_text(
+            'choices=("mcp-default", "sidecar-capsule")\n# --ui-layout\n', encoding="utf-8",
+        )
+        with mock.patch.object(updater.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as run_mock:
+            updater._plugin_install(legacy_src, self.plugin.parent, self.root / "codex", self.data, None)
+        args = run_mock.call_args.args[0]
+        self.assertEqual(args[args.index("--ui-layout") + 1], "mcp-default")

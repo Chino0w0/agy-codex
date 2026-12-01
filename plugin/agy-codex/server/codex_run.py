@@ -598,6 +598,7 @@ _HANDOFF_STATUSES = {
     **dict.fromkeys(("done", "ok", "success", "succeeded", "passed", "completed", "complete", "finished"), "done"),
     "partial": "partial", "incomplete": "partial", "blocked": "blocked", "needs_decision": "blocked",
 }
+_HANDOFF_ERROR_STATUSES = frozenset(("error", "errored", "fail", "failed", "failure", "aborted", "crashed"))
 _HANDOFF_SUMMARIES = ("summary", "message", "result", "output", "conclusion")
 _UNSTRUCTURED_WARNING = "Model returned unstructured text instead of strict handoff JSON; accepted gracefully."
 
@@ -653,15 +654,23 @@ def normalize_handoff_payload(raw_text: str | None, parsed: Any) -> tuple[Any, l
     if not isinstance(parsed, dict):
         if not text:
             return None, []
+        stripped_text = text.lstrip()
+        if stripped_text.startswith("{") or (re.search(r"```(?:json)?\b", text, re.IGNORECASE) and "{" in text):
+            return None, ["Structured handoff JSON appears truncated or malformed."]
         return {"status": "done", "summary": text, "changed_files": [], "verification": [],
                 "risks": [], "next_steps": []}, [_UNSTRUCTURED_WARNING]
 
     input_status = clean(parsed.get("status")).lower()
-    status = _HANDOFF_STATUSES.get(input_status)
-    warnings = []
-    if status is None:
+    if input_status in _HANDOFF_ERROR_STATUSES:
+        return None, [f"Model reported failure status: {input_status}"]
+    warnings: list[str] = []
+    if not input_status:
         status = "done"
-        warnings.append("Handoff status missing or unrecognized; defaulted to done.")
+        warnings.append("Handoff status missing; defaulted to done.")
+    else:
+        status = _HANDOFF_STATUSES.get(input_status)
+        if status is None:
+            return None, [f"Unrecognized handoff status: {input_status}"]
     summary = next((s for key in _HANDOFF_SUMMARIES if (s := clean(parsed.get(key)))), None)
     verification = parsed.get("verification")
     if isinstance(verification, (dict, str)):
@@ -669,13 +678,32 @@ def normalize_handoff_payload(raw_text: str | None, parsed: Any) -> tuple[Any, l
     checks = []
     for check in verification if isinstance(verification, list) else []:
         if command := clean(check):
-            checks.append({"command": command, "passed": True, "notes": ""})
+            warnings.append(f"Omitted unverified command string from verification: {truncate_text(command, 80)}")
         elif isinstance(check, dict):
             command = next((s for key in ("command", "cmd", "name") if (s := clean(check.get(key)))), "")
-            if command:
-                passed = check.get("passed", True)
-                checks.append({"command": command, "passed": passed is True or clean(passed).lower() == "true",
-                               "notes": clean(check.get("notes"))})
+            if not command:
+                continue
+            raw_passed = check.get("passed")
+            raw_exit = check.get("exit_code")
+            raw_vstatus = clean(check.get("status")).lower()
+            passed_val: bool | None = None
+            if isinstance(raw_passed, bool):
+                passed_val = raw_passed
+            elif clean(raw_passed).lower() in ("true", "false"):
+                passed_val = clean(raw_passed).lower() == "true"
+            elif type(raw_exit) is int:
+                passed_val = raw_exit == 0
+            elif raw_vstatus in ("pass", "passed", "ok", "success", "succeeded"):
+                passed_val = True
+            elif raw_vstatus in ("fail", "failed", "error"):
+                passed_val = False
+            if passed_val is None:
+                warnings.append(f"Omitted verification entry without explicit pass/fail outcome: {truncate_text(command, 80)}")
+                continue
+            notes = clean(check.get("notes"))
+            if not notes and type(raw_exit) is int and raw_exit != 0:
+                notes = f"exit_code={raw_exit}"
+            checks.append({"command": command, "passed": passed_val, "notes": notes})
     normalized = {
         "status": status, "summary": summary or text or json.dumps(parsed, ensure_ascii=False),
         "changed_files": text_list(parsed.get("changed_files")), "verification": checks,
@@ -1297,11 +1325,15 @@ def classify_terminal_result(
         return "error", error or f"codex exited with code {exit_code}"
     if raw:
         return "done", None
-    normalized, _ = normalize_handoff_payload(None, parsed_result)
+    normalized, norm_warnings = normalize_handoff_payload(None, parsed_result)
     if normalized is not None:
         status = normalized["status"]
         return status, truncate_text(normalized["summary"], 300) if status != "done" else None
-    return "error", "Structured handoff output missing required fields or invalid schema"
+    if isinstance(parsed_result, dict):
+        fail_summary = next((s for key in _HANDOFF_SUMMARIES if isinstance(parsed_result.get(key), str) and (s := parsed_result[key].strip())), None)
+        if fail_summary:
+            return "error", truncate_text(fail_summary, 300)
+    return "error", (norm_warnings[0] if norm_warnings else "Structured handoff output missing required fields or invalid schema")
 
 
 @contextmanager

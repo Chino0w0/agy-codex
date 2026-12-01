@@ -298,7 +298,7 @@ function checkVersionMismatch(payload: RuntimeVersion): void {
   if (!server) versionMismatchReason = "当前 MCP 服务尚未报告版本，可能仍在运行旧版本";
   else if (server !== UI_VERSION) versionMismatchReason = `服务 ${server}，工作台 ${UI_VERSION}`;
   else if (disk && disk !== server) versionMismatchReason = `服务 ${server}，已安装 ${disk}`;
-  else if (diskCommit && runningCommit && diskCommit !== runningCommit) {
+  else if (diskCommit && runningCommit && diskCommit.toLowerCase() !== runningCommit.toLowerCase()) {
     versionMismatchReason = `服务提交 ${runningCommit.slice(0, 8)}，已安装提交 ${diskCommit.slice(0, 8)}`;
   } else versionMismatchReason = null;
   updateVersionBanner();
@@ -1272,7 +1272,7 @@ async function submitUserTask(): Promise<void> {
     const res = await callTool("start_user_task", {
       ...extras,
       prompt, cwd, mode: draft.preset === "adversarial-review" ? "read-only" : draft.mode,
-      persist: draft.persist && !(subagentStorageMode !== "shared" && privatePersistEligible === false), raw: true,
+      persist: draft.persist, raw: true,
       ...(parentSid ? { conversation_id: parentSid, ...(parentTitle ? { conversation_title: parentTitle } : {}) } : {}),
       ...(draft.preset ? { preset: draft.preset } : {}),
       ...(draft.images.length ? { images: draft.images } : {}),
@@ -3172,9 +3172,6 @@ async function saveWorkbenchConfig(): Promise<void> {
   render();
   try {
     const res = await callTool("save_workbench_config", {
-      enabled: codexEnabled,
-      intercept_native_subagents: interceptNativeSubagents,
-      exclude_orchestrator_models: excludeOrchestratorModels,
       defaults: workbenchDraft.defaults,
       mapping: workbenchDraft.mapping,
       custom_models: workbenchDraft.custom_models,
