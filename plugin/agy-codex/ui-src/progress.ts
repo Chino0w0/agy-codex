@@ -1,4 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { UI_VERSION } from "./version";
 
 interface ProgressSnapshotItem {
   run_id: string;
@@ -67,7 +68,7 @@ function isSnapshot(value: unknown): value is ProgressSnapshotPayload {
     (value.sidecar_ready === undefined || typeof value.sidecar_ready === "boolean");
 }
 
-const app = new App({ name: "Agy Codex Progress", version: "1.6.0" }, {}, { autoResize: false });
+const app = new App({ name: "Agy Codex Progress", version: UI_VERSION }, {}, { autoResize: false });
 const card = document.getElementById("progress")!;
 const rows = document.getElementById("rows")!;
 const message = document.getElementById("message")!;

@@ -297,13 +297,22 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
     out = [f"- {rid} [{status}] {title} | model={model} ({effort}) | {elapsed_str}{cmd_part} | tokens={tok_str}"]
 
     health = r.get("health") or "healthy"
+    resumable = bool(r.get("resumable") if "resumable" in r else (r.get("persist") and r.get("session_id")))
     if health != "healthy":
         reason = r.get("health_reason")
         out.append(f"  health: {health}" + (f" ({reason})" if reason else ""))
     elif status == "blocked":
-        out.append("  attention: awaiting parent decision (reply via reply_codex_task)")
+        out.append(
+            "  attention: awaiting parent decision (reply via reply_codex_task)"
+            if resumable
+            else "  attention: awaiting parent decision (non-resumable run; start a new task with decision)"
+        )
     elif status == "partial":
-        out.append("  attention: partial delivery (review and follow up via reply_codex_task)")
+        out.append(
+            "  attention: partial delivery (review and follow up via reply_codex_task)"
+            if resumable
+            else "  attention: partial delivery (non-resumable run; review and start a new task if needed)"
+        )
     if status == "running":
         for recent in (r.get("recent_errors") or [])[-2:]:
             out.append(f"  recent_error: {recent}")
@@ -1293,7 +1302,10 @@ class RunManager:
                     codex_run.rollback_new_worktree(worktree_info)
                     raise
             if worktree_info is not None:
-                codex_run.apply_worktree_git_safe_dirs(cmd, worktree_info, cwd)
+                inherit_policy, profile_env_set = codex_run.extract_shell_env_policy(resolved)
+                codex_run.apply_worktree_git_safe_dirs(
+                    cmd, worktree_info, cwd, inherit_policy=inherit_policy, profile_env_set=profile_env_set,
+                )
 
             state = RunState(
                 run_id=run_id,
@@ -1726,14 +1738,19 @@ class RunManager:
 
             external_cancel = codex_run.read_run_cancellation(self._state_path(state.run_id))
             cancelled = state.status == "cancelled" or external_cancel is not None
+            handoff_warnings: list[str] = []
+            handoff_exc: Exception | None = None
             if state.saw_turn_failed and not cancelled and not timed_out:
                 state.result = None
-                handoff_warnings: list[str] = []
             else:
-                state.result, handoff_warnings = codex_run.resolve_handoff_output(
-                    raw_output or "", state.last_agent_message, raw=state.raw, exit_code=state.exit_code,
-                    timed_out=timed_out, cancelled=cancelled,
-                )
+                try:
+                    state.result, handoff_warnings = codex_run.resolve_handoff_output(
+                        raw_output or "", state.last_agent_message, raw=state.raw, exit_code=state.exit_code,
+                        timed_out=timed_out, cancelled=cancelled,
+                    )
+                except (ValueError, TypeError, RecursionError) as exc:
+                    state.result = None
+                    handoff_exc = exc
             state.warnings.extend(handoff_warnings)
             if state.status == "running" or cancelled:
                 error = state.error
@@ -1744,6 +1761,10 @@ class RunManager:
                         "（完整过程日志已保存在 codex.log，可展开步骤查看）"
                         if count else f"Timed out after {timeout}s"
                     )
+                elif handoff_exc is not None and not cancelled:
+                    state.status = "error"
+                    state.error = error or f"Failed to parse handoff output: {handoff_exc}"
+                    error = state.error
                 elif state.saw_turn_failed and not cancelled:
                     state.status = "error"
                     state.error = error or "Codex turn failed."
@@ -1754,11 +1775,15 @@ class RunManager:
                     )
                 elif state.result is None and handoff_warnings:
                     error = error or handoff_warnings[-1]
-                if not (state.saw_turn_failed and not cancelled and not timed_out):
-                    state.status, state.error = codex_run.classify_terminal_result(
-                        raw=state.raw, exit_code=state.exit_code, timed_out=timed_out,
-                        cancelled=cancelled, parsed_result=state.result, error=error,
-                    )
+                if not ((state.saw_turn_failed or handoff_exc is not None) and not cancelled and not timed_out):
+                    try:
+                        state.status, state.error = codex_run.classify_terminal_result(
+                            raw=state.raw, exit_code=state.exit_code, timed_out=timed_out,
+                            cancelled=cancelled, parsed_result=state.result, error=error,
+                        )
+                    except (ValueError, TypeError, RecursionError) as exc:
+                        state.status = "error"
+                        state.error = error or f"Failed to classify handoff output: {exc}"
             try:
                 if state.status == "error" and state.error:
                     self._append_event(state, {"kind": "error", "message": state.error})

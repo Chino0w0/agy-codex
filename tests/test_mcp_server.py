@@ -2810,6 +2810,7 @@ finally:
             "run_id": "20261201-120000-blk1",
             "status": "blocked",
             "health": "healthy",
+            "resumable": True,
             "title": "Blocked task",
             "result": {
                 "summary": "Waiting for decision",
@@ -2817,11 +2818,47 @@ finally:
             },
         })
         self.assertNotIn("health: error", blocked_digest)
-        self.assertIn("attention: awaiting parent decision", blocked_digest)
+        self.assertIn("attention: awaiting parent decision (reply via reply_codex_task)", blocked_digest)
         self.assertIn("#2 [mod.py:9] ambiguous rule | decision: confirm", blocked_digest)
         self.assertNotIn("{'", blocked_digest)
 
-        # 3. Worktree safe.directory forwarding preserves existing user GIT_CONFIG_* and keeps policy_fingerprint stable
+        non_resumable_digest = mcp_server.format_wait_or_status_brief({
+            "run_id": "20261201-120000-blk2",
+            "status": "blocked",
+            "health": "healthy",
+            "persist": False,
+            "resumable": False,
+            "title": "Temporary blocked task",
+            "result": {"summary": "Need input", "risks": [["item-a", "item-b"]]},
+        })
+        self.assertNotIn("reply_codex_task", non_resumable_digest)
+        self.assertIn("non-resumable run", non_resumable_digest)
+        self.assertIn("item-a, item-b", non_resumable_digest)
+        self.assertNotIn("['item-a'", non_resumable_digest)
+
+        # 2b. Deeply nested handoff payload (420 levels) must never RecursionError or leave worker stuck in running
+        deep: dict[str, Any] = {"detail": "leaf"}
+        for _ in range(420):
+            deep = {"detail": deep}
+        deep_payload = json.dumps({"status": "done", "summary": "deep", "risks": [deep]})
+        deep_state = mcp_server.RunState(
+            run_id="20261201-120000-deep",
+            cwd=str(self.workdir),
+            mode="read-only",
+            config_mode="isolated",
+            model=None,
+            provider=None,
+            effort=None,
+            preset=None,
+            prompt="deep handoff",
+        )
+        (self.manager.runs_dir / deep_state.run_id).mkdir(parents=True, exist_ok=True)
+        self.manager._finish_worker(deep_state, mock.Mock(returncode=0), 0, False, None, deep_payload, {}, deque())
+        self.assertEqual(deep_state.status, "done")
+        self.assertTrue((self.manager.runs_dir / deep_state.run_id / "state.json").is_file())
+        self.assertIn("[...]", deep_state.result["risks"][0])
+
+        # 3. Worktree safe.directory forwarding: valid indices, empty reset semantics, inherit precedence & real git config
         wt_info = {
             "path": str(self.root / "wt-path"),
             "base_repo": str(self.workdir),
@@ -2833,26 +2870,79 @@ finally:
             "-c", 'shell_environment_policy.set.GIT_CONFIG_COUNT="1"',
             "-c", 'shell_environment_policy.set.GIT_CONFIG_KEY_0="core.autocrlf"',
             "-c", 'shell_environment_policy.set.GIT_CONFIG_VALUE_0="false"',
+            "-c", 'shell_environment_policy.set.GIT_CONFIG_KEY_5="orphan.key"',
+            "-c", 'shell_environment_policy.set.GIT_CONFIG_VALUE_5="orphan.val"',
             "-s", "workspace-write", "-C", wt_info["path"], "-",
         ]
-        codex_run.apply_worktree_git_safe_dirs(cmd, wt_info, Path(wt_info["path"]))
+        parent_env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "user.name",
+            "GIT_CONFIG_VALUE_0": "parent-should-stay-hidden-under-core",
+        }
+        codex_run.apply_worktree_git_safe_dirs(cmd, wt_info, Path(wt_info["path"]), base_env=parent_env)
         overrides = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-c"]
         self.assertIn('shell_environment_policy.set.GIT_CONFIG_COUNT="4"', overrides)
         self.assertIn('shell_environment_policy.set.GIT_CONFIG_KEY_0="core.autocrlf"', overrides)
         self.assertIn('shell_environment_policy.set.GIT_CONFIG_KEY_1="safe.directory"', overrides)
+        self.assertFalse(any("orphan.key" in ov for ov in overrides))
+        self.assertFalse(any("parent-should-stay-hidden-under-core" in ov for ov in overrides))
         for expected_dir in (wt_info["path"], wt_info["base_repo"], wt_info["git_common_dir"]):
             expected_posix = Path(expected_dir).resolve().as_posix()
             self.assertTrue(any(expected_posix in ov for ov in overrides), f"Missing {expected_posix} in {overrides}")
         self.assertLess(cmd.index('shell_environment_policy.set.GIT_CONFIG_KEY_1="safe.directory"'), cmd.index("-s"))
 
-        worker_env = codex_run.build_worker_env(self.codex_home, self.data_dir, Path(wt_info["path"]), worktree=wt_info)
-        env_safe_vals = {
-            worker_env.get(f"GIT_CONFIG_VALUE_{i}")
-            for i in range(int(worker_env.get("GIT_CONFIG_COUNT", "0")))
-            if worker_env.get(f"GIT_CONFIG_KEY_{i}") == "safe.directory"
+        # Under inherit="all", parent GIT_CONFIG_KEY_0 is preserved instead of overwritten by index 0
+        cmd_all = ["codex", "exec", "-c", 'shell_environment_policy.inherit="all"', "-s", "workspace-write", "-C", wt_info["path"], "-"]
+        parent_all = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.autocrlf", "GIT_CONFIG_VALUE_0": "false"}
+        codex_run.apply_worktree_git_safe_dirs(cmd_all, wt_info, Path(wt_info["path"]), base_env=parent_all)
+        ov_all = [cmd_all[i + 1] for i in range(len(cmd_all) - 1) if cmd_all[i] == "-c"]
+        self.assertIn('shell_environment_policy.set.GIT_CONFIG_KEY_0="core.autocrlf"', ov_all)
+        self.assertIn('shell_environment_policy.set.GIT_CONFIG_COUNT="4"', ov_all)
+
+        # Real git config verification: sparse orphan index + empty safe.directory reset still trust worktree
+        wt_posix = Path(wt_info["path"]).resolve().as_posix()
+        reset_env_patch = {
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "safe.directory",
+            "GIT_CONFIG_VALUE_0": wt_posix,
+            "GIT_CONFIG_KEY_1": "safe.directory",
+            "GIT_CONFIG_VALUE_1": "",
+            "GIT_CONFIG_KEY_5": "orphan.key",
+            "GIT_CONFIG_VALUE_5": "orphan.val",
         }
-        for expected_dir in (wt_info["path"], wt_info["base_repo"], wt_info["git_common_dir"]):
-            self.assertIn(Path(expected_dir).resolve().as_posix(), env_safe_vals)
+        with mock.patch.dict(os.environ, reset_env_patch, clear=False):
+            worker_env = codex_run.build_worker_env(self.codex_home, self.data_dir, Path(wt_info["path"]), worktree=wt_info)
+        git_bin = codex_run.find_git_bin(worker_env)
+        if git_bin:
+            git_res = subprocess.run([git_bin, "config", "--get-all", "safe.directory"], env=worker_env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(git_res.returncode, 0, git_res.stderr)
+            lines = git_res.stdout.splitlines()
+            last_reset = max(idx for idx, val in enumerate(lines) if val == "")
+            after_reset = lines[last_reset + 1:]
+            for expected_dir in (wt_info["path"], wt_info["base_repo"], wt_info["git_common_dir"]):
+                self.assertIn(Path(expected_dir).resolve().as_posix(), after_reset)
+
+        # 4. Windows terminate_verified_process returns False if process stays alive after failed kill
+        if os.name == "nt":
+            fake_kernel = mock.Mock()
+            with (
+                mock.patch.object(codex_run, "has_process_identity", return_value=True),
+                mock.patch.object(codex_run, "_open_windows_process", return_value=(fake_kernel, 123)),
+                mock.patch.object(codex_run, "_windows_process_is_alive", return_value=True),
+                mock.patch.object(codex_run, "_windows_process_create_time", return_value=999),
+                mock.patch.object(codex_run, "terminate_process_tree"),
+                mock.patch.object(codex_run.time, "sleep"),
+                mock.patch.object(codex_run.time, "monotonic", side_effect=[0.0, 1.0]),
+            ):
+                self.assertFalse(codex_run.terminate_verified_process(4321, 999))
+                fake_kernel.CloseHandle.assert_called_once_with(123)
+
+        # 5. Version consistency across manifest, servers, and compiled UI bundles (app.html & progress.html)
+        plugin_root = Path(__file__).resolve().parents[1] / "plugin" / "agy-codex"
+        manifest_ver = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(manifest_ver, mcp_server.SERVER_VERSION)
+        self.assertIn(f'"{manifest_ver}"', (plugin_root / "assets" / "app.html").read_text(encoding="utf-8"))
+        self.assertIn(f'"{manifest_ver}"', (plugin_root / "assets" / "progress.html").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

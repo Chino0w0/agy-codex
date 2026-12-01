@@ -27,10 +27,10 @@ import { isBuiltinPreset, isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLab
 import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, type PreservedCloneExtras, type UserTaskDraft } from "./views/monitor";
 import { renderStatsView } from "./views/stats";
 import { canFollowup, renderTraceView, type FollowupDraft, type TraceViewState, type TransitionFeedback } from "./views/trace";
+import { UI_VERSION } from "./version";
 
 const AuxPaneResponseSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const UI_VERSION = "1.6.2";
 const isSidecarSurface = document.querySelector('meta[name="agy-codex-surface"]')?.getAttribute("content") === "sidecar";
 const app = new App({ name: "Agy Codex", version: UI_VERSION }, {}, { autoResize: false });
 const SID_STORAGE_KEY = "agy_codex_sidecar_sid";

@@ -163,6 +163,52 @@ def worktree_safe_git_dirs(worktree: Mapping[str, str] | None = None, cwd: Path 
     return result
 
 
+def _read_git_config_entries(mapping: Mapping[str, str]) -> list[tuple[str, str]]:
+    """Read valid sequential GIT_CONFIG_KEY_i / GIT_CONFIG_VALUE_i pairs within [0, GIT_CONFIG_COUNT)."""
+    raw_count = mapping.get("GIT_CONFIG_COUNT")
+    if raw_count is None:
+        return []
+    try:
+        count = max(0, int(str(raw_count).strip()))
+    except ValueError:
+        return []
+    entries: list[tuple[str, str]] = []
+    for i in range(count):
+        key = mapping.get(f"GIT_CONFIG_KEY_{i}")
+        val = mapping.get(f"GIT_CONFIG_VALUE_{i}")
+        if key is None or val is None:
+            break
+        entries.append((str(key), str(val)))
+    return entries
+
+
+def _merge_git_config_safe_dirs(
+    base_entries: Sequence[tuple[str, str]],
+    safe_dirs: Sequence[str],
+) -> list[tuple[str, str]]:
+    """Append missing safe.directory entries while respecting Git's empty-value reset semantics."""
+    merged = list(base_entries)
+    active_safe: set[str] = set()
+    for key, val in merged:
+        if key == "safe.directory":
+            if val == "":
+                active_safe.clear()
+            else:
+                active_safe.add(val)
+    for posix in safe_dirs:
+        if posix not in active_safe:
+            merged.append(("safe.directory", posix))
+            active_safe.add(posix)
+    return merged
+
+
+def _write_git_config_entries(env: dict[str, str], entries: Sequence[tuple[str, str]]) -> None:
+    for i, (key, val) in enumerate(entries):
+        env[f"GIT_CONFIG_KEY_{i}"] = key
+        env[f"GIT_CONFIG_VALUE_{i}"] = val
+    env["GIT_CONFIG_COUNT"] = str(len(entries))
+
+
 def build_exec_env(
     repo_root: Path | None = None,
     *,
@@ -192,23 +238,9 @@ def build_exec_env(
         if posix and posix not in safe_dirs:
             safe_dirs.append(posix)
     if safe_dirs:
-        try:
-            git_count = max(0, int(env.get("GIT_CONFIG_COUNT", "0")))
-        except ValueError:
-            git_count = 0
-        existing_safe = {
-            env.get(f"GIT_CONFIG_VALUE_{i}", "")
-            for i in range(git_count)
-            if env.get(f"GIT_CONFIG_KEY_{i}") == "safe.directory"
-        }
-        for posix in safe_dirs:
-            if posix in existing_safe:
-                continue
-            env[f"GIT_CONFIG_KEY_{git_count}"] = "safe.directory"
-            env[f"GIT_CONFIG_VALUE_{git_count}"] = posix
-            existing_safe.add(posix)
-            git_count += 1
-        env["GIT_CONFIG_COUNT"] = str(git_count)
+        base_entries = _read_git_config_entries(env)
+        merged = _merge_git_config_safe_dirs(base_entries, safe_dirs)
+        _write_git_config_entries(env, merged)
     return env
 
 
@@ -364,9 +396,14 @@ def terminate_verified_process(pid: int | None, create_time: int | str | None) -
             if not _windows_process_is_alive(kernel, handle) or _windows_process_create_time(kernel, handle) != create_time:
                 return False
             terminate_process_tree(pid)
+            deadline = time.monotonic() + 0.5
+            while _windows_process_is_alive(kernel, handle):
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
+            return True
         finally:
             kernel.CloseHandle(handle)
-        return True
     if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
         return False  # 无安全信号句柄的平台保守地只标记取消。
     try:
@@ -562,10 +599,37 @@ def relocate_command_cwd(cmd: list[str], original: Path, actual: Path) -> None:
     raise RuntimeError("Validated Codex command has no working directory argument.")
 
 
+def extract_shell_env_policy(resolved: Mapping[str, Any] | None) -> tuple[str | None, dict[str, Any]]:
+    """Extract effective shell_environment_policy (inherit, set) merged from base_cfg and worker_cfg."""
+    inherit: str | None = None
+    env_set: dict[str, Any] = {}
+    if not isinstance(resolved, Mapping):
+        return inherit, env_set
+    for cfg_key in ("base_cfg", "worker_cfg"):
+        cfg = resolved.get(cfg_key)
+        if not isinstance(cfg, Mapping):
+            continue
+        policy = cfg.get("shell_environment_policy")
+        if not isinstance(policy, Mapping):
+            continue
+        if isinstance(policy.get("inherit"), str):
+            inherit = policy["inherit"]
+        raw_set = policy.get("set")
+        if isinstance(raw_set, Mapping):
+            for k, v in raw_set.items():
+                if isinstance(k, str) and isinstance(v, (str, bool, int, float)):
+                    env_set[k] = v
+    return inherit, env_set
+
+
 def apply_worktree_git_safe_dirs(
     cmd: list[str],
     worktree: Mapping[str, str] | None,
     cwd: Path | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    inherit_policy: str | None = None,
+    profile_env_set: Mapping[str, Any] | None = None,
 ) -> None:
     """Forward exact worktree safe.directory Git env entries through Codex shell_environment_policy.set."""
     safe_dirs = worktree_safe_git_dirs(worktree, cwd)
@@ -576,61 +640,52 @@ def apply_worktree_git_safe_dirs(
         raw = raw.strip()
         if raw.startswith('"') and raw.endswith('"'):
             try:
-                val = json.loads(raw)
-                return str(val)
+                return str(json.loads(raw))
             except json.JSONDecodeError:
                 pass
         return raw
 
     prefix = "shell_environment_policy.set."
-    count_arg_index: int | None = None
-    existing_count = 0
-    existing_keys: dict[int, str] = {}
-    existing_vals: dict[int, str] = {}
+    cmd_inherit: str | None = None
+    cmd_git_env: dict[str, str] = {}
+    git_override_positions: list[int] = []
 
     i = 0
     while i < len(cmd) - 1:
         if cmd[i] == "-c":
             arg = cmd[i + 1]
             key_part, sep, raw_val = arg.partition("=")
-            if sep and key_part.startswith(prefix):
-                env_name = key_part[len(prefix):]
-                if env_name == "GIT_CONFIG_COUNT":
-                    count_arg_index = i + 1
-                    try:
-                        existing_count = max(0, int(parse_literal(raw_val)))
-                    except ValueError:
-                        existing_count = 0
-                elif m := re.fullmatch(r"GIT_CONFIG_KEY_([0-9]+)", env_name):
-                    existing_keys[int(m.group(1))] = parse_literal(raw_val)
-                elif m := re.fullmatch(r"GIT_CONFIG_VALUE_([0-9]+)", env_name):
-                    existing_vals[int(m.group(1))] = parse_literal(raw_val)
+            if sep:
+                if key_part == "shell_environment_policy.inherit":
+                    cmd_inherit = parse_literal(raw_val).strip().lower()
+                elif key_part.startswith(prefix):
+                    env_name = key_part[len(prefix):]
+                    if env_name == "GIT_CONFIG_COUNT" or re.fullmatch(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+", env_name):
+                        cmd_git_env[env_name] = parse_literal(raw_val)
+                        git_override_positions.append(i)
             i += 2
             continue
         i += 1
 
-    existing_safe = {
-        existing_vals[idx]
-        for idx, k in existing_keys.items()
-        if k == "safe.directory" and idx in existing_vals
-    }
-    next_idx = max([existing_count, *(idx + 1 for idx in (*existing_keys, *existing_vals))], default=0)
-    added: list[tuple[str, str]] = []
-    for posix in safe_dirs:
-        if posix in existing_safe:
-            continue
-        added.append((f"GIT_CONFIG_KEY_{next_idx}", "safe.directory"))
-        added.append((f"GIT_CONFIG_VALUE_{next_idx}", posix))
-        existing_safe.add(posix)
-        next_idx += 1
+    effective_inherit = (cmd_inherit or (inherit_policy or "").strip().lower())
+    effective_git_map: dict[str, str] = {}
+    if effective_inherit not in {"core", "none"}:
+        src_env = os.environ if base_env is None else base_env
+        for k, v in src_env.items():
+            if k == "GIT_CONFIG_COUNT" or re.fullmatch(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+", k):
+                effective_git_map[k] = str(v)
+    if isinstance(profile_env_set, Mapping):
+        for k, v in profile_env_set.items():
+            if isinstance(k, str) and (k == "GIT_CONFIG_COUNT" or re.fullmatch(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+", k)):
+                effective_git_map[k] = str(v)
+    effective_git_map.update(cmd_git_env)
 
-    if not added:
-        return
+    base_entries = _read_git_config_entries(effective_git_map)
+    merged_entries = _merge_git_config_safe_dirs(base_entries, safe_dirs)
 
-    if count_arg_index is not None:
-        cmd[count_arg_index] = f"{prefix}GIT_CONFIG_COUNT={codex_catalog.to_toml_literal(str(next_idx))}"
-    else:
-        added.append(("GIT_CONFIG_COUNT", str(next_idx)))
+    # Remove stale GIT_CONFIG_* shell_environment_policy.set pairs before writing the clean contiguous sequence.
+    for pos in reversed(git_override_positions):
+        del cmd[pos:pos + 2]
 
     insert_at = len(cmd)
     for flag in ("-s", "-C"):
@@ -639,9 +694,12 @@ def apply_worktree_git_safe_dirs(
             break
         except ValueError:
             continue
+
     injected: list[str] = []
-    for env_key, env_val in added:
-        injected.extend(["-c", f"{prefix}{env_key}={codex_catalog.to_toml_literal(env_val)}"])
+    for idx, (cfg_key, cfg_val) in enumerate(merged_entries):
+        injected.extend(["-c", f"{prefix}GIT_CONFIG_KEY_{idx}={codex_catalog.to_toml_literal(cfg_key)}"])
+        injected.extend(["-c", f"{prefix}GIT_CONFIG_VALUE_{idx}={codex_catalog.to_toml_literal(cfg_val)}"])
+    injected.extend(["-c", f"{prefix}GIT_CONFIG_COUNT={codex_catalog.to_toml_literal(str(len(merged_entries)))}"])
     cmd[insert_at:insert_at] = injected
 
 
@@ -775,66 +833,78 @@ def is_structured_handoff_text(text: str) -> bool:
     return isinstance(obj, dict) and ("status" in obj or any(key in obj for key in _HANDOFF_SUMMARIES))
 
 
-def format_handoff_list_item(item: Any) -> str:
-    """Format a handoff list entry (string, scalar, or structured dict) as compact readable text."""
+_MAX_HANDOFF_FORMAT_DEPTH = 12
+
+
+def format_handoff_list_item(
+    item: Any,
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> str:
+    """Format a handoff list entry (string, scalar, list, or structured dict) with bounded recursion."""
     if item is None:
         return ""
     if isinstance(item, str):
         return item.strip()
-    if isinstance(item, dict):
-        if not item:
-            return ""
-
-        def _val_text(val: Any) -> str:
-            if val is None:
-                return ""
-            if isinstance(val, str):
-                return val.strip()
-            if isinstance(val, list):
-                parts = [p for sub in val if (p := format_handoff_list_item(sub))]
+    if isinstance(item, (list, tuple, dict)):
+        if _depth >= _MAX_HANDOFF_FORMAT_DEPTH:
+            return "[...]"
+        seen = set() if _seen is None else _seen
+        obj_id = id(item)
+        if obj_id in seen:
+            return "[...]"
+        seen.add(obj_id)
+        try:
+            if isinstance(item, (list, tuple)):
+                parts = [p for sub in item if (p := format_handoff_list_item(sub, _depth=_depth + 1, _seen=seen))]
                 return ", ".join(parts)
-            if isinstance(val, dict):
-                return format_handoff_list_item(val)
-            return str(val).strip()
+            if not item:
+                return ""
 
-        used: set[str] = set()
+            def _val_text(val: Any) -> str:
+                return format_handoff_list_item(val, _depth=_depth + 1, _seen=seen)
 
-        def _take(*keys: str) -> str:
-            for key in keys:
-                if key in item and key not in used:
-                    used.add(key)
-                    txt = _val_text(item[key])
-                    if txt:
-                        return txt
-            return ""
+            used: set[Any] = set()
 
-        segments: list[str] = []
-        prefix_parts: list[str] = []
-        ident = _take("id", "index", "number", "no")
-        if ident:
-            prefix_parts.append(f"#{ident}" if not ident.startswith("#") else ident)
-        loc = _take("file", "path", "location", "where")
-        if loc:
-            prefix_parts.append(f"[{loc}]")
-        main_txt = _take("summary", "title", "issue", "risk", "problem", "description", "message", "text", "detail")
-        lead = " ".join((*prefix_parts, main_txt)).strip()
-        if lead:
-            segments.append(lead)
-        for label, keys in (
-            ("conflict", ("conflict", "mismatch", "sides")),
-            ("options", ("options", "choices")),
-            ("decision", ("decision", "decision_needed", "question", "action", "needed", "recommendation")),
-        ):
-            val = _take(*keys)
-            if val:
-                segments.append(f"{label}: {val}")
-        for key, val in item.items():
-            if key in used:
-                continue
-            txt = _val_text(val)
-            if txt:
-                segments.append(f"{key}: {txt}")
-        return " | ".join(segments)
+            def _take(*keys: str) -> str:
+                for key in keys:
+                    if key in item and key not in used:
+                        used.add(key)
+                        txt = _val_text(item[key])
+                        if txt:
+                            return txt
+                return ""
+
+            segments: list[str] = []
+            prefix_parts: list[str] = []
+            ident = _take("id", "index", "number", "no")
+            if ident:
+                prefix_parts.append(f"#{ident}" if not ident.startswith("#") else ident)
+            loc = _take("file", "path", "location", "where")
+            if loc:
+                prefix_parts.append(f"[{loc}]")
+            main_txt = _take("summary", "title", "issue", "risk", "problem", "description", "message", "text", "detail")
+            lead = " ".join((*prefix_parts, main_txt)).strip()
+            if lead:
+                segments.append(lead)
+            for label, keys in (
+                ("conflict", ("conflict", "mismatch", "sides")),
+                ("options", ("options", "choices")),
+                ("decision", ("decision", "decision_needed", "question", "action", "needed", "recommendation")),
+            ):
+                val = _take(*keys)
+                if val:
+                    segments.append(f"{label}: {val}")
+            for key, val in item.items():
+                if key in used:
+                    continue
+                txt = _val_text(val)
+                if txt:
+                    segments.append(f"{key}: {txt}")
+            return " | ".join(segments)
+        finally:
+            seen.discard(obj_id)
     return str(item).strip()
 
 
@@ -2506,7 +2576,10 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
         )
         cwd = Path(worktree_info["path"])
         relocate_command_cwd(cmd, initial_cwd, cwd)
-        apply_worktree_git_safe_dirs(cmd, worktree_info, cwd)
+        inherit_policy, profile_env_set = extract_shell_env_policy(resolved)
+        apply_worktree_git_safe_dirs(
+            cmd, worktree_info, cwd, inherit_policy=inherit_policy, profile_env_set=profile_env_set,
+        )
         emit_progress(
             args.quiet,
             f"worktree={worktree_info['path']} (branch={worktree_info['branch']})",

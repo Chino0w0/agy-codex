@@ -4,10 +4,12 @@ All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
 ## v1.6.2
 
-- Fixed interactive Sidecar workbench `HTTP 403` errors when Antigravity loads the Sidecar webview via `http://localhost:<port>` or a same-origin host gateway proxy, while keeping strict Bearer token auth and cross-site origin rejection.
-- Prevented Windows restricted-sandbox `msedge.exe` desktop crash dialogs (`0x80000003`) by prohibiting headless Chromium launches in `SUBAGENT_ROLE_PREFIX` / `NESTED_SUBAGENT_PREFIX` (and dispatch rules) and skipping the headless browser smoke test in `tests/test_sidecar.py` when running inside a Windows Codex sandbox.
-- Forwarded exact worktree/repository `safe.directory` entries (`path`, `base_repo`, `git_common_dir`) via both worker process env and Codex `shell_environment_policy.set` so `git status` inside Windows worktrees no longer fails with `dubious ownership`.
-- Updated `list_codex_models` `Quick call:` to list active presets (including `adversarial-review`) and `show_codex_progress`, formatted structured object items in `risks` cleanly instead of raw Python dicts, and stopped labeling expected `blocked` / `partial` states as `health: error`.
+- Fixed interactive Sidecar workbench `HTTP 403` errors when Antigravity loads the Sidecar webview via `http://localhost:<port>` (plus optional host-configured `ANTIGRAVITY_SIDECAR_ALLOWED_ORIGINS`), normalized port/scheme checks cleanly, and rejected malformed or untrusted cross-site origins.
+- Prevented Windows restricted-sandbox `msedge.exe` desktop crash dialogs (`0x80000003`) by prohibiting headless Chromium launches in `SUBAGENT_ROLE_PREFIX` / `NESTED_SUBAGENT_PREFIX` (and dispatch rules), migrating pre-`v1.6.2` stock `worker.config.toml` headers cleanly without duplication, and skipping the headless browser smoke test on Windows by default (opt-in via `AGY_CODEX_RUN_BROWSER_TESTS=1` on a trusted host).
+- Forwarded exact worktree/repository `safe.directory` entries (`path`, `base_repo`, `git_common_dir`) via both worker process env and Codex `shell_environment_policy.set` while honoring valid `GIT_CONFIG_COUNT` bounds, `safe.directory=""` resets, and `shell_environment_policy.inherit` precedence so `git status` inside Windows worktrees works reliably without overwriting user Git settings.
+- Updated `list_codex_models` `Quick call:` to list active presets (including `adversarial-review`) and `show_codex_progress`, bounded handoff `risks` formatting against deep recursion while formatting structured objects/lists cleanly, stopped labeling expected `blocked` / `partial` states as `health: error`, and aligned resumable vs non-resumable next-step guidance.
+- Hardened Windows cross-process cancel verification (`terminate_verified_process` now confirms the verified process handle exits) and synced `1.6.2` across `app.html`, `progress.html`, servers, and docs.
+- Upgrade note: Because the built-in Windows sandbox developer instruction changed, `reply` / `retry` on sessions frozen before `v1.6.2` may return `policy_changed`; use Edit and Create or start a new task to continue.
 
 ## v1.6.1
 

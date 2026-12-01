@@ -151,13 +151,12 @@ def build_worker_developer_instructions(
                 custom = flat[len(stock):].strip()
                 break
         else:
-            if ("SUBAGENT ROLE DECLARATION" in flat and "immediately return" in flat
-                    and "SINGLE-PASS PRECHECK" not in flat):
-                # 旧原厂段落是单行，优先用稳定的交接句分隔，以保留用户在后面追加的内容。
+            if flat.startswith("[SUBAGENT ROLE DECLARATION"):
+                # 旧版原厂前缀统一用稳定的交接句截断，避免升级后同时出现新旧两份身份声明，并保留用户追加段落。
                 legacy_end = _LEGACY_HANDOFF_END.search(flat)
                 if legacy_end:
                     custom = flat[legacy_end.end():].strip()
-                else:
+                elif "immediately return" in flat and "SINGLE-PASS PRECHECK" not in flat:
                     custom = custom.partition("\n")[2].strip()
     return " ".join(f"{policy} {custom or ''} {extra_instructions or ''}".split())
 

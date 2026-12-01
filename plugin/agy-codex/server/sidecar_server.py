@@ -298,11 +298,57 @@ def _snapshot_filters(query: str) -> tuple[str | None, bool]:
     return parent, closed == "1"
 
 
+def _normalize_origin(raw: str | None) -> tuple[str, str, int] | None:
+    """Normalize an HTTP(S) Origin into (scheme, host, effective_port), rejecting malformed or non-origin values."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or text.lower() == "null":
+        return None
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if (
+        scheme not in {"http", "https"}
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    effective_port = port if port is not None else (80 if scheme == "http" else 443)
+    if not (1 <= effective_port <= 65535):
+        return None
+    return scheme, host, effective_port
+
+
+def _configured_allowed_origins() -> frozenset[tuple[str, str, int]]:
+    """Read optional host-configured trusted external origins from startup environment."""
+    raw = ",".join(
+        part
+        for key in ("ANTIGRAVITY_SIDECAR_ALLOWED_ORIGINS", "ANTIGRAVITY_SIDECAR_ORIGIN")
+        if (part := os.environ.get(key, "").strip())
+    )
+    allowed: set[tuple[str, str, int]] = set()
+    for item in raw.split(","):
+        normalized = _normalize_origin(item)
+        if normalized is not None:
+            allowed.add(normalized)
+    return frozenset(allowed)
+
+
 class SidecarHTTPServer(ThreadingHTTPServer):
     def __init__(self, port: int, token: str, data_dir: Path) -> None:
         self.data_dir = data_dir
         self.token = token.encode("utf-8", errors="surrogateescape")
         self.session = hmac.new(secrets.token_bytes(32), self.token, hashlib.sha256).hexdigest()
+        self.extra_allowed_origins = _configured_allowed_origins()
         super().__init__(("127.0.0.1", port), Handler)
         self.manager = mcp_server.RunManager(data_dir, claim_storage=_ownership_receipt(data_dir) is not None)
         self.mcp_server = mcp_server.McpServer(self.manager)
@@ -406,44 +452,19 @@ class Handler(BaseHTTPRequestHandler):
         origins = self.headers.get_all("Origin")
         if not origins or len(origins) != 1:
             return False
-        origin = origins[0].strip()
-        if not origin or origin.lower() == "null":
+        normalized = _normalize_origin(origins[0])
+        if normalized is None:
             return False
-        # When Fetch Metadata is present, reject cross-site or cross-origin browser fetches.
+        # When browser Fetch Metadata is present, require an exact same-origin fetch.
         fetch_sites = self.headers.get_all("Sec-Fetch-Site")
         if fetch_sites:
             if len(fetch_sites) != 1 or fetch_sites[0].strip().lower() != "same-origin":
                 return False
-        port = self.server.server_port
-        if origin in {f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"}:
+        scheme, host, port = normalized
+        if scheme == "http" and port == self.server.server_port and host in {"127.0.0.1", "localhost", "::1"}:
             return True
-        # Allow Antigravity's loopback or remote per-sidecar gateway when browser Fetch Metadata
-        # confirms same-origin and Origin matches X-Forwarded-Host or a loopback proxy.
-        if fetch_sites and fetch_sites[0].strip().lower() == "same-origin":
-            parsed = urlsplit(origin)
-            if (
-                parsed.scheme in {"http", "https"}
-                and parsed.netloc
-                and not parsed.username
-                and not parsed.password
-                and not parsed.path
-                and not parsed.query
-                and not parsed.fragment
-            ):
-                fwd_hosts = [h.strip().lower() for h in (self.headers.get_all("X-Forwarded-Host") or []) if h and h.strip()]
-                if len(fwd_hosts) == 1 and parsed.netloc.lower() == fwd_hosts[0]:
-                    return True
-                hosts = [h.strip().lower() for h in (self.headers.get_all("Host") or []) if h and h.strip()]
-                loopback_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
-                if (
-                    parsed.scheme == "http"
-                    and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-                    and parsed.port is not None
-                    and len(hosts) == 1
-                    and hosts[0] in loopback_hosts
-                ):
-                    return True
-        return False
+        # Additional external/proxy origins must come from host startup config, never untrusted request headers.
+        return normalized in self.server.extra_allowed_origins
 
     def do_POST(self) -> None:
         if self.requestline.split()[1] != "/api/tool":
