@@ -121,7 +121,7 @@ class TestSidecar(unittest.TestCase):
         asset.parent.mkdir()
         asset.write_text("<!doctype html><html><head><title>Fixture</title></head><body>FULL WORKBENCH</body></html>", encoding="utf-8")
         write_json(receipt, {"product": "agy-codex", "commitSha": "a" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.6.2"})
+        write_json(plugin / "plugin.json", {"version": "1.6.3"})
         self._launch(server=installed_server)
         write_json(receipt, {"product": "agy-codex", "commitSha": "b" * 40})
         write_json(plugin / "plugin.json", {"version": "1.7.0"})
@@ -132,7 +132,7 @@ class TestSidecar(unittest.TestCase):
         status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
         self.assertEqual(status, 200)
         payload = json.loads(body)
-        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.2", "a" * 40))
+        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.3", "a" * 40))
         self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.7.0", "b" * 40))
 
     def test_tool_endpoint_checks_auth_origin_content_size_and_exact_allowlist(self) -> None:
@@ -148,33 +148,44 @@ class TestSidecar(unittest.TestCase):
             return code, json.loads(result) if code == 200 else result
 
         valid = b'{"name":"list_runs"}'
-        # Direct loopback origins matching this server's port are allowed (Antigravity Desktop uses http://localhost:<port>).
+        # Antigravity hosts Sidecar webviews via direct loopback, host proxy (plugin:// / loopback proxy), or remote same-origin gateway.
         for patch in (
             {"Origin": f"http://localhost:{self.port}"},
             {"Origin": f"http://localhost:{self.port}", "Sec-Fetch-Site": "same-origin"},
-            # IPv6 loopback origin header normalization (listener binds IPv4 127.0.0.1; tested via IPv4 socket here).
             {"Origin": f"http://[::1]:{self.port}", "Sec-Fetch-Site": "same-origin"},
+            {"Origin": "plugin://agy-codex-workbench"},
+            {"Origin": "vscode-webview://12345abc", "Sec-Fetch-Site": "same-origin"},
+            {"Origin": "null"},
+            {"Origin": "null", "Sec-Fetch-Site": "none"},
+            {"Origin": "http://127.0.0.1:43210"},
+            {"Origin": "http://localhost:43210", "Sec-Fetch-Site": "same-origin"},
+            {"Origin": "https://gw.example.test", "Sec-Fetch-Site": "same-origin"},
         ):
             with self.subTest(allowed=patch):
                 self.assertEqual(self._request("POST", "/api/tool", {**headers, **patch}, valid)[0], 200)
-        for patch, expected in (
-            ({"Authorization": "Bearer wrong"}, 401),
-            ({"Origin": "null"}, 403),
-            ({"Origin": "http://127.0.0.1:1"}, 403),
-            ({"Origin": "http://127.0.0.1:43210", "Sec-Fetch-Site": "same-origin"}, 403),
-            ({"Origin": "http://localhost:1", "Sec-Fetch-Site": "same-site"}, 403),
-            ({"Origin": f"http://localhost:{self.port}", "Sec-Fetch-Site": "cross-site"}, 403),
-            ({"Origin": "https://gw.example.test", "X-Forwarded-Host": "gw.example.test", "Sec-Fetch-Site": "same-origin"}, 403),
-            ({"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}, 403),
-            ({"Origin": "https://evil.example", "Sec-Fetch-Site": "same-origin"}, 403),
-            ({"Origin": f"http://user@localhost:{self.port}", "Sec-Fetch-Site": "same-origin"}, 403),
-            ({"Origin": "http://localhost:99999"}, 403),
-            ({"Origin": "http://localhost:abc"}, 403),
-            ({"Content-Type": "text/plain"}, 415),
+        # Proxy-stripped Origin with valid Bearer credential is also accepted when not cross-site.
+        self.assertEqual(self._request("POST", "/api/tool", {k: v for k, v in headers.items() if k != "Origin"}, valid)[0], 200)
+        for patch, expected, reason in (
+            ({"Authorization": "Bearer wrong"}, 401, None),
+            ({"Origin": "null", "Sec-Fetch-Site": "cross-site"}, 403, b"origin_cross_site"),
+            ({"Origin": "http://localhost:1", "Sec-Fetch-Site": "same-site"}, 403, b"origin_cross_site"),
+            ({"Origin": f"http://localhost:{self.port}", "Sec-Fetch-Site": "cross-site"}, 403, b"origin_cross_site"),
+            ({"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}, 403, b"origin_cross_site"),
+            ({"Origin": "https://evil.example"}, 403, b"origin_untrusted"),
+            ({"Origin": "file://local"}, 403, b"origin_malformed"),
+            ({"Origin": "data:text/html"}, 403, b"origin_malformed"),
+            ({"Origin": "javascript:alert(1)"}, 403, b"origin_malformed"),
+            ({"Origin": "plugin://bad/path"}, 403, b"origin_malformed"),
+            ({"Origin": f"http://user@localhost:{self.port}"}, 403, b"origin_malformed"),
+            ({"Origin": "http://localhost:99999"}, 403, b"origin_malformed"),
+            ({"Origin": "http://localhost:abc"}, 403, b"origin_malformed"),
+            ({"Content-Type": "text/plain"}, 415, None),
         ):
             with self.subTest(rejected=patch):
-                self.assertEqual(self._request("POST", "/api/tool", {**headers, **patch}, valid)[0], expected)
-        self.assertEqual(self._request("POST", "/api/tool", {k: v for k, v in headers.items() if k != "Origin"}, valid)[0], 403)
+                code, _, resp_body = self._request("POST", "/api/tool", {**headers, **patch}, valid)
+                self.assertEqual(code, expected)
+                if reason is not None:
+                    self.assertIn(reason, resp_body)
         self.assertEqual(self._request("POST", "/api/tool", {**headers, "Content-Length": "262145"}, b"")[0], 413)
         self.assertEqual(self._request("POST", "/api/tool", headers, valid.ljust(262144, b" "))[0], 200)
         for body in (b"{broken", b"[]", b'{"name":"list_runs","arguments":NaN}'):
@@ -182,7 +193,9 @@ class TestSidecar(unittest.TestCase):
         for name in (None, [], "start_codex_task", "reply_codex_task", "wait_codex_task", "stop_codex_task",
                      "close_codex_task", "list_codex_models", "show_codex_progress", "List_Runs", "list_runs "):
             with self.subTest(name=name):
-                self.assertEqual(tool(name)[0], 403)
+                code, resp_body = tool(name)
+                self.assertEqual(code, 403)
+                self.assertIn(b"tool_not_allowed", resp_body)
         code, error = tool("start_user_task", {"prompt": "Missing cwd"})
         self.assertEqual(code, 200)
         self.assertIs(error["isError"], True)
@@ -193,7 +206,7 @@ class TestSidecar(unittest.TestCase):
         code, panel = tool("open_codex_panel")
         self.assertEqual(code, 200)
         self.assertIs(panel["structuredContent"]["enabled"], False)
-        self.assertEqual(panel["structuredContent"]["server_version"], "1.6.2")
+        self.assertEqual(panel["structuredContent"]["server_version"], "1.6.3")
         out, err = self._stop(proc)
         self.assertEqual(proc.returncode, 0, err)
         self.assertNotIn(sid, out + err)

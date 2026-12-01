@@ -39,7 +39,7 @@ import codex_catalog  # noqa: E402
 import codex_updater  # noqa: E402
 import mcp_server  # noqa: E402
 
-SERVER_VERSION = "1.6.2"
+SERVER_VERSION = "1.6.3"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 SIDECAR_ALLOWED_TOOLS = frozenset({
@@ -448,23 +448,58 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
 
-    def _is_allowed_origin(self) -> bool:
-        origins = self.headers.get_all("Origin")
-        if not origins or len(origins) != 1:
-            return False
-        normalized = _normalize_origin(origins[0])
-        if normalized is None:
-            return False
-        # When browser Fetch Metadata is present, require an exact same-origin fetch.
+    def _origin_rejection_reason(self) -> str | None:
+        """Defense-in-depth browser origin check for Bearer-authenticated /api/tool requests.
+
+        Primary auth is a 256-bit per-boot Bearer/x-sidecar-token credential (no cookies,
+        no CORS ACAO headers, OPTIONS -> 405, Content-Type: application/json required).
+        Antigravity hosts sidecar panes via direct loopback, a local host proxy (e.g. plugin://
+        or another loopback port), or a remote per-sidecar gateway.
+        """
         fetch_sites = self.headers.get_all("Sec-Fetch-Site")
+        site = ""
         if fetch_sites:
-            if len(fetch_sites) != 1 or fetch_sites[0].strip().lower() != "same-origin":
-                return False
-        scheme, host, port = normalized
-        if scheme == "http" and port == self.server.server_port and host in {"127.0.0.1", "localhost", "::1"}:
-            return True
-        # Additional external/proxy origins must come from host startup config, never untrusted request headers.
-        return normalized in self.server.extra_allowed_origins
+            if len(fetch_sites) != 1:
+                return "origin_cross_site"
+            site = fetch_sites[0].strip().lower()
+            if site not in {"same-origin", "none"}:
+                return "origin_cross_site"
+
+        origins = self.headers.get_all("Origin")
+        if not origins:
+            return None
+        if len(origins) != 1:
+            return "origin_malformed"
+        raw_origin = origins[0].strip()
+        if not raw_origin:
+            return "origin_malformed"
+        if raw_origin.lower() == "null":
+            # Unregistered Electron custom schemes (e.g. plugin://) can emit Origin: null on same-origin fetch.
+            return None
+
+        scheme_prefix, sep, rest = raw_origin.partition("://")
+        if sep and scheme_prefix.lower() not in {"http", "https"}:
+            lower_scheme = scheme_prefix.lower()
+            if (
+                lower_scheme not in {"file", "data", "javascript", "blob", "about", "ftp"}
+                and re.fullmatch(r"[a-z][a-z0-9+.-]{0,31}", lower_scheme)
+                and rest
+                and not any(ch in rest for ch in " \t\r\n/?#@")
+            ):
+                return None
+            return "origin_malformed"
+
+        normalized = _normalize_origin(raw_origin)
+        if normalized is None:
+            return "origin_malformed"
+        scheme, host, _port = normalized
+        if scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}:
+            return None
+        if normalized in self.server.extra_allowed_origins:
+            return None
+        if site == "same-origin":
+            return None
+        return "origin_untrusted"
 
     def do_POST(self) -> None:
         if self.requestline.split()[1] != "/api/tool":
@@ -473,8 +508,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authenticated():
             self.send_error(401)
             return
-        if not self._is_allowed_origin():
-            self.send_error(403)
+        if reason := self._origin_rejection_reason():
+            self._respond(403, f"Forbidden: {reason}\n".encode("ascii"))
             return
         content_types = self.headers.get_all("Content-Type", [])
         if len(content_types) != 1 or content_types[0].partition(";")[0].strip().lower() != "application/json":
@@ -501,7 +536,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         tool = body.get("name")
         if not isinstance(tool, str) or tool not in SIDECAR_ALLOWED_TOOLS:
-            self.send_error(403)
+            self._respond(403, b"Forbidden: tool_not_allowed\n")
             return
         try:
             arguments = body.get("arguments", {})
