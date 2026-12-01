@@ -2,6 +2,13 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.6.2
+
+- Fixed interactive Sidecar workbench `HTTP 403` errors when Antigravity loads the Sidecar webview via `http://localhost:<port>` or a same-origin host gateway proxy, while keeping strict Bearer token auth and cross-site origin rejection.
+- Prevented Windows restricted-sandbox `msedge.exe` desktop crash dialogs (`0x80000003`) by prohibiting headless Chromium launches in `SUBAGENT_ROLE_PREFIX` / `NESTED_SUBAGENT_PREFIX` (and dispatch rules) and skipping the headless browser smoke test in `tests/test_sidecar.py` when running inside a Windows Codex sandbox.
+- Forwarded exact worktree/repository `safe.directory` entries (`path`, `base_repo`, `git_common_dir`) via both worker process env and Codex `shell_environment_policy.set` so `git status` inside Windows worktrees no longer fails with `dubious ownership`.
+- Updated `list_codex_models` `Quick call:` to list active presets (including `adversarial-review`) and `show_codex_progress`, formatted structured object items in `risks` cleanly instead of raw Python dicts, and stopped labeling expected `blocked` / `partial` states as `health: error`.
+
 ## v1.6.1
 
 - Fixed three real-world runtime bugs: `reply_codex_task` now uses per-thread `reply_token` verification when Antigravity runs MCP in single-process mode without `ANTIGRAVITY_CONVERSATION_ID`; image attachments use `--image=<path>` so `codex exec` / `exec resume` no longer misread stdin `-` as a second image; non-OpenAI gateways (such as DeepSeek) now tolerate Markdown code fences, status aliases, and plain-text outputs on `exit_code=0` without misclassifying successful runs as errors.

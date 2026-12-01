@@ -49,7 +49,7 @@ import codex_run  # noqa: E402
 import codex_telemetry  # noqa: E402
 import codex_updater  # noqa: E402
 
-SERVER_VERSION = "1.6.1"
+SERVER_VERSION = "1.6.2"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 
@@ -74,7 +74,7 @@ _ERROR_LINE_RE = re.compile(
     r"error:|fatal:|invalid|denied|not found|traceback", re.IGNORECASE,
 )
 _ISSUE_STATUSES = frozenset({"error", "blocked", "partial", "cancelled"})
-_ERROR_STATUSES = _ISSUE_STATUSES - {"cancelled"}
+_ERROR_STATUSES = frozenset({"error"})
 
 
 def _run_health(status: str, last_activity_at: float, loop_reason: str | None,
@@ -143,6 +143,9 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
     default_label = compliant_default or (
         "(Codex account default)" if account_default else "(none - ask user to pick from Available Models below)"
     )
+    presets = payload.get("presets") or {}
+    preset_names = [str(k) for k, v in presets.items() if isinstance(v, dict)]
+    preset_hint = "|".join(preset_names) if preset_names else "coding|explore|frontend|review|adversarial-review|debug|fast"
     lines = [
         "# Agy Codex Dispatch Brief",
         (
@@ -154,8 +157,8 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
             f"(provider={eff_prov}, effort={eff_effort}, config_mode={cfg_mode})"
         ),
         (
-            'Quick call: start_codex_task(prompt=..., cwd=..., preset="coding|explore|frontend|review|debug|fast") '
-            '-> open_codex_panel(tab="subagents", run_id=...) -> wait_codex_task(run_id=..., timeout=120) '
+            f'Quick call: start_codex_task(prompt=..., cwd=..., preset="{preset_hint}") '
+            '-> show_codex_progress(run_ids=[...]) -> wait_codex_task(run_id=..., timeout=120) '
             "-> close_codex_task(run_id=...)"
         ),
         "",
@@ -163,7 +166,6 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
          "Presets (omit model to inherit compliant default):" if compliant_default or account_default else "Presets:"),
     ]
 
-    presets = payload.get("presets") or {}
     for pname, pobj in presets.items():
         if not isinstance(pobj, dict):
             continue
@@ -298,6 +300,10 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
     if health != "healthy":
         reason = r.get("health_reason")
         out.append(f"  health: {health}" + (f" ({reason})" if reason else ""))
+    elif status == "blocked":
+        out.append("  attention: awaiting parent decision (reply via reply_codex_task)")
+    elif status == "partial":
+        out.append("  attention: partial delivery (review and follow up via reply_codex_task)")
     if status == "running":
         for recent in (r.get("recent_errors") or [])[-2:]:
             out.append(f"  recent_error: {recent}")
@@ -318,7 +324,11 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
             failed_cmds = [str(v.get("command") or "") for v in verifs if not v.get("passed") and v.get("command")]
             fail_note = f" (failed: {', '.join(failed_cmds[:3])})" if failed_cmds else ""
             out.append(f"  verification: {passed_cnt}/{len(verifs)} passed{fail_note}")
-        risks = [str(rk).strip() for rk in (res["risks"] if isinstance(res.get("risks"), list) else []) if str(rk).strip()]
+        risks = [
+            formatted
+            for rk in (res["risks"] if isinstance(res.get("risks"), list) else [])
+            if (formatted := codex_run.format_handoff_list_item(rk))
+        ]
         if risks:
             shown = risks if status in ("blocked", "partial") else risks[:10]
             remaining = len(risks) - len(shown)
@@ -1282,6 +1292,8 @@ class RunManager:
                 except (OSError, ValueError, RuntimeError):
                     codex_run.rollback_new_worktree(worktree_info)
                     raise
+            if worktree_info is not None:
+                codex_run.apply_worktree_git_safe_dirs(cmd, worktree_info, cwd)
 
             state = RunState(
                 run_id=run_id,
@@ -1540,6 +1552,7 @@ class RunManager:
                 "env": codex_run.build_worker_env(
                     codex_run.get_codex_home(self.codex_home), self.data_dir, Path(state.cwd),
                     runtime_codex_home=state.runtime_codex_home,
+                    worktree=state.worktree,
                 ),
             }
             if os.name == "nt":
@@ -1581,7 +1594,7 @@ class RunManager:
                 while open_pipes or proc.poll() is None:
                     now = time.monotonic()
                     if now >= next_cancel_poll and proc.poll() is None:
-                        next_cancel_poll = now + 0.4
+                        next_cancel_poll = now + 0.15
                         if flag := codex_run.read_run_cancellation(state_path):
                             with state.lock:
                                 state.status = "cancelled"
@@ -2228,7 +2241,6 @@ class RunManager:
             message = "Cancelled by user." if verified else unverified_message
             now_ts = time.time()
             flag = self._write_cancel_flag(run_id, message, now_ts)
-            deadline = time.monotonic() + 0.6
             codex_run.apply_run_cancellation(persisted, flag)
             max_event_seq = max(
                 (int(ev.get("seq", 0)) for ev in self._read_persisted_events(run_id)),
@@ -2251,6 +2263,7 @@ class RunManager:
                 pass
 
         if verified:
+            deadline = time.monotonic() + 1.5
             while codex_run.has_process_identity(pid, create_time):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

@@ -27,7 +27,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 
 SERVER_DIR = Path(__file__).resolve().parent
@@ -39,7 +39,7 @@ import codex_catalog  # noqa: E402
 import codex_updater  # noqa: E402
 import mcp_server  # noqa: E402
 
-SERVER_VERSION = "1.6.1"
+SERVER_VERSION = "1.6.2"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 SIDECAR_ALLOWED_TOOLS = frozenset({
@@ -402,6 +402,49 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
 
+    def _is_allowed_origin(self) -> bool:
+        origins = self.headers.get_all("Origin")
+        if not origins or len(origins) != 1:
+            return False
+        origin = origins[0].strip()
+        if not origin or origin.lower() == "null":
+            return False
+        # When Fetch Metadata is present, reject cross-site or cross-origin browser fetches.
+        fetch_sites = self.headers.get_all("Sec-Fetch-Site")
+        if fetch_sites:
+            if len(fetch_sites) != 1 or fetch_sites[0].strip().lower() != "same-origin":
+                return False
+        port = self.server.server_port
+        if origin in {f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"}:
+            return True
+        # Allow Antigravity's loopback or remote per-sidecar gateway when browser Fetch Metadata
+        # confirms same-origin and Origin matches X-Forwarded-Host or a loopback proxy.
+        if fetch_sites and fetch_sites[0].strip().lower() == "same-origin":
+            parsed = urlsplit(origin)
+            if (
+                parsed.scheme in {"http", "https"}
+                and parsed.netloc
+                and not parsed.username
+                and not parsed.password
+                and not parsed.path
+                and not parsed.query
+                and not parsed.fragment
+            ):
+                fwd_hosts = [h.strip().lower() for h in (self.headers.get_all("X-Forwarded-Host") or []) if h and h.strip()]
+                if len(fwd_hosts) == 1 and parsed.netloc.lower() == fwd_hosts[0]:
+                    return True
+                hosts = [h.strip().lower() for h in (self.headers.get_all("Host") or []) if h and h.strip()]
+                loopback_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+                if (
+                    parsed.scheme == "http"
+                    and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+                    and parsed.port is not None
+                    and len(hosts) == 1
+                    and hosts[0] in loopback_hosts
+                ):
+                    return True
+        return False
+
     def do_POST(self) -> None:
         if self.requestline.split()[1] != "/api/tool":
             self._method_not_allowed()
@@ -409,7 +452,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authenticated():
             self.send_error(401)
             return
-        if self.headers.get_all("Origin") != [f"http://127.0.0.1:{self.server.server_port}"]:
+        if not self._is_allowed_origin():
             self.send_error(403)
             return
         content_types = self.headers.get_all("Content-Type", [])

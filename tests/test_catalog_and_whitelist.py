@@ -542,6 +542,11 @@ class TestCatalogAndWhitelist(unittest.TestCase):
             any(tok in prefix_lower for tok in ("reference", "context")),
             f"SUBAGENT_ROLE_PREFIX should instruct reading reference/context files: {prefix!r}",
         )
+        for name, text in (("SUBAGENT_ROLE_PREFIX", codex_catalog.SUBAGENT_ROLE_PREFIX),
+                           ("NESTED_SUBAGENT_PREFIX", codex_catalog.NESTED_SUBAGENT_PREFIX)):
+            low = text.lower()
+            self.assertIn("msedge.exe", low, f"{name} must prohibit headless Edge inside Windows restricted sandbox")
+            self.assertIn("chrome.exe", low, f"{name} must prohibit headless Chrome inside Windows restricted sandbox")
 
         git_keys = (
             "GIT_CONFIG_COUNT",

@@ -11,7 +11,7 @@
      3. 精确规格与接口契约（接口路径、字段类型、状态流转、文案/阈值常量）
      4. 改动范围与明确不做（白名单文件与 `non_goals`）
      5. 反脑补熔断：[SINGLE-PASS PRECHECK] 首次编辑前通读白名单锚点；业务规则不明、缺少前置条件或源码与契约冲突时立即停写，继续安全只读核查。一次交全编号裁决单，逐项列出文件位置、冲突双方和所需裁决。无交付报 `blocked`，有独立可验收成果报 `partial`，结束本轮待父级统一裁决。
-     6. 可机检验收标准（`acceptance_criteria` 与必跑验证命令）
+     6. 可机检验收标准（`acceptance_criteria` 与必跑验证命令；Windows 沙箱任务禁止要求 Codex 启动无头 `msedge.exe`/`chrome.exe` 做截图或渲染验证，真机渲染验收交由父级 `browser` 子代理完成）
 5. **契约先行并行、双超时分离与文件独占**：多模块并行改造前，主 Agent 必须先理解业务流并锁定共享接口契约，再将同一份契约与必读锚点文件（`context_files`）分发给各分支；利用 `max_concurrent_runs`（默认 5）并发推进并用 `wait_codex_task(run_ids=[...], wait_mode="any", timeout=120)` 滚动验收（单次 `wait_codex_task` 轮询上限固定为 120 秒以防 MCP 传输超时；`start_codex_task` 默认 `timeout=0` 不限总时长，由实时健康/卡死/循环监测与手动停止护航，禁止随意下调执行超时截断活跃任务）。写任务执行期间主 Agent 严禁同时修改同一组文件；涉及 2 个以上独立写任务并发时，必须各自传入唯一的 `worktree` 隔离分支。`wait_timed_out=true` 不等于任务失败，若返回 `health="stalled"` 或 `"loop_warning"` 则结合 `health_reason` / `recent_errors` 决定继续等待或 `stop_codex_task`，禁止重复派发同任务。
 6. **单卡监控与可选 Sidecar**：单个任务或一批并发任务派发后，调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，展示当前 Antigravity 会话的一张紧凑内联进度卡。用 `wait_codex_task` 滚动等待，不反复刷新进度卡。仅当 `start_codex_task` 或 `show_codex_progress` 明确回报 `sidecar_ready=true` 时，才在回复附上 `[打开 Agy Codex](sidecar://agy-codex/workbench/)` 胶囊。未就绪时继续走 MCP 工作流，不提示打开 Sidecar。
 7. **原线程裁决与验收**：收到 `blocked` 或 `partial` 的编号裁决单时，主 Agent 一次处理所有编号，通过 `reply_codex_task(run_id, prompt, request_id, reply_token=..., images?)` 在原线程回应并继续执行，不销毁重起。同一问题没有新证据或无进展时由主 Agent 接管，禁止盲目 R3。`partial` 表示未完成；主 Agent 必须亲自核对 `git diff`、变更文件与关键验证命令结果后再向用户汇报。

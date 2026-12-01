@@ -155,7 +155,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
     def test_protocol_and_visibility_separation(self) -> None:
         init = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-codex")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.6.1")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.6.2")
 
         tools_resp = self.server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
@@ -2323,7 +2323,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
             for name in ("open_codex_panel", "list_runs", "get_workbench_config", "get_update_status"):
                 with self.subTest(name=name):
                     payload = self._runtime_tool(name)
-                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.1", "a" * 40))
+                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.2", "a" * 40))
                     self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("2.0.0", "b" * 40))
 
     def test_actual_mcp_access_override_changes_frozen_policy_without_plaintext(self) -> None:
@@ -2776,6 +2776,83 @@ finally:
         after = self.manager.get_run_events(lag_id, since_seq=3)
         self.assertEqual(len(after["events"]), 1)
         self.assertEqual(after["events"][0]["seq"], 4)
+
+    def test_v162_hotfix_regressions(self) -> None:
+        # 1. list_codex_models Quick call reflects active presets (including adversarial-review) and show_codex_progress
+        models_resp = self.server._call_tool("list_codex_models", {})
+        brief = models_resp["content"][0]["text"]
+        quick_line = next(line for line in brief.splitlines() if line.startswith("Quick call:"))
+        self.assertIn("adversarial-review", quick_line)
+        self.assertIn("show_codex_progress", quick_line)
+        self.assertNotIn("open_codex_panel", quick_line)
+
+        # 2. Structured dict risks format cleanly & blocked/partial runs do NOT emit health: error
+        norm, _ = codex_run.normalize_handoff_payload(
+            None,
+            {
+                "status": "blocked",
+                "summary": "Need decision on API mode",
+                "risks": [
+                    {"id": 1, "file": "api.py:42", "conflict": "v1 vs v2", "decision": "pick schema"},
+                    {"message": "plain note"},
+                ],
+            },
+        )
+        self.assertEqual(norm["risks"], ["#1 [api.py:42] | conflict: v1 vs v2 | decision: pick schema", "plain note"])
+        for risk_text in norm["risks"]:
+            self.assertNotIn("{'", risk_text)
+
+        self.assertEqual(mcp_server._run_health("blocked", time.time(), None, time.time())[0], "healthy")
+        self.assertEqual(mcp_server._run_health("partial", time.time(), None, time.time())[0], "healthy")
+        self.assertEqual(mcp_server._run_health("error", time.time(), None, time.time())[0], "error")
+
+        blocked_digest = mcp_server.format_wait_or_status_brief({
+            "run_id": "20261201-120000-blk1",
+            "status": "blocked",
+            "health": "healthy",
+            "title": "Blocked task",
+            "result": {
+                "summary": "Waiting for decision",
+                "risks": [{"id": 2, "file": "mod.py:9", "issue": "ambiguous rule", "decision": "confirm"}],
+            },
+        })
+        self.assertNotIn("health: error", blocked_digest)
+        self.assertIn("attention: awaiting parent decision", blocked_digest)
+        self.assertIn("#2 [mod.py:9] ambiguous rule | decision: confirm", blocked_digest)
+        self.assertNotIn("{'", blocked_digest)
+
+        # 3. Worktree safe.directory forwarding preserves existing user GIT_CONFIG_* and keeps policy_fingerprint stable
+        wt_info = {
+            "path": str(self.root / "wt-path"),
+            "base_repo": str(self.workdir),
+            "git_common_dir": str(self.workdir / ".git"),
+        }
+        cmd = [
+            "codex", "exec", "--ignore-user-config",
+            "-c", 'shell_environment_policy.inherit="core"',
+            "-c", 'shell_environment_policy.set.GIT_CONFIG_COUNT="1"',
+            "-c", 'shell_environment_policy.set.GIT_CONFIG_KEY_0="core.autocrlf"',
+            "-c", 'shell_environment_policy.set.GIT_CONFIG_VALUE_0="false"',
+            "-s", "workspace-write", "-C", wt_info["path"], "-",
+        ]
+        codex_run.apply_worktree_git_safe_dirs(cmd, wt_info, Path(wt_info["path"]))
+        overrides = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-c"]
+        self.assertIn('shell_environment_policy.set.GIT_CONFIG_COUNT="4"', overrides)
+        self.assertIn('shell_environment_policy.set.GIT_CONFIG_KEY_0="core.autocrlf"', overrides)
+        self.assertIn('shell_environment_policy.set.GIT_CONFIG_KEY_1="safe.directory"', overrides)
+        for expected_dir in (wt_info["path"], wt_info["base_repo"], wt_info["git_common_dir"]):
+            expected_posix = Path(expected_dir).resolve().as_posix()
+            self.assertTrue(any(expected_posix in ov for ov in overrides), f"Missing {expected_posix} in {overrides}")
+        self.assertLess(cmd.index('shell_environment_policy.set.GIT_CONFIG_KEY_1="safe.directory"'), cmd.index("-s"))
+
+        worker_env = codex_run.build_worker_env(self.codex_home, self.data_dir, Path(wt_info["path"]), worktree=wt_info)
+        env_safe_vals = {
+            worker_env.get(f"GIT_CONFIG_VALUE_{i}")
+            for i in range(int(worker_env.get("GIT_CONFIG_COUNT", "0")))
+            if worker_env.get(f"GIT_CONFIG_KEY_{i}") == "safe.directory"
+        }
+        for expected_dir in (wt_info["path"], wt_info["base_repo"], wt_info["git_common_dir"]):
+            self.assertIn(Path(expected_dir).resolve().as_posix(), env_safe_vals)
 
 
 if __name__ == "__main__":

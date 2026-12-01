@@ -91,6 +91,10 @@ SUBAGENT_ROLE_PREFIX = (
     "silently use built-in tools without wasting turns searching for missing tools. "
     "On Windows inside a restricted sandbox, if Git Bash or WSL bash.exe fails with signal-pipe or access errors, "
     "use native PowerShell (pwsh) or Python directly (or any forwarded file/search MCP tools available in this session). "
+    "Never launch headless Chromium browsers (msedge.exe, chrome.exe, chromium, or Playwright/Puppeteer browser binaries) "
+    "inside a Windows restricted sandbox for screenshots or render checks (Named Pipe access denial 0x5 crashes Crashpad/Mojo "
+    "and pops modal desktop error dialogs on the host); restrict sandbox web/UI checks to static HTML/CSS/SVG/JS syntax and "
+    "Node/Python logic tests, and leave live browser rendering verification to the parent host (such as Antigravity's browser subagent). "
     "Keep the final JSON handoff concise (short summary, key file paths, compact verification notes) and finish writing it well before timeout."
 )
 
@@ -101,6 +105,9 @@ NESTED_SUBAGENT_PREFIX = (
     "Ignore unrelated global skills, plugins, or workspace-discovery checklists outside the explicit task scope; start executing directly on the requested paths. "
     + _SINGLE_PASS_PRECHECK
     + " "
+    "On Windows inside a restricted sandbox, never launch headless Chromium browsers (msedge.exe, chrome.exe, chromium, or "
+    "Playwright/Puppeteer browser binaries) for screenshots or render checks (Named Pipe access denial 0x5 triggers host desktop crash popups); "
+    "use static checks and Node/Python logic tests only and defer live browser verification to the parent host. "
     "Keep the final JSON handoff concise (short summary, key file paths, compact verification notes) and finish writing it well before timeout."
 )
 

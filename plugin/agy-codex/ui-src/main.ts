@@ -30,7 +30,7 @@ import { canFollowup, renderTraceView, type FollowupDraft, type TraceViewState, 
 
 const AuxPaneResponseSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const UI_VERSION = "1.6.1";
+const UI_VERSION = "1.6.2";
 const isSidecarSurface = document.querySelector('meta[name="agy-codex-surface"]')?.getAttribute("content") === "sidecar";
 const app = new App({ name: "Agy Codex", version: UI_VERSION }, {}, { autoResize: false });
 const SID_STORAGE_KEY = "agy_codex_sidecar_sid";
