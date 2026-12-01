@@ -6,8 +6,11 @@ import type {
   CommandPreviewPayload,
   HistoryPayload,
   ListRunsPayload,
+  PrivatePersistence,
   RetryRunPayload,
   RunSnapshot,
+  RuntimeVersion,
+  ServerToolName,
   SendFollowupPayload,
   StartUserTaskPayload,
   StatsPayload,
@@ -27,7 +30,79 @@ import { canFollowup, renderTraceView, type FollowupDraft, type TraceViewState, 
 
 const AuxPaneResponseSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const app = new App({ name: "Agy Codex", version: "1.6.0" }, {}, { autoResize: false });
+const UI_VERSION = "1.6.1";
+const isSidecarSurface = document.querySelector('meta[name="agy-codex-surface"]')?.getAttribute("content") === "sidecar";
+const app = new App({ name: "Agy Codex", version: UI_VERSION }, {}, { autoResize: false });
+const SID_STORAGE_KEY = "agy_codex_sidecar_sid";
+const SID_PATTERN = /^[a-f0-9]{64}$/;
+const SIDECAR_AUTH_NOTICE = "认证已失效，请关闭并在 Antigravity 中重新点击「打开 Agy Codex」胶囊。";
+let sidecarSid: string | null = null;
+let sidecarAuthLost = false;
+let versionMismatchReason: string | null = null;
+
+type WorkbenchTransport = {
+  callTool(name: ServerToolName | "open_codex_panel", args: Record<string, unknown>): ReturnType<App["callServerTool"]>;
+};
+
+const transport: WorkbenchTransport = isSidecarSurface ? {
+  async callTool(name, args) {
+    if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
+    const response = await fetch("/api/tool", {
+      method: "POST",
+      cache: "no-store",
+      credentials: "omit",
+      headers: { "Content-Type": "application/json", ...(sidecarSid ? { Authorization: `Bearer ${sidecarSid}` } : {}) },
+      body: JSON.stringify({ name, arguments: args }),
+    });
+    if (response.status === 401) handleSidecarAuthLoss();
+    if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
+    if (!response.ok) throw new Error(`工作台请求失败（${name}，HTTP ${response.status}）`);
+    const result = await response.json();
+    if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
+    return result;
+  },
+} : {
+  callTool(name, args) { return app.callServerTool({ name, arguments: args }); },
+};
+
+function callTool(name: ServerToolName | "open_codex_panel", args: Record<string, unknown>) {
+  return transport.callTool(name, args);
+}
+
+function loadSidecarSid(): string | null {
+  const fromHash = /^#sid=([a-f0-9]{64})$/.exec(location.hash)?.[1];
+  if (fromHash) {
+    history.replaceState(null, "", "/");
+    try { sessionStorage.setItem(SID_STORAGE_KEY, fromHash); } catch { /* 内存中仍可使用本次凭据。 */ }
+    return fromHash;
+  }
+  try {
+    const saved = sessionStorage.getItem(SID_STORAGE_KEY);
+    return saved && SID_PATTERN.test(saved) ? saved : sidecarSid;
+  } catch {
+    return sidecarSid;
+  }
+}
+
+function handleSidecarAuthLoss(): void {
+  if (sidecarAuthLost) return;
+  sidecarAuthLost = true;
+  sidecarSid = null;
+  try { sessionStorage.removeItem(SID_STORAGE_KEY); } catch { /* 受限存储。 */ }
+  cleanupUiResources();
+  const root = document.getElementById("root");
+  if (root) root.innerHTML = `<div class="load-error-card sidecar-auth-notice" role="alert">${SIDECAR_AUTH_NOTICE}</div>`;
+}
+
+function openExternalUrl(url: string): Promise<void> {
+  if (isSidecarSurface) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return Promise.resolve();
+  }
+  return app.openLink({ url }).then((result) => {
+    if (result?.isError) throw new Error("主机未能打开链接");
+  });
+}
 
 if (typeof HTMLInputElement !== "undefined" && !("switch" in HTMLInputElement.prototype)) {
   document.documentElement.classList.add("no-native-switch");
@@ -81,6 +156,9 @@ let localStartedMs = Date.now();
 let localTimeoutDeadlineMs: number | null = null;
 let actionFeedback: string | null = null;
 let defaultCwd = "";
+let subagentStorageMode: PrivatePersistence["subagent_storage_mode"];
+let privatePersistEligible: PrivatePersistence["private_persist_eligible"];
+let privatePersistReason: PrivatePersistence["private_persist_reason"];
 let manualRefreshing = false;
 let monitorRunMutationSeq = 0;
 let composerOpen = false;
@@ -99,7 +177,7 @@ let pollInFlight = false;
 let listInFlight = false;
 let selectRunSeq = 0;
 let monitorSelectionPending = false;
-let resourcesActive = true;
+let resourcesActive = !isSidecarSurface;
 let appConnected = false;
 let disconnectSizeObserver: (() => void) | null = null;
 let historyDetailSeq = 0;
@@ -138,6 +216,9 @@ let historyLoadError: string | null = null;
 let workbenchData: WorkbenchPayload | null = null;
 let workbenchDraft: WorkbenchConfig | null = null;
 let previewPayload: CommandPreviewPayload | null = null;
+let previewLoading = false;
+let previewRequestSeq = 0;
+let previewError: string | null = null;
 let modelSearchQuery = "";
 let modelsLoading = false;
 let modelsLoadError: string | null = null;
@@ -203,13 +284,78 @@ function errorText(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)) || "未知错误";
 }
 
+function updateVersionBanner(): void {
+  const banner = document.getElementById("version-mismatch-banner");
+  if (!banner) return;
+  const message = versionMismatchReason
+    ? `检测到工作台与后端版本不一致（${versionMismatchReason}）。${MCP_REFRESH_GUIDANCE}` : "";
+  if (banner.textContent !== message) banner.textContent = message;
+  banner.hidden = !message;
+}
+
+function checkVersionMismatch(payload: RuntimeVersion): void {
+  const { server_version: server, disk_version: disk, server_commit: runningCommit, disk_commit: diskCommit } = payload;
+  if (!server) versionMismatchReason = "当前 MCP 服务尚未报告版本，可能仍在运行旧版本";
+  else if (server !== UI_VERSION) versionMismatchReason = `服务 ${server}，工作台 ${UI_VERSION}`;
+  else if (disk && disk !== server) versionMismatchReason = `服务 ${server}，已安装 ${disk}`;
+  else if (diskCommit && runningCommit && diskCommit.toLowerCase() !== runningCommit.toLowerCase()) {
+    versionMismatchReason = `服务提交 ${runningCommit.slice(0, 8)}，已安装提交 ${diskCommit.slice(0, 8)}`;
+  } else versionMismatchReason = null;
+  updateVersionBanner();
+}
+
+function applyPrivatePersistence(payload: PrivatePersistence): void {
+  subagentStorageMode = payload.subagent_storage_mode ?? subagentStorageMode;
+  privatePersistEligible = payload.private_persist_eligible ?? privatePersistEligible;
+  if (payload.private_persist_reason !== undefined) privatePersistReason = payload.private_persist_reason;
+}
+
 function canSendMessage(): boolean {
+  if (isSidecarSurface) return false;
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
   return Boolean(caps && caps.message);
 }
 
 function cloneConfig(cfg: WorkbenchConfig): WorkbenchConfig {
   return JSON.parse(JSON.stringify(cfg)) as WorkbenchConfig;
+}
+
+function comparableWorkbenchConfig(config: WorkbenchConfig): string {
+  const { defaults, mapping } = config;
+  const text = (value?: string | null) => value?.trim() || null;
+  const set = (items: string[] = []) => [...new Set(items.map((item) => item.trim()).filter(Boolean))].sort();
+  // Immediate toggles are saved separately, not part of the editable draft.
+  return JSON.stringify({
+    defaults: [text(defaults.model), text(defaults.provider), text(defaults.effort), defaults.config_mode],
+    mapping: [
+      mapping.catalog_mode, text(mapping.catalog_path_override), mapping.include_models_cache === true,
+      mapping.effort_policy, mapping.context_window_policy, set(mapping.extra_whitelist_keys),
+      set(mapping.forwarded_mcp_servers), set(mapping.native_passthrough_subagents ?? ["browser", "image-generator"]),
+      Boolean(mapping.allow_nested_subagents), mapping.max_concurrent_runs,
+      mapping.retention_hours ?? config.retention_hours ?? 24, mapping.worker_timeout_sec ?? 0,
+      mapping.idle_timeout_sec ?? 0, mapping.auto_check_updates !== false, mapping.subagent_storage_mode ?? "private",
+    ],
+    excluded: set(config.excluded_models),
+    disabled: set(config.disabled_presets),
+    presets: Object.keys(config.presets).sort().map((name) => {
+      const p = config.presets[name];
+      return [name, text(p.model), text(p.provider), text(p.effort), p.mode, p.label, text(p.when_to_use)];
+    }),
+    custom: [...config.custom_models].sort((a, b) => a.slug.localeCompare(b.slug)).map((model) => [
+      model.slug, model.display_name, text(model.provider), text(model.default_reasoning_level),
+      model.supported_reasoning_levels, model.context_window ?? null,
+    ]),
+  });
+}
+
+function isWorkbenchDirty(): boolean {
+  return Boolean(workbenchDraft && workbenchData &&
+    comparableWorkbenchConfig(workbenchDraft) !== comparableWorkbenchConfig(workbenchData.workbench_config));
+}
+
+function updateDirtySaveBar(): void {
+  const bar = document.querySelector<HTMLElement>(".dirty-save-bar");
+  if (bar) bar.hidden = activeTab !== "models" || !isWorkbenchDirty();
 }
 
 function showToast(msg: string, actionLabel?: string, actionCb?: () => void): void {
@@ -435,7 +581,7 @@ function computeMonitorSnapshotSig(): string {
     })
     .join(",");
   const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}`).join(",");
-  return `${runsSig}|g=${groupSig}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}|cwd=${defaultCwd}`;
+  return `${runsSig}|g=${groupSig}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}|cwd=${defaultCwd}|storage=${subagentStorageMode}|persist=${privatePersistEligible}|reason=${privatePersistReason}`;
 }
 
 async function fetchIncrementalEvents(): Promise<void> {
@@ -444,10 +590,7 @@ async function fetchIncrementalEvents(): Promise<void> {
   const pollToken = selectRunSeq;
   pollInFlight = true;
   try {
-    const res = await app.callServerTool({
-      name: "get_run_events",
-      arguments: { run_id: targetRunId, since_seq: latestSeq },
-    });
+    const res = await callTool("get_run_events", { run_id: targetRunId, since_seq: latestSeq });
     const data = res?.structuredContent as RunSnapshot | undefined;
     if (pollToken !== selectRunSeq || activeRunId !== targetRunId || data?.run_id !== targetRunId) return;
 
@@ -542,14 +685,11 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
     const prevActiveId = activeRunId;
     const listReadSeq = monitorRunMutationSeq;
     const parentSid = activeScopeParentSessionId();
-    const res = await app.callServerTool({
-      name: "list_runs",
-      arguments: {
-        status: "all",
-        limit: 40,
-        include_closed: false,
-        ...(parentSid ? { parent_session_id: parentSid } : {}),
-      },
+    const res = await callTool("list_runs", {
+      status: "all",
+      limit: 40,
+      include_closed: false,
+      ...(parentSid ? { parent_session_id: parentSid } : {}),
     });
     const data = res?.structuredContent as ListRunsPayload | undefined;
     if (!resourcesActive || viewMode !== "panel") return;
@@ -559,6 +699,8 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
     // 列表请求期间如果发生续接、归档或范围切换，不覆盖较新的本地状态。
     if (listReadSeq !== monitorRunMutationSeq) return;
     const oldHeadGroup = getMonitorGroups().find((group) => group.head_run_id === activeRunId);
+    checkVersionMismatch(data);
+    if (configReadSeq === configMutationSeq && !configWritePending) applyPrivatePersistence(data);
     applyRunListMetadata(data, configReadSeq);
     if (data.scope_session_id === (parentSid ?? null) && typeof data.default_cwd === "string") {
       setDefaultCwd(data.default_cwd);
@@ -624,10 +766,7 @@ async function selectRun(runId: string, force = false): Promise<void> {
   syncPollingTimers();
   if (viewMode === "inline" || activeTab === "subagents") render();
   try {
-    const res = await app.callServerTool({
-      name: "get_run_events",
-      arguments: { run_id: runId, since_seq: 0 },
-    });
+    const res = await callTool("get_run_events", { run_id: runId, since_seq: 0 });
     if (force && (res?.isError || (res?.structuredContent as RunSnapshot | undefined)?.run_id !== runId)) {
       throw new Error(extractToolErrorMessage(res, "任务事件接口返回空数据"));
     }
@@ -663,10 +802,7 @@ async function handleCloseRun(runId: string): Promise<void> {
   const closingRun = panelRuns.find((r) => r.run_id === runId);
   const parentSid = activeScopeParentSessionId();
   try {
-    const res = await app.callServerTool({
-      name: "close_run",
-      arguments: { run_id: runId, ...(parentSid ? { parent_session_id: parentSid } : {}) },
-    });
+    const res = await callTool("close_run", { run_id: runId, ...(parentSid ? { parent_session_id: parentSid } : {}) });
     const data = res?.structuredContent as CloseRunPayload | undefined;
     if (res?.isError || !Array.isArray(data?.closed_ids) || !data.closed_ids.includes(runId)) {
       throw new Error(extractToolErrorMessage(res, "服务端未确认此任务已归档"));
@@ -701,10 +837,7 @@ async function handleCloseAllFinished(): Promise<void> {
   }
   const parentSid = activeScopeParentSessionId();
   try {
-    const res = await app.callServerTool({
-      name: "close_run",
-      arguments: { close_all_finished: true, ...(parentSid ? { parent_session_id: parentSid } : {}) },
-    });
+    const res = await callTool("close_run", { close_all_finished: true, ...(parentSid ? { parent_session_id: parentSid } : {}) });
     const data = res?.structuredContent as CloseRunPayload | undefined;
     if (res?.isError || !Array.isArray(data?.closed_ids) || data.closed_ids.length === 0) {
       throw new Error(extractToolErrorMessage(res, "服务端未确认任何任务已归档"));
@@ -733,10 +866,7 @@ async function handleCloseAllFinished(): Promise<void> {
 
 async function handleReopenRun(runId: string): Promise<void> {
   try {
-    const res = await app.callServerTool({
-      name: "reopen_run",
-      arguments: { run_id: runId },
-    });
+    const res = await callTool("reopen_run", { run_id: runId });
     const run = res?.structuredContent as RunSnapshot | undefined;
     if (res?.isError) throw new Error(extractToolErrorMessage(res, "服务端未确认恢复"));
     activeTab = "subagents";
@@ -796,7 +926,7 @@ async function toggleConfigFlag(
   applyConfigFlags({ [key]: nextVal });
   render();
   try {
-    const res = await app.callServerTool({ name: tool, arguments: { enabled: nextVal } });
+    const res = await callTool(tool, { enabled: nextVal });
     const data = res?.structuredContent as (ConfigFlags & { saved?: WorkbenchConfig }) | undefined;
     if (res?.isError || !data) throw new Error(extractToolErrorMessage(res, "开关服务未返回配置"));
     applyConfigFlags({ [key]: data[key] ?? data.saved?.[key] ?? data.enabled ?? nextVal });
@@ -849,13 +979,10 @@ async function loadHistory(focusRunId?: string): Promise<void> {
     render();
   }
   try {
-    const res = await app.callServerTool({
-      name: "get_history",
-      arguments: {
-        query: historyQuery,
-        filter: historyFilter,
-        limit: 80,
-      },
+    const res = await callTool("get_history", {
+      query: historyQuery,
+      filter: historyFilter,
+      limit: 80,
     });
     const data = res?.structuredContent as HistoryPayload | undefined;
     if ((res as { isError?: boolean } | undefined)?.isError || !data) {
@@ -922,10 +1049,7 @@ async function loadHistoryRunDetail(runId: string): Promise<void> {
   }
   if (activeTab === "history" && viewMode === "panel") render();
   try {
-    const res = await app.callServerTool({
-      name: "get_run_events",
-      arguments: { run_id: runId, since_seq: 0 },
-    });
+    const res = await callTool("get_run_events", { run_id: runId, since_seq: 0 });
     if (detailToken !== historyDetailSeq || historySelectedRunId !== runId) return;
     const detail = res?.structuredContent as RunSnapshot | undefined;
     if (detail?.run_id === runId) {
@@ -957,10 +1081,7 @@ async function loadStats(): Promise<void> {
     render();
   }
   try {
-    const res = await app.callServerTool({
-      name: "get_stats",
-      arguments: { scope: "antigravity", range: statsRange },
-    });
+    const res = await callTool("get_stats", { scope: "antigravity", range: statsRange });
     const data = res?.structuredContent as StatsPayload | undefined;
     if ((res as { isError?: boolean } | undefined)?.isError || !data) {
       statsLoadError = extractToolErrorMessage(res, "统计接口返回空数据");
@@ -978,10 +1099,10 @@ async function loadStats(): Promise<void> {
 }
 
 function refreshWorkbenchConfig(keepDraft = false): Promise<void> {
-  return configRefresh.run(() => loadWorkbenchConfig(keepDraft), keepDraft ? "queue" : "join");
+  return configRefresh.run(loadWorkbenchConfig, keepDraft ? "queue" : "join");
 }
 
-async function loadWorkbenchConfig(keepDraft: boolean): Promise<void> {
+async function loadWorkbenchConfig(): Promise<void> {
   if (!resourcesActive) return;
   const configReadSeq = configMutationSeq;
   modelsLoading = true;
@@ -990,24 +1111,24 @@ async function loadWorkbenchConfig(keepDraft: boolean): Promise<void> {
     render();
   }
   try {
-    const res = await app.callServerTool({
-      name: "get_workbench_config",
-      arguments: { include_hidden: false },
-    });
+    const res = await callTool("get_workbench_config", { include_hidden: false });
     const data = res?.structuredContent as WorkbenchPayload | undefined;
     if ((res as { isError?: boolean } | undefined)?.isError || !data || !data.workbench_config) {
       modelsLoadError = extractToolErrorMessage(res, "配置服务返回空数据");
     } else {
+      if (!resourcesActive) return;
+      checkVersionMismatch(data);
       const freshConfig = configReadSeq === configMutationSeq && !configWritePending;
-      if (freshConfig || !workbenchData) workbenchData = data;
+      if (freshConfig || !workbenchData) {
+        if (activeTab === "models") syncDraftFromDom();
+        const keepDraft = isWorkbenchDirty();
+        workbenchData = data;
+        if (!keepDraft) workbenchDraft = cloneConfig(data.workbench_config);
+      }
       if (freshConfig) {
         maxConcurrentRuns = data.max_concurrent_runs || maxConcurrentRuns;
         if (typeof data.retention_hours === "number") retentionHours = data.retention_hours;
-      }
-      if (!workbenchDraft || (freshConfig && !keepDraft)) {
-        workbenchDraft = cloneConfig(data.workbench_config);
-      } else if (activeTab === "models") {
-        syncDraftFromDom();
+        applyPrivatePersistence(data);
       }
       applyConfigFlags(freshConfig ? data : {});
     }
@@ -1148,20 +1269,18 @@ async function submitUserTask(): Promise<void> {
     const parentSid = draft.conversation_id ?? activeScopeParentSessionId();
     const parentTitle = draft.conversation_title ?? (parentSid === scopeSessionId ? scopeSessionTitle : null);
     const extras = Object.fromEntries(Object.entries(draft.preservedExtras).filter(([, value]) => value != null));
-    const res = await app.callServerTool({
-      name: "start_user_task",
-      arguments: {
-        ...extras,
-        prompt, cwd, mode: draft.preset === "adversarial-review" ? "read-only" : draft.mode, persist: draft.persist, raw: true,
-        ...(parentSid ? { conversation_id: parentSid, ...(parentTitle ? { conversation_title: parentTitle } : {}) } : {}),
-        ...(draft.preset ? { preset: draft.preset } : {}),
-        ...(draft.images.length ? { images: draft.images } : {}),
-        ...(draft.cloned_from_run_id ? { cloned_from_run_id: draft.cloned_from_run_id } : {}),
-        ...(draft.allowClonedAddDirs && draft.clonedAddDirs.length ? { add_dir: draft.clonedAddDirs } : {}),
-        ...(draft.model ? { model: draft.model } : {}),
-        ...(draft.effort ? { effort: draft.effort } : {}),
-        ...(draft.worktree.trim() ? { worktree: draft.worktree.trim() } : {}),
-      },
+    const res = await callTool("start_user_task", {
+      ...extras,
+      prompt, cwd, mode: draft.preset === "adversarial-review" ? "read-only" : draft.mode,
+      persist: draft.persist, raw: true,
+      ...(parentSid ? { conversation_id: parentSid, ...(parentTitle ? { conversation_title: parentTitle } : {}) } : {}),
+      ...(draft.preset ? { preset: draft.preset } : {}),
+      ...(draft.images.length ? { images: draft.images } : {}),
+      ...(draft.cloned_from_run_id ? { cloned_from_run_id: draft.cloned_from_run_id } : {}),
+      ...(draft.allowClonedAddDirs && draft.clonedAddDirs.length ? { add_dir: draft.clonedAddDirs } : {}),
+      ...(draft.model ? { model: draft.model } : {}),
+      ...(draft.effort ? { effort: draft.effort } : {}),
+      ...(draft.worktree.trim() ? { worktree: draft.worktree.trim() } : {}),
     });
     const data = res?.structuredContent as StartUserTaskPayload | undefined;
     if (res?.isError || !data?.run_id) throw new Error(extractToolErrorMessage(res, "服务端未返回新任务"));
@@ -1341,10 +1460,10 @@ async function submitFollowup(run: RunSnapshot, draft: FollowupDraft): Promise<v
   transitionFeedback = null;
   render();
   try {
-    const res = await app.callServerTool({ name: "send_followup", arguments: {
+    const res = await callTool("send_followup", {
       run_id: run.run_id, prompt, request_id: requestId,
       ...(images.length ? { images } : {}),
-    } });
+    });
     const result = res?.structuredContent as SendFollowupPayload | undefined;
     if (typeof result?.ok === "boolean") pendingFollowupRequestIds.delete(run.run_id);
     if (result?.ok === false && result.reason_code === "idempotency_conflict") {
@@ -1384,7 +1503,7 @@ async function submitRetry(runId: string, confirmed: boolean): Promise<void> {
   retrySending = true;
   render();
   try {
-    const res = await app.callServerTool({ name: "retry_run", arguments: { run_id: runId, request_id: requestId } });
+    const res = await callTool("retry_run", { run_id: runId, request_id: requestId });
     const result = res?.structuredContent as RetryRunPayload | undefined;
     if (typeof result?.ok === "boolean") pendingRetryRequestIds.delete(runId);
     if (result?.ok === false && result.reason_code === "idempotency_conflict") {
@@ -1412,7 +1531,7 @@ async function loadCloneDraft(runId: string): Promise<void> {
   cloneLoading = true;
   transitionFeedback = null;
   try {
-    const res = await app.callServerTool({ name: "get_clone_draft", arguments: { run_id: runId } });
+    const res = await callTool("get_clone_draft", { run_id: runId });
     const result = res?.structuredContent as CloneDraftPayload | undefined;
     if (res?.isError || !result?.ok || !result.draft) throw new Error(extractToolErrorMessage(res, "服务端未返回冻结契约"));
     if (!resourcesActive || viewMode !== "panel" || composerSending) return;
@@ -1511,7 +1630,7 @@ function getUpdateViewState() {
   return {
     check: updateCheck,
     status: updateStatus,
-    pluginVersion: workbenchData?.plugin_version,
+    pluginVersion: workbenchData?.plugin_version ?? UI_VERSION,
     checking: updateChecking,
     starting: updateStarting,
     error: updateStartError || updateCheckError || updateStatusError,
@@ -1525,10 +1644,7 @@ async function checkForUpdates(args: UpdateCheckArgs, announce = false): Promise
   updateCheckError = null;
   renderUpdateUi();
   try {
-    const res = await app.callServerTool({
-      name: "check_for_updates",
-      arguments: { ...args, respect_auto_check: args.force === false },
-    });
+    const res = await callTool("check_for_updates", { ...args, respect_auto_check: args.force === false });
     if (seq !== updateCheckSeq || !resourcesActive || viewMode !== "panel") return;
     const data = res?.structuredContent as UpdateCheckPayload | undefined;
     if (res?.isError || !data?.ok) throw new Error(data?.error || extractToolErrorMessage(res, "更新检查未返回有效结果"));
@@ -1587,10 +1703,11 @@ function refreshUpdateStatus(): Promise<void> {
   if (updateStatusRequest) return updateStatusRequest;
   const seq = updateStatusSeq;
   const request = Promise.resolve().then(async () => {
-    const res = await app.callServerTool({ name: "get_update_status", arguments: {} });
+    const res = await callTool("get_update_status", {});
     const data = res?.structuredContent as UpdateStatusPayload | undefined;
     if (res?.isError || !data?.status) throw new Error(extractToolErrorMessage(res, "更新状态接口返回空数据"));
     if (seq !== updateStatusSeq || !resourcesActive || viewMode !== "panel" || updateStarting) return;
+    checkVersionMismatch(data);
     updateStatusError = null;
     applyUpdateStatus(data);
   }).catch((err) => {
@@ -1618,10 +1735,7 @@ async function startPluginUpdate(): Promise<void> {
   try {
     const channel = updateCheck?.channel ?? "auto";
     const expectedVersion = updateCheck?.latest_id || updateCheck?.remote_version;
-    const res = await app.callServerTool({
-      name: "start_plugin_update",
-      arguments: { channel, ...(expectedVersion ? { expected_version: expectedVersion } : {}) },
-    });
+    const res = await callTool("start_plugin_update", { channel, ...(expectedVersion ? { expected_version: expectedVersion } : {}) });
     if (lifecycle !== updateLifecycleSeq || !resourcesActive || viewMode !== "panel") return;
     const data = res?.structuredContent as UpdateStatusPayload | undefined;
     if (res?.isError || !data?.status) throw new Error(data?.error || extractToolErrorMessage(res, "服务端未返回更新阶段"));
@@ -1660,18 +1774,13 @@ function renderUpdateBanner(): string {
 }
 
 function bindUpdateActions(container: ParentNode): void {
-  const autoCheck = container.querySelector<HTMLInputElement>("#cfg-auto-check-updates");
-  autoCheck?.addEventListener("change", () => {
-    if (workbenchDraft) workbenchDraft.mapping.auto_check_updates = autoCheck.checked;
-  });
-  const repoLink = container.querySelector<HTMLAnchorElement>("#plugin-update-repo-link");
-  repoLink?.addEventListener("click", (event) => {
-    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-    if (!app.getHostCapabilities()?.openLinks) return;
-    event.preventDefault();
-    void app.openLink({ url: repoLink.href }).then((result) => {
-      if (result?.isError) showToast("主机未能打开 GitHub 仓库");
-    }).catch((err) => showToast(`打开 GitHub 仓库失败: ${errorText(err)}`));
+  container.querySelectorAll<HTMLAnchorElement>("#plugin-update-repo-link, #plugin-update-release-link").forEach((link) => {
+    link.addEventListener("click", (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      if (!isSidecarSurface && !app.getHostCapabilities()?.openLinks) return;
+      event.preventDefault();
+      void openExternalUrl(link.href).catch((err) => showToast(`打开 GitHub 链接失败: ${errorText(err)}`));
+    });
   });
   container.querySelector("#check-updates-btn")?.addEventListener("click", () => {
     void checkForUpdates({ force: true, channel: "auto" }, true);
@@ -1762,6 +1871,9 @@ function syncDraftFromDom(): void {
       workbenchDraft.mapping.catalog_mode = catMode;
     }
     workbenchDraft.mapping.catalog_path_override = val("cfg-map-catalog-path").trim() || null;
+    if (document.getElementById("cfg-map-include-cache")) {
+      workbenchDraft.mapping.include_models_cache = checked("cfg-map-include-cache");
+    }
     const ep = val("cfg-map-effort-policy");
     if (ep === "clamp_with_warning" || ep === "passthrough") {
       workbenchDraft.mapping.effort_policy = ep;
@@ -1779,17 +1891,14 @@ function syncDraftFromDom(): void {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    const mcpCheckboxes = document.querySelectorAll<HTMLInputElement>("[data-forward-mcp]");
-    if (mcpCheckboxes.length > 0) {
-      const fwdList: string[] = [];
-      mcpCheckboxes.forEach((cb) => {
-        const mid = cb.getAttribute("data-forward-mcp");
-        if (cb.checked && mid && !fwdList.includes(mid)) {
-          fwdList.push(mid);
-        }
-      });
-      workbenchDraft.mapping.forwarded_mcp_servers = fwdList;
-    }
+    const forwarded = new Set(workbenchDraft.mapping.forwarded_mcp_servers);
+    document.querySelectorAll<HTMLInputElement>("[data-forward-mcp]").forEach((cb) => {
+      const id = cb.dataset.forwardMcp;
+      if (!id) return;
+      if (cb.checked) forwarded.add(id);
+      else forwarded.delete(id);
+    });
+    workbenchDraft.mapping.forwarded_mcp_servers = [...forwarded];
 
     const mc = parseInt(val("cfg-map-max-conc"), 10);
     if (!Number.isNaN(mc) && mc >= 1 && mc <= 20) {
@@ -1844,11 +1953,13 @@ function buildFileUri(filePath: string, cwd: string): string {
 async function openFileInAuxPane(filePath: string): Promise<void> {
   const cwd = (activeTab === "history" ? historySelectedRunDetail?.cwd : currentRun?.cwd) || ".";
   try {
-    const uri = buildFileUri(filePath, cwd);
-    // Antigravity 的宿主扩展不在 SDK 的标准请求联合类型内。
-    const request = { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri } };
-    const result = await app.request(request as unknown as Parameters<typeof app.request>[0], AuxPaneResponseSchema);
-    if (!result?.isError) return;
+    if (!isSidecarSurface) {
+      const uri = buildFileUri(filePath, cwd);
+      // Antigravity 的宿主扩展不在 SDK 的标准请求联合类型内。
+      const request = { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri } };
+      const result = await app.request(request as unknown as Parameters<typeof app.request>[0], AuxPaneResponseSchema);
+      if (!result?.isError) return;
+    }
   } catch {
     // 宿主不支持文件面板时，降级为复制原始路径。
   }
@@ -1861,6 +1972,7 @@ async function openFileInAuxPane(filePath: string): Promise<void> {
 }
 
 function switchTab(tab: PanelTab, focusHistoryRunId?: string): void {
+  if (activeTab === "models") syncDraftFromDom();
   const wasMonitoring = activeTab === "subagents";
   pendingWriteRetryRunId = null;
   activeTab = tab;
@@ -2130,6 +2242,13 @@ function render(): void {
   if (!root) return;
 
   const wasFocused = document.activeElement as HTMLElement | null;
+  const configRoot = root.querySelector<HTMLElement>(".config-view-root");
+  const configScroll = configRoot?.scrollTop ?? 0;
+  const advancedOpen = configRoot?.querySelector<HTMLDetailsElement>(".advanced-cfg")?.open ?? false;
+  const updateNotesOpen = configRoot?.querySelector<HTMLDetailsElement>("#plugin-update-notes")?.open ?? false;
+  const configFocus = wasFocused && configRoot?.contains(wasFocused) ? wasFocused.id : "";
+  const configSelection = configFocus && wasFocused instanceof HTMLInputElement
+    ? [wasFocused.selectionStart, wasFocused.selectionEnd] : null;
   const composerBox = document.getElementById("user-task-drawer");
   const composerScrollTop = composerBox?.scrollTop ?? 0;
   const composerFocus = wasFocused && composerBox?.contains(wasFocused) ? wasFocused.id : "";
@@ -2297,6 +2416,9 @@ function render(): void {
         imageInput: composerImageInput,
         sending: composerSending,
         error: composerError,
+        subagentStorageMode,
+        privatePersistEligible,
+        privatePersistReason,
       } : null,
     });
   } else if (activeTab === "history") {
@@ -2326,6 +2448,9 @@ function render(): void {
       data: workbenchData,
       draft: workbenchDraft,
       preview: previewPayload,
+      previewLoading,
+      previewError,
+      dirty: isWorkbenchDirty(),
       searchQuery: modelSearchQuery,
       loading: modelsLoading,
       loadError: modelsLoadError,
@@ -2341,8 +2466,22 @@ function render(): void {
   }
 
   const narrowSwitcherHtml = isMonitor ? renderNarrowAgentSwitcher(groups, activeRunId, narrowPickerOpen, scopeInfo) : "";
-  root.innerHTML = `${topbarHtml}<div id="panel-update-region">${renderUpdateBanner()}</div>${narrowSwitcherHtml}${pausedBannerHtml}${wideStripHtml}<div class="panel-body">${bodyHtml}</div>`;
+  root.innerHTML = `${topbarHtml}<div id="version-mismatch-banner" class="version-mismatch-banner" role="status" hidden></div><div id="panel-update-region">${renderUpdateBanner()}</div>${narrowSwitcherHtml}${pausedBannerHtml}${wideStripHtml}<div class="panel-body">${bodyHtml}</div>`;
+  updateVersionBanner();
   bindInteractions();
+  const newConfigRoot = root.querySelector<HTMLElement>(".config-view-root");
+  if (newConfigRoot) {
+    const advanced = newConfigRoot.querySelector<HTMLDetailsElement>(".advanced-cfg");
+    if (advanced) advanced.open = advancedOpen;
+    const notes = newConfigRoot.querySelector<HTMLDetailsElement>("#plugin-update-notes");
+    if (notes) notes.open = updateNotesOpen;
+    newConfigRoot.scrollTop = configScroll;
+    const field = configFocus ? document.getElementById(configFocus) : null;
+    field?.focus({ preventScroll: true });
+    if (field instanceof HTMLInputElement && configSelection?.[0] != null && configSelection[1] != null) {
+      field.setSelectionRange(configSelection[0], configSelection[1]);
+    }
+  }
   restoreTimelineScroll();
   if (narrowPickerOpen) {
     const popover = document.getElementById("narrow-agent-popover");
@@ -2420,7 +2559,7 @@ function bindInteractions(): void {
   bindUpdateActions(document);
 
   document.querySelectorAll<HTMLInputElement | HTMLButtonElement>(
-    "[data-toggle-codex-master], #cfg-intercept-switch, #cfg-orch-switch, #save-workbench-btn",
+    "[data-toggle-codex-master], #cfg-intercept-switch, #cfg-orch-switch, #save-workbench-btn, #save-workbench-btn-sticky, #discard-workbench-btn",
   ).forEach((btn) => { btn.disabled = configWritePending; });
 
   document.querySelectorAll<HTMLElement>("[data-toggle-codex-master]").forEach((btn) => {
@@ -2654,7 +2793,7 @@ function bindInteractions(): void {
     const id = stopBtn.getAttribute("data-stop-run") || activeRunId;
     if (!id) return;
     try {
-      const res = await app.callServerTool({ name: "cancel_run", arguments: { run_id: id } });
+      const res = await callTool("cancel_run", { run_id: id });
       if (res?.isError) throw new Error(extractToolErrorMessage(res, "停止任务失败"));
       if (activeRunId === id) await fetchIncrementalEvents();
       showToast("已发送停止信号");
@@ -2844,7 +2983,7 @@ function bindInteractions(): void {
         await navigator.clipboard.writeText(txt);
         showToast(`已复制: ${txt.length > 48 ? `${txt.slice(0, 48)}...` : txt}`);
       } catch {
-        // Ignore clipboard errors in restricted iframes
+        showToast("无法访问剪贴板，请选中文本手动复制。");
       }
     });
   });
@@ -2852,7 +2991,15 @@ function bindInteractions(): void {
   // Models & Config interactions
   if (activeTab === "models") {
     const configRoot = document.querySelector<HTMLElement>(".config-view-root");
-    if (configRoot) wireHelpTips(configRoot);
+    if (configRoot) {
+      wireHelpTips(configRoot);
+      const updateDraft = () => {
+        syncDraftFromDom();
+        updateDirtySaveBar();
+      };
+      configRoot.addEventListener("input", updateDraft);
+      configRoot.addEventListener("change", updateDraft);
+    }
   }
 
   document.getElementById("cfg-intercept-switch")?.addEventListener("change", (ev) => {
@@ -2869,7 +3016,7 @@ function bindInteractions(): void {
     configStatusMsg = null;
     configErrorMsg = null;
     try {
-      await app.callServerTool({ name: "run_doctor", arguments: {} });
+      await callTool("run_doctor", {});
     } catch {
       // Refresh full workbench config regardless
     }
@@ -2878,63 +3025,21 @@ function bindInteractions(): void {
     render();
   });
 
-  document.getElementById("save-workbench-btn")?.addEventListener("click", async () => {
-    if (!workbenchDraft || !beginConfigWrite()) return;
-    savingConfig = true;
-    configStatusMsg = null;
-    configErrorMsg = null;
+  for (const id of ["save-workbench-btn", "save-workbench-btn-sticky"]) {
+    document.getElementById(id)?.addEventListener("click", () => void saveWorkbenchConfig());
+  }
+  document.getElementById("discard-workbench-btn")?.addEventListener("click", () => {
+    if (!workbenchData || configWritePending) return;
+    workbenchDraft = cloneConfig(workbenchData.workbench_config);
+    Object.assign(workbenchDraft, currentConfigFlags());
+    configStatusMsg = configErrorMsg = previewError = null;
+    previewRequestSeq++;
+    previewLoading = false;
+    previewPayload = null;
     render();
-    try {
-      const res = await app.callServerTool({
-        name: "save_workbench_config",
-        arguments: {
-          enabled: codexEnabled,
-          intercept_native_subagents: interceptNativeSubagents,
-          exclude_orchestrator_models: excludeOrchestratorModels,
-          defaults: workbenchDraft.defaults,
-          mapping: workbenchDraft.mapping,
-          custom_models: workbenchDraft.custom_models,
-          excluded_models: workbenchDraft.excluded_models,
-          presets: workbenchDraft.presets,
-          disabled_presets: workbenchDraft.disabled_presets ?? [],
-        },
-      });
-      const data = res?.structuredContent as (WorkbenchPayload & { saved?: WorkbenchConfig }) | undefined;
-      if (res?.isError || !data?.saved) throw new Error(extractToolErrorMessage(res, "服务端未确认配置已保存"));
-      workbenchData = data;
-      workbenchDraft = cloneConfig(data.saved);
-      maxConcurrentRuns = data.max_concurrent_runs || maxConcurrentRuns;
-      if (typeof data.retention_hours === "number") retentionHours = data.retention_hours;
-      applyConfigFlags({ ...data.saved, ...data });
-      configStatusMsg = "配置已保存并立即生效";
-    } catch (err) {
-      configErrorMsg = String(err);
-    } finally {
-      savingConfig = false;
-      endConfigWrite();
-    }
   });
 
-  document.getElementById("preview-cmd-btn")?.addEventListener("click", async () => {
-    syncDraftFromDom();
-    try {
-      const res = await app.callServerTool({
-        name: "preview_resolved_command",
-        arguments: {
-          model: workbenchDraft?.defaults.model || undefined,
-          provider: workbenchDraft?.defaults.provider || undefined,
-          effort: workbenchDraft?.defaults.effort || undefined,
-          config_mode: workbenchDraft?.defaults.config_mode || undefined,
-        },
-      });
-      const preview = res?.structuredContent as Partial<CommandPreviewPayload> | undefined;
-      previewPayload = typeof preview?.command_line === "string" ? preview as CommandPreviewPayload : null;
-      render();
-    } catch (err) {
-      configErrorMsg = String(err);
-      render();
-    }
-  });
+  document.getElementById("preview-cmd-btn")?.addEventListener("click", () => void previewWorkbenchCommand());
 
   document.querySelectorAll<HTMLInputElement>("[data-preset-enabled]").forEach((input) => {
     input.addEventListener("change", () => {
@@ -2946,7 +3051,12 @@ function bindInteractions(): void {
       if (input.checked) disabled.delete(key);
       else disabled.add(key);
       workbenchDraft.disabled_presets = [...disabled];
-      render();
+      const row = input.closest("tr");
+      row?.classList.toggle("is-disabled-preset", !input.checked);
+      if (Object.prototype.hasOwnProperty.call(workbenchDraft.presets, key)) {
+        row?.querySelectorAll<HTMLSelectElement>("[data-preset-field]").forEach((field) => { field.disabled = !input.checked; });
+      }
+      updateDirtySaveBar();
     });
   });
   document.querySelectorAll<HTMLButtonElement>("[data-del-preset]").forEach((button) => {
@@ -3054,6 +3164,73 @@ function bindInteractions(): void {
   });
 }
 
+async function saveWorkbenchConfig(): Promise<void> {
+  if (!workbenchDraft || !beginConfigWrite()) return;
+  savingConfig = true;
+  configStatusMsg = null;
+  configErrorMsg = null;
+  render();
+  try {
+    const res = await callTool("save_workbench_config", {
+      defaults: workbenchDraft.defaults,
+      mapping: workbenchDraft.mapping,
+      custom_models: workbenchDraft.custom_models,
+      excluded_models: workbenchDraft.excluded_models,
+      presets: workbenchDraft.presets,
+      disabled_presets: workbenchDraft.disabled_presets ?? [],
+    });
+    const data = res?.structuredContent as (WorkbenchPayload & { saved?: WorkbenchConfig }) | undefined;
+    if (res?.isError || !data?.saved) throw new Error(extractToolErrorMessage(res, "服务端未确认配置已保存"));
+    workbenchData = { ...data, workbench_config: data.workbench_config ?? data.saved };
+    workbenchDraft = cloneConfig(data.saved);
+    maxConcurrentRuns = data.max_concurrent_runs || maxConcurrentRuns;
+    if (typeof data.retention_hours === "number") retentionHours = data.retention_hours;
+    applyConfigFlags({ ...data.saved, ...data });
+    applyPrivatePersistence({ ...data, subagent_storage_mode: data.subagent_storage_mode ?? data.saved.mapping.subagent_storage_mode });
+    configStatusMsg = "配置已保存并立即生效";
+    showToast(configStatusMsg);
+  } catch (err) {
+    configErrorMsg = errorText(err);
+    showToast(`保存配置失败: ${configErrorMsg}`);
+  } finally {
+    savingConfig = false;
+    endConfigWrite();
+  }
+}
+
+async function previewWorkbenchCommand(): Promise<void> {
+  if (previewLoading || !workbenchDraft) return;
+  syncDraftFromDom();
+  const { model, provider, effort, config_mode } = workbenchDraft.defaults;
+  const seq = ++previewRequestSeq;
+  previewLoading = true;
+  previewPayload = null;
+  previewError = null;
+  const button = document.querySelector<HTMLButtonElement>("#preview-cmd-btn");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "生成中...";
+    button.setAttribute("aria-busy", "true");
+  }
+  try {
+    const res = await callTool("preview_resolved_command", {
+      model: model || undefined, provider: provider || undefined, effort: effort || undefined, config_mode,
+    });
+    const preview = res?.structuredContent as CommandPreviewPayload | undefined;
+    if (res?.isError || typeof preview?.command_line !== "string") {
+      throw new Error(extractToolErrorMessage(res, "服务端未返回命令预览"));
+    }
+    if (seq === previewRequestSeq) previewPayload = preview;
+  } catch (err) {
+    if (seq === previewRequestSeq) previewError = `生成命令预览失败: ${errorText(err)}`;
+  } finally {
+    if (seq === previewRequestSeq) {
+      previewLoading = false;
+      if (activeTab === "models") render();
+    }
+  }
+}
+
 function activateUiResources(): void {
   resourcesActive = true;
   if (appConnected && !disconnectSizeObserver) disconnectSizeObserver = app.setupSizeChangedNotifications();
@@ -3087,76 +3264,82 @@ app.ontoolinput = ({ arguments: args }) => {
   }
 };
 
+function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion & PrivatePersistence): void {
+  activateUiResources();
+  checkVersionMismatch(sc);
+  applyPrivatePersistence(sc);
+  viewMode = "panel";
+  narrowPickerOpen = false;
+  activeTab =
+    sc.tab === "history" || sc.tab === "stats" || sc.tab === "models" || sc.tab === "subagents"
+      ? sc.tab
+      : "subagents";
+  monitorRunMutationSeq++;
+  panelRuns = Array.isArray(sc.runs) ? (sc.runs as RunSnapshot[]) : [];
+  monitorServerGroups = Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined;
+  const incomingScopeId = typeof sc.scope_session_id === "string" && sc.scope_session_id.trim()
+    ? sc.scope_session_id.trim() : null;
+  scopeSessionId = incomingScopeId;
+  scopeSessionTitle = typeof sc.scope_session_title === "string" && sc.scope_session_title.trim()
+    ? sc.scope_session_title.trim() : null;
+  scopeMode = incomingScopeId && sc.scope_mode !== "all" ? "session" : "all";
+  setDefaultCwd(typeof sc.default_cwd === "string" ? sc.default_cwd : "");
+  activeRunsCount = Number(sc.active_runs ?? panelRuns.filter((r) => r.status === "running").length);
+  globalActiveRuns = Number(sc.global_active_runs ?? activeRunsCount);
+  totalUnclosedRuns = Number(sc.total_unclosed_runs ?? panelRuns.length);
+  otherSessionsRuns = Number(sc.other_sessions_runs ?? 0);
+  closed24hCount = Number(sc.closed_24h_count ?? closed24hCount);
+  maxConcurrentRuns = Number(sc.max_concurrent_runs ?? 5);
+  if (!configWritePending) applyConfigFlags(sc as ConfigFlags);
+  if (typeof sc.retention_hours === "number") retentionHours = sc.retention_hours;
+
+  const targetId =
+    typeof sc.selected_run_id === "string" && sc.selected_run_id
+      ? sc.selected_run_id
+      : getMonitorGroups()[0]?.head_run_id ?? null;
+
+  resetMonitorSelection(targetId, panelRuns.find((r) => r.run_id === targetId) ?? null);
+  if (activeTab === "history") {
+    newArchiveBadge = false;
+    syncPollingTimers();
+    render();
+    void refreshHistory(undefined, true);
+  } else if (activeTab === "stats") {
+    syncPollingTimers();
+    render();
+    void refreshStats(true);
+  } else if (activeTab === "models") {
+    syncPollingTimers();
+    render();
+    void refreshWorkbenchConfig();
+  } else {
+    if (targetId) {
+      void selectRun(targetId);
+    } else {
+      syncPollingTimers();
+      render();
+    }
+  }
+  if (!updateInitialized) {
+    updateInitialized = true;
+    const lifecycle = updateLifecycleSeq;
+    void (async () => {
+      if (!workbenchData) await refreshWorkbenchConfig();
+      if (lifecycle !== updateLifecycleSeq || !resourcesActive || viewMode !== "panel") return;
+      const config = workbenchData?.workbench_config;
+      if (config && config.mapping.auto_check_updates !== false) {
+        await checkForUpdates({ force: false });
+      }
+    })();
+    void refreshUpdateStatus().catch(() => { /* 更新卡展示错误；不阻塞首屏。 */ });
+  }
+  scheduleUpdatePolling();
+}
+
 app.ontoolresult = (result) => {
   const sc = (result?.structuredContent || {}) as Record<string, unknown>;
   if (sc.view === "panel") {
-    activateUiResources();
-    viewMode = "panel";
-    narrowPickerOpen = false;
-    activeTab =
-      sc.tab === "history" || sc.tab === "stats" || sc.tab === "models" || sc.tab === "subagents"
-        ? sc.tab
-        : "subagents";
-    monitorRunMutationSeq++;
-    panelRuns = Array.isArray(sc.runs) ? (sc.runs as RunSnapshot[]) : [];
-    monitorServerGroups = Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined;
-    const incomingScopeId = typeof sc.scope_session_id === "string" && sc.scope_session_id.trim()
-      ? sc.scope_session_id.trim() : null;
-    scopeSessionId = incomingScopeId;
-    scopeSessionTitle = typeof sc.scope_session_title === "string" && sc.scope_session_title.trim()
-      ? sc.scope_session_title.trim() : null;
-    scopeMode = incomingScopeId && sc.scope_mode !== "all" ? "session" : "all";
-    setDefaultCwd(typeof sc.default_cwd === "string" ? sc.default_cwd : "");
-    activeRunsCount = Number(sc.active_runs ?? panelRuns.filter((r) => r.status === "running").length);
-    globalActiveRuns = Number(sc.global_active_runs ?? activeRunsCount);
-    totalUnclosedRuns = Number(sc.total_unclosed_runs ?? panelRuns.length);
-    otherSessionsRuns = Number(sc.other_sessions_runs ?? 0);
-    closed24hCount = Number(sc.closed_24h_count ?? closed24hCount);
-    maxConcurrentRuns = Number(sc.max_concurrent_runs ?? 5);
-    if (!configWritePending) applyConfigFlags(sc as ConfigFlags);
-    if (typeof sc.retention_hours === "number") retentionHours = sc.retention_hours;
-
-    const targetId =
-      typeof sc.selected_run_id === "string" && sc.selected_run_id
-        ? sc.selected_run_id
-        : getMonitorGroups()[0]?.head_run_id ?? null;
-
-    resetMonitorSelection(targetId, panelRuns.find((r) => r.run_id === targetId) ?? null);
-    if (activeTab === "history") {
-      newArchiveBadge = false;
-      syncPollingTimers();
-      render();
-      void refreshHistory(undefined, true);
-    } else if (activeTab === "stats") {
-      syncPollingTimers();
-      render();
-      void refreshStats(true);
-    } else if (activeTab === "models") {
-      syncPollingTimers();
-      render();
-      void refreshWorkbenchConfig();
-    } else {
-      if (targetId) {
-        void selectRun(targetId);
-      } else {
-        syncPollingTimers();
-        render();
-      }
-    }
-    if (!updateInitialized) {
-      updateInitialized = true;
-      const lifecycle = updateLifecycleSeq;
-      void (async () => {
-        if (!workbenchData) await refreshWorkbenchConfig();
-        if (lifecycle !== updateLifecycleSeq || !resourcesActive || viewMode !== "panel") return;
-        const config = workbenchData?.workbench_config;
-        if (config && config.mapping.auto_check_updates !== false) {
-          await checkForUpdates({ force: false });
-        }
-      })();
-      void refreshUpdateStatus().catch(() => { /* 更新卡展示错误；不阻塞首屏。 */ });
-    }
-    scheduleUpdatePolling();
+    applyPanelPayload(sc);
     return;
   }
 
@@ -3278,6 +3461,17 @@ document.addEventListener("keydown", (event) => {
 
 async function init(): Promise<void> {
   try {
+    if (isSidecarSurface) {
+      sidecarSid = loadSidecarSid();
+      applyDocumentTheme("dark");
+      const result = await callTool("open_codex_panel", { tab: "subagents" });
+      const payload = result?.structuredContent;
+      if (result?.isError || payload?.view !== "panel") {
+        throw new Error(extractToolErrorMessage(result, "工作台服务未返回面板数据"));
+      }
+      applyPanelPayload(payload);
+      return;
+    }
     await app.connect();
     appConnected = true;
     if (resourcesActive) activateUiResources();
@@ -3285,14 +3479,16 @@ async function init(): Promise<void> {
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   } catch (err) {
+    if (sidecarAuthLost) return;
     const root = document.getElementById("root");
     if (!root) return;
+    const target = isSidecarSurface ? "Agy Codex 工作台" : "Agy Codex MCP 主机";
     root.innerHTML = `<div class="load-error-card" role="alert">
-      <div>连接 Agy Codex MCP 主机失败: ${escapeHtml(err instanceof Error ? err.message : String(err))}</div>
+      <div>连接 ${target} 失败: ${escapeHtml(errorText(err))}</div>
       <div class="load-error-actions"><button type="button" id="retry-connect-btn" class="btn btn-primary btn-sm">重试连接</button></div>
     </div>`;
     document.getElementById("retry-connect-btn")?.addEventListener("click", () => {
-      root.innerHTML = '<div class="empty-hint" role="status">正在重新连接 Agy Codex MCP 主机...</div>';
+      root.innerHTML = `<div class="empty-hint" role="status">正在重新连接 ${target}...</div>`;
       void init();
     });
   }

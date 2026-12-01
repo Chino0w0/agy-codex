@@ -35,7 +35,7 @@ DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
 PRIVATE_CODEX_HOME_DIRNAME = "codex_home"
 PRIVATE_CODEX_HOME_MARKER = ".agy-codex-private-home.json"
 SIDECAR_READY_FILENAME = "sidecar-ready.json"
-VALID_UI_LAYOUTS = ("mcp-default", "sidecar-capsule")
+VALID_UI_LAYOUTS = ("sidecar-capsule", "mcp-only", "mcp-default")
 _WORKBENCH_CONFIG_FILENAME = "workbench-config.json"
 _WORKBENCH_LOCK_FILENAME = ".workbench-config.lock"
 _LEGACY_DATA_ENTRIES = frozenset({
@@ -53,7 +53,7 @@ _WORKBENCH_ENUMS = {
 }
 _TIMEOUT_FIELDS = ("worker_timeout_sec", "idle_timeout_sec")
 _WORKBENCH_TOGGLES = ("enabled", "intercept_native_subagents", "exclude_orchestrator_models")
-_MAPPING_TOGGLES = ("allow_nested_subagents", "auto_check_updates")
+_MAPPING_TOGGLES = ("allow_nested_subagents", "auto_check_updates", "include_models_cache")
 _MAPPING_LISTS = ("extra_whitelist_keys", "forwarded_mcp_servers", "native_passthrough_subagents")
 _RESERVED_EXTRA_KEYS = frozenset({
     "approval_policy", "sandbox_mode", "agents.enabled", "features.multi_agent",
@@ -252,6 +252,7 @@ DEFAULT_WORKBENCH_CONFIG: dict[str, Any] = {
     "mapping": {
         "catalog_mode": "auto",  # auto | custom | off
         "catalog_path_override": None,
+        "include_models_cache": False,
         "effort_policy": "clamp_with_warning",  # clamp_with_warning | passthrough
         "context_window_policy": "same_model_only",  # same_model_only | always_forward | never_forward
         "subagent_storage_mode": "private",  # private | shared
@@ -1040,7 +1041,7 @@ def parse_catalog_file(path: Path, source_label: str) -> tuple[list[dict[str, An
             continue
         vis = _clean_optional_str(item.get("visibility")) or "list"
         cw = item.get("context_window")
-        cw_int = int(cw) if isinstance(cw, (int, float)) and int(cw) > 0 else None
+        cw_int = int(cw) if isinstance(cw, (int, float)) and not isinstance(cw, bool) and math.isfinite(cw) and int(cw) > 0 else None
         def_eff = _clean_optional_str(item.get("default_reasoning_level"))
         if def_eff and not EFFORT_RE.match(def_eff):
             def_eff = None
@@ -1210,10 +1211,11 @@ def _collect_all_models(
         else:
             catalog_loaded = True
 
+    include_cache = not catalog_loaded or wb_cfg["mapping"].get("include_models_cache", False)
     cache_path = codex_home / "models_cache.json"
     cache_models: list[dict[str, Any]] = []
     models_cache_loaded = False
-    if cache_path.is_file():
+    if include_cache and cache_path.is_file():
         cache_models, cache_err = parse_catalog_file(cache_path, "models_cache")
         if cache_err:
             warnings.append(cache_err)
@@ -1225,13 +1227,11 @@ def _collect_all_models(
     ]
 
     by_slug: dict[str, dict[str, Any]] = {}
-    # Lowest precedence inserted first, overwritten by higher precedence
-    for m in cache_models:
-        by_slug[m["slug"]] = m
-    for m in catalog_models:
-        by_slug[m["slug"]] = m
-    for m in custom_models:
-        by_slug[m["slug"]] = m
+    for entries in (custom_models, catalog_models):
+        for m in entries:
+            by_slug.setdefault(m["slug"], m)
+    # Keep cache metadata for configured models when it is the only catalog.
+    available_cache = {m["slug"]: m for m in cache_models} if include_cache else {}
 
     for cfg_src in (base_cfg, worker_cfg):
         cfg_model = _clean_optional_str(cfg_src.get("model"))
@@ -1248,8 +1248,11 @@ def _collect_all_models(
                     if isinstance(cfg_src.get("model_context_window"), (int, float))
                     else None
                 ),
+                **available_cache.pop(cfg_model, {}),
                 "source": "config",
             }
+    for m in available_cache.values():
+        by_slug.setdefault(m["slug"], m)
 
     excluded_set = set(wb_cfg.get("excluded_models") or [])
     excl_orch = bool(wb_cfg.get("exclude_orchestrator_models", True))
@@ -1267,6 +1270,17 @@ def _collect_all_models(
         enriched["orchestrator_excluded"] = orch_blocked
         enriched["excluded"] = (entry["slug"] in excluded_set) or orch_blocked
         all_models.append(enriched)
+
+    # Match the default resolver's order and exclusions (there is no request/preset here).
+    enriched_by_slug = {model["slug"]: model for model in all_models}
+    for cfg in (wb_cfg.get("defaults") or {}, worker_cfg, base_cfg):
+        slug = _clean_optional_str(cfg.get("model"))
+        if not slug or slug in excluded_set or (excl_orch and is_orchestrator_model(
+            slug, enriched_by_slug.get(slug, {}).get("display_name", ""),
+        )):
+            continue
+        all_models.sort(key=lambda model: model["slug"] != slug)
+        break
 
     meta = {
         "catalog_path": str(catalog_path) if catalog_path else None,

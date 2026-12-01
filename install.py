@@ -32,7 +32,7 @@ from typing import Any
 INSTALL_RECEIPT_FILENAME = ".agy-codex-install.json"
 DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
 SIDECAR_CONFIG = "sidecars/workbench/sidecar.json"
-UI_LAYOUTS = ("mcp-default", "sidecar-capsule")
+UI_LAYOUTS = ("sidecar-capsule", "mcp-only", "mcp-default")
 
 
 def parse_args() -> argparse.Namespace:
@@ -63,8 +63,8 @@ def parse_args() -> argparse.Namespace:
         help="Skip running `codex_run.py doctor` after installation.",
     )
     parser.add_argument(
-        "--ui-layout", choices=UI_LAYOUTS, default="mcp-default",
-        help="Install the MCP-only layout (default) or enable the native read-only sidecar capsule.",
+        "--ui-layout", choices=UI_LAYOUTS, default="sidecar-capsule",
+        help="Install the native Sidecar workbench (default), or select mcp-only (legacy alias: mcp-default).",
     )
     parser.add_argument("--python", metavar="PATH", help="Bind the plugin to this Python 3.11+ interpreter.")
     parser.add_argument(
@@ -228,6 +228,9 @@ def _build_plugin(
     mcp_cfg = json.loads((src_plugin / "mcp_config.json").read_text(encoding="utf-8"))
     codex_server = mcp_cfg["mcpServers"]["codex"]
     codex_server["command"] = py_cmd
+    if data_dir is not None:
+        # Both transports must point at the same run and configuration store.
+        codex_server["args"] = [str(data_dir) if arg == "${PLUGIN_DATA}" else arg for arg in codex_server["args"]]
     if codex_home is not None:
         codex_server.setdefault("env", {})["CODEX_HOME"] = str(codex_home)
     _write_json(stage / "mcp_config.json", mcp_cfg)
@@ -282,7 +285,7 @@ def _build_plugin(
         "files": receipt_files,
     }
     if commit_sha:
-        receipt["commitSha"] = commit_sha
+        receipt["commitSha"] = commit_sha.strip().lower()
     if codex_home is not None:
         receipt["codexHome"] = str(codex_home)
     if data_dir is not None:

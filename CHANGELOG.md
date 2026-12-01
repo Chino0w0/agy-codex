@@ -2,6 +2,15 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.6.1
+
+- Fixed three real-world runtime bugs: `reply_codex_task` now uses per-thread `reply_token` verification when Antigravity runs MCP in single-process mode without `ANTIGRAVITY_CONVERSATION_ID`; image attachments use `--image=<path>` so `codex exec` / `exec resume` no longer misread stdin `-` as a second image; non-OpenAI gateways (such as DeepSeek) now tolerate Markdown code fences, status aliases, and plain-text outputs on `exit_code=0` without misclassifying successful runs as errors.
+- The default install enables the **Open Agy Codex** chat capsule. Clicking it opens the full four-tab workbench in the right Sidecar pane rather than a read-only view. The MCP workbench is still available; use `--ui-layout mcp-only` for MCP-only installs.
+- Direct chat on a ChatGPT OAuth-only setup now starts a temporary session when private persistence is unavailable, with an inline explanation. Choose shared personal storage if you need to resume those chats.
+- A workbench banner detects stale or mismatched MCP server versions and commits and tells you to refresh the server or restart Antigravity.
+- Model and provider pickers now show the discovered choices even when a value is already selected, while retaining custom entries. When a model catalog is loaded, cached models are an explicit opt-in.
+- Moved command preview next to environment diagnostics and added loading and copy feedback. Configuration edits show a persistent save/discard bar, and the update card formats release notes and links directly to the GitHub release.
+
 ## v1.6.0
 
 - Active Monitor and History show one entry per Codex thread and let you inspect each turn separately. From the workbench, reply to a resumable head, retry a frozen contract in a fresh Codex session, or edit the full contract before creating an independent thread. Write retries use a new Git Worktree; non-Git write tasks must use Edit and Create. Extra writable directories are never reused by a clone unless explicitly selected.

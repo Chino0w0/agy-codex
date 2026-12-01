@@ -1,4 +1,4 @@
-"""Integration tests for the standard-library sidecar and its read-only contract."""
+"""Integration tests for the standard-library sidecar and its authenticated workbench contract."""
 
 from __future__ import annotations
 
@@ -53,12 +53,15 @@ class TestSidecar(unittest.TestCase):
         self.marker = self.data / ".agy-codex-data.json"
         write_json(self.marker, {"product": "agy-codex", "schema_version": 1, "created_at": "2026-01-01T00:00:00Z"})
         self.ready = self.data / "sidecar-ready.json"
+        self.codex_home = self.root / "codex-home"
+        self.codex_home.mkdir()
         self.env = {k: v for k, v in os.environ.items() if k not in {PORT_ENV, TOKEN_ENV, "AGY_CODEX_DATA_DIR"}}
 
-    def _request(self, method: str, path: str, headers: dict | None = None) -> tuple[int, dict, bytes]:
+    def _request(self, method: str, path: str, headers: dict | None = None,
+                 body: bytes | None = None) -> tuple[int, dict, bytes]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
         try:
-            conn.request(method, path, headers=headers or {})
+            conn.request(method, path, headers=headers or {}, body=body)
             res = conn.getresponse()
             return res.status, dict(res.getheaders()), res.read()
         finally:
@@ -79,18 +82,19 @@ class TestSidecar(unittest.TestCase):
         else:
             proc.communicate(timeout=5)
 
-    def _launch(self, *, interval: str = "60", ttl: str = "30", use_env: bool = False) -> subprocess.Popen:
+    def _launch(self, *, interval: str = "60", ttl: str = "30", use_env: bool = False,
+                server: Path = SERVER) -> subprocess.Popen:
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             self.port = listener.getsockname()[1]
-        env = {**self.env, PORT_ENV: str(self.port), TOKEN_ENV: TOKEN}
+        env = {**self.env, PORT_ENV: str(self.port), TOKEN_ENV: TOKEN, "CODEX_HOME": str(self.codex_home)}
         args = ["--heartbeat-interval", interval, "--heartbeat-ttl", ttl]
         if use_env:
             env["AGY_CODEX_DATA_DIR"] = str(self.data)
         else:
             args += ["--data-dir", str(self.data)]
         proc = subprocess.Popen(
-            [sys.executable, "-B", "-c", RUN_WITH_INTERRUPT, str(SERVER), *args],
+            [sys.executable, "-B", "-c", RUN_WITH_INTERRUPT, str(server), *args],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.addCleanup(self._cleanup_process, proc)
@@ -103,6 +107,134 @@ class TestSidecar(unittest.TestCase):
             except OSError:
                 time.sleep(0.03)
         self.fail(f"Sidecar did not reach healthy state; process poll={proc.poll()}")
+
+    def _copy_sidecar_server(self) -> Path:
+        server_dir = self.root / "agy-codex" / "server"
+        shutil.copytree(SERVER.parent, server_dir, ignore=shutil.ignore_patterns("__pycache__"))
+        return server_dir / SERVER.name
+
+    def test_workbench_asset_and_running_version_snapshot_after_disk_update(self) -> None:
+        installed_server = self._copy_sidecar_server()
+        plugin = installed_server.parent.parent
+        receipt = plugin / ".agy-codex-install.json"
+        asset = plugin / "assets" / "app.html"
+        asset.parent.mkdir()
+        asset.write_text("<!doctype html><html><head><title>Fixture</title></head><body>FULL WORKBENCH</body></html>", encoding="utf-8")
+        write_json(receipt, {"product": "agy-codex", "commitSha": "a" * 40})
+        write_json(plugin / "plugin.json", {"version": "1.6.1"})
+        self._launch(server=installed_server)
+        write_json(receipt, {"product": "agy-codex", "commitSha": "b" * 40})
+        write_json(plugin / "plugin.json", {"version": "1.7.0"})
+        status, _, html = self._request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'<meta name="agy-codex-surface" content="sidecar">\n</head>', html)
+        self.assertIn(b"FULL WORKBENCH", html)
+        status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.1", "a" * 40))
+        self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.7.0", "b" * 40))
+
+    def test_tool_endpoint_checks_auth_origin_content_size_and_exact_allowlist(self) -> None:
+        proc = self._launch()
+        _, redirect, _ = self._request("GET", "/?token=" + quote(TOKEN, safe=""))
+        sid = redirect["Location"].partition("=")[2]
+        headers = {"Authorization": "Bearer " + sid, "Origin": f"http://127.0.0.1:{self.port}",
+                   "Content-Type": "application/json; charset=utf-8"}
+
+        def tool(name, arguments=None):
+            body = json.dumps({"name": name, "arguments": arguments if arguments is not None else {}}).encode()
+            code, _, result = self._request("POST", "/api/tool", headers, body)
+            return code, json.loads(result) if code == 200 else result
+
+        valid = b'{"name":"list_runs"}'
+        for patch, expected in (({"Authorization": "Bearer wrong"}, 401), ({"Origin": "null"}, 403),
+                                ({"Origin": f"http://localhost:{self.port}"}, 403),
+                                ({"Origin": "http://127.0.0.1:1"}, 403), ({"Content-Type": "text/plain"}, 415)):
+            self.assertEqual(self._request("POST", "/api/tool", {**headers, **patch}, valid)[0], expected)
+        self.assertEqual(self._request("POST", "/api/tool", {k: v for k, v in headers.items() if k != "Origin"}, valid)[0], 403)
+        self.assertEqual(self._request("POST", "/api/tool", {**headers, "Content-Length": "262145"}, b"")[0], 413)
+        self.assertEqual(self._request("POST", "/api/tool", headers, valid.ljust(262144, b" "))[0], 200)
+        for body in (b"{broken", b"[]", b'{"name":"list_runs","arguments":NaN}'):
+            self.assertEqual(self._request("POST", "/api/tool", headers, body)[0], 400)
+        for name in (None, [], "start_codex_task", "reply_codex_task", "wait_codex_task", "stop_codex_task",
+                     "close_codex_task", "list_codex_models", "show_codex_progress", "List_Runs", "list_runs "):
+            with self.subTest(name=name):
+                self.assertEqual(tool(name)[0], 403)
+        code, error = tool("start_user_task", {"prompt": "Missing cwd"})
+        self.assertEqual(code, 200)
+        self.assertIs(error["isError"], True)
+        self.assertIn("'cwd' is required", error["structuredContent"]["error"])
+        code, toggle = tool("toggle_codex_enabled", {"enabled": False})
+        self.assertEqual(code, 200)
+        self.assertIs(toggle["structuredContent"]["enabled"], False)
+        code, panel = tool("open_codex_panel")
+        self.assertEqual(code, 200)
+        self.assertIs(panel["structuredContent"]["enabled"], False)
+        self.assertEqual(panel["structuredContent"]["server_version"], "1.6.1")
+        out, err = self._stop(proc)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertNotIn(sid, out + err)
+        self.assertNotIn(TOKEN, out + err)
+
+    def test_sidecar_cancel_reaches_mcp_worker_and_shutdown_reaps_its_own_worker(self) -> None:
+        if str(SERVER.parent) not in sys.path:
+            sys.path.insert(0, str(SERVER.parent))
+        import codex_run
+        import mcp_server
+
+        fake = self.root / "fake_codex.py"
+        fake.write_text(
+            'import sys, time\n'
+            'if "--help" in sys.argv:\n'
+            '    print("Usage: codex exec [OPTIONS]\\n  --ignore-user-config\\n  --sandbox <MODE>\\n  --json\\n  --ephemeral")\n'
+            'elif "--version" in sys.argv:\n'
+            '    print("codex-cli 0.172.0")\n'
+            'else:\n'
+            '    sys.stdin.read()\n'
+            '    time.sleep(25)\n', encoding="utf-8",
+        )
+        launcher = self.root / ("fake_codex.cmd" if os.name == "nt" else "fake_codex")
+        if os.name == "nt":
+            launcher.write_text(f'@echo off\r\n"{sys.executable}" "{fake}" %*\r\n', encoding="utf-8", newline="")
+        else:
+            launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake}" "$@"\n', encoding="utf-8")
+            launcher.chmod(0o755)
+        self.env["CODEX_BIN"] = str(launcher)
+        sidecar_process = self._launch()
+        headers = {"Authorization": "Bearer " + TOKEN, "Origin": f"http://127.0.0.1:{self.port}",
+                   "Content-Type": "application/json"}
+
+        def tool(name, **arguments):
+            raw = json.dumps({"name": name, "arguments": arguments}).encode()
+            code, _, result = self._request("POST", "/api/tool", headers, raw)
+            self.assertEqual(code, 200)
+            result = json.loads(result)
+            self.assertFalse(result.get("isError"), result)
+            return result["structuredContent"]
+
+        manager = mcp_server.RunManager(self.data, self.codex_home)
+        self.addCleanup(manager.shutdown)
+        params = {"prompt": "Hold until cancellation", "cwd": str(self.root), "raw": True, "persist": False}
+        with mock.patch.dict(os.environ, {"CODEX_BIN": str(launcher)}):
+            state = manager.start_run(params)
+        owned_process = state.process
+        self.assertIsNotNone(owned_process)
+        with mock.patch.object(codex_run, "terminate_process_tree", wraps=codex_run.terminate_process_tree) as reclaim:
+            self.assertEqual(tool("cancel_run", run_id=state.run_id)["status"], "cancelled")
+            self.assertTrue(state.done_event.wait(5))
+            self.assertTrue(any(call.args[0] is owned_process for call in reclaim.call_args_list))
+        self.assertIsNotNone(owned_process.poll())
+        self.assertEqual(state.status, "cancelled")
+
+        own = tool("start_user_task", **params)
+        path = self.data / "runs" / own["run_id"] / "state.json"
+        child = json.loads(path.read_bytes())
+        self.assertTrue(codex_run.has_process_identity(child["pid"], child["process_create_time"]))
+        self._stop(sidecar_process)
+        self.assertEqual(sidecar_process.returncode, 0)
+        self.assertFalse(codex_run.has_process_identity(child["pid"], child["process_create_time"]))
+        self.assertEqual(json.loads(path.read_bytes())["status"], "cancelled")
 
     def test_missing_and_invalid_host_credentials_exit_without_files(self) -> None:
         for port, token in [(None, TOKEN), ("12345", None), ("12345", ""), ("invalid", TOKEN), ("0", TOKEN),
@@ -150,7 +282,7 @@ class TestSidecar(unittest.TestCase):
         self.assertNotIn(TOKEN, redirect["Location"])
         code, page_headers, page = self._request("GET", "/")
         self.assertEqual(code, 200)
-        self.assertIn("完整工作台".encode(), page)
+        self.assertIn(b'<meta name="agy-codex-surface" content="sidecar">', page)
         self.assertNotIn(TOKEN.encode(), page)
         self.assertNotIn(sid.encode(), page)
         self.assertEqual(self._request("GET", "/healthz", {"x-sidecar-token": sid})[0], 200)
@@ -171,27 +303,28 @@ class TestSidecar(unittest.TestCase):
             self.assertEqual(headers["Pragma"], "no-cache")
             self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
             self.assertEqual(headers["Content-Security-Policy"], "default-src 'none'; style-src 'unsafe-inline'; "
-                             "script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:")
+                             "script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'")
         out, err = self._stop(proc)
         self.assertEqual(proc.returncode, 0, err)
         for secret in (bad, TOKEN, quote(TOKEN, safe=""), sid):
             self.assertNotIn(secret, out + err)
 
     def test_headless_chromium_isolates_session_storage_between_ports_in_same_tab(self) -> None:
-        chrome = next((exe for name in ("chromium", "chromium-browser", "google-chrome", "chrome", "msedge")
+        chrome = next((exe for name in ("msedge", "chromium", "chromium-browser", "google-chrome", "chrome")
                        if (exe := shutil.which(name))), None)
         if not chrome and os.name == "nt":
-            chrome = next((str(path) for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
+            chrome = next((str(path) for relative in ("Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe")
+                           for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
                            if (base := os.environ.get(env))
-                           for relative in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe")
                            if (path := Path(base) / relative).is_file()), None)
         node = shutil.which("node")
         if not chrome or not node or subprocess.run([node, "-e", "process.exit(typeof WebSocket!=='function'?1:0)"],
                                                     timeout=5, capture_output=True).returncode:
             self.skipTest("Chromium and Node with built-in WebSocket are required for browser smoke coverage")
+        fallback_server = self._copy_sidecar_server()
         origins, sids = [], []
         for _ in range(2):
-            self._launch()
+            self._launch(server=fallback_server)
             origins.append(f"http://127.0.0.1:{self.port}")
             _, headers, _ = self._request("GET", "/?token=" + quote(TOKEN, safe=""))
             self.assertNotIn("Set-Cookie", headers)
@@ -285,7 +418,8 @@ const [port,a,b,query,sidA,sidB]=process.argv.slice(1);
         marker_before = self.marker.read_bytes()
         self._stop(proc)
         self.assertEqual(proc.returncode, 0)
-        self.assertEqual(set(self.data.iterdir()), {self.marker})
+        self.assertEqual(set(self.data.iterdir()), {self.marker, self.data / "runs"})
+        self.assertEqual(list((self.data / "runs").iterdir()), [])
         self.assertEqual(self.marker.read_bytes(), marker_before)
 
         proc = self._launch()
@@ -351,7 +485,7 @@ const [port,a,b,query,sidA,sidB]=process.argv.slice(1);
                 self.assertEqual(self._request("GET", "/api/snapshot?" + filters, auth)[0], 400)
         for method in ("POST", "HEAD", "OPTIONS", "PATCH", "CUSTOM"):
             code, headers, _ = self._request(method, "/api/snapshot", auth)
-            self.assertEqual((code, headers["Allow"]), (405, "GET"))
+            self.assertEqual((code, headers["Allow"]), (405, "GET, POST"))
         for path in ("/workbench-config.json", "/../api/snapshot", "/%2E%2E/workbench-config.json", "//api/snapshot"):
             self.assertEqual(self._request("GET", path, auth)[0], 404)
         for path, (content, mtime) in before.items():

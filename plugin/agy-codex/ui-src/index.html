@@ -536,6 +536,18 @@
       font-size: 12px;
     }
 
+    .version-mismatch-banner {
+      flex: 0 0 auto;
+      padding: 6px 10px;
+      border-bottom: 1px solid color-mix(in srgb, var(--color-text-warning, #d29922) 35%, transparent);
+      background: var(--color-background-warning, rgba(210, 153, 34, 0.14));
+      color: var(--color-text-primary, #e6edf3);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+
+    .sidecar-auth-notice { margin: 12px; }
+
     /* Panel Body */
     .panel-body {
       flex: 1 1 auto;
@@ -2321,21 +2333,21 @@
       color: var(--color-text-primary, #e6edf3);
     }
 
-    .retention-box {
-      border-radius: 6px;
-      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.22));
-      background: var(--color-background-primary, #111318);
-      padding: 8px 10px;
+    .dirty-save-bar {
+      flex: 0 0 auto;
       display: flex;
-      flex-direction: column;
-      gap: 4px;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px 10px;
+      padding: 7px 10px;
+      border-top: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.24));
+      background: var(--color-background-secondary, #1c2128);
       font-size: 12px;
     }
 
-    .retention-title {
-      font-weight: 500;
-      color: var(--color-text-primary, #e6edf3);
-    }
+    .dirty-save-bar[hidden] { display: none; }
+    .preview-copy-row { justify-content: space-between; flex-wrap: wrap; }
 
     .advanced-cfg {
       border-top: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.18));
@@ -2819,6 +2831,7 @@
     .composer-field :is(input, select, textarea) { width: 100%; min-width: 0; }
     .composer-field textarea { resize: vertical; min-height: 54px; }
     .composer-persist { font-size: 12px; }
+    .composer-persist-note { margin-top: 2px; font-size: 12px; }
     .user-task-drawer .banner-warn { overflow-wrap: anywhere; }
 
     .trace-footer-form { flex-wrap: wrap; }
@@ -2912,7 +2925,13 @@
     .plugin-update-feedback[hidden] { display: none; }
     .update-progress { display: flex; align-items: center; gap: 7px; }
     .update-notes summary { cursor: pointer; color: var(--color-text-info, #58a6ff); }
-    .update-notes > div { margin-top: 5px; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .update-actions a { color: var(--color-text-info, #58a6ff); }
+    .release-notes-body { margin-top: 5px; max-height: 220px; overflow: auto; overflow-wrap: anywhere; font-size: 12px; }
+    .release-notes-body :is(h3, h4, ul, p) { margin: 0 0 6px; }
+    .release-notes-body :is(h3, h4) { font-size: inherit; }
+    .release-notes-body ul { padding-inline-start: 1.5em; }
+    .release-notes-body code { background: var(--color-background-secondary, rgba(128, 128, 128, 0.14)); padding: 0 3px; border-radius: 3px; }
+    body:has(.dirty-save-bar:not([hidden])) .toast-bar { bottom: 76px; }
 
     .scope-pill-btn {
       display: inline-flex;
