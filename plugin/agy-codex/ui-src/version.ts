@@ -1,1 +1,1 @@
-export const UI_VERSION = "1.6.3";
+export const UI_VERSION = "1.7.0";

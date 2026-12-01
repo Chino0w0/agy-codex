@@ -85,7 +85,24 @@ export interface RunImageMeta {
   mime: string;
 }
 
-export interface RunSnapshot {
+
+interface RunLifecycle {
+  pinned?: boolean;
+  pinned_at?: number | null;
+  expires_at?: number | null;
+  ttl_remaining_sec?: number | null;
+}
+
+interface RunMetrics {
+  context_window?: number | null;
+  last_turn_usage?: UsageInfo | null;
+  context_tokens?: number | null;
+  context_usage_pct?: number | null;
+  total_tokens?: number | null;
+  total_duration_sec?: number | null;
+}
+
+export interface RunSnapshot extends RunLifecycle, RunMetrics {
   run_id: string;
   source?: "mcp" | "cli";
   origin?: "agent" | "user";
@@ -148,10 +165,9 @@ export interface RunSnapshot {
   closed_at?: number | null;
   closed_by?: string | null;
   expired?: boolean;
-  ttl_remaining_sec?: number | null;
 }
 
-export interface ThreadGroupSummary {
+export interface ThreadGroupSummary extends RunLifecycle, RunMetrics {
   thread_group_id: string;
   head_run_id: string;
   turn_count: number;
@@ -186,36 +202,6 @@ export type SendFollowupPayload =
   | (RunSnapshot & { ok: true; resumable?: boolean; reason_code?: null; error?: null; active_runs?: number; max_concurrent_runs?: number })
   | RunTransitionError;
 
-export interface CloneDraftContract {
-  prompt?: string;
-  cwd?: string;
-  mode?: "write" | "read-only";
-  config_mode?: "isolated" | "profile" | "inherit";
-  model?: string | null;
-  provider?: string | null;
-  effort?: string | null;
-  preset?: string | null;
-  worktree?: string | null;
-  persist?: boolean;
-  search?: boolean;
-  raw?: boolean;
-  timeout?: number;
-  title?: string | null;
-  role?: string | null;
-  images?: string[];
-  add_dir?: string[];
-  context_files?: string[];
-  acceptance_criteria?: string[];
-  non_goals?: string[];
-  conversation_id?: string | null;
-  conversation_title?: string | null;
-  cloned_from_run_id?: string;
-}
-
-export type CloneDraftPayload =
-  | { ok: true; run_id: string; draft: CloneDraftContract }
-  | RunTransitionError;
-
 export interface HistorySessionGroup {
   session_id: string;
   title: string;
@@ -223,12 +209,15 @@ export interface HistorySessionGroup {
   updated_at?: number | string | null;
   active_count: number;
   closed_count: number;
+  pinned_count?: number;
   runs: RunSnapshot[];
   groups?: ThreadGroupSummary[];
 }
 
 export interface HistoryPayload {
   sessions: HistorySessionGroup[];
+  pinned_count?: number;
+  temporary_count?: number;
   total_runs: number;
   retention_hours?: number;
   groups?: ThreadGroupSummary[];
@@ -376,7 +365,18 @@ export interface StatsPayload {
   warnings?: string[];
 }
 
+export interface ModelProbeState {
+  status: "verified" | "failed" | "untested";
+  latency_ms: number | null;
+  observed_model: string | null;
+  error_category: string | null;
+  error_summary: string | null;
+  checked_at: number | null;
+  fingerprint: string;
+}
+
 export interface CatalogModel {
+  probe?: ModelProbeState;
   slug: string;
   display_name: string;
   visibility?: string;
@@ -473,7 +473,30 @@ export interface DoctorCheckItem {
   [k: string]: unknown;
 }
 
+export interface CliOnboardingInfo {
+  status: "ready" | "missing_cli" | "outdated_cli" | "missing_auth" | "config_error";
+  title: string;
+  detail: string;
+  npm_available: boolean;
+  npm_path: string | null;
+  install_command: string;
+  upgrade_command: string;
+  docs_url: string;
+}
+
+export interface CliInstallStatus {
+  ok: boolean;
+  status: "idle" | "running" | "completed" | "failed";
+  exit_code?: number | null;
+  logs?: string[];
+  doctor?: DoctorReport;
+  doctor_error?: string;
+  error?: string;
+  already_running?: boolean;
+}
+
 export interface DoctorReport {
+  onboarding?: CliOnboardingInfo;
   ok: boolean;
   recommended_config_mode: string;
   checks: Record<string, DoctorCheckItem>;
@@ -489,7 +512,7 @@ export interface WorkbenchPayload extends RuntimeVersion, PrivatePersistence {
   excluded_models: string[];
   providers: ProviderInfo[];
   mcp_servers?: McpServerInfo[];
-  // 只包含当前启用的生效预设，供 Composer 等调用方使用。
+  // 只包含当前启用的生效预设。
   presets: Record<string, PresetEntry>;
   max_concurrent_runs: number;
   retention_hours?: number;
@@ -506,6 +529,7 @@ export interface WorkbenchPayload extends RuntimeVersion, PrivatePersistence {
   standard_efforts: string[];
   warnings?: string[];
   doctor?: DoctorReport;
+  cli_install?: CliInstallStatus;
 }
 
 export interface CommandPreviewPayload {
@@ -529,17 +553,6 @@ export interface ToggleInterceptNativePayload {
   intercept_native_subagents?: boolean;
   workbench_config?: WorkbenchConfig;
 }
-
-export type StartUserTaskPayload = RunSnapshot & {
-  scope_session_id?: string | null;
-  total_unclosed_runs?: number;
-  other_sessions_runs?: number;
-  global_active_runs?: number;
-  active_runs: number;
-  max_concurrent_runs: number;
-  runs?: RunSnapshot[];
-  groups?: ThreadGroupSummary[];
-};
 
 export interface UpdateCheckPayload {
   ok: boolean;
@@ -586,7 +599,11 @@ export interface UpdateStatusPayload extends RuntimeVersion {
 }
 
 export type ServerToolName =
-  | "start_user_task"
+  | "pin_run"
+  | "destroy_run"
+  | "probe_model_connectivity"
+  | "start_cli_install"
+  | "get_cli_install_status"
   | "check_for_updates"
   | "start_plugin_update"
   | "get_update_status"
@@ -598,7 +615,6 @@ export type ServerToolName =
   | "cancel_run"
   | "send_followup"
   | "retry_run"
-  | "get_clone_draft"
   | "get_stats"
   | "get_workbench_config"
   | "save_workbench_config"

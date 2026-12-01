@@ -50,9 +50,10 @@ export function buildThreadGroups(runs: RunSnapshot[], serverGroups?: ThreadGrou
     const { session_id, parent_session_id, parent_session_title, origin, title, role, status, resumable, closed, closed_at, closed_by } = head;
     return {
       session_id, parent_session_id, parent_session_title, origin, title, role, status, resumable, closed, closed_at, closed_by,
+      pinned: head.pinned, pinned_at: head.pinned_at, expires_at: head.expires_at, ttl_remaining_sec: head.ttl_remaining_sec,
       ...server,
       thread_group_id: id,
-      head_run_id: head.run_id,
+      head_run_id: server?.head_run_id ?? head.run_id,
       turn_count: server?.turn_count ?? visible.length,
       turns: visible.map((run) => run.run_id),
       runs: visible,
@@ -63,11 +64,11 @@ export function buildThreadGroups(runs: RunSnapshot[], serverGroups?: ThreadGrou
 }
 
 export function groupRunning(group: ThreadGroupSummary): boolean {
-  return group.runs.some((run) => run.status === "running");
+  return group.status === "running" || group.runs.some((run) => run.status === "running");
 }
 
 export function groupHead(group: ThreadGroupSummary): RunSnapshot {
-  return group.runs.find((run) => run.run_id === group.head_run_id)!;
+  return group.runs.find((run) => run.run_id === group.head_run_id) ?? group.runs[group.runs.length - 1];
 }
 
 export function renderTurnCountBadge(group: ThreadGroupSummary): string {
@@ -78,10 +79,10 @@ export function renderTurnCountBadge(group: ThreadGroupSummary): string {
 
 export const MAX_RUN_IMAGES = 4;
 
-export function renderImagePathChips(paths: string[], context: "composer" | "followup", disabled: boolean): string {
+export function renderImagePathChips(paths: string[], disabled: boolean): string {
   return paths.length ? `<ul class="image-path-chips" aria-label="图片路径附件">${paths.map((path, index) => `
     <li><code title="${escapeHtml(path)}">${escapeHtml(path)}</code>
-      <button type="button" class="link-btn" data-${context}-del-image="${index}" aria-label="移除图片 ${index + 1}"${disabled ? " disabled" : ""}>×</button></li>`).join("")}</ul>` : "";
+      <button type="button" class="link-btn" data-followup-del-image="${index}" aria-label="移除图片 ${index + 1}"${disabled ? " disabled" : ""}>×</button></li>`).join("")}</ul>` : "";
 }
 
 export function createClientRequestId(): string {
@@ -102,28 +103,6 @@ export function formatInlineMarkdown(text: string): string {
   return escaped
     .replace(/`([^`\n]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-}
-
-export function renderSafeReleaseNotesHtml(markdown: string): string {
-  const inline = (text: string) => text.replace(/`([^`]+)`|\*\*([^*]+)\*\*/g,
-    (_match, code: string | undefined, bold: string | undefined) =>
-      code !== undefined ? `<code>${code}</code>` : `<strong>${bold}</strong>`);
-  const html: string[] = [];
-  let inList = false;
-  for (const raw of markdown.split(/\r?\n/)) {
-    const line = escapeHtml(raw.trim());
-    const list = line.startsWith("- ");
-    if (list !== inList) {
-      html.push(list ? "<ul>" : "</ul>");
-      inList = list;
-    }
-    if (list) html.push(`<li>${inline(line.slice(2))}</li>`);
-    else if (line.startsWith("### ")) html.push(`<h4>${inline(line.slice(4))}</h4>`);
-    else if (line.startsWith("## ")) html.push(`<h3>${inline(line.slice(3))}</h3>`);
-    else if (line) html.push(`<p>${inline(line)}</p>`);
-  }
-  if (inList) html.push("</ul>");
-  return html.join("");
 }
 
 export function formatDuration(sec: number): string {
@@ -271,22 +250,15 @@ export function getRunWorkDigest(run: RunSnapshot): string {
   return (run.prompt_preview || run.prompt || run.run_id).trim();
 }
 
-export function formatTtlRemaining(run: RunSnapshot, retentionHours = 24): string {
-  if (run.expired) return `>${retentionHours}h 仅留摘要`;
-  if (!run.closed) {
-    if (run.status === "running") return "运行中";
-    return run.persist ? `persist=true (关闭后留存 ${retentionHours}h)` : `关闭后留存 ${retentionHours}h`;
-  }
-  let remSec = typeof run.ttl_remaining_sec === "number" ? run.ttl_remaining_sec : null;
-  if (remSec === null && typeof run.closed_at === "number" && run.closed_at > 0) {
-    const expiresAt = run.closed_at + retentionHours * 3600;
-    remSec = Math.max(0, expiresAt - Date.now() / 1000);
-  }
-  if (remSec === null) return `留存 ${retentionHours}h`;
-  if (remSec <= 0) return "即将过期";
-  const hrs = Math.floor(remSec / 3600);
-  const mins = Math.floor((remSec % 3600) / 60);
-  return `剩余 ${hrs}h ${mins}m`;
+export function formatTtlRemaining(run: RunSnapshot | ThreadGroupSummary, retentionHours = 24): string {
+  if (run.pinned) return "已归档";
+  if (run.status === "running") return "运行结束后计时";
+  const remaining = run.expires_at != null ? run.expires_at - Date.now() / 1000 : run.ttl_remaining_sec;
+  if (remaining == null) return `${retentionHours}h 临时`;
+  if (remaining <= 60) return "即将自动销毁";
+  const hours = Math.floor(remaining / 3600);
+  const minutes = Math.floor(remaining % 3600 / 60);
+  return `剩余 ${hours ? `${hours}h ` : ""}${minutes}m 自动销毁`;
 }
 
 export function stripWinPrefix(p: string): string {
@@ -465,10 +437,10 @@ export function renderDailySvgChart(
       const tip = `${d.date}: ${d.count} 次派发 | 总用量 ${formatNumber(d.tokens)} tok | 缓存 ${formatNumber(d.cached_tokens)} tok`;
       return `<g>
         <title>${escapeHtml(tip)}</title>
-        <rect x="${x.toFixed(1)}" y="${totY.toFixed(1)}" width="${barW.toFixed(1)}" height="${totH.toFixed(1)}" rx="3" fill="var(--color-text-info, #58a6ff)" fill-opacity="0.38"/>
+        <rect x="${x.toFixed(1)}" y="${totY.toFixed(1)}" width="${barW.toFixed(1)}" height="${totH.toFixed(1)}" rx="3" fill="var(--agy-accent)" fill-opacity="0.64"/>
         ${
           cachedH > 0.5
-            ? `<rect x="${x.toFixed(1)}" y="${cachedY.toFixed(1)}" width="${barW.toFixed(1)}" height="${cachedH.toFixed(1)}" rx="3" fill="var(--color-text-success, #3fb950)" fill-opacity="0.86"/>`
+            ? `<rect x="${x.toFixed(1)}" y="${cachedY.toFixed(1)}" width="${barW.toFixed(1)}" height="${cachedH.toFixed(1)}" rx="3" fill="var(--agy-emerald)" fill-opacity="0.92"/>`
             : ""
         }
         ${labelHtml}

@@ -58,7 +58,7 @@ function renderDimBreakdown(
         ]
           .filter(Boolean)
           .join(" | ");
-        return `<div class="breakdown-item">
+        return `<div class="breakdown-item s-row">
           <div class="breakdown-row-head">
             <span class="breakdown-name">${escapeHtml(row.name)}</span>
             <span class="breakdown-meta tabular-nums">${escapeHtml(meta)}</span>
@@ -74,10 +74,10 @@ function renderDimBreakdown(
 
 function renderRecentIssues(title: string, issues: StatsRecentIssue[], showAdjudicationStatus = false): string {
   if (issues.length === 0) return "";
-  return `<div class="section-card">
-    <div class="section-title"><span>${escapeHtml(title)} (${issues.length})</span></div>
+  return `<div class="section-card s-card">
+    <div class="section-title section-card-head"><span>${escapeHtml(title)} (${issues.length})</span></div>
     <div class="error-list">
-      ${issues.slice(0, 8).map((issue) => `<div class="snippet-item">
+      ${issues.slice(0, 8).map((issue) => `<div class="snippet-item s-row">
         <div class="snippet-main">
           <div class="snippet-meta">
             <span class="badge ${showAdjudicationStatus ? "badge-info" : "badge-err"}">${escapeHtml(issue.model)}</span>
@@ -101,13 +101,13 @@ export function renderStatsView(st: StatsViewState): string {
   ];
 
   const headerHtml = `<div class="stats-header">
-    <div class="trace-muted">统计 Antigravity 联动与直连会话数据（不含费用估算）</div>
+    <div class="trace-muted">统计 Antigravity 子 Agent 执行情况（不含费用估算）</div>
     <div class="stats-header-right">
       <div class="seg-group" role="group" aria-label="统计周期">
         ${ranges
           .map(
             (rg) =>
-              `<button type="button" class="seg-btn${st.range === rg.key ? " is-active" : ""}" data-stats-range="${rg.key}">${escapeHtml(rg.label)}</button>`,
+              `<button type="button" class="seg-btn${st.range === rg.key ? " is-active" : ""}" data-stats-range="${rg.key}" aria-pressed="${st.range === rg.key}">${escapeHtml(rg.label)}</button>`,
           )
           .join("")}
       </div>
@@ -166,30 +166,30 @@ export function renderStatsView(st: StatsViewState): string {
       : "";
 
   const kpiHtml = `<div class="stats-kpi-grid">
-    <div class="kpi-card">
+    <div class="kpi-card s-card">
       <div class="kpi-label">累计联动派发</div>
       <div class="kpi-val tabular-nums">${dispatchCount} 次</div>
-      <div class="kpi-sub">跨越 ${sessionCount} 个 Antigravity 会话${directCount > 0 ? ` | 含直连 ${directCount} 次` : ""}</div>
+      <div class="kpi-sub">跨越 ${sessionCount} 个 Antigravity 会话${directCount > 0 ? ` | 含旧版直连 ${directCount} 次` : ""}</div>
     </div>
-    <div class="kpi-card">
+    <div class="kpi-card s-card">
       <div class="kpi-label">执行可靠率</div>
       <div class="kpi-val tabular-nums">${reliabilityText}</div>
       <div class="kpi-sub">${reliabilityDetail}</div>
     </div>
-    <div class="kpi-card">
+    <div class="kpi-card s-card">
       <div class="kpi-label">一次直通 / 状态分布</div>
       <div class="kpi-val tabular-nums">${outcomeText}</div>
       <div class="kpi-sub">${outcomeDetail}</div>
     </div>
-    <div class="kpi-card">
+    <div class="kpi-card s-card">
       <div class="kpi-label">联动 Token 用量</div>
       <div class="kpi-val tabular-nums">${formatNumber(ov.total_tokens || 0)}</div>
-      <div class="kpi-sub" title="${st.retentionHours}h 可追溯归档">缓存命中 ${ov.cache_hit_rate != null ? `${ov.cache_hit_rate}%` : "无样本"} | 归档 ${archiveCount} 条 (${formatBytes(archiveBytes)})</div>
+      <div class="kpi-sub" title="临时会话到期自动销毁，统计数据永久保留">缓存命中 ${ov.cache_hit_rate != null ? `${ov.cache_hit_rate}%` : "无样本"} | 已关闭 ${archiveCount} 条 (${formatBytes(archiveBytes)})</div>
     </div>
   </div>`;
 
-  const trendHtml = `<div class="section-card">
-    <div class="section-title">
+  const trendHtml = `<div class="section-card s-card">
+    <div class="section-title section-card-head">
       <span>Token 消耗与缓存命中趋势</span>
       <div class="chart-legend">
         <span class="legend-item"><span class="legend-swatch is-info"></span>总输入/输出</span>
@@ -200,12 +200,12 @@ export function renderStatsView(st: StatsViewState): string {
   </div>`;
 
   const breakdownHtml = `<div class="stats-breakdown-grid">
-    <div class="section-card">
-      <div class="section-title"><span>按 Codex 模型分布</span></div>
+    <div class="section-card s-card">
+      <div class="section-title section-card-head"><span>按 Codex 模型分布</span></div>
       ${renderDimBreakdown(s.by_model || [], dispatchCount, "暂无模型分布记录。", "is-info", isV2)}
     </div>
-    <div class="section-card">
-      <div class="section-title"><span>按子 Agent 角色分布</span></div>
+    <div class="section-card s-card">
+      <div class="section-title section-card-head"><span>按子 Agent 角色分布</span></div>
       ${renderDimBreakdown(s.by_role || [], dispatchCount, "暂无角色分布记录。", "is-success", isV2)}
     </div>
   </div>`;
@@ -216,8 +216,8 @@ export function renderStatsView(st: StatsViewState): string {
   };
   const providerEffortHtml =
     (s.by_provider && s.by_provider.length > 0) || (s.by_effort && s.by_effort.length > 0)
-      ? `<div class="section-card">
-          <div class="section-title"><span>Provider 与推理档位分布</span></div>
+      ? `<div class="section-card s-card">
+          <div class="section-title section-card-head"><span>Provider 与推理档位分布</span></div>
           <div class="chip-row">
             <span class="trace-muted">Provider:</span>
             ${(s.by_provider || []).map((p) => renderDimChip(p)).join("") || `<span class="trace-muted">-</span>`}
