@@ -595,6 +595,43 @@ class TestCatalogAndWhitelist(unittest.TestCase):
         self.assertGreater(len(capped), 0)
         self.assertLessEqual(len(capped), 16)
 
+    def test_probe_minimal_strips_optional_overrides_without_changing_other_launches(self) -> None:
+        (self.codex_home / "config.toml").write_text(
+            'model = "model"\ncli_auth_credentials_store = "keyring"\nweb_search = "live"\n'
+            '[mcp_servers.example]\ncommand = "do-not-run"\n'
+            '[shell_environment_policy.set]\nDEMO_SECRET = "not-in-probe"\n',
+            encoding="utf-8",
+        )
+        codex_catalog.save_workbench_config({"mapping": {"forwarded_mcp_servers": ["example"],
+                                                        "allow_nested_subagents": True,
+                                                        "extra_whitelist_keys": ["web_search"]}}, self.data_dir)
+        overrides, minimal = codex_catalog.collect_isolated_overrides(
+            self.codex_home, self.data_dir, extra_instructions="not-in-probe", probe_minimal=True,
+        )
+        overrides = dict(overrides)
+        self.assertEqual(overrides["cli_auth_credentials_store"], "keyring")
+        self.assertEqual(overrides["web_search"], "disabled")
+        self.assertFalse(overrides["features.multi_agent"])
+        self.assertEqual(overrides["developer_instructions"],
+                         "You are responding to a minimal connectivity check. Reply briefly with OK.")
+        self.assertFalse(any(key.startswith(("mcp_servers.", "shell_environment_policy."))
+                             for key in minimal["whitelisted_keys"]))
+
+        capabilities = {"probed": True, "flags": [*codex_run._DEFAULT_RUN_CAPABILITIES, "thread_source"], "resume_flags": []}
+        with (mock.patch.object(codex_run, "probe_cli_capabilities", return_value=capabilities),
+              mock.patch.object(codex_run, "is_git_repo", return_value=False) as git):
+            paths = {"codex_home": self.codex_home, "data_dir": self.data_dir}
+            ordinary, _ = codex_run.build_codex_command("codex", self.root, self.root / "out", check_git=False, **paths)
+            probe, _ = codex_run.build_codex_command("codex", self.root, self.root / "out", check_git=False,
+                                                     probe_minimal=True, **paths)
+            git.assert_not_called()
+            self.assertNotIn("--skip-git-repo-check", ordinary)
+            self.assertIn("--skip-git-repo-check", probe)
+            self.assertIn("mcp_servers.example.command=\"do-not-run\"", ordinary)
+            ordinary, _ = codex_run.build_codex_command("codex", self.root, self.root / "out", check_git=True, **paths)
+            git.assert_called_once_with(self.root)
+            self.assertIn("--skip-git-repo-check", ordinary)
+
     def test_timeout_settings_accept_only_bounded_integers(self) -> None:
         for key in ("worker_timeout_sec", "idle_timeout_sec"):
             self.assertEqual(codex_catalog.load_workbench_config(self.data_dir)["mapping"][key], 0)

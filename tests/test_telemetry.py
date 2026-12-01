@@ -521,7 +521,19 @@ class TestTelemetry(unittest.TestCase):
             (rdir / "state.json").write_text(json.dumps(r), encoding="utf-8", newline="\n")
             (rdir / "events.jsonl").write_text('{"seq":1,"kind":"status"}\n', encoding="utf-8", newline="\n")
 
-        codex_telemetry.prune_expired_runs(self.data_dir, retention_hours=24)
+        expired_run.update(codex_home_mode="private", session_id="12345678-abcd-1234-beef-123456789012")
+        (runs_dir / "run-expired" / "state.json").write_text(json.dumps(expired_run), encoding="utf-8")
+        for rid, pinned in (("disk-pin", True), ("argument-pin", False), ("protected", False)):
+            path = runs_dir / rid / "state.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps({**expired_run, "run_id": rid, "pinned": pinned}), encoding="utf-8")
+        pruned = codex_telemetry.prune_expired_runs(
+            self.data_dir, retention_hours=24, pinned_run_ids={"argument-pin"}, protected_run_ids={"protected"},
+        )
+        self.assertEqual(pruned, {"pruned": 1, "pruned_run_ids": ["run-expired"],
+                                  "private_session_ids": [expired_run["session_id"]]})
+        for rid in ("disk-pin", "argument-pin", "protected"):
+            self.assertTrue((runs_dir / rid / "state.json").is_file())
 
         self.assertFalse((runs_dir / "run-expired").exists())
         self.assertTrue((runs_dir / "run-fresh").is_dir())
@@ -536,6 +548,35 @@ class TestTelemetry(unittest.TestCase):
         )
         self.assertEqual(stats["overview"]["plugin_run_count"], 3)
         self.assertEqual(stats["overview"]["total_tokens"], 2200)
+
+    def test_private_session_cleanup_requires_managed_home_and_valid_uuid(self) -> None:
+        catalog = codex_telemetry.codex_catalog
+        sid = "12345678-abcd-1234-beef-123456789012"
+        name = f"rollout-2026-12-01-{sid.upper()}.jsonl"
+        unrelated = f"rollout-{sid}.txt"
+        private = catalog.get_private_codex_home(self.data_dir)
+        personal = self.codex_home / "sessions" / name
+        personal.parent.mkdir()
+        personal.touch()
+        rollout = private / "sessions" / "2026" / "12" / "01" / name
+        rollout.parent.mkdir(parents=True)
+        rollout.touch()
+        self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, [sid]), 0)
+        marker = {"plugin": "agy-codex", "schema": 1, "kind": "private-codex-home", "created_at": "2026-01-01T00:00:00Z"}
+        (private / catalog.PRIVATE_CODEX_HOME_MARKER).write_text(json.dumps(marker), encoding="utf-8")
+        unsafe = rollout.with_name("rollout-not-a-uuid.jsonl")
+        unsafe.touch()
+        rollout.with_name(unrelated).touch()
+        (private / name).touch()  # Never scan outside sessions/.
+        try:
+            (private / "sessions" / "outside").symlink_to(personal.parent, target_is_directory=True)
+        except OSError:  # Windows sandbox may disallow creating symbolic links.
+            pass
+        self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, ["not-a-uuid", "../" + sid]), 0)
+        self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, [sid, sid.upper()]), 1)
+        self.assertFalse(rollout.exists())
+        for path in (personal, unsafe, rollout.with_name(unrelated), private / name):
+            self.assertTrue(path.is_file(), path)
 
     def test_partial_status_counted_as_non_done_issue(self) -> None:
         now = time.time()

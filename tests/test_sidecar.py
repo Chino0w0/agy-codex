@@ -135,6 +135,62 @@ class TestSidecar(unittest.TestCase):
         self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.3", "a" * 40))
         self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.7.0", "b" * 40))
 
+    def test_authenticated_sidecar_can_pin_and_destroy_runs(self) -> None:
+        run_dir = self.data / "runs" / "retained-run"
+        write_json(run_dir / "state.json", {"run_id": run_dir.name, "status": "done", "started_at": time.time()})
+        self._launch()
+        headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",
+                   "Origin": f"http://127.0.0.1:{self.port}"}
+
+        def call(name, **arguments):
+            code, _, body = self._request("POST", "/api/tool", headers, json.dumps({
+                "name": name, "arguments": {"run_id": run_dir.name, **arguments},
+            }).encode())
+            self.assertEqual(code, 200, body)
+            payload = json.loads(body)
+            self.assertFalse(payload.get("isError"), payload)
+            return payload["structuredContent"]
+
+        self.assertTrue(call("pin_run")["pinned"])
+        self.assertFalse(call("pin_run", pinned=False)["pinned"])
+        result = call("destroy_run")
+        self.assertEqual(result["destroyed_ids"], [run_dir.name])
+        self.assertEqual(result["runs"], [])
+        self.assertFalse(run_dir.exists())
+        self.assertTrue((self.data / "stats-ledger.jsonl").is_file())
+
+    def test_authenticated_sidecar_exposes_probe_and_cli_install_tools(self) -> None:
+        self._launch()
+        headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",
+                   "Origin": f"http://127.0.0.1:{self.port}"}
+
+        def call_raw(name, arguments):
+            code, _, body = self._request("POST", "/api/tool", headers, json.dumps({
+                "name": name, "arguments": arguments,
+            }).encode())
+            self.assertEqual(code, 200, body)
+            return json.loads(body)
+
+        cfg = call_raw("get_workbench_config", {})
+        self.assertFalse(cfg.get("isError"), cfg)
+        sc = cfg["structuredContent"]
+        self.assertIn("onboarding", sc["doctor"])
+        self.assertIn("npm", sc["doctor"]["checks"])
+        self.assertEqual(sc["cli_install"]["status"], "idle")
+        for model in sc.get("models") or []:
+            self.assertIn("probe", model)
+            self.assertIn(model["probe"]["status"], ("untested", "verified", "failed"))
+
+        install_status = call_raw("get_cli_install_status", {})
+        self.assertFalse(install_status.get("isError"), install_status)
+        self.assertEqual(install_status["structuredContent"]["status"], "idle")
+
+        rejected = call_raw("start_cli_install", {"confirm": False})
+        self.assertTrue(rejected.get("isError"), rejected)
+
+        bad_probe = call_raw("probe_model_connectivity", {"model": "", "timeout": 10})
+        self.assertTrue(bad_probe.get("isError"), bad_probe)
+
     def test_tool_endpoint_checks_auth_origin_content_size_and_exact_allowlist(self) -> None:
         proc = self._launch()
         _, redirect, _ = self._request("GET", "/?token=" + quote(TOKEN, safe="") + "&conversationId=conv-123")

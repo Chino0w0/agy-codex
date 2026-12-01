@@ -102,6 +102,46 @@ def find_codex_bin() -> str:
     )
 
 
+def find_npm_bin(env: Mapping[str, str] | None = None) -> str | None:
+    """Locate npm on PATH or in standard Node.js version-manager installations."""
+    env = os.environ if env is None else env
+    names = ("npm.cmd", "npm.exe", "npm") if os.name == "nt" else ("npm",)
+    # Search explicit PATH directories, not Windows' implicit current-directory search.
+    # Doctor may execute --version even when no install has been confirmed.
+    path_dirs = [Path(part.strip('"')) for part in env.get("PATH", "").split(os.pathsep) if part.strip('"')]
+    dirs = _cli_install_dirs(env)
+    if os.name == "nt":
+        dirs[:0] = [Path(env[key]) for key in ("FNM_MULTISHELL_PATH", "NVM_SYMLINK") if env.get(key)]
+        dirs.extend(Path(env[key]) / "nodejs" for key in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)")
+                    if env.get(key))
+        fnm_roots = [Path(env["FNM_DIR"])] if env.get("FNM_DIR") else []
+        nvm_roots = [Path(env["NVM_HOME"])] if env.get("NVM_HOME") else []
+        for key in ("LOCALAPPDATA", "APPDATA"):
+            if root := env.get(key):
+                dirs.append(Path(root) / "Programs" / "nodejs")
+                fnm_roots.append(Path(root) / "fnm")
+                nvm_roots.append(Path(root) / "nvm")
+
+        def version_dirs(root: Path) -> list[Path]:
+            versions = [(tuple(map(int, match.groups())), path) for path in root.glob("v*")
+                        if (match := re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", path.name))]
+            return [path for _, path in sorted(versions, key=lambda item: item[0], reverse=True)]
+
+        for root in fnm_roots:
+            dirs.extend(path / "installation" for path in version_dirs(root / "node-versions"))
+        for root in nvm_roots:
+            dirs.extend(version_dirs(root))
+
+    for directory in (*path_dirs, *dirs):
+        if not directory.is_absolute():
+            continue
+        for name in names:
+            candidate = directory / name
+            if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
+                return str(candidate)
+    return None
+
+
 def _npm_codex_package(shim: Path) -> Path | None:
     if os.name == "nt" and shim.name.lower() == "codex.cmd":
         return shim.parent / "node_modules" / "@openai" / "codex"
@@ -145,20 +185,22 @@ def _codex_launcher(codex_bin: str) -> list[str]:
 def worktree_safe_git_dirs(worktree: Mapping[str, str] | None = None, cwd: Path | None = None) -> list[str]:
     """Return deduplicated canonical POSIX paths that Git should trust for a workspace/worktree."""
     candidates: list[Path | str] = []
-    if cwd is not None:
-        candidates.append(cwd)
     if isinstance(worktree, Mapping):
+        if cwd is not None:
+            candidates.append(cwd)
         for key in ("path", "base_repo", "git_common_dir"):
             val = worktree.get(key)
             if isinstance(val, str) and val.strip():
                 candidates.append(val)
+    elif cwd is not None:
+        candidates.extend(_normal_repo_safe_git_dirs(cwd))
     result: list[str] = []
     for item in candidates:
         try:
             posix = Path(item).resolve().as_posix()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             continue
-        if posix and posix not in result:
+        if posix and not posix.endswith("/*") and posix not in result:
             result.append(posix)
     return result
 
@@ -515,6 +557,35 @@ def get_git_root(path: Path) -> Path:
     return Path(res.stdout.strip()).resolve()
 
 
+def _normal_repo_safe_git_dirs(cwd: Path) -> list[Path]:
+    try:
+        cwd = Path(cwd).resolve()
+        lookup_dir = cwd
+        try:
+            root = get_git_root(cwd)
+        except ValueError:
+            # With a foreign-owned repo, trusting only a nested cwd does not satisfy Git's
+            # ownership check. Retry with the nearest exact directory that has a .git marker.
+            lookup_dir = next((p for p in cwd.parents if (p / ".git").exists()), cwd)
+            if lookup_dir == cwd:
+                return []
+            root = get_git_root(lookup_dir)
+        if not cwd.is_relative_to(root) or not root.is_dir():
+            return []
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+        return []
+
+    try:
+        result = run_git(lookup_dir, ["rev-parse", "--git-common-dir"], timeout=5)
+        if result.returncode == 0 and result.stdout.strip():
+            common_dir = (lookup_dir / result.stdout.strip()).resolve()
+            if common_dir.is_dir():
+                return [root, common_dir]
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+        pass
+    return [root]
+
+
 def get_worktree_root(data_dir: Path | str | None = None) -> Path:
     """Resolve isolated Git worktree directory outside TEMP to avoid Windows split writable root conflicts."""
     return (get_plugin_data_dir(data_dir) / "worktrees").resolve()
@@ -645,11 +716,7 @@ def apply_worktree_git_safe_dirs(
     inherit_policy: str | None = None,
     profile_env_set: Mapping[str, Any] | None = None,
 ) -> None:
-    """Forward exact worktree safe.directory Git env entries through Codex shell_environment_policy.set when needed."""
-    safe_dirs = worktree_safe_git_dirs(worktree, cwd)
-    if not safe_dirs:
-        return
-
+    """Forward exact repository/worktree Git trust through shell_environment_policy.set when needed."""
     def parse_literal(raw: str) -> str:
         raw = raw.strip()
         if raw.startswith('"') and raw.endswith('"'):
@@ -692,6 +759,10 @@ def apply_worktree_git_safe_dirs(
     # `shell_environment_policy.set.GIT_CONFIG_*` overrides it, rely on build_worker_env's subprocess env
     # directly so parent Git env vars (including potential credentials) are never copied into CLI argv.
     if effective_inherit not in {"core", "none"} and not profile_git_env and not cmd_git_env:
+        return
+
+    safe_dirs = worktree_safe_git_dirs(worktree, cwd)
+    if not safe_dirs:
         return
 
     effective_git_map: dict[str, str] = {}
@@ -1139,6 +1210,12 @@ _CLI_PROBE_LOCK = threading.Lock()
 _CLI_OPTION_RE = re.compile(r"^\s*(?:-[A-Za-z](?:,\s*|\s+))?--([a-z][a-z-]*)(?:[\s=,]|$)", re.M)
 
 
+def clear_cli_probe_cache() -> None:
+    """Invalidate cached CLI capabilities after installation or upgrade."""
+    with _CLI_PROBE_LOCK:
+        _CLI_PROBE_CACHE.clear()
+
+
 def probe_cli_capabilities(codex_bin: str, *, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Probe the installed executable once per file version, not once per run."""
     launcher = _codex_launcher(codex_bin)
@@ -1432,8 +1509,16 @@ def build_codex_command(
     staging_dir: Path | None = None,
     resume_last: bool = False,
     resume_session_id: str | None = None,
+    probe_minimal: bool = False,
 ) -> LaunchPlan:
     """Build full Codex CLI command and resolution metadata consistently for CLI, MCP, and preview."""
+    if probe_minimal:
+        if subcommand != "exec" or resume_session_id is not None or resume_last or images:
+            raise ValueError("A connectivity probe must use fresh exec without attachments.")
+        cli_mode, cli_config_mode = "read-only", "isolated"
+        no_worker_profile, persist = False, False
+        allow_ephemeral, allow_json = True, True
+        allow_schema = allow_search = allow_thread_source = allow_extra_dirs = False
     check_image_inputs(images, cwd, add_dir if allow_extra_dirs else None)
     chome = get_codex_home(codex_home)
     ddir = get_plugin_data_dir(data_dir)
@@ -1464,7 +1549,9 @@ def build_codex_command(
     eff = resolved_cfg["effective"]
     req_cfg_mode = cli_config_mode or eff.get("config_mode") or "isolated"
     effective_config_mode = resolve_config_mode(req_cfg_mode, no_worker_profile, quiet)
-    eff_mode = eff.get("mode") or "write"
+    if probe_minimal and effective_config_mode != "isolated":
+        raise RuntimeError("Isolated configuration is required for a connectivity probe.")
+    eff_mode = "read-only" if probe_minimal else eff.get("mode") or "write"
     sandbox = "read-only" if (subcommand == "review" or eff_mode == "read-only") else "workspace-write"
 
     structured = allow_schema and not raw
@@ -1528,6 +1615,8 @@ def build_codex_command(
             cli_mode=eff_mode,
             cli_config_mode=effective_config_mode,
             extra_instructions=extra_instructions,
+            probe_minimal=probe_minimal,
+            resolved_config=resolved_cfg if probe_minimal else None,
         )
         for key, val in overrides:
             cmd.extend(["-c", f"{key}={codex_catalog.to_toml_literal(val)}"])
@@ -1574,7 +1663,7 @@ def build_codex_command(
     cmd.extend(["-C", str(cwd)])
     for extra_dir in extra_dirs:
         cmd.extend(["--add-dir", extra_dir])
-    if check_git and not is_git_repo(cwd):
+    if probe_minimal or (check_git and not is_git_repo(cwd)):
         cmd.append("--skip-git-repo-check")
     if allow_thread_source and subcommand == "exec":
         cmd.extend(["--thread-source", "subagent"])
@@ -2188,6 +2277,22 @@ def doctor_report(
     if not checks["python"]["ok"]:
         all_required_ok = False
 
+    npm_bin = find_npm_bin(env)
+    npm_ver: str | None = None
+    if npm_bin:
+        try:
+            npm = subprocess.run(
+                [npm_bin, "--version"], env=env, shell=False, capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=5, **_silent_subprocess_kwargs(),
+            )
+            version = npm.stdout.strip()
+            if npm.returncode == 0 and re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?", version):
+                npm_ver = version
+        except (OSError, subprocess.SubprocessError):
+            pass
+    checks["npm"] = {"ok": bool(npm_bin), "required": False, "path": npm_bin, "version": npm_ver}
+
+    codex_bin: str | None = None
     try:
         codex_bin = find_codex_bin()
         capabilities = probe_cli_capabilities(codex_bin, env=build_worker_env(chome, ddir))
@@ -2205,7 +2310,7 @@ def doctor_report(
             "capabilities": capabilities,
         }
     except Exception as exc:
-        checks["codex_bin"] = {"ok": False, "required": True, "error": str(exc)}
+        checks["codex_bin"] = {"ok": False, "required": True, "path": codex_bin, "error": str(exc)}
     if not checks["codex_bin"]["ok"]:
         all_required_ok = False
 
@@ -2221,11 +2326,13 @@ def doctor_report(
     if codex_catalog.tomllib is not None and not base_err and not worker_err:
         try:
             disc = codex_catalog.discover_models_and_config(chome, ddir)
-            _, iso_meta = codex_catalog.collect_isolated_overrides(chome, ddir)
+            cfg_err = disc.get("workbench_config", {}).get("_config_error")
+            if not cfg_err:
+                _, iso_meta = codex_catalog.collect_isolated_overrides(chome, ddir)
         except Exception as exc:
             cfg_err = str(exc)
 
-    config_ok = (base_err is None) and (worker_err is None) and (cfg_err is None)
+    config_ok = codex_catalog.tomllib is not None and not (base_err or worker_err or cfg_err)
     checks["config"] = {
         "ok": config_ok,
         "required": True,
@@ -2323,10 +2430,31 @@ def doctor_report(
         "hint": None if db_path else "No local state_*.sqlite found yet (optional).",
     }
 
+    if not codex_bin:
+        status, title, detail = "missing_cli", "尚未安装 Codex CLI", "安装 Codex CLI 后重新检查。"
+    elif not checks["codex_bin"]["ok"]:
+        status, title, detail = "outdated_cli", "需要升级 Codex CLI", "当前版本无法运行隔离的 Codex 任务，请升级后重试。"
+    elif not (checks["python"]["ok"] and config_ok and schema_ok) or auth["source"] == "config":
+        status, title, detail = "config_error", "配置需要修复", "检查下方诊断，修复配置或本地运行环境后重试。"
+    elif not auth["ok"]:
+        status, title, detail = "missing_auth", "未检测到 Codex 登录凭据", "运行 codex login 或设置当前模型提供方的凭据。"
+    else:
+        status, title, detail = "ready", "Codex CLI 已就绪", "已检测到兼容的 CLI 和可用的身份验证配置。"
+
     return {
         "ok": all_required_ok,
         "recommended_config_mode": "isolated" if codex_catalog.tomllib is not None else "profile",
         "checks": checks,
+        "onboarding": {
+            "status": status,
+            "title": title,
+            "detail": detail,
+            "npm_available": bool(npm_bin),
+            "npm_path": npm_bin,
+            "install_command": "npm install -g @openai/codex",
+            "upgrade_command": "npm install -g @openai/codex@latest",
+            "docs_url": "https://developers.openai.com/codex/cli/",
+        },
     }
 
 

@@ -15,14 +15,16 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import codex_catalog
 from codex_catalog import atomic_write_text, get_codex_home, get_plugin_data_dir
 
 LEDGER_FILENAME = "stats-ledger.jsonl"
@@ -802,62 +804,129 @@ def read_ledger_records(data_dir: Path) -> list[dict[str, Any]]:
     return read_ledger_records_with_diagnostics(data_dir)[0]
 
 
+_SESSION_UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def _regular_path(path: Path, kind: Any) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return kind(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def delete_private_codex_sessions(data_dir: Path, session_ids: Iterable[str]) -> int:
+    """Remove matching rollouts only from a verified, non-linked, plugin-owned session tree."""
+    ids = {sid.lower() for sid in session_ids if isinstance(sid, str) and _SESSION_UUID_RE.fullmatch(sid)}
+    if not ids:
+        return 0
+    names = re.compile(r"(?<![0-9a-f])(?:" + "|".join(sorted(ids)) + r")(?![0-9a-f])", re.IGNORECASE)
+    home = codex_catalog.get_private_codex_home(data_dir).absolute()
+    sessions = home / "sessions"
+    try:
+        if not all(_regular_path(path, stat.S_ISDIR) for path in (sessions, *sessions.parents)):
+            return 0
+        if not codex_catalog.is_managed_private_codex_home(home):
+            return 0
+        if any(codex_catalog._private_home_overlaps(home, personal) for personal in (
+            Path.home() / ".codex", get_codex_home(),
+            codex_catalog.get_codex_home(codex_catalog.read_install_receipt().get("codexHome")),
+        )):
+            return 0
+        receipt = Path(data_dir) / codex_catalog.DATA_RECEIPT_FILENAME
+        if codex_catalog._read_json_object(receipt, reject_symlink=True).get("protected_private_codex_home") is True:
+            return 0
+        root = sessions.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return 0
+
+    deleted = 0
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            if (not _regular_path(directory, stat.S_ISDIR) or directory.resolve(strict=True) != directory
+                    or not directory.is_relative_to(root)):
+                continue
+            children = list(directory.iterdir())
+        except (OSError, RuntimeError, ValueError):
+            continue
+        for child in children:
+            if _regular_path(child, stat.S_ISDIR):
+                pending.append(child)
+            elif child.suffix.lower() == ".jsonl" and names.search(child.name) and _regular_path(child, stat.S_ISREG):
+                try:
+                    resolved = child.resolve(strict=True)
+                    if resolved == child and resolved.is_relative_to(root):
+                        child.unlink()
+                        deleted += 1
+                except (OSError, RuntimeError, ValueError):
+                    continue
+    return deleted
+
+
+def retention_reference(data: dict[str, Any], fallback: float | None = None) -> float | None:
+    for key in ("closed_at", "finished_at", "started_at"):
+        value = data.get(key)
+        if type(value) in (int, float) and value > 0 and math.isfinite(value):
+            return float(value)
+    return fallback
+
+
+def verified_run_directory(runs_dir: Path, run_id: str) -> Path | None:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id) or ".." in run_id:
+        return None
+    child = runs_dir / run_id
+    try:
+        if (all(_regular_path(path, stat.S_ISDIR) for path in (runs_dir.parent, runs_dir, child))
+                and child.resolve(strict=True) == runs_dir.resolve(strict=True) / run_id):
+            return child
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
 def prune_expired_runs(
     runs_dir: Path,
     data_dir: Path | None = None,
     retention_hours: int = 24,
     active_run_ids: set[str] | None = None,
+    pinned_run_ids: set[str] | None = None,
+    protected_run_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Archive finished runs older than `retention_hours` to ledger before removing run folders."""
+    """Account for expired runs before deleting their directories; report private session IDs for cleanup."""
     if data_dir is None:
         ddir = Path(runs_dir)
         rdir = ddir / "runs"
     else:
         rdir = Path(runs_dir)
         ddir = Path(data_dir)
-    if not rdir.is_dir():
-        return {"pruned": 0}
-
-    active_ids = active_run_ids or set()
-    ttl_sec = max(1, int(retention_hours)) * 3600
-    now = time.time()
-    pruned = 0
-
-    for child in list(rdir.iterdir()):
-        if child.is_symlink() or not child.is_dir() or child.resolve().parent != rdir.resolve():
-            continue
-        if child.name in active_ids:
-            continue
-        state_path = child / "state.json"
-        if not state_path.is_file():
-            continue
-        try:
-            data = json.loads(state_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(data, dict):
-            continue
-        if data.get("status") not in _TERMINAL_STATUSES:
-            continue
-
-        ref_ts = data.get("closed_at") or data.get("finished_at") or data.get("started_at")
-        if not isinstance(ref_ts, (int, float)) or float(ref_ts) <= 0:
-            try:
-                ref_ts = state_path.stat().st_mtime
-            except OSError:
+    pruned_ids: list[str] = []
+    session_ids: set[str] = set()
+    excluded = (active_run_ids or set()) | (pinned_run_ids or set()) | (protected_run_ids or set())
+    cutoff = time.time() - max(1, int(retention_hours)) * 3600
+    if _regular_path(rdir, stat.S_ISDIR) and _regular_path(ddir, stat.S_ISDIR):
+        for child in sorted(rdir.iterdir()):
+            if child.name in excluded or verified_run_directory(rdir, child.name) is None:
                 continue
-
-        if (now - float(ref_ts)) > ttl_sec:
-            data["run_id"] = child.name
+            state_path = child / "state.json"
+            if not _regular_path(state_path, stat.S_ISREG):
+                continue
             try:
+                data = json.loads(state_path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or data.get("status") not in _TERMINAL_STATUSES or data.get("pinned") is True:
+                    continue
+                if retention_reference(data, state_path.stat().st_mtime) >= cutoff:
+                    continue
+                data["run_id"] = child.name
                 append_ledger_record(ddir, data)
                 shutil.rmtree(child)
-            except (OSError, UnicodeError):
+            except (OSError, ValueError):
                 continue
-            if not child.exists():
-                pruned += 1
-
-    return {"pruned": pruned}
+            pruned_ids.append(child.name)
+            if data.get("codex_home_mode") == "private" and isinstance(data.get("session_id"), str):
+                session_ids.add(data["session_id"])
+    return {"pruned": len(pruned_ids), "pruned_run_ids": pruned_ids, "private_session_ids": sorted(session_ids)}
 
 
 def compute_archive_metrics(runs_dir: Path, runs: list[dict[str, Any]]) -> dict[str, Any]:

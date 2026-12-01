@@ -22,11 +22,13 @@ import copy
 import hashlib
 import hmac
 import json
+import math
 import os
 import posixpath
 import queue
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -45,6 +47,7 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 import codex_catalog  # noqa: E402
+import codex_probe  # noqa: E402
 import codex_run  # noqa: E402
 import codex_telemetry  # noqa: E402
 import codex_updater  # noqa: E402
@@ -75,6 +78,47 @@ _ERROR_LINE_RE = re.compile(
 )
 _ISSUE_STATUSES = frozenset({"error", "blocked", "partial", "cancelled"})
 _ERROR_STATUSES = frozenset({"error"})
+
+
+_HISTORY_FILTERS = ("all", "pinned", "temporary", "closed", "active", "issue")
+_CONTEXT_FIELDS = ("context_window", "last_turn_usage", "context_tokens", "context_usage_pct")
+_USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+
+
+def _positive_int(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def _pin_fields(data: dict[str, Any]) -> dict[str, Any]:
+    pinned = data.get("pinned") is True
+    pinned_at = data.get("pinned_at")
+    return {"pinned": pinned, "pinned_at": float(pinned_at)
+            if pinned and type(pinned_at) in (int, float) and math.isfinite(pinned_at) else None}
+
+
+def _expiry_fields(status: str, pinned: bool, ref_ts: float | None, retention_hours: int, now: float) -> dict[str, Any]:
+    expires_at = None if status == "running" or pinned or ref_ts is None else ref_ts + retention_hours * 3600
+    return {"expires_at": expires_at, "ttl_remaining_sec": max(0, int(round(expires_at - now))) if expires_at is not None else None}
+
+
+def _context_fields(window: Any, last_usage: Any, usage: Any, turn_index: int) -> dict[str, Any]:
+    window = _positive_int(window)
+    last = dict(last_usage) if isinstance(last_usage, dict) else None
+    tokens = None
+    if last is not None:
+        tokens = _positive_int(last.get("input_tokens"))
+        if tokens is None and last.get("input_tokens", 0) == 0:
+            tokens = _positive_int(last.get("total_tokens"))
+    elif turn_index == 1 and isinstance(usage, dict):
+        tokens = _positive_int(usage.get("input_tokens"))
+    return {
+        "context_window": window, "last_turn_usage": last, "context_tokens": tokens,
+        "context_usage_pct": min(100.0, round(tokens / window * 100.0, 1)) if window and tokens else None,
+    }
+
+
+def _usage_snapshot(usage: dict[str, Any]) -> dict[str, int]:
+    return {key: _positive_int(usage.get(key)) or 0 for key in _USAGE_KEYS}
 
 
 def _run_health(status: str, last_activity_at: float, loop_reason: str | None,
@@ -445,6 +489,9 @@ class RunState:
     closed_at: float | None = None
     closed_by: str | None = None
     expired: bool = False
+    pinned: bool = False
+    pinned_at: float | None = None
+    retention_hours: int = 24
     worktree: dict[str, str] | None = None
     owns_new_worktree: bool = False
     images: list[dict[str, Any]] = field(default_factory=list)
@@ -493,6 +540,8 @@ class RunState:
     exit_code: int | None = None
     session_id: str | None = None
     tokens_used: int | None = None
+    context_window: int | None = None
+    last_turn_usage: dict[str, int] | None = None
     usage: dict[str, int] = field(
         default_factory=lambda: {
             "input_tokens": 0,
@@ -586,6 +635,22 @@ class RunState:
             if self._tool_count >= 6 else None
         )
 
+    def _context_metrics(self) -> dict[str, Any]:
+        usage = self.usage if self.saw_usage else self._snapshot_usage
+        if self.usage_source == "total_token_usage":
+            usage = None  # A cumulative snapshot is not the current context size.
+        return _context_fields(self.context_window, self.last_turn_usage, usage, self.turn_index)
+
+    @property
+    def context_tokens(self) -> int | None:
+        with self.lock:
+            return self._context_metrics()["context_tokens"]
+
+    @property
+    def context_usage_pct(self) -> float | None:
+        with self.lock:
+            return self._context_metrics()["context_usage_pct"]
+
     def to_summary_dict(self) -> dict[str, Any]:
         with self.lock:
             return self._summary_locked()
@@ -634,6 +699,10 @@ class RunState:
             "closed_at": self.closed_at,
             "closed_by": self.closed_by,
             "expired": self.expired,
+            "pinned": self.pinned,
+            "pinned_at": self.pinned_at,
+            **_expiry_fields(self.status, self.pinned, self.closed_at or self.finished_at or self.started_at,
+                             self.retention_hours, now),
             "cwd": self.cwd,
             "mode": self.mode,
             "config_mode": self.config_mode,
@@ -679,6 +748,7 @@ class RunState:
             "tokens_used": self.tokens_used,
             "usage": dict(usage) if usage is not None else None,
             "usage_source": self.usage_source,
+            **self._context_metrics(),
             "worktree": copy.deepcopy(self.worktree),
             "result": copy.deepcopy(self.result),
             "error": self.error,
@@ -691,7 +761,7 @@ _LEGACY_DATA_DIRS = frozenset({"runs", "worktrees", "update-jobs"})
 _LEGACY_DATA_FILES = frozenset({
     codex_catalog.DATA_RECEIPT_FILENAME, "workbench-config.json", "stats-ledger.jsonl",
     "telemetry-cache.json", "update-state.json", "update-check.json", "update.lock", "update-lock.guard",
-    ".stats-ledger.lock", ".workbench-config.lock",
+    ".stats-ledger.lock", ".workbench-config.lock", "model-probes.json", ".model-probes.lock",
 })
 
 
@@ -811,11 +881,18 @@ class RunManager:
         now_mono = time.monotonic()
         if not force and (now_mono - state._last_state_write) < 0.25:
             return
-        payload = self._redact_attachment_paths(state.to_summary_dict(), state.raw_image_paths)
-        payload["seq"] = state.seq
-        flag = codex_run.write_run_snapshot(
-            self._state_path(state.run_id), payload, preserve_cancelled=preserve_cancelled,
-        )
+        path = self._state_path(state.run_id)
+        with self._locked_run_storage():
+            # A different manager can pin a live run or destroy it after cancellation.
+            if state._last_state_write:
+                existing = codex_catalog._read_json_object(path, reject_symlink=True)
+                if not existing:
+                    return
+                pins = _pin_fields(existing)
+                state.pinned, state.pinned_at = pins["pinned"], pins["pinned_at"]
+            payload = self._redact_attachment_paths(state.to_summary_dict(), state.raw_image_paths)
+            payload["seq"] = state.seq
+            flag = codex_run.write_run_snapshot(path, payload, preserve_cancelled=preserve_cancelled)
         # 若另一管理器写入了 cancel.flag，持有本地 Popen 的所属管理器须立即同步取消状态并终止子进程。
         if flag is not None:
             proc_to_stop = state.process if state.status == "running" else None
@@ -876,7 +953,19 @@ class RunManager:
     def _live_summary(self, state: RunState) -> dict[str, Any]:
         data = state.to_summary_dict()
         self._apply_cancellation(data, state.run_id)
+        if persisted := self._load_persisted_state(state.run_id):
+            data.update(_pin_fields(persisted))
+        data.update(_expiry_fields(data["status"], data["pinned"], codex_telemetry.retention_reference(data),
+                                   state.retention_hours, time.time()))
         return data
+
+    def _retention_hours(self) -> int:
+        wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
+        return int((wb_cfg.get("mapping") or {}).get("retention_hours", 24))
+
+    def _locked_run_storage(self):
+        # Stable across deletion of individual run directories; order: groups, state, storage.
+        return codex_run.run_state_lock(self._groups_path, lock_name=".run-lifecycle.lock")
 
     def _maybe_prune_expired(self, *, force: bool = False) -> None:
         now = time.time()
@@ -888,31 +977,73 @@ class RunManager:
                 return
             self._last_prune_ts = now
             try:
-                wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
-                retention_hours = int((wb_cfg.get("mapping") or {}).get("retention_hours", 24))
-                with self._lock:
-                    active_ids = {rid for rid, st in self._runs.items() if st.status == "running"}
-                res = codex_telemetry.prune_expired_runs(
-                    self.runs_dir,
-                    self.data_dir,
-                    retention_hours=retention_hours,
-                    active_run_ids=active_ids,
-                )
-                if res.get("pruned"):
+                retention_hours = self._retention_hours()
+                with self._locked_groups() as groups, self._locked_run_storage():
                     with self._lock:
-                        gone = [
-                            rid
-                            for rid, st in self._runs.items()
-                            if st.status != "running" and not (self.runs_dir / rid).exists()
-                        ]
-                        for rid in gone:
-                            self._runs.pop(rid, None)
-                    if gone:
-                        with self._cache_lock:
-                            for rid in gone:
-                                self._summary_cache.pop(rid, None)
-            except Exception:
+                        active_ids = {rid for rid, state in self._runs.items() if state.status == "running"}
+                    protected_ids = set()
+                    cutoff = now - retention_hours * 3600
+                    for group in groups.values():
+                        turns = group["turns"]
+                        if group.get("pinned") is True or active_ids.intersection(turns):
+                            protected_ids.update(turns)
+                            continue
+                        for rid in turns:
+                            try:
+                                data = self._load_persisted_state(rid)
+                            except ValueError:
+                                data = None
+                            if data is None and not os.path.lexists(self.runs_dir / rid):
+                                continue
+                            ref = codex_telemetry.retention_reference(data or {})
+                            if (not data or data.get("pinned") is True or ref is None or
+                                    data.get("status") not in codex_telemetry._TERMINAL_STATUSES or ref >= cutoff):
+                                protected_ids.update(turns)
+                                break
+                    res = codex_telemetry.prune_expired_runs(
+                        self.runs_dir, self.data_dir, retention_hours=retention_hours,
+                        active_run_ids=active_ids, protected_run_ids=protected_ids,
+                    )
+                    gone = set(res["pruned_run_ids"])
+                    private_sessions = set(res["private_session_ids"])
+                    removed_groups = False
+                    for group_id, group in list(groups.items()):
+                        if not active_ids.intersection(group["turns"]) and not any(
+                            os.path.lexists(self.runs_dir / rid) for rid in group["turns"]
+                        ):
+                            self._collect_private_session(group, private_sessions)
+                            gone.update(group["turns"])
+                            del groups[group_id]
+                            removed_groups = True
+                    self._evict_runs(gone)
+                    self._delete_private_sessions(private_sessions)
+                    if removed_groups:
+                        self._write_groups(groups)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
                 pass
+
+    @staticmethod
+    def _collect_private_session(run_or_group: dict[str, Any], ids: set[str]) -> None:
+        sid = run_or_group.get("session_id")
+        if run_or_group.get("codex_home_mode") == "private" and isinstance(sid, str):
+            ids.add(sid)
+
+    def _delete_private_sessions(self, ids: set[str]) -> int:
+        if not ids:
+            return 0
+        private_home = codex_catalog.get_private_codex_home(self.data_dir)
+        try:
+            if codex_catalog._private_home_overlaps(private_home, codex_run.get_codex_home(self.codex_home)):
+                return 0
+        except (OSError, ValueError, RuntimeError):
+            return 0
+        return codex_telemetry.delete_private_codex_sessions(self.data_dir, ids)
+
+    def _evict_runs(self, run_ids) -> None:
+        with self._lock, self._cache_lock:
+            for rid in run_ids:
+                self._runs.pop(rid, None)
+                self._summary_cache.pop(rid, None)
 
     def active_count(self) -> int:
         with self._lock:
@@ -1104,7 +1235,8 @@ class RunManager:
             if self._shutting_down:
                 raise ValueError("The run manager is shutting down.")
         self._require_writable_storage()
-        self._maybe_prune_expired()
+        if transition is None:  # The transition callers already pruned before taking the group lock.
+            self._maybe_prune_expired()
         wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
         if not bypass_enabled_check and not wb_cfg.get("enabled", True):
             raise ValueError(
@@ -1301,7 +1433,7 @@ class RunManager:
                 except (OSError, ValueError, RuntimeError):
                     codex_run.rollback_new_worktree(worktree_info)
                     raise
-            if worktree_info is not None:
+            if worktree_info is not None or codex_run.is_git_repo(cwd):
                 inherit_policy, profile_env_set = codex_run.extract_shell_env_policy(
                     resolved, config_mode=str(eff.get("config_mode") or "isolated"),
                 )
@@ -1309,8 +1441,15 @@ class RunManager:
                     cmd, worktree_info, cwd, inherit_policy=inherit_policy, profile_env_set=profile_env_set,
                 )
 
+            selected = resolved.get("selected_model") or {}
+            context_window = _positive_int(selected.get("context_window")) if isinstance(selected, dict) else None
+            if context_window is None and eff.get("model"):
+                context_window = next((model["context_window"] for model in resolved.get("models", [])
+                                       if model.get("slug") == eff["model"] and _positive_int(model.get("context_window"))), None)
             state = RunState(
                 run_id=run_id,
+                context_window=context_window,
+                retention_hours=int(mapping.get("retention_hours", 24)),
                 cwd=str(cwd),
                 mode=str(eff.get("mode") or "write"),
                 config_mode=str(eff.get("config_mode") or "isolated"),
@@ -1380,12 +1519,15 @@ class RunManager:
                 group = groups.setdefault(group_id, {
                     "parent_session_id": parent_session_id, "parent_session_title": parent_session_title,
                     "trusted_owner_session_id": trusted_id, "origin": origin, "closed": False, "closed_at": None, "closed_by": None,
-                    "turns": [], "request_ids": {},
+                    "turns": [], "request_ids": {}, "pinned": False, "pinned_at": None,
                 })
                 if raw_reply_token is not None and old_group is None:
                     group["reply_token_hash"] = hashlib.sha256(raw_reply_token.encode("ascii")).hexdigest()
                 group.update(head_run_id=run_id, session_id=resume_sid_str, codex_home_mode=home_mode,
                              codex_home_path=str(runtime_home))
+                pins = _pin_fields(group)
+                group.update(pins)
+                state.pinned, state.pinned_at = pins["pinned"], pins["pinned_at"]
                 group["turns"].append(run_id)
                 group["turn_count"] = len(group["turns"])
                 if transition and transition.get("request_id"):
@@ -1481,7 +1623,8 @@ class RunManager:
         state.events.append(event_payload)
         ev_path = self._events_path(state.run_id)
         try:
-            ev_path.parent.mkdir(parents=True, exist_ok=True)
+            if not state._last_state_write:
+                ev_path.parent.mkdir(parents=True, exist_ok=True)
             with ev_path.open("a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(event_payload, ensure_ascii=False) + "\n")
         except OSError:
@@ -1798,9 +1941,10 @@ class RunManager:
         if not state.launch_rolled_back:
             self._record_group_session(state)
         try:
-            if not state.launch_rolled_back:
-                self._append_ledger(summary, state.raw_image_paths)
-        except (OSError, UnicodeError):
+            with self._locked_run_storage():
+                if not state.launch_rolled_back and self._state_path(state.run_id).is_file():
+                    self._append_ledger(summary, state.raw_image_paths)
+        except (OSError, ValueError):
             pass
 
     def _handle_json_event(self, state: RunState, evt: dict[str, Any]) -> None:
@@ -1810,6 +1954,21 @@ class RunManager:
             if state.status != "running":
                 return
             state.last_activity_at = state.updated_at = time.time()
+            payload_obj = evt.get("payload")
+            info = payload_obj.get("info") if isinstance(payload_obj, dict) else None
+            for source in (evt, info):
+                if isinstance(source, dict):
+                    window = _positive_int(source.get("model_context_window")) or _positive_int(source.get("context_window"))
+                    if window and window != state.context_window:
+                        state.context_window = window
+                        force_write = True
+            if etype != "turn.completed" and isinstance(info, dict):
+                last = info.get("last_token_usage")
+                if isinstance(last, dict) and last:
+                    state.last_turn_usage = _usage_snapshot(last)
+                    if (total := _positive_int(last.get("total_tokens"))) is not None:
+                        state.last_turn_usage["total_tokens"] = total
+                    force_write = True
             if isinstance(evt.get("model"), str) and evt["model"].strip():
                 state.observed["model"] = evt["model"].strip()
             if isinstance(evt.get("reasoning_effort"), str) and evt["reasoning_effort"].strip():
@@ -1896,27 +2055,15 @@ class RunManager:
                 if isinstance(u, dict):
                     state.saw_usage = True
                     state.usage_source = "turn.completed"
-                    in_t = int(u.get("input_tokens") or 0)
-                    c_t = int(u.get("cached_input_tokens") or 0)
-                    out_t = int(u.get("output_tokens") or 0)
-                    r_t = int(u.get("reasoning_output_tokens") or 0)
-                    state.usage["input_tokens"] += in_t
-                    state.usage["cached_input_tokens"] += c_t
-                    state.usage["output_tokens"] += out_t
-                    state.usage["reasoning_output_tokens"] += r_t
+                    turn_usage = _usage_snapshot(u)
+                    state.last_turn_usage = turn_usage
+                    if (total := _positive_int(u.get("total_tokens"))) is not None:
+                        state.last_turn_usage = {**turn_usage, "total_tokens": total}
+                    for key, value in turn_usage.items():
+                        state.usage[key] += value
                     state.tokens_used = state.usage["input_tokens"] + state.usage["output_tokens"]
-                    self._append_event(
-                        state,
-                        {
-                            "kind": "turn_done",
-                            "usage": {
-                                "input_tokens": in_t,
-                                "cached_input_tokens": c_t,
-                                "output_tokens": out_t,
-                                "reasoning_output_tokens": r_t,
-                            },
-                        },
-                    )
+                    self._append_event(state, {"kind": "turn_done", "usage": turn_usage})
+                    force_write = True
             elif etype in ("error", "turn.failed"):
                 if etype == "turn.failed":
                     state.saw_turn_failed = True
@@ -1932,8 +2079,7 @@ class RunManager:
                 force_write = True
 
             if etype != "turn.completed" and not state.saw_usage:
-                payload_obj = evt.get("payload")
-                info_obj = payload_obj.get("info") if isinstance(payload_obj, dict) else None
+                info_obj = info
                 snap_u = evt.get("usage")
                 source = "last_token_usage"
                 if isinstance(info_obj, dict) and "last_token_usage" in info_obj:
@@ -1960,7 +2106,7 @@ class RunManager:
             self._persist_state(state, force=force_write)
 
     def _normalize_persisted_state(
-        self, data: dict[str, Any], run_id: str | None = None
+        self, data: dict[str, Any], run_id: str | None = None, *, retention_hours: int | None = None,
     ) -> dict[str, Any]:
         if run_id is not None:
             self._apply_cancellation(data, run_id)
@@ -2007,6 +2153,13 @@ class RunManager:
         data.setdefault("recent_errors", [])
         if data.get("status") != "running":
             data["in_flight_command"] = None
+        data.update(_pin_fields(data))
+        ref = codex_telemetry.retention_reference(data)
+        if retention_hours is None:
+            retention_hours = self._retention_hours() if ref is not None and data.get("status") != "running" else 24
+        data.update(_expiry_fields(data.get("status"), data["pinned"], ref, retention_hours, now))
+        usage = data.get("usage") if data.get("usage_source") != "total_token_usage" else None
+        data.update(_context_fields(data.get("context_window"), data.get("last_turn_usage"), usage, data["turn_index"]))
         return data
 
     def _get_summary(self, run_id: str) -> dict[str, Any]:
@@ -2187,13 +2340,22 @@ class RunManager:
         limit: int = 40,
         include_closed: bool = False,
         parent_session_id: str | None = None,
+        _prune: bool = True,
+        _disk_only: bool = False,
     ) -> list[dict[str, Any]]:
-        self._maybe_prune_expired()
+        if _prune:
+            self._maybe_prune_expired()
+        retention_hours = self._retention_hours()
         seen: dict[str, dict[str, Any]] = {}
         with self._lock:
             active_states = list(self._runs.values())
         for state in active_states:
+            if _disk_only or state._last_state_write:
+                directory = codex_telemetry.verified_run_directory(self.runs_dir, state.run_id)
+                if directory is None or not codex_telemetry._regular_path(directory / "state.json", stat.S_ISREG):
+                    continue
             with state.lock:
+                state.retention_hours = retention_hours
                 seen[state.run_id] = self._live_summary(state)
 
         try:
@@ -2204,19 +2366,22 @@ class RunManager:
             for child in disk_entries:
                 if child.name in seen or not child.is_dir():
                     continue
+                if _disk_only and (codex_telemetry.verified_run_directory(self.runs_dir, child.name) is None
+                                   or not codex_telemetry._regular_path(child / "state.json", stat.S_ISREG)):
+                    continue
                 try:
                     persisted = self._load_persisted_state(child.name)
                 except ValueError:
                     continue
                 if persisted is not None:
-                    persisted = self._normalize_persisted_state(persisted, child.name)
+                    persisted = self._normalize_persisted_state(persisted, child.name, retention_hours=retention_hours)
                     persisted.pop("events", None)
                     persisted.pop("seq", None)
                     persisted["expired"] = False
                     seen[child.name] = persisted
 
         items = [item for item in seen.values() if not item.get("launch_rolled_back")]
-        self._apply_group_closure(items)
+        self._apply_group_closure(items, retention_hours)
         if not include_closed:
             items = [r for r in items if not r.get("closed")]
         scope_sid = codex_catalog._clean_optional_str(parent_session_id)
@@ -2374,11 +2539,13 @@ class RunManager:
         close_all_finished: bool = False,
         parent_session_id: str | None = None,
     ) -> dict[str, Any]:
+        if close_all_finished:
+            self._maybe_prune_expired()
         with self._locked_groups() as groups:
             requested = [self._validate_run_id(run_id) for run_id in run_ids]
             if close_all_finished:
                 requested = [run["run_id"] for run in self.list_runs(
-                    status="all", limit=1000, include_closed=False, parent_session_id=parent_session_id,
+                    status="all", limit=1000, include_closed=False, parent_session_id=parent_session_id, _prune=False,
                 )]
             if not requested and not close_all_finished:
                 raise ValueError("Provide 'run_id', 'run_ids', or 'close_all_finished=true'.")
@@ -2417,6 +2584,7 @@ class RunManager:
             return result
 
     def _close_run_states(self, targets: list[str], closed_by: str, now: float) -> dict[str, Any]:
+        retention_hours = self._retention_hours()
         skipped_running_ids: list[str] = []
         closed_ids: list[str] = []
         for rid in targets:
@@ -2430,6 +2598,7 @@ class RunManager:
                     state.closed = True
                     state.closed_at = now
                     state.closed_by = closed_by
+                    state.retention_hours = retention_hours
                     self._persist_state(state, force=True, preserve_cancelled=False)
                     summary = state.to_summary_dict()
             else:
@@ -2443,6 +2612,7 @@ class RunManager:
                 persisted["closed"] = True
                 persisted["closed_at"] = now
                 persisted["closed_by"] = closed_by
+                persisted.update(_expiry_fields(persisted["status"], persisted["pinned"], now, retention_hours, now))
                 codex_run.write_run_snapshot(self._state_path(rid), persisted, preserve_cancelled=False)
                 with self._cache_lock:
                     self._summary_cache.pop(rid, None)
@@ -2482,6 +2652,7 @@ class RunManager:
                 state.closed = False
                 state.closed_at = None
                 state.closed_by = None
+                state.retention_hours = self._retention_hours()
                 self._persist_state(state, force=True, preserve_cancelled=False)
                 summary = state.to_summary_dict()
             self._append_ledger(summary)
@@ -2501,6 +2672,8 @@ class RunManager:
         persisted["closed_at"] = None
         persisted["closed_by"] = None
         persisted["expired"] = False
+        persisted.update(_expiry_fields(persisted["status"], persisted["pinned"], codex_telemetry.retention_reference(persisted),
+                                        self._retention_hours(), time.time()))
         codex_run.write_run_snapshot(self._state_path(rid), persisted, preserve_cancelled=False)
         with self._cache_lock:
             self._summary_cache.pop(rid, None)
@@ -2725,7 +2898,7 @@ class RunManager:
                 if codex_run.is_git_repo(cwd):
                     params["worktree"] = worktree or f"retry-{transition['run_id'].rsplit('-', 1)[-1]}"
                 elif not allow_in_place:
-                    return fail("non_git_write_retry_requires_clone", "Use Edit and create a new run to confirm a directory.")
+                    return fail("non_git_write_retry_requires_clone", "Non-Git write retry is disabled; please dispatch a new task from the main conversation or enable allow_in_place.")
             try:
                 state = self.start_run(params, bypass_enabled_check=spec["origin"] == "user", transition=transition)
             except (ValueError, RuntimeError, OSError) as exc:
@@ -2740,12 +2913,104 @@ class RunManager:
             return self._transition_error(run_id, None, "expired", "The frozen launch contract has expired.")
         return {"ok": True, "run_id": run_id, "draft": {**spec["contract"], "cloned_from_run_id": run_id}}
 
-    def _apply_group_closure(self, runs):
+    def pin_run(self, run_id: str, pinned: bool = True) -> dict[str, Any]:
+        rid = self._validate_run_id(run_id)
+        if type(pinned) is not bool:
+            raise ValueError("'pinned' must be a boolean.")
+        with self._locked_groups() as groups:
+            group_id, group = self._group_for_run(groups, rid)
+            targets = group["turns"] if group else [rid]
+            original = group or self._load_persisted_state(rid) or {}
+            pinned_at = (_pin_fields(original)["pinned_at"] or time.time()) if pinned else None
+            pins = {"pinned": pinned, "pinned_at": pinned_at}
+            retention_hours = self._retention_hours()
+            found = False
+            for turn_id in targets:
+                if codex_telemetry.verified_run_directory(self.runs_dir, turn_id) is None:
+                    continue
+                path = self._state_path(turn_id)
+                with self._locked_run_storage():
+                    if not codex_telemetry._regular_path(path, stat.S_ISREG):
+                        continue
+                    with codex_run.run_state_lock(path):
+                        data = codex_catalog._read_json_object(path, reject_symlink=True)
+                        if not data:
+                            continue
+                        data.update(pins)
+                        data.update(_expiry_fields(data.get("status"), pinned, codex_telemetry.retention_reference(data),
+                                                   retention_hours, time.time()))
+                        codex_catalog.atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+                        self._invalidate_summary(turn_id)
+                found = True
+                with self._lock:
+                    state = self._runs.get(turn_id)
+                if state is not None:
+                    with state.lock:
+                        state.pinned, state.pinned_at, state.retention_hours = pinned, pinned_at, retention_hours
+            if not found:
+                raise ValueError(f"Unknown run_id: {rid}")
+            if group:
+                group.update(pins)
+                self._write_groups(groups)
+            found_runs = [item for turn_id in targets if (item := self._summary_if_present(turn_id))]
+            group_summary = self.group_summaries(found_runs)[0] if found_runs else None
+            return {"ok": True, "run_id": rid, "thread_group_id": group_id, **pins, "group": group_summary}
+
+    def destroy_run(self, run_id: str) -> dict[str, Any]:
+        rid = self._validate_run_id(run_id)
+        with self._locked_groups() as groups, self._locked_run_storage():
+            group_id, group = self._group_for_run(groups, rid)
+            targets = list(dict.fromkeys(group["turns"])) if group else [rid]
+            with self._lock:
+                active_ids = {key for key in targets if (state := self._runs.get(key)) and state.status == "running"}
+            if active_ids:
+                raise ValueError("Cannot destroy a running task; stop it first.")
+            summaries = {}
+            for turn_id in targets:
+                if not os.path.lexists(self.runs_dir / self._validate_run_id(turn_id)):
+                    continue
+                if codex_telemetry.verified_run_directory(self.runs_dir, turn_id) is None:
+                    raise ValueError(f"Invalid run directory: {turn_id!r}")
+                path = self._state_path(turn_id)
+                data = self._load_persisted_state(turn_id) if codex_telemetry._regular_path(path, stat.S_ISREG) else None
+                if not data:
+                    raise ValueError(f"Cannot verify run state: {turn_id!r}")
+                if data.get("status") == "running":
+                    raise ValueError("Cannot destroy a running task; stop it first.")
+                summaries[turn_id] = data
+            if not summaries:
+                raise ValueError(f"Unknown run_id: {rid}")
+
+            private_sessions: set[str] = set()
+            for summary in summaries.values():
+                self._append_ledger(summary)
+                self._collect_private_session(summary, private_sessions)
+            for turn_id in summaries:
+                directory = codex_telemetry.verified_run_directory(self.runs_dir, turn_id)
+                if directory is None:
+                    raise ValueError(f"Invalid run directory: {turn_id!r}")
+                shutil.rmtree(directory)
+                self._evict_runs([turn_id])
+            if group:
+                self._collect_private_session(group, private_sessions)
+            deleted = self._delete_private_sessions(private_sessions)
+            if group_id is not None:
+                del groups[group_id]
+                self._write_groups(groups)
+            return {"ok": True, "destroyed_ids": list(summaries), "thread_group_id": group_id,
+                    "deleted_private_sessions": deleted}
+
+    def _apply_group_closure(self, runs, retention_hours):
         groups = self._read_groups()
+        now = time.time()
         for run in runs:
             group = groups.get(run.get("thread_group_id"))
             if group:
                 run.update({key: group.get(key) for key in ("closed", "closed_at", "closed_by")})
+                if "pinned" in group:
+                    run.update(_pin_fields(group))
+                run.update(_expiry_fields(run.get("status"), run["pinned"], codex_telemetry.retention_reference(run),
+                                          retention_hours, now))
 
     def group_summaries(self, runs):
         groups = self._read_groups()
@@ -2754,19 +3019,32 @@ class RunManager:
         for run in runs:
             members.setdefault(run.get("thread_group_id") or run["run_id"], []).append(run)
         result = []
+        retention_hours = self._retention_hours()
+        now = time.time()
         for group_id, subset in members.items():
             group = groups.get(group_id, {})
             head_id = group.get("head_run_id") or subset[0]["run_id"]
-            head = by_id.get(head_id) or self._summary_if_present(head_id) or subset[0]
+            turns = group.get("turns", [run["run_id"] for run in subset])
+            all_turns = {rid: run for rid in turns if (run := by_id.get(rid) or self._summary_if_present(rid))}
+            head = all_turns.get(head_id) or subset[0]
+            pins = _pin_fields(group if "pinned" in group else head)
+            status = "running" if any(run.get("status") == "running" for run in all_turns.values()) else head.get("status")
+            ref = max((ref for run in all_turns.values() if (ref := codex_telemetry.retention_reference(run)) is not None),
+                      default=None)
             result.append({
-                "thread_group_id": group_id, "head_run_id": head_id, "turn_count": len(group.get("turns", subset)),
+                "thread_group_id": group_id, "head_run_id": head_id, "turn_count": len(turns),
                 "session_id": group.get("session_id") or head.get("session_id"),
                 "parent_session_id": head.get("parent_session_id"), "parent_session_title": head.get("parent_session_title"),
                 "origin": head.get("origin"), "title": head.get("title"), "role": head.get("role"),
-                "status": head.get("status"), "resumable": bool(head.get("resumable")),
+                "status": status, "resumable": bool(head.get("resumable")),
                 "closed": bool(group.get("closed", head.get("closed"))),
                 "closed_at": group.get("closed_at", head.get("closed_at")),
                 "closed_by": group.get("closed_by", head.get("closed_by")),
+                **pins,
+                **_expiry_fields(status, pins["pinned"], ref, retention_hours, now),
+                **{key: head.get(key) for key in _CONTEXT_FIELDS},
+                "total_tokens": sum(int(run.get("tokens_used") or 0) for run in all_turns.values()),
+                "total_duration_sec": round(sum(float(run.get("duration_sec") or 0) for run in all_turns.values()), 2),
                 "issue_count": sum(run.get("status") in _ISSUE_STATUSES for run in subset),
                 "turns": [run["run_id"] for run in sorted(subset, key=lambda item: item.get("turn_index", 1))],
                 "runs": subset,
@@ -2820,29 +3098,16 @@ class RunManager:
         filter_mode: str = "all",
         limit: int = 80,
     ) -> dict[str, Any]:
-        self._maybe_prune_expired()
         fmode = str(filter_mode or "all").strip()
-        if fmode not in ("all", "closed", "active", "issue"):
-            raise ValueError("Invalid filter_mode; expected 'all', 'closed', 'active', or 'issue'.")
+        if fmode not in _HISTORY_FILTERS:
+            raise ValueError(f"Invalid filter_mode; expected one of {', '.join(_HISTORY_FILTERS)}.")
 
-        disk_runs = self.list_runs(status="all", limit=500, include_closed=True)
-        ledger_runs = codex_telemetry.read_ledger_records(self.data_dir)
-
-        by_id: dict[str, dict[str, Any]] = {}
-        for rec in ledger_runs:
-            rid = str(rec.get("run_id") or "").strip()
-            if rid:
-                by_id[rid] = rec
-        for r in disk_runs:
-            rid = str(r.get("run_id") or "").strip()
-            if rid:
-                r_copy = dict(r)
-                r_copy["expired"] = False
-                by_id[rid] = r_copy
-
-        items = list(by_id.values())
-        self._apply_group_closure(items)
-        if fmode == "closed":
+        items = self.list_runs(status="all", limit=500, include_closed=True, _disk_only=True)
+        if fmode == "pinned":
+            items = [r for r in items if bool(r.get("pinned"))]
+        elif fmode == "temporary":
+            items = [r for r in items if not bool(r.get("pinned"))]
+        elif fmode == "closed":
             items = [r for r in items if bool(r.get("closed"))]
         elif fmode == "active":
             items = [r for r in items if not bool(r.get("closed")) and not bool(r.get("expired"))]
@@ -2889,6 +3154,7 @@ class RunManager:
                     "active_count": 0,
                     "running_count": 0,
                     "closed_count": 0,
+                    "pinned_count": 0,
                     "issue_count": 0,
                     "total_tokens": 0,
                     "runs": [],
@@ -2902,6 +3168,8 @@ class RunManager:
                 grp["active_count"] += 1
             if r.get("closed"):
                 grp["closed_count"] += 1
+            if r.get("pinned"):
+                grp["pinned_count"] += 1
             if r.get("status") in _ISSUE_STATUSES:
                 grp["issue_count"] += 1
             grp["total_tokens"] += int(r.get("tokens_used") or 0)
@@ -2916,14 +3184,15 @@ class RunManager:
         sessions = sorted(grouped.values(), key=lambda g: g["latest_started_at"], reverse=True)
         for sess in sessions:
             sess["groups"] = self.group_summaries(sess["runs"])
-        wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
-        retention_hours = int((wb_cfg.get("mapping") or {}).get("retention_hours", 24))
+        pinned_count = sum(r["pinned"] for r in sliced)
         return {
             "sessions": sessions,
             "groups": self.group_summaries(sliced),
             "runs": sliced,
             "total_runs": len(sliced),
-            "retention_hours": retention_hours,
+            "pinned_count": pinned_count,
+            "temporary_count": len(sliced) - pinned_count,
+            "retention_hours": self._retention_hours(),
         }
 
 
@@ -3250,14 +3519,37 @@ TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "get_history",
         "title": "Get Codex Run History",
-        "description": "App-only: fetch Antigravity Codex runs (24h active + expired ledger) grouped by parent session.",
+        "description": "App-only: fetch retained Antigravity Codex runs grouped by parent session.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
                 "query": {"type": "string", "default": ""},
-                "filter": {"type": "string", "enum": ["all", "closed", "active", "issue"], "default": "all"},
+                "filter": {"type": "string", "enum": list(_HISTORY_FILTERS), "default": "all"},
                 "limit": {"type": "integer", "default": 80},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "pin_run",
+        "title": "Pin or Unpin Codex Thread",
+        "description": "App-only: keep a thread group beyond its retention window, or restore automatic expiry.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False, "required": ["run_id"],
+            "properties": {"run_id": {"type": "string"}, "pinned": {"type": "boolean", "default": True}},
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "destroy_run",
+        "title": "Permanently Destroy Codex Thread",
+        "description": "App-only: destroy a stopped thread and any private rollouts while retaining statistics.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False, "required": ["run_id"],
+            "properties": {
+                "run_id": {"type": "string"},
+                "parent_session_id": {"type": "string", "description": "Optional parent conversation ID to scope the refreshed monitor list."},
             },
         },
         "_meta": {"ui": {"visibility": ["app"]}},
@@ -3420,6 +3712,43 @@ TOOLS_DEF: list[dict[str, Any]] = [
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
+        "name": "probe_model_connectivity",
+        "title": "Probe Model Connectivity",
+        "description": "App-only: run a minimal isolated read-only ephemeral probe for a model and cache the verified/failed result.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["model"],
+            "properties": {
+                "model": {"type": "string"},
+                "provider": {"type": ["string", "null"]},
+                "timeout": {"type": "integer", "minimum": 5, "maximum": 60, "default": 25},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "start_cli_install",
+        "title": "Install Codex CLI via npm",
+        "description": "App-only: start a user-confirmed global install of @openai/codex via local npm.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["confirm"],
+            "properties": {
+                "confirm": {"type": "boolean"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "get_cli_install_status",
+        "title": "Get Codex CLI Install Status",
+        "description": "App-only: poll the live log tail and completion status of a user-confirmed Codex CLI install.",
+        "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
         "name": "cancel_run",
         "title": "Cancel Codex Run",
         "description": "App-only: terminate an active Codex run and its process tree.",
@@ -3549,7 +3878,8 @@ class McpServer:
             return self._tool_ok(payload, text=brief)
 
         if name in ("start_codex_task", "reply_codex_task", "send_followup", "show_codex_progress",
-                    "get_progress_snapshot", "retry_run", "get_clone_draft"):
+                    "get_progress_snapshot", "retry_run", "get_clone_draft", "pin_run", "destroy_run",
+                    "probe_model_connectivity", "start_cli_install", "get_cli_install_status"):
             schema = next(tool["inputSchema"] for tool in TOOLS_DEF if tool["name"] == name)
             if unexpected := arguments.keys() - schema["properties"].keys():
                 raise ValueError(f"Unexpected argument(s): {', '.join(sorted(unexpected))}")
@@ -3840,6 +4170,30 @@ class McpServer:
                 self.manager.get_history(query=query, filter_mode=filter_mode, limit=limit)
             )
 
+        if name == "pin_run":
+            return self._tool_ok(self.manager.pin_run(arguments.get("run_id"), arguments.get("pinned", True)))
+
+        if name == "destroy_run":
+            scope_sid = codex_catalog._clean_optional_str(arguments.get("parent_session_id"))
+            res = self.manager.destroy_run(arguments.get("run_id"))
+            all_unclosed = self.manager.list_runs(limit=500)
+            all_disk = self.manager.list_runs(limit=500, include_closed=True)
+            runs = (
+                [r for r in all_unclosed if str(r.get("parent_session_id") or "") == scope_sid][:40]
+                if scope_sid
+                else all_unclosed[:40]
+            )
+            res.update(
+                runs=runs, groups=self.manager.group_summaries(runs), scope_session_id=scope_sid,
+                other_sessions_runs=max(0, len(all_unclosed) - len(runs)) if scope_sid else 0,
+                total_unclosed_runs=len(all_unclosed),
+                global_active_runs=sum(r.get("status") == "running" for r in all_unclosed),
+                active_runs=sum(r.get("status") == "running" for r in runs),
+                closed_24h_count=sum(bool(r.get("closed") or r.get("closed_at")) for r in all_disk),
+                pinned_count=sum(r["pinned"] for r in all_disk), temporary_count=sum(not r["pinned"] for r in all_disk),
+            )
+            return self._tool_ok(res)
+
         if name == "close_run":
             run_ids = self._collect_run_ids(arguments)
             close_all = bool(arguments.get("close_all_finished", False))
@@ -3944,11 +4298,15 @@ class McpServer:
             disc = codex_catalog.discover_models_and_config(
                 chome, ddir, include_hidden=inc_hidden, include_excluded=True
             )
+            disc["models"] = codex_probe.attach_probe_states(
+                disc.get("models") or [], ddir, disc.get("providers") or [], disc.get("effective_defaults") or {},
+            )
             doc = codex_run.doctor_report(chome, ddir)
             session = codex_catalog._clean_optional_str(arguments.get("parent_session_id"))
             version_meta = _runtime_version_meta()
             return self._tool_ok({
                 **disc, "doctor": doc,
+                "cli_install": codex_probe.get_cli_install_status(chome, ddir),
                 **self.manager.persistence_meta(chome, disc["workbench_config"]),
                 **version_meta,
                 "default_cwd": self.manager.infer_default_cwd(parent_session_id=session) if session else "",
@@ -3958,7 +4316,32 @@ class McpServer:
         if name == "save_workbench_config":
             saved = self.manager.save_workbench_config(arguments)
             disc = codex_catalog.discover_models_and_config(chome, ddir, include_hidden=False)
+            disc["models"] = codex_probe.attach_probe_states(
+                disc.get("models") or [], ddir, disc.get("providers") or [], disc.get("effective_defaults") or {},
+            )
             return self._tool_ok({"saved": saved, **disc})
+
+        if name == "probe_model_connectivity":
+            self.manager._require_writable_storage()
+            raw_timeout = arguments.get("timeout", 25)
+            if type(raw_timeout) is not int or raw_timeout < 5 or raw_timeout > 60:
+                raise ValueError("'timeout' must be an integer between 5 and 60.")
+            return self._tool_ok(codex_probe.probe_model_connectivity(
+                chome,
+                ddir,
+                model=arguments.get("model"),
+                provider=arguments.get("provider"),
+                timeout=raw_timeout,
+            ))
+
+        if name == "start_cli_install":
+            confirm = arguments.get("confirm", False)
+            if type(confirm) is not bool:
+                raise ValueError("'confirm' must be a boolean.")
+            return self._tool_ok(codex_probe.start_cli_install(chome, ddir, confirm=confirm))
+
+        if name == "get_cli_install_status":
+            return self._tool_ok(codex_probe.get_cli_install_status(chome, ddir))
 
         if name == "preview_resolved_command":
             preview = codex_run.preview_command_report(
@@ -4077,6 +4460,7 @@ def main() -> int:
     args = parse_args()
     data_dir = codex_run.get_plugin_data_dir(args.data_dir)
     manager = RunManager(data_dir=data_dir)
+    manager._maybe_prune_expired()
     server = McpServer(manager=manager)
     serve_stdio(server, sys.stdin, sys.stdout)
     return 0

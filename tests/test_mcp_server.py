@@ -183,6 +183,8 @@ class TestMcpServerAndRunner(unittest.TestCase):
             "list_runs",
             "close_run",
             "reopen_run",
+            "pin_run",
+            "destroy_run",
             "get_history",
             "send_followup",
             "toggle_codex_enabled",
@@ -781,6 +783,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
         snapshot(first, total_token_usage=total)
         snapshot(resumed, total_token_usage=total)
         self.assertEqual((first.tokens_used, first.usage_source), (1350, "total_token_usage"))
+        self.assertIsNone(first.context_tokens)
         self.assertEqual((resumed.tokens_used, resumed.usage_source), (None, "none"))
         for st in (first, resumed):
             snapshot(st, total_token_usage=total, last_token_usage=last)
@@ -1965,6 +1968,151 @@ class TestMcpServerAndRunner(unittest.TestCase):
         self.assertEqual(self.manager.wait_runs([run["run_id"]], timeout=10)["status"], "done")
         return self.manager._get_summary(run["run_id"])
 
+    def test_pin_preserves_group_until_unpinned_and_history_excludes_destroyed_runs(self) -> None:
+        first = self._completed_runtime_run(persist=True)
+        rid = first["run_id"]
+        self.assertEqual(first["codex_home_mode"], "private")
+        pinned = self._runtime_tool("pin_run", run_id=rid)
+        self.assertTrue(pinned["pinned"])
+        self.assertFalse(pinned["group"]["closed"])
+        reply = self._runtime_tool("send_followup", run_id=rid, prompt="Continue the work")
+        reply_id = reply["run_id"]
+        self.manager.wait_runs([reply_id], timeout=10)
+        self.assertTrue(reply["pinned"])
+        self.assertEqual(reply["pinned_at"], pinned["pinned_at"])
+        self._runtime_tool("close_run", run_id=reply_id)
+        temporary = self._completed_runtime_run(persist=False)
+        tmp_id = temporary["run_id"]
+        stats_before = self._runtime_tool("get_stats", time_range="all")["overview"]
+        self.assertEqual(stats_before["plugin_run_count"], 3)
+        self.assertEqual(stats_before["total_tokens"], 4050)
+        catalog = mcp_server.codex_catalog
+        private_rollout = catalog.get_private_codex_home(self.data_dir) / "sessions" / f'rollout-{first["session_id"]}.jsonl'
+        personal_rollout = self.codex_home / "sessions" / private_rollout.name
+        for path in (private_rollout, personal_rollout):
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+        fresh = mcp_server.RunManager(self.data_dir, self.codex_home)
+        self.addCleanup(fresh.shutdown)
+        future = time.time() + 25 * 3600
+        with mock.patch.object(time, "time", return_value=future):
+            fresh._maybe_prune_expired(force=True)
+            self.assertEqual(set(fresh._read_groups()), {rid})
+            history = fresh.get_history()
+            self.assertEqual((history["pinned_count"], history["temporary_count"]), (2, 0))
+            self.assertEqual(history["sessions"][0]["pinned_count"], 2)
+            self.assertEqual({run["run_id"] for run in history["runs"]}, {rid, reply_id})
+            self.assertEqual(fresh.get_history(filter_mode="pinned")["total_runs"], 2)
+            self.assertEqual(fresh.get_history(filter_mode="closed")["total_runs"], 2)
+            for mode in ("temporary", "active", "issue"):
+                self.assertEqual(fresh.get_history(filter_mode=mode)["total_runs"], 0)
+            self.assertTrue(private_rollout.is_file())
+            self.assertFalse((fresh.runs_dir / tmp_id).exists())
+            self.assertIsNone(history["groups"][0]["expires_at"])
+            unpinned = fresh.pin_run(reply_id, False)
+            self.assertIsNone(unpinned["pinned_at"])
+            self.assertEqual(unpinned["group"]["ttl_remaining_sec"], 0)
+            fresh._maybe_prune_expired(force=True)
+            self.assertEqual(fresh._read_groups(), {})
+            self.assertEqual(fresh.get_history()["runs"], [])
+            self.assertEqual(self.manager.get_history()["runs"], [])  # Stale in-memory states are not history.
+            self.assertFalse(private_rollout.exists())
+            self.assertTrue(personal_rollout.is_file())
+        stats_after = self._runtime_tool("get_stats", time_range="all")["overview"]
+        for key in ("plugin_run_count", "total_tokens"):
+            self.assertEqual(stats_after[key], stats_before[key])
+        self.assertEqual(set(fresh.runs_dir.iterdir()), set())
+
+    def test_running_or_recent_turn_protects_group_and_destroy_refreshes(self) -> None:
+        first = self._completed_runtime_run(persist=True)
+        rid = first["run_id"]
+        fresh = mcp_server.RunManager(self.data_dir, self.codex_home)
+        self.addCleanup(fresh.shutdown)
+        snap = fresh._state_path(rid)
+        old = json.loads(snap.read_text(encoding="utf-8"))
+        old.update(started_at=time.time() - 90000, finished_at=time.time() - 90000)
+        codex_run.write_run_snapshot(snap, old)
+        reply = self._runtime_tool("send_followup", run_id=rid, prompt="SLEEP_LONG live turn")
+        reply_id = reply["run_id"]
+        fresh._maybe_prune_expired(force=True)
+        self.assertTrue(snap.is_file())
+        with self.assertRaisesRegex(ValueError, "Cannot destroy a running task; stop it first"):
+            fresh.destroy_run(rid)
+        self.assertTrue(fresh.pin_run(reply_id)["group"]["pinned"])
+        self.manager.wait_runs([reply_id], timeout=10)
+        self.assertTrue(json.loads(fresh._state_path(reply_id).read_text(encoding="utf-8"))["pinned"])
+        fresh.pin_run(rid, False)
+        fresh._maybe_prune_expired(force=True)
+        self.assertTrue(snap.is_file())  # The latest turn, not the first, controls expiry.
+        active = self._runtime_tool("destroy_run", run_id=rid)
+        self.assertEqual(active["destroyed_ids"], [rid, reply_id])
+        self.assertEqual(active["runs"], [])
+        self.assertEqual(active["total_unclosed_runs"], 0)
+        self.assertEqual(fresh._read_groups(), {})
+        self.assertTrue((self.data_dir / "stats-ledger.jsonl").is_file())
+
+    def test_destroy_never_cleans_session_for_shared_or_temporary_run(self) -> None:
+        catalog = mcp_server.codex_catalog
+        private = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        private.mkdir()
+        sid = "12345678-abcd-1234-beef-123456789012"
+        rollout = private / f"rollout-{sid}.jsonl"
+        rollout.touch()
+        for mode in ("shared", "temporary", "private"):
+            path = self.manager._state_path(mode)
+            path.parent.mkdir()
+            data = {"status": "done", "codex_home_mode": mode, "session_id": sid, "started_at": time.time()}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(self.manager.destroy_run(mode)["deleted_private_sessions"], int(mode == "private"))
+            self.assertEqual(rollout.exists(), mode != "private")
+            self.assertFalse(path.parent.exists())
+        for bad_id in (None, "../run", 123):
+            with self.assertRaises(ValueError):
+                self.manager.destroy_run(bad_id)
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            self.manager.pin_run("not-a-run", "false")
+
+    def test_normal_git_run_invokes_exact_safe_directory_forwarding(self) -> None:
+        if not codex_run.find_git_bin(codex_run.build_exec_env()):
+            self.skipTest("Git is not installed")
+        init = codex_run.run_git(self.workdir, ["init"])
+        self.assertEqual(init.returncode, 0, init.stderr)
+        with mock.patch.object(codex_run, "apply_worktree_git_safe_dirs", wraps=codex_run.apply_worktree_git_safe_dirs) as forward:
+            self._completed_runtime_run()
+        forward.assert_called_once()
+        self.assertEqual(forward.call_args.args[1:], (None, self.workdir.resolve()))
+
+    def test_context_metrics_use_reported_latest_turn_and_persist(self) -> None:
+        self.manager.save_workbench_config({"custom_models": [{"slug": "demo/model-a", "context_window": 2400}]})
+        configured = self._completed_runtime_run()
+        self.assertEqual((configured["context_window"], configured["context_tokens"], configured["context_usage_pct"]),
+                         (2400, 1200, 50.0))
+        state = self._test_state("latest-turn", turn_index=2)
+        self.assertIsNone(state.context_usage_pct)
+        for input_tokens in (300, 200):
+            self.manager._handle_json_event(state, {"type": "turn.completed", "model_context_window": 400,
+                                                   "usage": {"input_tokens": input_tokens, "output_tokens": 30}})
+        self.assertEqual(state.usage["input_tokens"], 500)
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (200, 50.0))
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "context_window": 200, "last_token_usage": {"input_tokens": 0, "total_tokens": 300},
+        }}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (300, 100.0))
+        self.assertEqual(state.tokens_used, 560)
+        state.status = "done"
+        self.manager._persist_state(state, force=True)
+        disk = self.manager._get_summary(state.run_id)
+        self.assertEqual(disk["context_usage_pct"], 100.0)
+        self.assertEqual(disk["last_turn_usage"]["total_tokens"], 300)
+        for turn_index, expected in ((1, 25.0), (2, None)):
+            normalized = self.manager._normalize_persisted_state({
+                "status": "done", "turn_index": turn_index, "context_window": 100, "usage": {"input_tokens": 25},
+            })
+            self.assertEqual(normalized["context_usage_pct"], expected)
+        invalid = self.manager._normalize_persisted_state({"status": "done", "context_window": True})
+        self.assertIsNone(invalid["context_window"])
+        self.assertIsNone(invalid["context_usage_pct"])
+
     def test_image_validation_command_placement_and_archive(self) -> None:
         png = self.workdir / "attachment.png"
         png.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -2198,6 +2346,11 @@ class TestMcpServerAndRunner(unittest.TestCase):
         self.assertNotIn('"images"', (self.data_dir / "stats-ledger.jsonl").read_text(encoding="utf-8"))
         history = self._runtime_tool("get_history")
         self.assertEqual(history["groups"][0]["head_run_id"], reply_id)
+        self.assertEqual(history["groups"][0]["context_tokens"], 1200)
+        self.assertEqual(history["groups"][0]["total_tokens"], 2700)
+        limited_group = self.manager.get_history(limit=1)["groups"][0]
+        self.assertEqual(limited_group["total_tokens"], 2700)
+        self.assertGreater(limited_group["total_duration_sec"], 0)
         self.assertEqual(len(history["runs"]), 2)
 
     def test_reply_rejects_user_thread_and_unowned_uuid_even_while_paused(self) -> None:
@@ -2464,6 +2617,7 @@ finally:
         rid = first["run_id"]
         blocked = self._runtime_tool("retry_run", run_id=rid, request_id="non-git")
         self.assertEqual(blocked["reason_code"], "non_git_write_retry_requires_clone")
+        self.assertIn("dispatch a new task from the main conversation or enable allow_in_place", blocked["error"])
         clone = self._runtime_tool("get_clone_draft", run_id=rid)["draft"]
         self.assertEqual((clone["prompt"], clone["context_files"], clone["acceptance_criteria"], clone["non_goals"]),
                          (prompt, ["docs/design.md"], ["keep full contract"], ["no unrelated edits"]))

@@ -41,6 +41,7 @@ _WORKBENCH_LOCK_FILENAME = ".workbench-config.lock"
 _LEGACY_DATA_ENTRIES = frozenset({
     _WORKBENCH_CONFIG_FILENAME, _WORKBENCH_LOCK_FILENAME, "stats-ledger.jsonl", "telemetry-cache.json",
     "runs", "worktrees", "update.lock", "update-lock.guard", "update-jobs", ".stats-ledger.lock",
+    "model-probes.json", ".model-probes.lock",
 })
 _WORKBENCH_ENUMS = {
     "defaults": {"mode": ("write", "read-only"), "config_mode": ("isolated", "profile", "inherit")},
@@ -1682,9 +1683,11 @@ def collect_isolated_overrides(
     cli_mode: str | None = None,
     cli_config_mode: str | None = None,
     extra_instructions: str | None = None,
+    probe_minimal: bool = False,
+    resolved_config: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[str, Any]], dict[str, Any]]:
     """Build whitelisted `(dotted_key, scalar_value)` overrides for `--ignore-user-config`."""
-    resolved = resolve_effective_run_config(
+    resolved = resolved_config if resolved_config is not None else resolve_effective_run_config(
         codex_home,
         data_dir,
         cli_model=cli_model,
@@ -1703,37 +1706,35 @@ def collect_isolated_overrides(
 
     overrides: dict[str, Any] = {}
 
-    # 先应用用户扩展白名单，禁止它改写强制策略或伪造策略键的父级。
-    for extra_key in mapping.get("extra_whitelist_keys") or []:
-        if not _valid_extra_key(extra_key):
-            continue
-        for src in (base_cfg, worker_cfg):
-            val = src.get(extra_key)
-            if isinstance(val, (str, bool, int, float)):
-                overrides[extra_key] = val
+    if not probe_minimal:
+        # 先应用用户扩展白名单，禁止它改写强制策略或伪造策略键的父级。
+        for extra_key in mapping.get("extra_whitelist_keys") or []:
+            if not _valid_extra_key(extra_key):
+                continue
+            for src in (base_cfg, worker_cfg):
+                val = src.get(extra_key)
+                if isinstance(val, (str, bool, int, float)):
+                    overrides[extra_key] = val
 
     if eff.get("model"):
         overrides["model"] = eff["model"]
     if eff.get("provider"):
         overrides["model_provider"] = eff["provider"]
-    if eff.get("effort"):
+    if eff.get("effort") and not probe_minimal:
         overrides["model_reasoning_effort"] = eff["effort"]
 
-    # Scalar preferences whitelisted from config.toml -> worker.config.toml
-    for key in (
-        "model_reasoning_summary",
-        "service_tier",
-        "personality",
-        "tool_output_token_limit",
-        "allow_login_shell",
-    ):
+    # Keep the configured credential backend available even with --ignore-user-config.
+    preferences = ("cli_auth_credentials_store",) if probe_minimal else (
+        "model_reasoning_summary", "service_tier", "personality", "tool_output_token_limit", "allow_login_shell",
+    )
+    for key in preferences:
         for src in (base_cfg, worker_cfg):
             val = src.get(key)
             if isinstance(val, (str, bool, int, float)):
                 overrides[key] = val
 
     # Windows & workspace-write sandbox settings needed for --ignore-user-config execution
-    for section in ("windows", "sandbox_workspace_write"):
+    for section in (("windows",) if probe_minimal else ("windows", "sandbox_workspace_write")):
         for src in (base_cfg, worker_cfg):
             tbl = src.get(section)
             if isinstance(tbl, dict):
@@ -1741,23 +1742,24 @@ def collect_isolated_overrides(
                     if isinstance(s_key, str) and isinstance(s_val, (str, bool, int, float)):
                         overrides[f"{section}.{to_toml_key(s_key)}"] = s_val
 
-    # Context window policy
-    cw_policy = mapping.get("context_window_policy") or "same_model_only"
-    base_default_model = _clean_optional_str(base_cfg.get("model"))
-    should_forward_cw = (
-        cw_policy == "always_forward"
-        or (
-            cw_policy == "same_model_only"
-            and eff.get("model") is not None
-            and eff.get("model") == base_default_model
+    if not probe_minimal:
+        # Context window policy
+        cw_policy = mapping.get("context_window_policy") or "same_model_only"
+        base_default_model = _clean_optional_str(base_cfg.get("model"))
+        should_forward_cw = (
+            cw_policy == "always_forward"
+            or (
+                cw_policy == "same_model_only"
+                and eff.get("model") is not None
+                and eff.get("model") == base_default_model
+            )
         )
-    )
-    if should_forward_cw:
-        for key in ("model_context_window", "model_auto_compact_token_limit"):
-            for src in (base_cfg, worker_cfg):
-                val = src.get(key)
-                if isinstance(val, (int, float)) and int(val) > 0:
-                    overrides[key] = int(val)
+        if should_forward_cw:
+            for key in ("model_context_window", "model_auto_compact_token_limit"):
+                for src in (base_cfg, worker_cfg):
+                    val = src.get(key)
+                    if isinstance(val, (int, float)) and int(val) > 0:
+                        overrides[key] = int(val)
 
     # Resolved model_catalog_json (absolute path when present and not off)
     if resolved["catalog_path"]:
@@ -1765,20 +1767,24 @@ def collect_isolated_overrides(
 
     # Safe non-interactive worker defaults
     overrides["approval_policy"] = "never"
-    overrides["sandbox_mode"] = "read-only" if eff["mode"] == "read-only" else "workspace-write"
+    overrides["sandbox_mode"] = "read-only" if probe_minimal or eff["mode"] == "read-only" else "workspace-write"
     overrides["suppress_unstable_features_warning"] = True
 
-    allow_nested = bool(mapping.get("allow_nested_subagents", False))
+    allow_nested = not probe_minimal and bool(mapping.get("allow_nested_subagents", False))
     if not allow_nested:
         overrides["agents.enabled"] = False
         overrides["features.multi_agent"] = False
         overrides["features.multi_agent_v2"] = False
 
-    instruction_parts = (extra_instructions, resolved["preset_instructions"])
-    overrides["developer_instructions"] = build_worker_developer_instructions(
-        worker_cfg, allow_nested=allow_nested,
-        extra_instructions=" ".join(dict.fromkeys(part for part in instruction_parts if part)),
-    )
+    if probe_minimal:
+        overrides["web_search"] = "disabled"
+        overrides["developer_instructions"] = "You are responding to a minimal connectivity check. Reply briefly with OK."
+    else:
+        instruction_parts = (extra_instructions, resolved["preset_instructions"])
+        overrides["developer_instructions"] = build_worker_developer_instructions(
+            worker_cfg, allow_nested=allow_nested,
+            extra_instructions=" ".join(dict.fromkeys(part for part in instruction_parts if part)),
+        )
 
     # Active model provider table (scalars + 1-level string maps)
     active_provider = eff.get("provider")
@@ -1803,7 +1809,7 @@ def collect_isolated_overrides(
 
     # Shell environment policy (inherit + proxy/env `set` scalars)
     env_policy_keys: list[str] = []
-    for src in (base_cfg, worker_cfg):
+    for src in (() if probe_minimal else (base_cfg, worker_cfg)):
         policy = src.get("shell_environment_policy")
         if not isinstance(policy, dict):
             continue
@@ -1819,7 +1825,7 @@ def collect_isolated_overrides(
                         env_policy_keys.append(e_key)
 
     # Selectively forwarded [mcp_servers.*] entries (opt-in; empty by default)
-    forwarded_mcps = mapping.get("forwarded_mcp_servers") or []
+    forwarded_mcps = [] if probe_minimal else mapping.get("forwarded_mcp_servers") or []
     if forwarded_mcps:
         merged_mcps: dict[str, dict[str, Any]] = {}
         for src in (base_cfg, worker_cfg):
