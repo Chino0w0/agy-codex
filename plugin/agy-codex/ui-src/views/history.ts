@@ -109,7 +109,12 @@ export function renderHistoryView(st: HistoryViewState): string {
       <div class="history-filter-right">
         ${
           st.payload
-            ? `<span class="history-total-hint">共 ${st.payload.total_runs} 条 | 到期自动销毁，统计保留</span>`
+            ? (() => {
+                const total = st.payload.matched_runs ?? st.payload.total_runs;
+                const returned = st.payload.returned_runs ?? total;
+                const countLabel = returned < total ? `显示 ${returned} / 共 ${total} 条` : `共 ${total} 条`;
+                return `<span class="history-total-hint">${countLabel} | 到期自动销毁，统计保留</span>`;
+              })()
             : ""
         }
       </div>

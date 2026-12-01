@@ -44,7 +44,7 @@ class TestProbeAndOnboarding(unittest.TestCase):
         codex_catalog.save_workbench_config({
             "custom_models": [{"slug": "remote/model", "provider": "relay"}],
             "mapping": {"forwarded_mcp_servers": ["test"]},
-            "defaults": {"provider": "openai"},
+            "defaults": {"provider": None},
         }, self.data)
 
     def capabilities(self, flags: set[str] | None = None) -> dict:
@@ -59,16 +59,19 @@ class TestProbeAndOnboarding(unittest.TestCase):
         )
         return row["probe"]
 
-    def test_fingerprint_ignores_credentials_query_and_normalizes_base_url(self) -> None:
+    def test_fingerprint_sorts_routing_query_and_ignores_credentials(self) -> None:
         provider = {"id": "relay", "wire_api": "responses", "env_key": "RELAY_KEY"}
-        original = {**provider, "base_url": "HTTPS://alice:secret@RELAY.invalid/v1/?api_key=secret#x"}
-        same = {**provider, "base_url": "https://relay.invalid/v1?tracking=y", "api_key": "sk-secret"}
+        original = {**provider, "base_url": "HTTPS://alice:secret@RELAY.invalid/v1/?region=us&api_key=aaa&deployment=blue#x"}
+        same = {**provider, "base_url": "https://relay.invalid/v1?deployment=blue&api_key=bbb&region=us&X-Sig=ccc",
+                "api_key": "sk-secret"}
         defaults = {"provider": "relay"}
         fingerprint = codex_probe.probe_fingerprint(" test/model ", None, [original], defaults)
         self.assertRegex(fingerprint, r"^[0-9a-f]{64}$")
         self.assertEqual(fingerprint, codex_probe.probe_fingerprint("test/model", "relay", [same], {}))
         self.assertNotEqual(fingerprint, codex_probe.probe_fingerprint("test/model", "other", [same], defaults))
-        for key, changed in (("base_url", "https://relay.invalid/v2"), ("wire_api", "chat"), ("env_key", "NEW_KEY")):
+        for key, changed in (("base_url", same["base_url"].replace("blue", "green")),
+                             ("base_url", same["base_url"].replace("/v1", "/v2")),
+                             ("wire_api", "chat"), ("env_key", "NEW_KEY")):
             with self.subTest(key=key):
                 self.assertNotEqual(fingerprint, codex_probe.probe_fingerprint(
                     "test/model", None, [{**same, key: changed}], defaults,
@@ -136,6 +139,92 @@ print(json.dumps({"type": "thread.started", "model": "remote/resolved"}))
             self.assertEqual(self.discovered_state("remote/model")["status"], "untested")
             default = codex_probe.probe_model_connectivity(self.home, self.data, model="unlisted")
             self.assertEqual(default["provider"], "openai")
+
+    def test_workbench_provider_matches_dispatch_probe_and_badge(self) -> None:
+        slug = "remote/model"
+        catalog = self.home / "catalog.json"
+        catalog.write_text(json.dumps([{"slug": slug, "provider": "provider_a"}]), encoding="utf-8")
+        (self.home / "config.toml").write_text(
+            """model = "unrelated-default"
+model_catalog_json = "catalog.json"
+model_provider = "base"
+[model_providers.provider_a]
+base_url = "https://a.invalid/v1"
+[model_providers.provider_b]
+base_url = "https://b.invalid/v1"
+""", encoding="utf-8",
+        )
+        codex_catalog.save_workbench_config({"defaults": {"provider": "provider_b"}}, self.data)
+        resolved = codex_catalog.resolve_effective_run_config(self.home, self.data, cli_model=slug)
+        self.assertEqual(resolved["matched_model"]["provider"], "provider_a")
+        self.assertEqual(resolved["effective"]["provider"], "provider_b")
+        done = (json.dumps({"type": "turn.completed"}), "", 0, False)
+        with (mock.patch.object(codex_run, "find_codex_bin", return_value="codex"),
+              mock.patch.object(codex_run, "probe_cli_capabilities", return_value=self.capabilities()),
+              mock.patch.object(codex_probe, "_run_probe", return_value=done) as run):
+            result = codex_probe.probe_model_connectivity(self.home, self.data, model=slug)
+        self.assertEqual(result["provider"], "provider_b")
+        self.assertIn('model_provider="provider_b"', run.call_args.args[0])
+        discovery = codex_catalog.discover_models_and_config(self.home, self.data)
+        self.assertEqual(result["fingerprint"], codex_probe.probe_fingerprint(
+            slug, resolved["effective"]["provider"], discovery["providers"], {},
+        ))
+        badge = self.discovered_state(slug)
+        self.assertEqual(badge["status"], "verified")
+        self.assertEqual(badge["fingerprint"], result["fingerprint"])
+
+    def test_discovery_fallback_is_not_the_default_models_provider(self) -> None:
+        self.configure_gateway()
+        codex_catalog.save_workbench_config({
+            "defaults": {"model": "remote/model"},
+            "custom_models": [{"slug": "remote/model", "provider": "relay"}, {"slug": "other"}],
+        }, self.data)
+        worker_config = self.home / "worker.config.toml"
+        for worker, wanted in (('model_provider = "worker"', "worker"), ("", "openai")):
+            with self.subTest(wanted=wanted):
+                worker_config.write_text(worker, encoding="utf-8")
+                disc = codex_catalog.discover_models_and_config(self.home, self.data)
+                self.assertEqual(disc["effective_defaults"]["provider"], "relay")
+                resolved = codex_catalog.resolve_effective_run_config(self.home, self.data, cli_model="other")
+                self.assertEqual(resolved["effective"]["provider"], wanted)
+                providers = codex_catalog._collect_providers(resolved["base_cfg"], resolved["worker_cfg"], wanted)
+                expected = codex_probe.probe_fingerprint("other", wanted, providers, {})
+                self.assertEqual(self.discovered_state("other")["fingerprint"], expected)
+                [row] = codex_probe.attach_probe_states(
+                    [{"slug": "other"}], self.data, disc["providers"], {"provider": "relay"}, fallback_provider=wanted,
+                )
+                self.assertEqual(row["probe"]["fingerprint"], expected)
+
+    def test_explicit_no_fallback_does_not_reuse_legacy_default_model_provider(self) -> None:
+        row = {"slug": "other"}
+        legacy_defaults = {"provider": "relay"}
+        [legacy] = codex_probe.attach_probe_states([row], self.data, [], legacy_defaults)
+        [unconfigured] = codex_probe.attach_probe_states([row], self.data, [], legacy_defaults, fallback_provider=None)
+        self.assertEqual(legacy["probe"]["fingerprint"], codex_probe.probe_fingerprint("other", "relay", [], {}))
+        self.assertEqual(unconfigured["probe"]["fingerprint"], codex_probe.probe_fingerprint("other", "openai", [], {}))
+
+    def test_route_query_survives_catalog_redaction_only_as_a_digest(self) -> None:
+        slug = "remote/model"
+        url = "https://alice:plain-password@relay.invalid/v1?api_key=opaque-blue&deployment=blue"
+        self.configure_gateway(url)
+        # If the CLI echoes an opaque URL credential as an identifier, do not retain it either.
+        done = (json.dumps({"type": "thread.started", "model": "opaque-blue"}) + '\n'
+                + json.dumps({"type": "turn.completed"}), "", 0, False)
+        with (mock.patch.object(codex_run, "find_codex_bin", return_value="codex"),
+              mock.patch.object(codex_run, "probe_cli_capabilities", return_value=self.capabilities()),
+              mock.patch.object(codex_probe, "_run_probe", return_value=done)):
+            result = codex_probe.probe_model_connectivity(self.home, self.data, model=slug)
+        self.assertTrue(result["ok"], result)
+        self.assertIsNone(result["observed_model"])
+        self.assertEqual(self.discovered_state(slug)["fingerprint"], result["fingerprint"])
+        self.assertEqual(codex_probe._redact_log(url), "https://relay.invalid/v1")
+        cache = (self.data / codex_probe.PROBE_CACHE_FILENAME).read_text(encoding="utf-8")
+        for secret in ("opaque-blue", "plain-password", "alice", "deployment", "https://"):
+            self.assertNotIn(secret, cache)
+        self.configure_gateway(url.replace("opaque-blue", "rotated-key"))
+        self.assertEqual(self.discovered_state(slug)["status"], "verified")
+        self.configure_gateway(url.replace("deployment=blue", "deployment=green"))
+        self.assertEqual(self.discovered_state(slug)["status"], "untested")
 
     def test_bad_model_fails_before_launch_or_cache_write(self) -> None:
         with mock.patch.object(codex_run, "find_codex_bin") as find:
@@ -323,30 +412,45 @@ codex_probe.save_probe_result(Path(sys.argv[2]), sys.argv[3], {"status": "verifi
                     installer.start_install(self.home, self.data, confirm=confirm)
             find.assert_not_called()
             self.assertEqual(installer.get_status(self.home, self.data)["status"], "idle")
+            self.assertFalse(self.data.exists())
             result = installer.start_install(self.home, self.data, confirm=True)
             self.assertEqual(result["status"], "failed")
             self.assertIn("https://nodejs.org/", result["error"])
 
+    def wait_for_install(self, installer, predicate) -> dict:
+        deadline = time.monotonic() + 5
+        while True:
+            status = installer.get_status(self.home, self.data)
+            if predicate(status):
+                return status
+            if time.monotonic() >= deadline:
+                self.fail(f"Timed out waiting for CLI install: {status}")
+            time.sleep(0.01)
+
     def test_cli_installer_single_flight_redacts_tail_and_refreshes_doctor(self) -> None:
-        installer = codex_probe.CliInstaller()
-        started, release = threading.Event(), threading.Event()
+        installer, observer = codex_probe.CliInstaller(), codex_probe.CliInstaller()
+        progress, release = threading.Event(), threading.Event()
         proc = mock.MagicMock()
-        proc.__enter__.return_value = proc
         proc.wait.return_value = 0
+        real_popen = subprocess.Popen
 
         def output():
             yield "starting\n"
-            started.set()
-            if not release.wait(5):
+            if not progress.wait(15):
+                return
+            yield "working\r"
+            if not release.wait(15):
                 return
             for i in range(95):
                 yield f"progress {i}\n"
             yield ('\x1b[31mBearer token-value sk-fake-secret NPM_TOKEN=some-value '
                    'https://user:pass@npm.invalid/pkg?queryvalue=private credential-env-secret ' + chr(183) + '\x1b[0m\n')
 
-        proc.stdout = output()
+        lines = output()
+        proc.stdout.read.side_effect = lambda size: next(lines, "").encode("utf-8")
         sentinel = (self.root / "codex", 1, 1)
-        diagnosis = {"onboarding": {"status": "ready"}}
+        diagnosis = {"onboarding": {"status": "ready"},
+                     "endpoint": "https://user:pass@npm.invalid/pkg?queryvalue=private"}
 
         def doctor(home, data):
             self.assertEqual((home, data), (self.home, self.data))
@@ -362,30 +466,130 @@ codex_probe.save_probe_result(Path(sys.argv[2]), sys.argv[3], {"status": "verifi
             try:
                 first = codex_probe.start_cli_install(self.home, self.data, confirm=True)
                 self.assertEqual(first["status"], "running")
-                self.assertTrue(started.wait(5))
-                second = codex_probe.start_cli_install(self.home, self.data, confirm=True)
-                self.assertTrue(second["already_running"])
-                self.assertEqual(second["logs"], ["starting"])
+                seen = self.wait_for_install(observer, lambda status: status["logs"] == ["starting"])
+                self.assertEqual(seen["status"], "running")
+                self.assertEqual(seen["owner_pid"], os.getpid())
+                self.assertGreaterEqual(seen["updated_at"], first["updated_at"])
+                second = observer.start_install(self.home, self.data, confirm=True)
+                self.assertEqual(second, {**seen, "already_running": True})
+                code = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import codex_probe
+
+def deny_launch():
+    raise AssertionError('must not discover npm or try to launch another install')
+
+codex_probe.codex_run.find_npm_bin = deny_launch
+installer = codex_probe.CliInstaller()
+print(json.dumps([installer.get_status(*sys.argv[2:]), installer.start_install(*sys.argv[2:], confirm=True)]))
+"""
+                with real_popen([sys.executable, "-B", "-c", code, str(SERVER_DIR), str(self.home), str(self.data)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+                    try:
+                        stdout, stderr = child.communicate(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        raise
+                    self.assertEqual(child.returncode, 0, stderr)
+                self.assertEqual(json.loads(stdout), [seen, second])
+                progress.set()
+                live = self.wait_for_install(observer, lambda status: status["logs"] == ["starting", "working"])
+                self.assertEqual(live["status"], "running")
+                self.assertEqual(live["started_at"], first["started_at"])
             finally:
+                progress.set()
                 release.set()
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    status = codex_probe.get_cli_install_status(self.home, self.data)
-                    if status["status"] != "running":
-                        break
-                    time.sleep(0.01)
+                status = self.wait_for_install(observer, lambda status: status["status"] != "running")
             launch.assert_called_once()
             find.assert_called_once()
             refresh.assert_called_once_with(self.home, self.data)
             self.assertEqual(launch.call_args.args[0], ["npm.cmd", "install", "-g", "@openai/codex@latest"])
             self.assertIs(launch.call_args.kwargs["shell"], False)
+            self.assertEqual(set(call.args for call in proc.stdout.read.call_args_list), {(4096,)})
             self.assertEqual(status["status"], "completed")
-            self.assertEqual(status["doctor"], diagnosis)
+            self.assertEqual(status["doctor"], {**diagnosis, "endpoint": "https://npm.invalid/pkg"})
             self.assertEqual(len(status["logs"]), 80)
             self.assertEqual(status["logs"][0], "progress 16")
             for secret in ("token-value", "sk-fake-secret", "some-value", "user:pass", "queryvalue", "credential-env-secret",
                            chr(183), "\x1b"):
                 self.assertNotIn(secret, status["logs"][-1])
+
+    def test_cli_installer_recovers_dead_and_expired_owners(self) -> None:
+        installer = codex_probe.CliInstaller()
+        self.data.mkdir()
+        path = self.data / codex_probe.CLI_INSTALL_STATE_FILENAME
+        for dead in (True, False):
+            with self.subTest(dead=dead):
+                before = time.time()
+                path.write_text(json.dumps({
+                    "status": "running", "owner_pid": 999991 if dead else os.getpid(),
+                    "started_at": before if dead else before - 361, "updated_at": before,
+                    "logs": ["saved progress"], "job_id": "stale",
+                }), encoding="utf-8")
+                with mock.patch.object(codex_run, "is_pid_alive", return_value=not dead) as alive:
+                    recovered = installer.get_status(self.home, self.data)
+                    if dead:
+                        alive.assert_called_once_with(999991)
+                self.assertEqual(recovered["status"], "failed")
+                self.assertFalse(recovered["ok"])
+                self.assertIn("异常退出", recovered["error"])
+                self.assertEqual(recovered["logs"], ["saved progress"])
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "failed")
+                self.assertFalse(installer._publish(self.data, "stale", status="completed"))
+                with mock.patch.object(codex_run, "find_npm_bin", return_value="npm"), mock.patch.object(installer, "_install"):
+                    start = installer.start_install(self.home, self.data, confirm=True)
+                self.assertEqual(start["status"], "running")
+                self.assertEqual(start["logs"], [])
+                self.assertNotEqual(json.loads(path.read_text(encoding="utf-8"))["job_id"], "stale")
+
+    def test_cli_installer_refuses_linked_state_lock_and_ancestors(self) -> None:
+        installer = codex_probe.CliInstaller()
+        self.data.mkdir()
+        for target in (self.data / codex_probe.CLI_INSTALL_STATE_FILENAME, self.data / ".cli-install.lock", self.root):
+            with self.subTest(target=target):
+                with mock.patch.object(codex_catalog, "_is_link_or_reparse_point", side_effect=lambda path: path == target):
+                    with self.assertRaisesRegex(ValueError, "reparse"):
+                        installer.get_status(self.home, self.data)
+                    with self.assertRaisesRegex(ValueError, "reparse"):
+                        installer.start_install(self.home, self.data, confirm=True)
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_cli_installer_caps_unterminated_log_lines_and_resumes_at_cr_or_lf(self) -> None:
+        tail = codex_probe._InstallLogTail(())
+        for _ in range(1000):
+            self.assertFalse(tail.feed("x" * 4096))
+            self.assertLessEqual(len(tail.pending), 8192)
+        self.assertEqual(len(tail.pending), 8192)
+        self.assertTrue(tail.feed("ignored\rprogress\r\ncomplete\npartial"))
+        self.assertEqual(list(tail.lines), ["x" * 2048, "progress", "complete"])
+        self.assertEqual(tail.pending, "partial")
+        self.assertTrue(tail.feed("", eof=True))
+        self.assertEqual(tail.lines[-1], "partial")
+
+    def test_cli_install_timeout_terminates_and_reaps_a_silent_process(self) -> None:
+        installer = codex_probe.CliInstaller(timeout=0.2)
+        kwargs = codex_run._silent_subprocess_kwargs()
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, **kwargs) as proc:
+            with (mock.patch.object(codex_run, "find_npm_bin", return_value="npm"),
+                  mock.patch.object(codex_probe, "_launch_cli_install", return_value=proc),
+                  mock.patch.object(codex_run, "terminate_process_tree", wraps=codex_run.terminate_process_tree) as terminate):
+                try:
+                    installer.start_install(self.home, self.data, confirm=True)
+                    status = self.wait_for_install(installer, lambda s: s["status"] != "running")
+                    terminate.assert_called_once_with(proc, force=True)
+                    self.assertEqual(status["status"], "failed")
+                    self.assertIn("安装超时", status["error"])
+                    self.assertIsNotNone(proc.poll())
+                    self.assertEqual(status["exit_code"], proc.returncode)
+                    saved = json.loads((self.data / codex_probe.CLI_INSTALL_STATE_FILENAME).read_text(encoding="utf-8"))
+                    self.assertEqual(saved["error"], status["error"])
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
 
     def test_normal_repo_git_trust_is_exact_and_does_not_copy_parent_env(self) -> None:
         git_bin = codex_run.find_git_bin(codex_run.build_exec_env())
@@ -414,6 +618,29 @@ codex_probe.save_probe_result(Path(sys.argv[2]), sys.argv[3], {"status": "verifi
         for forbidden in ("parent-secret", "parent-api-key", "extraHeader", "*", nested.resolve().as_posix()):
             self.assertNotIn(forbidden, "\n".join(arg for arg in cmd if arg.startswith("shell_environment_policy.set.")))
         self.assertEqual(codex_run.worktree_safe_git_dirs(None, self.root), [])
+
+
+    def test_git_trust_recovers_from_owner_check_and_leaves_non_repo_unchanged(self) -> None:
+        if not codex_run.find_git_bin(codex_run.build_exec_env()):
+            self.skipTest("Git is not installed")
+        repo = self.root / "foreign repo"
+        nested = repo / "deep"
+        nested.mkdir(parents=True)
+        codex_run.run_git(repo, ["init", "--quiet"]).check_returncode()
+        cmd = ["codex", "exec", "-s", "read-only"]
+        with mock.patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                                          "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": "0"}):
+            original = cmd[:]
+            codex_run.apply_worktree_git_safe_dirs(cmd, None, self.root, inherit_policy="core")
+            self.assertEqual(cmd, original)
+            result = codex_run.run_git(nested, ["rev-parse", "--show-toplevel"])
+            if result.returncode == 0:
+                self.skipTest("Git does not simulate different repository ownership")
+            self.assertIn("dubious ownership", result.stderr)
+            codex_run.apply_worktree_git_safe_dirs(cmd, None, nested, inherit_policy="core")
+        entries = [json.loads(arg.split("=", 1)[1]) for arg in cmd
+                   if arg.startswith("shell_environment_policy.set.GIT_CONFIG_VALUE_")]
+        self.assertEqual(entries, [repo.resolve().as_posix(), (repo / ".git").resolve().as_posix()])
 
 
 if __name__ == "__main__":

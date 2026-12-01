@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SERVER_DIR = Path(__file__).resolve().parent.parent / "plugin" / "agy-codex" / "server"
@@ -527,11 +529,16 @@ class TestTelemetry(unittest.TestCase):
             path = runs_dir / rid / "state.json"
             path.parent.mkdir()
             path.write_text(json.dumps({**expired_run, "run_id": rid, "pinned": pinned}), encoding="utf-8")
+        rolled_back = runs_dir / "rolled-back" / "state.json"
+        rolled_back.parent.mkdir()
+        rolled_back.write_text(json.dumps({**expired_run, "launch_rolled_back": True,
+                                          "session_id": "12345678-abcd-1234-beef-123456789013"}), encoding="utf-8")
         pruned = codex_telemetry.prune_expired_runs(
             self.data_dir, retention_hours=24, pinned_run_ids={"argument-pin"}, protected_run_ids={"protected"},
         )
-        self.assertEqual(pruned, {"pruned": 1, "pruned_run_ids": ["run-expired"],
+        self.assertEqual(pruned, {"pruned": 2, "pruned_run_ids": ["rolled-back", "run-expired"],
                                   "private_session_ids": [expired_run["session_id"]]})
+        self.assertFalse(rolled_back.parent.exists())
         for rid in ("disk-pin", "argument-pin", "protected"):
             self.assertTrue((runs_dir / rid / "state.json").is_file())
 
@@ -541,7 +548,7 @@ class TestTelemetry(unittest.TestCase):
         self.assertTrue((self.data_dir / "stats-ledger.jsonl").is_file())
 
         ledger = codex_telemetry.read_ledger_records(self.data_dir)
-        self.assertTrue(any(r.get("run_id") == "run-expired" for r in ledger))
+        self.assertEqual([r.get("run_id") for r in ledger], ["run-expired"])
 
         stats = codex_telemetry.compute_stats(
             [fresh_run, running_old_run], self.codex_home, self.data_dir, time_range="7d"
@@ -577,6 +584,35 @@ class TestTelemetry(unittest.TestCase):
         self.assertFalse(rollout.exists())
         for path in (personal, unsafe, rollout.with_name(unrelated), private / name):
             self.assertTrue(path.is_file(), path)
+
+    def test_private_session_cleanup_refuses_directory_identity_swap(self) -> None:
+        catalog = codex_telemetry.codex_catalog
+        sid = "12345678-abcd-1234-beef-123456789012"
+        sessions = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        directory = sessions / "2026"
+        directory.mkdir(parents=True)
+        rollout = directory / f"rollout-{sid}.jsonl"
+        rollout.write_text("original", encoding="utf-8")
+        before = codex_telemetry._unlink_verified_rollout
+        lstat = Path.lstat
+
+        def swap_directory_identity(child, identity, directories, fd):
+            def changed_lstat(path, *args, **kwargs):
+                info = lstat(path, *args, **kwargs)
+                if path == child.parent:
+                    return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino + 1)
+                return info
+
+            # Keep file identity unchanged so only the parent identity check can refuse the unlink.
+            with patch.object(Path, "lstat", changed_lstat):
+                return before(child, identity, directories, fd)
+
+        with (patch.object(codex_telemetry, "_unlink_verified_rollout", side_effect=swap_directory_identity) as hook,
+              patch.object(os, "unlink", wraps=os.unlink) as unlink):
+            self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, [sid]), 0)
+            hook.assert_called_once()
+            unlink.assert_not_called()
+        self.assertEqual(rollout.read_text(encoding="utf-8"), "original")
 
     def test_partial_status_counted_as_non_done_issue(self) -> None:
         now = time.time()

@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:
     import tomllib  # Python 3.11+
@@ -41,7 +41,7 @@ _WORKBENCH_LOCK_FILENAME = ".workbench-config.lock"
 _LEGACY_DATA_ENTRIES = frozenset({
     _WORKBENCH_CONFIG_FILENAME, _WORKBENCH_LOCK_FILENAME, "stats-ledger.jsonl", "telemetry-cache.json",
     "runs", "worktrees", "update.lock", "update-lock.guard", "update-jobs", ".stats-ledger.lock",
-    "model-probes.json", ".model-probes.lock",
+    "model-probes.json", ".model-probes.lock", "cli-install-state.json", ".cli-install.lock",
 })
 _WORKBENCH_ENUMS = {
     "defaults": {"mode": ("write", "read-only"), "config_mode": ("isolated", "profile", "inherit")},
@@ -698,6 +698,26 @@ def redact_url(url: str | None) -> str | None:
         return "<redacted>"
 
 
+def _fingerprint_base_url(value: str | None) -> str:
+    """Normalize a configured route for hashing only, not for display or storage."""
+    if not value:
+        return ""
+    try:
+        parts = urlsplit(value)
+        query = sorted(
+            (key, val) for key, val in parse_qsl(parts.query, keep_blank_values=True)
+            if not is_sensitive_key(key) and not re.search(r"key|token|secret|auth|sig|password", key, re.I)
+        )
+        netloc = parts.netloc.rsplit("@", 1)[-1].lower()
+        return urlunsplit((parts.scheme.lower(), netloc, parts.path.rstrip("/"), urlencode(query), ""))
+    except ValueError:
+        return ""
+
+
+def _probe_base_url_digest(value: str | None) -> str:
+    return hashlib.sha256(_fingerprint_base_url(_clean_optional_str(value)).encode("utf-8")).hexdigest()
+
+
 def _redact_config_value(parts: list[str], value: Any) -> Any:
     if isinstance(value, dict):
         return {str(key): _redact_config_value([*parts, str(key).lower()], val) for key, val in value.items()}
@@ -1141,6 +1161,8 @@ def _collect_providers(
                 "id": pid,
                 "name": _clean_optional_str(pdata.get("name")) or pid,
                 "base_url": redact_url(_clean_optional_str(pdata.get("base_url"))),
+                # Public URLs may lose their entire query during redaction. Pass only a route digest for probes.
+                "probe_base_url_digest": _probe_base_url_digest(pdata.get("base_url")),
                 "wire_api": _clean_optional_str(pdata.get("wire_api")),
                 "requires_openai_auth": bool(pdata.get("requires_openai_auth", False)),
                 "env_key": _clean_optional_str(pdata.get("env_key")),
@@ -1330,7 +1352,13 @@ def discover_models_and_config(
     warnings.extend(
         w for w in resolved.get("warnings") or [] if w not in warnings
     )
-    effective_defaults = resolved["effective"]
+    effective_defaults = {
+        **resolved["effective"],
+        "fallback_provider": resolve_effective_provider(
+            worker_provider=resolved["worker_cfg"].get("model_provider"),
+            base_provider=resolved["base_cfg"].get("model_provider"),
+        ),
+    }
     providers = _collect_providers(base_cfg, worker_cfg, effective_defaults.get("provider"))
     mcp_servers = _collect_mcp_servers(
         base_cfg, worker_cfg, (wb_cfg.get("mapping") or {}).get("forwarded_mcp_servers") or []
@@ -1412,6 +1440,23 @@ def _clamp_effort(
     return chosen, f"effort clamped: {effort} -> {chosen} (model supports {', '.join(supported)})"
 
 
+def resolve_effective_provider(
+    explicit_provider: Any = None,
+    *,
+    preset_provider: Any = None,
+    workbench_default_provider: Any = None,
+    model_row_provider: Any = None,
+    worker_provider: Any = None,
+    base_provider: Any = None,
+) -> str:
+    """Resolve the provider for a dispatch, connectivity probe, or model badge."""
+    for value in (explicit_provider, preset_provider, workbench_default_provider,
+                  model_row_provider, worker_provider, base_provider):
+        if provider := _clean_optional_str(value):
+            return provider
+    return "openai"
+
+
 def resolve_effective_run_config(
     codex_home: Path | str | None = None,
     data_dir: Path | str | None = None,
@@ -1489,14 +1534,14 @@ def resolve_effective_run_config(
             break
 
     matched_model = models_by_slug.get(eff_model) if eff_model else None
-    eff_provider = pick(
+    eff_provider = resolve_effective_provider(
         req_provider,
-        preset_obj.get("provider"),
-        wb_defaults.get("provider"),
-        (matched_model or {}).get("provider"),
-        worker_cfg.get("model_provider"),
-        base_cfg.get("model_provider"),
-    ) or "openai"
+        preset_provider=preset_obj.get("provider"),
+        workbench_default_provider=wb_defaults.get("provider"),
+        model_row_provider=(matched_model or {}).get("provider"),
+        worker_provider=worker_cfg.get("model_provider"),
+        base_provider=base_cfg.get("model_provider"),
+    )
     eff_effort = pick(
         req_effort,
         preset_obj.get("effort"),

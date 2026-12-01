@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from collections import deque, namedtuple
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -529,10 +530,13 @@ class TestMcpServerAndRunner(unittest.TestCase):
                     "run_id": run_id, "status": "running", "pid": 4242, "process_create_time": created,
                     "owner_instance_id": "previous-manager", "started_at": time.time(),
                 }))
-                with (mock.patch.object(codex_run, "is_pid_alive", return_value=alive),
+                exit_check = (mock.patch.object(codex_run, "_open_windows_process",
+                                                return_value=(mock.Mock(GetLastError=mock.Mock(return_value=87)), None))
+                              if os.name == "nt" and not alive else nullcontext())
+                with (exit_check, mock.patch.object(codex_run, "is_pid_alive", return_value=alive),
                       mock.patch.object(codex_run, "get_process_create_time", return_value=current),
                       mock.patch.object(codex_run, "terminate_verified_process") as terminate,
-                      mock.patch.object(os, "kill") as kill):
+                      mock.patch.object(os, "kill", side_effect=ProcessLookupError) as kill):
                     summary = self.manager._get_summary(run_id)
                     self.assertEqual(summary["status"], status)
                     self.assertIs(summary["process_verified"], False)
@@ -543,7 +547,10 @@ class TestMcpServerAndRunner(unittest.TestCase):
                     self.assertEqual(flag["reason"], cancelled["error"])
                     self.assertEqual(flag["cancelled_at"], cancelled["finished_at"])
                     terminate.assert_not_called()
-                    kill.assert_not_called()
+                    if not alive and os.name != "nt":
+                        kill.assert_called_once_with(4242, 0)
+                    else:
+                        kill.assert_not_called()
 
     def test_macos_process_start_time_uses_controlled_ps_and_matches_snapshot(self) -> None:
         started = "Fri May 1 12:34:56 2026"
@@ -2072,12 +2079,160 @@ class TestMcpServerAndRunner(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "boolean"):
             self.manager.pin_run("not-a-run", "false")
 
+    def _write_lifecycle_state(self, rid, **fields):
+        path = self.manager._state_path(rid)
+        mcp_server.codex_catalog.atomic_write_text(path, json.dumps({
+            "run_id": rid, "status": "done", "started_at": time.time(), **fields,
+        }))
+        return path
+
+    def test_prune_rolled_back_followup_preserves_original_session_without_ledger_entry(self) -> None:
+        catalog = mcp_server.codex_catalog
+        sessions = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        sessions.mkdir()
+        sid = "12345678-abcd-1234-beef-123456789012"
+        rollout = sessions / f"rollout-{sid}.jsonl"
+        rollout.write_text("original", encoding="utf-8")
+        now = time.time()
+        original = self._write_lifecycle_state("pinned-root", pinned=True, codex_home_mode="private", session_id=sid)
+        rolled_back = self._write_lifecycle_state("rolled-back", status="error", started_at=now - 100000,
+                                                  session_id=sid, codex_home_mode="private", launch_rolled_back=True)
+        self.manager._write_groups({"pinned-root": {"turns": ["pinned-root"], "head_run_id": "pinned-root",
+                                                    "session_id": sid, "codex_home_mode": "private", "pinned": True}})
+        with mock.patch.object(mcp_server.codex_telemetry, "delete_private_codex_sessions",
+                               wraps=mcp_server.codex_telemetry.delete_private_codex_sessions) as delete:
+            self.manager._maybe_prune_expired(force=True)
+            delete.assert_not_called()
+        self.assertFalse(rolled_back.parent.exists())
+        self.assertFalse((self.data_dir / mcp_server.codex_telemetry.LEDGER_FILENAME).exists())
+        self.assertTrue(original.is_file())
+        self.assertEqual(rollout.read_text(encoding="utf-8"), "original")
+
+    def test_private_cleanup_subtracts_surviving_disk_and_group_references(self) -> None:
+        catalog = mcp_server.codex_catalog
+        sessions = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        sessions.mkdir()
+        now = time.time()
+        for source, method in (("group", "prune"), ("disk", "destroy")):
+            with self.subTest(source=source, method=method):
+                sid = "12345678-abcd-1234-beef-123456789012"
+                rollout = sessions / f"rollout-{sid}.jsonl"
+                rollout.touch()
+                survivor = self._write_lifecycle_state("survivor", session_id=sid.upper() if source == "disk" else None)
+                if source == "group":
+                    self.manager._write_groups({"surviving-group": {"turns": ["survivor"], "head_run_id": "survivor",
+                                                                      "session_id": sid.upper()}})
+                candidate = self._write_lifecycle_state(f"candidate-{method}", started_at=now - 100000,
+                                                        codex_home_mode="private", session_id=sid)
+                if method == "prune":
+                    self.manager._maybe_prune_expired(force=True)
+                else:
+                    self.assertEqual(self.manager.destroy_run(candidate.parent.name)["deleted_private_sessions"], 0)
+                self.assertFalse(candidate.parent.exists())
+                self.assertTrue(rollout.is_file())
+                self.manager._write_groups({})
+                # A rollback's inherited session ID does not count as a surviving reference.
+                survivor.write_text(json.dumps({"status": "error", "launch_rolled_back": True, "session_id": sid}),
+                                    encoding="utf-8")
+                self._write_lifecycle_state("last-owner", codex_home_mode="private", session_id=sid)
+                self.assertEqual(self.manager.destroy_run("last-owner")["deleted_private_sessions"], 1)
+                self.assertFalse(rollout.exists())
+
+    def test_reconcile_exited_and_reused_pid_before_destroy_and_prune(self) -> None:
+        worker = subprocess.Popen([sys.executable, "-c", "pass"])
+        worker.wait(timeout=5)
+        stale = self._write_lifecycle_state("exited-worker", status="running", pid=worker.pid,
+                                            owner_instance_id="old-manager")
+        self.assertEqual(self.manager.destroy_run("exited-worker")["destroyed_ids"], ["exited-worker"])
+        self.assertFalse(stale.parent.exists())
+        now = time.time()
+        stale = self._write_lifecycle_state("reused-worker", status="running", pid=os.getpid(),
+                                            process_create_time=1, started_at=now - 100000)
+        self.manager._write_groups({"orphan-group": {"turns": ["reused-worker"], "head_run_id": "reused-worker"}})
+        original_prune = mcp_server.codex_telemetry.prune_expired_runs
+
+        def prune_after_check(*args, **kwargs):
+            persisted = json.loads(stale.read_bytes())
+            self.assertEqual(persisted["status"], "error")
+            self.assertEqual(persisted["error"], "Process exited unexpectedly.")
+            self.assertIsInstance(persisted["finished_at"], float)
+            return original_prune(*args, **kwargs)
+
+        with (mock.patch.object(codex_run, "get_process_create_time", return_value=2),
+              mock.patch.object(mcp_server.codex_telemetry, "prune_expired_runs", side_effect=prune_after_check) as prune):
+            self.manager._maybe_prune_expired(force=True)
+            prune.assert_called_once()
+        self.assertFalse(stale.parent.exists())
+        ledger = mcp_server.codex_telemetry.read_ledger_records(self.data_dir)
+        self.assertEqual({r["run_id"]: r["status"] for r in ledger}, {"exited-worker": "error", "reused-worker": "error"})
+
+    def test_lifecycle_protects_live_and_unverifiable_running_states(self) -> None:
+        for label, fields in (("live", {"pid": os.getpid(), "process_create_time": 2}),
+                              ("unverified", {"pid": os.getpid()}), ("no-pid", {}),
+                              ("probe-denied", {"pid": 4242, "process_create_time": 2})):
+            with self.subTest(label=label):
+                path = self._write_lifecycle_state(label, status="running", started_at=time.time() - 100000, **fields)
+                with (mock.patch.object(codex_run, "get_process_create_time", return_value=2),
+                      mock.patch.object(codex_run, "is_pid_alive", side_effect=lambda pid: pid == os.getpid()),
+                      mock.patch.object(codex_run, "_open_windows_process", return_value=(mock.Mock(GetLastError=lambda: 5), None)),
+                      mock.patch.object(os, "kill", side_effect=PermissionError)):
+                    self.assertEqual(self.manager._get_summary(label)["status"], "running")
+                    with self.assertRaisesRegex(ValueError, "Cannot destroy a running task"):
+                        self.manager.destroy_run(label)
+                    self.manager._maybe_prune_expired(force=True)
+                self.assertEqual(json.loads(path.read_bytes())["status"], "running")
+
+    def test_history_filters_all_disk_runs_before_pagination(self) -> None:
+        now = time.time()
+        for i in range(505):
+            self._write_lifecycle_state(f"history-{i:03}", started_at=now - i, pinned=i == 504,
+                                        title="Matched keyword" if i < 90 else "Other title")
+        pinned = self.manager.get_history(filter_mode="pinned")
+        self.assertEqual([r["run_id"] for r in pinned["runs"]], ["history-504"])
+        self.assertEqual((pinned["total_runs"], pinned["matched_runs"], pinned["returned_runs"]), (1, 1, 1))
+        self.assertEqual((pinned["pinned_count"], pinned["temporary_count"]), (1, 504))
+        matching = self.manager.get_history(query="keyword", limit=80)
+        self.assertEqual((matching["total_runs"], matching["matched_runs"], matching["returned_runs"]), (90, 90, 80))
+        self.assertEqual((matching["pinned_count"], matching["temporary_count"]), (1, 504))
+
+    def test_workbench_config_returns_diagnostics_for_broken_toml(self) -> None:
+        for filename in ("config.toml", "worker.config.toml"):
+            with self.subTest(filename=filename):
+                path = self.codex_home / filename
+                original = path.read_bytes() if path.exists() else None
+                path.write_text("[broken", encoding="utf-8")
+                try:
+                    payload = self._runtime_tool("get_workbench_config")
+                    self.assertEqual(payload["doctor"]["onboarding"]["status"], "config_error")
+                    self.assertEqual(payload["models"], [])
+                    self.assertEqual(payload["effective_defaults"], {})
+                    self.assertFalse(payload["catalog_loaded"])
+                    self.assertIn(filename, payload["warnings"][0])
+                finally:
+                    if original is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(original)
+
+    def test_save_workbench_config_keeps_excluded_models_and_get_metadata(self) -> None:
+        saved = self._runtime_tool("save_workbench_config", excluded_models=["demo/model-a"])
+        current = self._runtime_tool("get_workbench_config")
+        for payload in (saved, current):
+            model = next(m for m in payload["models"] if m["slug"] == "demo/model-a")
+            self.assertTrue(model["excluded"])
+            self.assertIn("probe", model)
+            for field in ("doctor", "cli_install", "private_persist_eligible", "server_version", "plugin_version"):
+                self.assertIn(field, payload)
+        self.assertEqual(saved["saved"]["excluded_models"], ["demo/model-a"])
+
     def test_normal_git_run_invokes_exact_safe_directory_forwarding(self) -> None:
         if not codex_run.find_git_bin(codex_run.build_exec_env()):
             self.skipTest("Git is not installed")
         init = codex_run.run_git(self.workdir, ["init"])
         self.assertEqual(init.returncode, 0, init.stderr)
-        with mock.patch.object(codex_run, "apply_worktree_git_safe_dirs", wraps=codex_run.apply_worktree_git_safe_dirs) as forward:
+        with (mock.patch.object(codex_run, "is_git_repo", return_value=False),
+              mock.patch.object(codex_run, "apply_worktree_git_safe_dirs",
+                                wraps=codex_run.apply_worktree_git_safe_dirs) as forward):
             self._completed_runtime_run()
         forward.assert_called_once()
         self.assertEqual(forward.call_args.args[1:], (None, self.workdir.resolve()))
@@ -2086,29 +2241,26 @@ class TestMcpServerAndRunner(unittest.TestCase):
         self.manager.save_workbench_config({"custom_models": [{"slug": "demo/model-a", "context_window": 2400}]})
         configured = self._completed_runtime_run()
         self.assertEqual((configured["context_window"], configured["context_tokens"], configured["context_usage_pct"]),
-                         (2400, 1200, 50.0))
+                         (2400, None, None))
         state = self._test_state("latest-turn", turn_index=2)
-        self.assertIsNone(state.context_usage_pct)
-        for input_tokens in (300, 200):
-            self.manager._handle_json_event(state, {"type": "turn.completed", "model_context_window": 400,
-                                                   "usage": {"input_tokens": input_tokens, "output_tokens": 30}})
-        self.assertEqual(state.usage["input_tokens"], 500)
-        self.assertEqual((state.context_tokens, state.context_usage_pct), (200, 50.0))
         self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
-            "context_window": 200, "last_token_usage": {"input_tokens": 0, "total_tokens": 300},
+            "context_window": 200, "last_token_usage": {"input_tokens": 100},
+            "total_token_usage": {"input_tokens": 5000},
         }}})
-        self.assertEqual((state.context_tokens, state.context_usage_pct), (300, 100.0))
-        self.assertEqual(state.tokens_used, 560)
+        self.manager._handle_json_event(state, {"type": "turn.completed", "usage": {"input_tokens": 400}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct, state.tokens_used), (100, 50.0, 400))
         state.status = "done"
         self.manager._persist_state(state, force=True)
-        disk = self.manager._get_summary(state.run_id)
-        self.assertEqual(disk["context_usage_pct"], 100.0)
-        self.assertEqual(disk["last_turn_usage"]["total_tokens"], 300)
-        for turn_index, expected in ((1, 25.0), (2, None)):
-            normalized = self.manager._normalize_persisted_state({
-                "status": "done", "turn_index": turn_index, "context_window": 100, "usage": {"input_tokens": 25},
-            })
-            self.assertEqual(normalized["context_usage_pct"], expected)
+        disk = mcp_server.RunManager(self.data_dir, self.codex_home)._get_summary(state.run_id)
+        self.assertEqual((disk["context_tokens"], disk["context_usage_pct"], disk["tokens_used"]), (100, 50.0, 400))
+        self.assertEqual(disk["last_turn_usage"]["input_tokens"], 100)
+        # These snapshots may have been copied from cumulative turn usage by older versions.
+        legacy = self.manager._normalize_persisted_state({
+            "status": "done", "context_window": 100, "usage": {"input_tokens": 25},
+            "last_turn_usage": {"input_tokens": 25}, "usage_source": "turn.completed",
+        })
+        self.assertIsNone(legacy["context_tokens"])
+        self.assertIsNone(legacy["context_usage_pct"])
         invalid = self.manager._normalize_persisted_state({"status": "done", "context_window": True})
         self.assertIsNone(invalid["context_window"])
         self.assertIsNone(invalid["context_usage_pct"])
@@ -2346,7 +2498,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
         self.assertNotIn('"images"', (self.data_dir / "stats-ledger.jsonl").read_text(encoding="utf-8"))
         history = self._runtime_tool("get_history")
         self.assertEqual(history["groups"][0]["head_run_id"], reply_id)
-        self.assertEqual(history["groups"][0]["context_tokens"], 1200)
+        self.assertIsNone(history["groups"][0]["context_tokens"])
         self.assertEqual(history["groups"][0]["total_tokens"], 2700)
         limited_group = self.manager.get_history(limit=1)["groups"][0]
         self.assertEqual(limited_group["total_tokens"], 2700)

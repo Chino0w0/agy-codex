@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
-import copy
+import codecs
 import hashlib
 import json
 import os
+import queue
 import re
 import stat
 import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 import codex_catalog
 import codex_run
@@ -25,6 +27,14 @@ import codex_run
 PROBE_CACHE_FILENAME = "model-probes.json"
 _PROBE_LOCK_FILENAME = ".model-probes.lock"
 _PROBE_CACHE_LOCK = threading.Lock()
+CLI_INSTALL_STATE_FILENAME = "cli-install-state.json"
+_CLI_INSTALL_LOCK_FILENAME = ".cli-install.lock"
+_CLI_INSTALL_LOCK = threading.Lock()
+CLI_INSTALL_TIMEOUT_SEC = 300
+_CLI_INSTALL_STALE_SEC = 360
+_CLI_INSTALL_FLUSH_SEC = 0.5
+_INSTALL_CHUNK_BYTES = 4096
+_INSTALL_PENDING_CHARS = 8192
 _PROBE_FIELDS = ("status", "latency_ms", "observed_model", "error_category", "error_summary", "checked_at", "fingerprint")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9._/:@+-]{0,255}")
 _ANSI = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])")
@@ -41,12 +51,6 @@ _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"']+")
 
 def _clean_str(value: Any) -> str | None:
     return (value.strip() or None) if isinstance(value, str) else None
-
-
-def _probe_provider(
-    provider: str | None, effective_defaults: Mapping[str, Any], *, model_provider: Any = None,
-) -> str | None:
-    return _clean_str(provider) or _clean_str(model_provider) or _clean_str(effective_defaults.get("provider"))
 
 
 def _normalized_base_url(value: str | None) -> str:
@@ -66,10 +70,15 @@ def probe_fingerprint(
     providers: Sequence[Mapping[str, Any]],
     effective_defaults: Mapping[str, Any],
 ) -> str:
-    """Hash the probed route; callers with model metadata pass its provider when there is no override."""
-    effective_provider = _probe_provider(provider, effective_defaults)
-    config = next((entry for entry in providers if entry.get("id") == effective_provider), {})
-    fields = [model.strip(), effective_provider or "", _normalized_base_url(_clean_str(config.get("base_url"))),
+    """Hash the selected route without storing provider configuration in the probe cache."""
+    effective_provider = codex_catalog.resolve_effective_provider(
+        provider, base_provider=effective_defaults.get("provider"),
+    )
+    # Discovery can omit the built-in provider when a custom provider is active.
+    builtin = {"wire_api": "responses"} if effective_provider == "openai" else {}
+    config = next((entry for entry in providers if entry.get("id") == effective_provider), builtin)
+    route = config.get("probe_base_url_digest") or codex_catalog._probe_base_url_digest(config.get("base_url"))
+    fields = [model.strip(), effective_provider, route,
               _clean_str(config.get("wire_api")) or "", _clean_str(config.get("env_key")) or ""]
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -97,36 +106,44 @@ def _safe_identifier(value: Any) -> str | None:
     return None
 
 
-def _assert_safe_cache_paths(data_dir: Path) -> None:
-    paths = (data_dir, *data_dir.parents, data_dir / PROBE_CACHE_FILENAME, data_dir / _PROBE_LOCK_FILENAME)
+def _assert_safe_cache_paths(data_dir: Path, *filenames: str) -> None:
+    filenames = filenames or (PROBE_CACHE_FILENAME, _PROBE_LOCK_FILENAME)
+    paths = (data_dir, *data_dir.parents, *(data_dir / name for name in filenames))
     if any(codex_catalog._is_link_or_reparse_point(path) for path in paths):
-        raise ValueError("Probe cache paths must not be symbolic links or reparse points.")
+        raise ValueError("Cache paths must not be symbolic links or reparse points.")
+
+
+@contextmanager
+def _cache_file_lock(data_dir: Path, state_name: str, lock_name: str) -> Iterator[None]:
+    _assert_safe_cache_paths(data_dir, state_name, lock_name)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = data_dir / lock_name
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        lock_stat = os.fstat(fd)
+        if not stat.S_ISREG(lock_stat.st_mode):
+            raise ValueError("Cache lock is not a regular file.")
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        _assert_safe_cache_paths(data_dir, state_name, lock_name)
+        if not os.path.samestat(lock_stat, lock_path.lstat()):
+            raise ValueError("Cache lock is not at the expected path.")
+        yield
+    finally:
+        os.close(fd)
 
 
 @contextmanager
 def _probe_cache_lock(data_dir: Path) -> Iterator[None]:
-    with _PROBE_CACHE_LOCK:
-        _assert_safe_cache_paths(data_dir)
-        data_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = data_dir / _PROBE_LOCK_FILENAME
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        fd = os.open(lock_path, flags, 0o600)
-        try:
-            _assert_safe_cache_paths(data_dir)
-            lock_stat = os.fstat(fd)
-            if not stat.S_ISREG(lock_stat.st_mode) or not os.path.samestat(lock_stat, lock_path.lstat()):
-                raise ValueError("Probe cache lock is not a regular file at the expected path.")
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)
+    with _PROBE_CACHE_LOCK, _cache_file_lock(data_dir, PROBE_CACHE_FILENAME, _PROBE_LOCK_FILENAME):
+        yield
 
 
 def load_probe_cache(data_dir: Path) -> dict[str, dict[str, Any]]:
@@ -155,12 +172,28 @@ def save_probe_result(data_dir: Path, model: str, record: dict[str, Any]) -> Non
                                         json.dumps(cache, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
 
 
+class _UnspecifiedProvider:
+    pass
+
+
+_UNSPECIFIED_PROVIDER = _UnspecifiedProvider()
+
+
 def attach_probe_states(
     models: list[dict[str, Any]],
     data_dir: Path,
     providers: Sequence[Mapping[str, Any]],
     effective_defaults: Mapping[str, Any],
+    *,
+    workbench_default_provider: str | None = None,
+    fallback_provider: str | None | _UnspecifiedProvider = _UNSPECIFIED_PROVIDER,
 ) -> list[dict[str, Any]]:
+    if workbench_default_provider is None:
+        wb_cfg = codex_catalog.load_workbench_config(data_dir)
+        workbench_default_provider = (wb_cfg.get("defaults") or {}).get("provider")
+    if fallback_provider is _UNSPECIFIED_PROVIDER:
+        # Modern discovery includes the worker/base fallback; older callers can only supply their default.
+        fallback_provider = effective_defaults.get("fallback_provider", effective_defaults.get("provider"))
     try:
         cache = load_probe_cache(data_dir)
     except (OSError, ValueError):
@@ -168,7 +201,11 @@ def attach_probe_states(
     enriched = []
     for model in models:
         slug = _clean_str(model.get("slug")) or ""
-        provider = _probe_provider(None, effective_defaults, model_provider=model.get("provider"))
+        provider = codex_catalog.resolve_effective_provider(
+            workbench_default_provider=workbench_default_provider,
+            model_row_provider=model.get("provider"),
+            base_provider=fallback_provider,
+        )
         fingerprint = probe_fingerprint(slug, provider, providers, effective_defaults)
         record = cache.get(slug, {})
         if record.get("fingerprint") == fingerprint and record.get("status") in ("verified", "failed"):
@@ -273,20 +310,13 @@ def probe_model_connectivity(
     observed_model = None
     error_category = error_summary = None
     try:
-        defaults = codex_catalog.resolve_effective_run_config(chome, ddir, enforce_orchestrator_guard=False)
-        model_row = next((row for row in defaults["models"] if row["slug"] == model), {})
-        provider = _probe_provider(provider, defaults["effective"], model_provider=model_row.get("provider"))
-        providers = codex_catalog._collect_providers(defaults["base_cfg"], defaults["worker_cfg"],
-                                                    defaults["effective"].get("provider"))
-        fingerprint = probe_fingerprint(model, provider, providers, defaults["effective"])
         resolved = codex_catalog.resolve_effective_run_config(
             chome, ddir, cli_model=model, cli_provider=provider, cli_mode="read-only", cli_config_mode="isolated",
         )
         provider = resolved["effective"]["provider"]
-        # Hash the precise configuration snapshot passed to the CLI, even if a config changed while resolving.
-        providers = codex_catalog._collect_providers(resolved["base_cfg"], resolved["worker_cfg"],
-                                                    defaults["effective"].get("provider"))
-        fingerprint = probe_fingerprint(model, provider, providers, defaults["effective"])
+        # Hash the same configuration snapshot that will be passed to the CLI.
+        providers = codex_catalog._collect_providers(resolved["base_cfg"], resolved["worker_cfg"], provider)
+        fingerprint = probe_fingerprint(model, provider, providers, {})
         with tempfile.TemporaryDirectory(prefix="agy-codex-probe-") as temp_dir:
             cwd = Path(temp_dir)
             output_file = cwd / "output.txt"
@@ -309,6 +339,13 @@ def probe_model_connectivity(
                         secrets.add(value)
                     elif isinstance(value, dict) and key in ("http_headers", "query_params"):
                         secrets.update(item for item in value.values() if isinstance(item, str))
+                if base_url := _clean_str(config.get("base_url")):
+                    try:
+                        url = urlsplit(base_url)
+                        secrets.update(value for _, value in parse_qsl(url.query))
+                        secrets.update(unquote(value) for value in (url.username, url.password) if value)
+                    except ValueError:
+                        pass
                 if observed_model in secrets:
                     observed_model = None
             output = ""
@@ -333,77 +370,245 @@ def probe_model_connectivity(
     return result
 
 
+_CLI_INSTALL_IDLE = {
+    "ok": True, "status": "idle", "owner_pid": None, "started_at": None, "updated_at": None,
+    "exit_code": None, "logs": [], "error": None, "doctor": None, "doctor_error": None,
+}
+
+
+@contextmanager
+def _cli_install_lock(data_dir: Path) -> Iterator[None]:
+    with _CLI_INSTALL_LOCK, _cache_file_lock(data_dir, CLI_INSTALL_STATE_FILENAME, _CLI_INSTALL_LOCK_FILENAME):
+        yield
+
+
+def _read_cli_install_state(data_dir: Path) -> dict[str, Any]:
+    saved = codex_catalog._read_json_object(data_dir / CLI_INSTALL_STATE_FILENAME, reject_symlink=True)
+    return {**_CLI_INSTALL_IDLE, "logs": [], **saved}
+
+
+def _write_cli_install_state(data_dir: Path, state: dict[str, Any]) -> None:
+    state["updated_at"] = time.time()
+    codex_catalog.atomic_write_text(data_dir / CLI_INSTALL_STATE_FILENAME,
+                                    json.dumps(state, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
+
+
+def _recover_cli_install_state(data_dir: Path) -> dict[str, Any]:
+    """Read and recover an interrupted job while holding the state lock."""
+    state = _read_cli_install_state(data_dir)
+    if state["status"] == "running":
+        now = time.time()
+        started_at = state["started_at"]
+        if (type(started_at) not in (int, float) or not now - _CLI_INSTALL_STALE_SEC <= started_at <= now
+                or not codex_run.is_pid_alive(state["owner_pid"])):
+            state.update(ok=False, status="failed", error="上次 CLI 安装进程异常退出或已超时，请重试。")
+            _write_cli_install_state(data_dir, state)
+    return state
+
+
+def _cli_install_snapshot(state: dict[str, Any]) -> dict[str, Any]:
+    return {key: state[key] for key in _CLI_INSTALL_IDLE}
+
+
+def _redact_install_diagnostics(value: Any, secrets: Sequence[str]) -> Any:
+    """Keep the shape of the doctor report without persisting URL queries or environment secrets."""
+    if isinstance(value, dict):
+        return {key: _redact_install_diagnostics(item, secrets) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_install_diagnostics(item, secrets) for item in value]
+    return _redact_log(value, secrets) if isinstance(value, str) else value
+
+
+class _InstallLogTail:
+    def __init__(self, secrets: Sequence[str]) -> None:
+        self.lines: deque[str] = deque(maxlen=80)
+        self.pending = ""
+        self.secrets = secrets
+
+    def feed(self, text: str, *, eof: bool = False) -> bool:
+        parts = re.split(r"[\r\n]", text)
+        changed = False
+        for idx, part in enumerate(parts):
+            # Once full, ignore the rest of this line until its delimiter.
+            self.pending += part[:_INSTALL_PENDING_CHARS - len(self.pending)]
+            if idx < len(parts) - 1 or eof:
+                line = _redact_log(self.pending, self.secrets)
+                self.pending = ""
+                if line:
+                    self.lines.append(line[:2048])
+                    changed = True
+        return changed
+
+
+def _launch_cli_install(npm_bin: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
+    kwargs = codex_run._silent_subprocess_kwargs()
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(
+        [npm_bin, "install", "-g", "@openai/codex@latest"], shell=False, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, **kwargs,
+    )
+
+
 class CliInstaller:
-    """Manage one user-confirmed install job, with a bounded and sanitized log tail."""
+    """Manage user-confirmed installs with a shared job record per data directory."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._state: dict[str, Any] = {"ok": True, "status": "idle"}
-        self._logs: deque[str] = deque(maxlen=80)
-
-    def _snapshot(self) -> dict[str, Any]:
-        return {**copy.deepcopy(self._state), "logs": list(self._logs)}
+    def __init__(self, *, timeout: float = CLI_INSTALL_TIMEOUT_SEC) -> None:
+        self._timeout = timeout
 
     def start_install(
         self, codex_home: Path | str | None, data_dir: Path | str | None, *, confirm: bool = False,
     ) -> dict[str, Any]:
         if confirm is not True:
             raise ValueError("Explicit user confirmation (confirm=true) is required to install Codex CLI.")
-        with self._lock:
-            if self._state["status"] == "running":
-                return {**self._snapshot(), "already_running": True}
-            self._logs.clear()
+        chome = codex_run.get_codex_home(codex_home).absolute()
+        ddir = codex_run.get_plugin_data_dir(data_dir).absolute()
+        with _cli_install_lock(ddir):
+            previous = _recover_cli_install_state(ddir)
+            if previous["status"] == "running":
+                return {**_cli_install_snapshot(previous), "already_running": True}
+            state = {**_CLI_INSTALL_IDLE, "logs": [], "started_at": time.time(),
+                     "owner_pid": os.getpid(), "job_id": uuid.uuid4().hex}
             npm_bin = codex_run.find_npm_bin()
             if not npm_bin:
-                self._state = {
-                    "ok": False, "status": "failed",
-                    "error": "未检测到 npm，请先安装 Node.js (https://nodejs.org/) 后重试。",
-                }
-                return dict(self._state)
-            chome = codex_run.get_codex_home(codex_home)
-            ddir = codex_run.get_plugin_data_dir(data_dir)
-            self._state = {"ok": True, "status": "running", "exit_code": None}
-            worker = threading.Thread(target=self._install, args=(npm_bin, chome, ddir), daemon=True)
+                state.update(ok=False, status="failed", error="未检测到 npm，请先安装 Node.js (https://nodejs.org/) 后重试。")
+                _write_cli_install_state(ddir, state)
+                return _cli_install_snapshot(state)
+            state["status"] = "running"
+            _write_cli_install_state(ddir, state)
+            worker = threading.Thread(target=self._install, args=(npm_bin, chome, ddir, state["job_id"]), daemon=True)
             try:
                 worker.start()
             except RuntimeError:
-                self._state = {"ok": False, "status": "failed", "error": "无法启动 CLI 安装任务。"}
-            return self._snapshot()
+                state.update(ok=False, status="failed", error="无法启动 CLI 安装任务。")
+                _write_cli_install_state(ddir, state)
+            return _cli_install_snapshot(state)
 
     def get_status(self, codex_home: Path | str | None, data_dir: Path | str | None) -> dict[str, Any]:
-        with self._lock:
-            return self._snapshot()
+        ddir = codex_run.get_plugin_data_dir(data_dir).absolute()
+        _assert_safe_cache_paths(ddir, CLI_INSTALL_STATE_FILENAME, _CLI_INSTALL_LOCK_FILENAME)
+        # A status request before any install should not create an unclaimed data directory.
+        if not (ddir / _CLI_INSTALL_LOCK_FILENAME).exists() and not (ddir / CLI_INSTALL_STATE_FILENAME).exists():
+            return {**_CLI_INSTALL_IDLE, "logs": []}
+        with _cli_install_lock(ddir):
+            return _cli_install_snapshot(_recover_cli_install_state(ddir))
 
-    def _install(self, npm_bin: str, codex_home: Path, data_dir: Path) -> None:
-        state: dict[str, Any] = {"ok": False, "status": "failed", "error": "无法完成 Codex CLI 安装。"}
+    def _publish(self, data_dir: Path, job_id: str, **fields: Any) -> bool:
+        with _cli_install_lock(data_dir):
+            state = _read_cli_install_state(data_dir)
+            if state.get("job_id") != job_id or state["status"] != "running":
+                return False  # A stale job must not overwrite its replacement.
+            state.update(fields)
+            _write_cli_install_state(data_dir, state)
+            return True
+
+    def _capture_output(self, proc: subprocess.Popen[bytes], tail: _InstallLogTail,
+                        data_dir: Path, job_id: str, deadline: float) -> int:
+        assert proc.stdout is not None
+        stream = proc.stdout
+        chunks: queue.Queue[bytes | Exception | None] = queue.Queue(maxsize=8)
+        stop = threading.Event()
+
+        def send(chunk: bytes | Exception | None) -> bool:
+            while not stop.is_set():
+                try:
+                    chunks.put(chunk, timeout=0.1)
+                    return True
+                except queue.Full:
+                    pass
+            return False
+
+        def read_stdout() -> None:
+            try:
+                with stream:
+                    while not stop.is_set() and (chunk := stream.read(_INSTALL_CHUNK_BYTES)):
+                        if not send(chunk):
+                            return
+            except Exception as exc:
+                send(exc)
+            finally:
+                send(None)
+
+        # Pipe reads can block on both Windows and POSIX, so keep the deadline in this thread.
+        reader = threading.Thread(target=read_stdout, daemon=True)
         try:
+            reader.start()
+        except RuntimeError:
+            stream.close()
+            raise
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        dirty = False
+        next_flush = time.monotonic()
+        try:
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    raise subprocess.TimeoutExpired(proc.args, self._timeout)
+                if dirty and now >= next_flush:
+                    if not self._publish(data_dir, job_id, logs=list(tail.lines)):
+                        raise RuntimeError("CLI install is no longer current.")
+                    dirty = False
+                    next_flush = time.monotonic() + _CLI_INSTALL_FLUSH_SEC
+                    continue
+                wait_until = min(deadline, next_flush) if dirty else deadline
+                try:
+                    chunk = chunks.get(timeout=max(0, wait_until - now))
+                except queue.Empty:
+                    continue
+                if chunk is None:
+                    tail.feed(decoder.decode(b"", final=True), eof=True)
+                    break
+                if isinstance(chunk, Exception):
+                    raise chunk
+                dirty |= tail.feed(decoder.decode(chunk))
+            # The subprocess may close stdout well before it exits.
+            return proc.wait(timeout=max(0, deadline - time.monotonic()))
+        finally:
+            stop.set()
+
+    def _install(self, npm_bin: str, codex_home: Path, data_dir: Path, job_id: str) -> None:
+        state: dict[str, Any] = {"ok": False, "status": "failed", "error": "无法完成 Codex CLI 安装。"}
+        tail = _InstallLogTail(())
+        proc = None
+        try:
+            deadline = time.monotonic() + self._timeout
             env = codex_run.build_exec_env()
             secrets = sorted(_env_secrets(env), key=len, reverse=True)
-            with subprocess.Popen(
-                [npm_bin, "install", "-g", "@openai/codex@latest"], shell=False, env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-                **codex_run._silent_subprocess_kwargs(),
-            ) as proc:
-                assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    line = _redact_log(raw_line, secrets)
-                    if line:
-                        with self._lock:
-                            self._logs.append(line[:2048])
-                exit_code = proc.wait()
+            tail = _InstallLogTail(secrets)
+            proc = _launch_cli_install(npm_bin, env)
+            exit_code = self._capture_output(proc, tail, data_dir, job_id, deadline)
             state["exit_code"] = exit_code
             if exit_code == 0:
                 codex_run.clear_cli_probe_cache()
-                state = {"ok": True, "status": "completed", "exit_code": exit_code}
+                state.update(ok=True, status="completed", error=None)
                 try:
-                    state["doctor"] = codex_run.doctor_report(codex_home, data_dir)
+                    state["doctor"] = _redact_install_diagnostics(codex_run.doctor_report(codex_home, data_dir), secrets)
                 except Exception:
                     state["doctor_error"] = "安装已完成，但无法刷新诊断，请重新检查。"
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            pass
+        except subprocess.TimeoutExpired:
+            state["error"] = f"Codex CLI 安装超时（{self._timeout:g} 秒），请重试。"
+            if proc is not None:
+                self._terminate(proc)
+                state["exit_code"] = proc.returncode
+        except Exception:
+            if proc is not None:
+                self._terminate(proc)
         finally:
-            with self._lock:
-                self._state = state
+            self._publish(data_dir, job_id, logs=list(tail.lines), **state)
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen[bytes]) -> None:
+        try:
+            codex_run.terminate_process_tree(proc, force=True)
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        except OSError:
+            pass
 
 
 _CLI_INSTALLER = CliInstaller()

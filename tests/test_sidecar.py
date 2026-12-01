@@ -159,6 +159,48 @@ class TestSidecar(unittest.TestCase):
         self.assertFalse(run_dir.exists())
         self.assertTrue((self.data / "stats-ledger.jsonl").is_file())
 
+    def test_sidecar_destroy_evicts_cached_mcp_state_from_all_read_paths(self) -> None:
+        if str(SERVER.parent) not in sys.path:
+            sys.path.insert(0, str(SERVER.parent))
+        import mcp_server
+
+        seed = mcp_server.RunManager(self.data, self.codex_home)
+        rid = "cached-completed-run"
+        state = mcp_server.RunState(
+            run_id=rid, cwd=str(self.root), mode="read-only", config_mode="isolated", model=None,
+            provider=None, effort=None, preset=None, prompt="sensitive prompt", status="done",
+        )
+        seed._append_event(state, {"kind": "commentary", "text": "sensitive event"})
+        seed._persist_state(state, force=True)
+        readers = []
+        for method in ("get_run_events", "_get_summary", "get_status", "wait_runs", "list_runs"):
+            reader = mcp_server.RunManager(self.data, self.codex_home)
+            reader._runs[rid] = state
+            before = reader.get_run_events(rid)
+            self.assertEqual(before["prompt"], "sensitive prompt")
+            self.assertEqual(before["events"][0]["text"], "sensitive event")
+            self.assertIn(rid, reader._summary_cache)
+            readers.append((method, reader))
+
+        self._launch()
+        headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",
+                   "Origin": f"http://127.0.0.1:{self.port}"}
+        status, _, body = self._request("POST", "/api/tool", headers,
+                                        json.dumps({"name": "destroy_run", "arguments": {"run_id": rid}}).encode())
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["structuredContent"]["destroyed_ids"], [rid])
+        for method, reader in readers:
+            with self.subTest(method=method):
+                read = getattr(reader, method)
+                if method == "list_runs":
+                    self.assertEqual(read(_prune=False), [])
+                else:
+                    arg = [rid] if method in ("get_status", "wait_runs") else rid
+                    with self.assertRaisesRegex(ValueError, f"Unknown run_id: {rid}"):
+                        read(arg)
+                self.assertNotIn(rid, reader._runs)
+                self.assertNotIn(rid, reader._summary_cache)
+
     def test_authenticated_sidecar_exposes_probe_and_cli_install_tools(self) -> None:
         self._launch()
         headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",

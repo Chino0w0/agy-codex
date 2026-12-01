@@ -101,7 +101,7 @@ def _expiry_fields(status: str, pinned: bool, ref_ts: float | None, retention_ho
     return {"expires_at": expires_at, "ttl_remaining_sec": max(0, int(round(expires_at - now))) if expires_at is not None else None}
 
 
-def _context_fields(window: Any, last_usage: Any, usage: Any, turn_index: int) -> dict[str, Any]:
+def _context_fields(window: Any, last_usage: Any) -> dict[str, Any]:
     window = _positive_int(window)
     last = dict(last_usage) if isinstance(last_usage, dict) else None
     tokens = None
@@ -109,8 +109,6 @@ def _context_fields(window: Any, last_usage: Any, usage: Any, turn_index: int) -
         tokens = _positive_int(last.get("input_tokens"))
         if tokens is None and last.get("input_tokens", 0) == 0:
             tokens = _positive_int(last.get("total_tokens"))
-    elif turn_index == 1 and isinstance(usage, dict):
-        tokens = _positive_int(usage.get("input_tokens"))
     return {
         "context_window": window, "last_turn_usage": last, "context_tokens": tokens,
         "context_usage_pct": min(100.0, round(tokens / window * 100.0, 1)) if window and tokens else None,
@@ -636,10 +634,7 @@ class RunState:
         )
 
     def _context_metrics(self) -> dict[str, Any]:
-        usage = self.usage if self.saw_usage else self._snapshot_usage
-        if self.usage_source == "total_token_usage":
-            usage = None  # A cumulative snapshot is not the current context size.
-        return _context_fields(self.context_window, self.last_turn_usage, usage, self.turn_index)
+        return _context_fields(self.context_window, self.last_turn_usage)
 
     @property
     def context_tokens(self) -> int | None:
@@ -748,6 +743,7 @@ class RunState:
             "tokens_used": self.tokens_used,
             "usage": dict(usage) if usage is not None else None,
             "usage_source": self.usage_source,
+            "last_turn_usage_source": "last_token_usage" if self.last_turn_usage is not None else None,
             **self._context_metrics(),
             "worktree": copy.deepcopy(self.worktree),
             "result": copy.deepcopy(self.result),
@@ -762,6 +758,7 @@ _LEGACY_DATA_FILES = frozenset({
     codex_catalog.DATA_RECEIPT_FILENAME, "workbench-config.json", "stats-ledger.jsonl",
     "telemetry-cache.json", "update-state.json", "update-check.json", "update.lock", "update-lock.guard",
     ".stats-ledger.lock", ".workbench-config.lock", "model-probes.json", ".model-probes.lock",
+    "cli-install-state.json", ".cli-install.lock",
 })
 
 
@@ -964,8 +961,76 @@ class RunManager:
         return int((wb_cfg.get("mapping") or {}).get("retention_hours", 24))
 
     def _locked_run_storage(self):
-        # Stable across deletion of individual run directories; order: groups, state, storage.
+        # Stable across run deletion. Lock order: groups, lifecycle storage, on-disk run state.
         return codex_run.run_state_lock(self._groups_path, lock_name=".run-lifecycle.lock")
+
+    @staticmethod
+    def _persisted_process_identity(data: dict[str, Any]) -> str:
+        pid = data.get("pid")
+        if type(pid) is not int or not 0 < pid <= (0xFFFFFFFF if os.name == "nt" else 0x7FFFFFFF):
+            return "unverified"
+        identity = codex_run.process_identity_status(pid, data.get("process_create_time"))
+        if identity != "exited":
+            return identity
+        # The shared boolean liveness probe can also return false on an OS query error.
+        if os.name == "nt":
+            kernel, handle = codex_run._open_windows_process(pid)
+            if not handle:
+                return "exited" if kernel.GetLastError() == 87 else "unverified"  # ERROR_INVALID_PARAMETER
+            try:
+                if codex_run._windows_process_exit_status(kernel, handle) == "exited":
+                    return "exited"
+            finally:
+                kernel.CloseHandle(handle)
+        else:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return "exited"
+            except OSError:
+                pass
+        return "unverified"
+
+    def _reconcile_dead_persisted_run(self, rid: str) -> dict[str, Any] | None:
+        """Caller holds the lifecycle lock. Never acquire a live worker's lock here."""
+        if codex_telemetry.verified_run_directory(self.runs_dir, rid) is None:
+            return None
+        path = self._state_path(rid)
+        if not codex_telemetry._regular_path(path, stat.S_ISREG):
+            return None
+        data = self._load_persisted_state(rid)
+        if not data or data.get("status") != "running":
+            return data
+        with self._lock:
+            local = self._runs.get(rid)
+            if local is not None and local.worker is not None and local.worker.is_alive():
+                return data
+        with codex_run.run_state_lock(path):
+            self._invalidate_summary(rid)
+            data = self._load_persisted_state(rid)
+            if not data or data.get("status") != "running":
+                return data
+            if self._persisted_process_identity(data) not in ("exited", "reused"):
+                return data
+            if not self._apply_cancellation(data, rid):
+                # The actual exit time is unknown. Use the last observed activity for retention.
+                now = time.time()
+                finished_at = max((float(value) for key in ("started_at", "updated_at", "last_activity_at")
+                                   if type(value := data.get(key)) in (int, float) and 0 < value <= now),
+                                  default=min(now, path.stat().st_mtime))
+                data.update(status="error", ok=False, pid=None, process_verified=False, finished_at=finished_at,
+                            updated_at=now, remaining_timeout_sec=None, in_flight_command=None,
+                            error="Process exited unexpectedly.")
+                if type(started_at := data.get("started_at")) in (int, float) and 0 < started_at <= finished_at:
+                    data["duration_sec"] = data["elapsed_sec"] = round(finished_at - started_at, 2)
+            codex_catalog.atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            self._evict_runs([rid])
+            return data
+
+    def _has_running_worker(self, rid: str) -> bool:
+        # Takes no RunState lock; the worker may hold that lock while waiting on lifecycle storage.
+        state = self._runs.get(rid)
+        return bool(state and state.status == "running" and state.worker and state.worker.is_alive())
 
     def _maybe_prune_expired(self, *, force: bool = False) -> None:
         now = time.time()
@@ -980,7 +1045,14 @@ class RunManager:
                 retention_hours = self._retention_hours()
                 with self._locked_groups() as groups, self._locked_run_storage():
                     with self._lock:
-                        active_ids = {rid for rid, state in self._runs.items() if state.status == "running"}
+                        active_ids = {rid for rid in self._runs if self._has_running_worker(rid)}
+                    for child in self.runs_dir.iterdir():
+                        if child.name in active_ids:
+                            continue
+                        try:
+                            self._reconcile_dead_persisted_run(child.name)
+                        except (OSError, ValueError):
+                            continue  # An unverifiable snapshot must not prevent pruning other runs.
                     protected_ids = set()
                     cutoff = now - retention_hours * 3600
                     for group in groups.values():
@@ -1016,34 +1088,79 @@ class RunManager:
                             del groups[group_id]
                             removed_groups = True
                     self._evict_runs(gone)
-                    self._delete_private_sessions(private_sessions)
                     if removed_groups:
                         self._write_groups(groups)
+                    self._delete_private_sessions(private_sessions, groups)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError):
                 pass
 
     @staticmethod
     def _collect_private_session(run_or_group: dict[str, Any], ids: set[str]) -> None:
         sid = run_or_group.get("session_id")
-        if run_or_group.get("codex_home_mode") == "private" and isinstance(sid, str):
-            ids.add(sid)
+        if (not run_or_group.get("launch_rolled_back") and run_or_group.get("codex_home_mode") == "private"
+                and isinstance(sid, str)):
+            ids.add(sid.lower())
 
-    def _delete_private_sessions(self, ids: set[str]) -> int:
+    def _active_session_ids(self, groups: dict[str, dict[str, Any]]) -> set[str]:
+        """Collect all surviving references with groups and lifecycle locks held."""
+        refs = {sid.lower() for group in groups.values() if isinstance(sid := group.get("session_id"), str)}
+        for child in self.runs_dir.iterdir():
+            path = child / "state.json"
+            try:
+                info = path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if (codex_telemetry.verified_run_directory(self.runs_dir, child.name) is None
+                    or not codex_telemetry._path_identity(info, stat.S_ISREG)):
+                raise ValueError(f"Cannot verify surviving run state: {child.name!r}")
+            # Read the disk state, not an mtime-keyed cache, before irreversible cleanup.
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"Invalid surviving run state: {child.name!r}")
+            if not data.get("launch_rolled_back") and isinstance(sid := data.get("session_id"), str):
+                refs.add(sid.lower())
+        return refs
+
+    def _delete_private_sessions(self, ids: set[str], groups: dict[str, dict[str, Any]]) -> int:
         if not ids:
             return 0
         private_home = codex_catalog.get_private_codex_home(self.data_dir)
         try:
             if codex_catalog._private_home_overlaps(private_home, codex_run.get_codex_home(self.codex_home)):
                 return 0
+            ids = {sid.lower() for sid in ids} - self._active_session_ids(groups)
         except (OSError, ValueError, RuntimeError):
             return 0
-        return codex_telemetry.delete_private_codex_sessions(self.data_dir, ids)
+        return codex_telemetry.delete_private_codex_sessions(self.data_dir, ids) if ids else 0
 
     def _evict_runs(self, run_ids) -> None:
         with self._lock, self._cache_lock:
             for rid in run_ids:
                 self._runs.pop(rid, None)
                 self._summary_cache.pop(rid, None)
+
+    def _evict_if_destroyed_on_disk(self, rid: str) -> bool:
+        with self._lock, self._cache_lock:
+            state = self._runs.get(rid)
+            if state is not None and not (state._last_state_write or state.status != "running"
+                                          or (state.launch_confirmed and not state.launch_failed)):
+                return False  # A launch that has not been persisted cannot have been destroyed.
+            if state is None and rid not in self._summary_cache:
+                return False
+            path = self._state_path(rid)
+            try:
+                if path.is_file():
+                    return False
+                path.parent.lstat()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return False
+            else:
+                return False
+            self._runs.pop(rid, None)
+            self._summary_cache.pop(rid, None)
+            return True
 
     def active_count(self) -> int:
         with self._lock:
@@ -1160,7 +1277,8 @@ class RunManager:
         return summary
 
     def _append_ledger(self, summary, raw_paths=()):
-        codex_telemetry.append_ledger_record(self.data_dir, self._redact_attachment_paths(summary, raw_paths))
+        if not summary.get("launch_rolled_back"):
+            codex_telemetry.append_ledger_record(self.data_dir, self._redact_attachment_paths(summary, raw_paths))
 
     def _read_launch_spec(self, run_id: str) -> dict[str, Any] | None:
         path = self._run_file(run_id, "launch-spec.json")
@@ -1433,13 +1551,12 @@ class RunManager:
                 except (OSError, ValueError, RuntimeError):
                     codex_run.rollback_new_worktree(worktree_info)
                     raise
-            if worktree_info is not None or codex_run.is_git_repo(cwd):
-                inherit_policy, profile_env_set = codex_run.extract_shell_env_policy(
-                    resolved, config_mode=str(eff.get("config_mode") or "isolated"),
-                )
-                codex_run.apply_worktree_git_safe_dirs(
-                    cmd, worktree_info, cwd, inherit_policy=inherit_policy, profile_env_set=profile_env_set,
-                )
+            inherit_policy, profile_env_set = codex_run.extract_shell_env_policy(
+                resolved, config_mode=str(eff.get("config_mode") or "isolated"),
+            )
+            codex_run.apply_worktree_git_safe_dirs(
+                cmd, worktree_info, cwd, inherit_policy=inherit_policy, profile_env_set=profile_env_set,
+            )
 
             selected = resolved.get("selected_model") or {}
             context_window = _positive_int(selected.get("context_window")) if isinstance(selected, dict) else None
@@ -1962,9 +2079,9 @@ class RunManager:
                     if window and window != state.context_window:
                         state.context_window = window
                         force_write = True
-            if etype != "turn.completed" and isinstance(info, dict):
+            if isinstance(info, dict):
                 last = info.get("last_token_usage")
-                if isinstance(last, dict) and last:
+                if isinstance(last, dict) and any(_positive_int(last.get(key)) for key in ("input_tokens", "total_tokens")):
                     state.last_turn_usage = _usage_snapshot(last)
                     if (total := _positive_int(last.get("total_tokens"))) is not None:
                         state.last_turn_usage["total_tokens"] = total
@@ -2056,9 +2173,6 @@ class RunManager:
                     state.saw_usage = True
                     state.usage_source = "turn.completed"
                     turn_usage = _usage_snapshot(u)
-                    state.last_turn_usage = turn_usage
-                    if (total := _positive_int(u.get("total_tokens"))) is not None:
-                        state.last_turn_usage = {**turn_usage, "total_tokens": total}
                     for key, value in turn_usage.items():
                         state.usage[key] += value
                     state.tokens_used = state.usage["input_tokens"] + state.usage["output_tokens"]
@@ -2115,7 +2229,7 @@ class RunManager:
             data["turn_index"] = 1
         if data.get("status") == "running":
             now = time.time()
-            identity = codex_run.process_identity_status(data.get("pid"), data.get("process_create_time"))
+            identity = self._persisted_process_identity(data)
             data["process_verified"] = identity == "verified"
             if identity in ("verified", "unverified"):
                 started_at = data.get("started_at")
@@ -2158,12 +2272,15 @@ class RunManager:
         if retention_hours is None:
             retention_hours = self._retention_hours() if ref is not None and data.get("status") != "running" else 24
         data.update(_expiry_fields(data.get("status"), data["pinned"], ref, retention_hours, now))
-        usage = data.get("usage") if data.get("usage_source") != "total_token_usage" else None
-        data.update(_context_fields(data.get("context_window"), data.get("last_turn_usage"), usage, data["turn_index"]))
+        # Older versions also wrote cumulative turn usage to last_turn_usage; discard ambiguous snapshots.
+        last_usage = data.get("last_turn_usage") if data.get("last_turn_usage_source") == "last_token_usage" else None
+        data.update(_context_fields(data.get("context_window"), last_usage))
         return data
 
     def _get_summary(self, run_id: str) -> dict[str, Any]:
         run_id = self._validate_run_id(run_id)
+        if self._evict_if_destroyed_on_disk(run_id):
+            raise ValueError(f"Unknown run_id: {run_id}")
         with self._lock:
             state = self._runs.get(run_id)
         if state is not None:
@@ -2300,6 +2417,8 @@ class RunManager:
 
     def get_run_events(self, run_id: str, since_seq: int = 0) -> dict[str, Any]:
         run_id = self._validate_run_id(run_id)
+        if self._evict_if_destroyed_on_disk(run_id):
+            raise ValueError(f"Unknown run_id: {run_id}")
         with self._lock:
             state = self._runs.get(run_id)
         if state is not None:
@@ -2337,7 +2456,7 @@ class RunManager:
         self,
         *,
         status: str = "all",
-        limit: int = 40,
+        limit: int | None = 40,
         include_closed: bool = False,
         parent_session_id: str | None = None,
         _prune: bool = True,
@@ -2347,6 +2466,12 @@ class RunManager:
             self._maybe_prune_expired()
         retention_hours = self._retention_hours()
         seen: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            cached_ids = set(self._runs)
+        with self._cache_lock:
+            cached_ids.update(self._summary_cache)
+        for rid in cached_ids:
+            self._evict_if_destroyed_on_disk(rid)
         with self._lock:
             active_states = list(self._runs.values())
         for state in active_states:
@@ -2398,7 +2523,7 @@ class RunManager:
                     -float(r.get("started_at") or 0),
                 )
             )
-        return items[:limit]
+        return items if limit is None else items[:limit]
 
     def _write_cancel_flag(self, run_id: str, reason: str, cancelled_at: float) -> dict[str, Any]:
         flag = {"reason": reason, "cancelled_at": cancelled_at}
@@ -2962,7 +3087,7 @@ class RunManager:
             group_id, group = self._group_for_run(groups, rid)
             targets = list(dict.fromkeys(group["turns"])) if group else [rid]
             with self._lock:
-                active_ids = {key for key in targets if (state := self._runs.get(key)) and state.status == "running"}
+                active_ids = {key for key in targets if self._has_running_worker(key)}
             if active_ids:
                 raise ValueError("Cannot destroy a running task; stop it first.")
             summaries = {}
@@ -2971,8 +3096,7 @@ class RunManager:
                     continue
                 if codex_telemetry.verified_run_directory(self.runs_dir, turn_id) is None:
                     raise ValueError(f"Invalid run directory: {turn_id!r}")
-                path = self._state_path(turn_id)
-                data = self._load_persisted_state(turn_id) if codex_telemetry._regular_path(path, stat.S_ISREG) else None
+                data = self._reconcile_dead_persisted_run(turn_id)
                 if not data:
                     raise ValueError(f"Cannot verify run state: {turn_id!r}")
                 if data.get("status") == "running":
@@ -2993,10 +3117,10 @@ class RunManager:
                 self._evict_runs([turn_id])
             if group:
                 self._collect_private_session(group, private_sessions)
-            deleted = self._delete_private_sessions(private_sessions)
             if group_id is not None:
                 del groups[group_id]
                 self._write_groups(groups)
+            deleted = self._delete_private_sessions(private_sessions, groups)
             return {"ok": True, "destroyed_ids": list(summaries), "thread_group_id": group_id,
                     "deleted_private_sessions": deleted}
 
@@ -3102,7 +3226,9 @@ class RunManager:
         if fmode not in _HISTORY_FILTERS:
             raise ValueError(f"Invalid filter_mode; expected one of {', '.join(_HISTORY_FILTERS)}.")
 
-        items = self.list_runs(status="all", limit=500, include_closed=True, _disk_only=True)
+        items = self.list_runs(status="all", limit=None, include_closed=True, _disk_only=True)
+        disk_total = len(items)
+        pinned_count = sum(r["pinned"] for r in items)
         if fmode == "pinned":
             items = [r for r in items if bool(r.get("pinned"))]
         elif fmode == "temporary":
@@ -3184,14 +3310,15 @@ class RunManager:
         sessions = sorted(grouped.values(), key=lambda g: g["latest_started_at"], reverse=True)
         for sess in sessions:
             sess["groups"] = self.group_summaries(sess["runs"])
-        pinned_count = sum(r["pinned"] for r in sliced)
         return {
             "sessions": sessions,
             "groups": self.group_summaries(sliced),
             "runs": sliced,
-            "total_runs": len(sliced),
+            "total_runs": len(items),
+            "matched_runs": len(items),
+            "returned_runs": len(sliced),
             "pinned_count": pinned_count,
-            "temporary_count": len(sliced) - pinned_count,
+            "temporary_count": disk_total - pinned_count,
             "retention_hours": self._retention_hours(),
         }
 
@@ -4294,32 +4421,14 @@ class McpServer:
             return self._tool_ok(stats)
 
         if name == "get_workbench_config":
-            inc_hidden = bool(arguments.get("include_hidden", False))
-            disc = codex_catalog.discover_models_and_config(
-                chome, ddir, include_hidden=inc_hidden, include_excluded=True
-            )
-            disc["models"] = codex_probe.attach_probe_states(
-                disc.get("models") or [], ddir, disc.get("providers") or [], disc.get("effective_defaults") or {},
-            )
-            doc = codex_run.doctor_report(chome, ddir)
-            session = codex_catalog._clean_optional_str(arguments.get("parent_session_id"))
-            version_meta = _runtime_version_meta()
-            return self._tool_ok({
-                **disc, "doctor": doc,
-                "cli_install": codex_probe.get_cli_install_status(chome, ddir),
-                **self.manager.persistence_meta(chome, disc["workbench_config"]),
-                **version_meta,
-                "default_cwd": self.manager.infer_default_cwd(parent_session_id=session) if session else "",
-                "plugin_version": version_meta["disk_version"],
-            })
+            return self._tool_ok(self._build_workbench_payload(
+                chome, ddir, include_hidden=bool(arguments.get("include_hidden", False)),
+                parent_session_id=codex_catalog._clean_optional_str(arguments.get("parent_session_id")),
+            ))
 
         if name == "save_workbench_config":
             saved = self.manager.save_workbench_config(arguments)
-            disc = codex_catalog.discover_models_and_config(chome, ddir, include_hidden=False)
-            disc["models"] = codex_probe.attach_probe_states(
-                disc.get("models") or [], ddir, disc.get("providers") or [], disc.get("effective_defaults") or {},
-            )
-            return self._tool_ok({"saved": saved, **disc})
+            return self._tool_ok({**self._build_workbench_payload(chome, ddir), "saved": saved})
 
         if name == "probe_model_connectivity":
             self.manager._require_writable_storage()
@@ -4366,6 +4475,47 @@ class McpServer:
             return self._tool_ok(self.manager.cancel_run(run_id))
 
         raise ValueError(f"Unknown tool: {name}")
+
+    def _build_workbench_payload(
+        self, chome: Path, ddir: Path, *, include_hidden: bool = False, parent_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        doc = codex_run.doctor_report(chome, ddir)
+        try:
+            disc = codex_catalog.discover_models_and_config(
+                chome, ddir, include_hidden=include_hidden, include_excluded=True,
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            wb_cfg = codex_catalog.load_workbench_config(ddir)
+            mapping = wb_cfg.get("mapping") or {}
+            disc = {
+                "enabled": bool(wb_cfg.get("enabled", True)),
+                "intercept_native_subagents": bool(wb_cfg.get("intercept_native_subagents", True)),
+                "exclude_orchestrator_models": bool(wb_cfg.get("exclude_orchestrator_models", True)),
+                "native_passthrough_subagents": list(mapping.get("native_passthrough_subagents") or []),
+                "models": [], "providers": [], "mcp_servers": [], "presets": wb_cfg["presets"],
+                "workbench_config": wb_cfg, "effective_defaults": {},
+                "catalog_mode": mapping.get("catalog_mode", "auto"), "catalog_path": None,
+                "catalog_loaded": False, "models_cache_loaded": False, "catalog_empty": True,
+                "default_model_blocked": False, "all_models_count": 0, "visible_models_count": 0,
+                "hidden_models_count": 0, "excluded_models": wb_cfg.get("excluded_models", []),
+                "max_concurrent_runs": mapping.get("max_concurrent_runs", 5),
+                "retention_hours": int(mapping.get("retention_hours", 24)),
+                "standard_efforts": list(codex_catalog.EFFORT_RANK), "warnings": [str(exc)],
+            }
+            # The workbench must show the configuration issue even if the CLI also needs attention.
+            if doc["checks"]["config"]["error"] and doc["onboarding"]["status"] != "config_error":
+                doc["onboarding"].update(status="config_error", title="配置需要修复",
+                                         detail="检查下方诊断，修复配置或本地运行环境后重试。")
+        disc["models"] = codex_probe.attach_probe_states(
+            disc["models"], ddir, disc["providers"], disc["effective_defaults"],
+        )
+        version_meta = _runtime_version_meta()
+        return {
+            **disc, "doctor": doc, "cli_install": codex_probe.get_cli_install_status(chome, ddir),
+            **self.manager.persistence_meta(chome, disc["workbench_config"]),
+            **version_meta, "plugin_version": version_meta["disk_version"],
+            "default_cwd": self.manager.infer_default_cwd(parent_session_id) if parent_session_id else "",
+        }
 
     def _tool_ok(self, payload: dict[str, Any], *, text: str | None = None) -> dict[str, Any]:
         body_text = text if text is not None else json.dumps(payload, ensure_ascii=False, indent=2)

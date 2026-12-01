@@ -219,6 +219,8 @@ export interface HistoryPayload {
   pinned_count?: number;
   temporary_count?: number;
   total_runs: number;
+  matched_runs?: number;
+  returned_runs?: number;
   retention_hours?: number;
   groups?: ThreadGroupSummary[];
 }

@@ -1321,7 +1321,7 @@ async function probeModel(model: CatalogModel): Promise<void> {
   render();
   try {
     const res = await callTool("probe_model_connectivity", {
-      model: model.slug, ...(model.provider ? { provider: model.provider } : {}), timeout: 25,
+      model: model.slug, timeout: 25,
     });
     const result = res?.structuredContent as ModelProbeState | undefined;
     if (res?.isError || (result?.status !== "verified" && result?.status !== "failed")) {

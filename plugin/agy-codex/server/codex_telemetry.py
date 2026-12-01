@@ -807,12 +807,70 @@ def read_ledger_records(data_dir: Path) -> list[dict[str, Any]]:
 _SESSION_UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
+def _path_identity(info: os.stat_result, kind: Any) -> tuple[int, int] | None:
+    if kind(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return (info.st_dev, info.st_ino)
+    return None
+
+
 def _regular_path(path: Path, kind: Any) -> bool:
     try:
-        info = path.lstat()
+        return _path_identity(path.lstat(), kind) is not None
     except OSError:
         return False
-    return kind(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _unlink_verified_rollout(
+    child: Path, identity: tuple[int, int], directories: dict[Path, tuple[int, int]], dir_fd: int | None,
+) -> bool:
+    """Recheck the file and its full directory chain immediately before deletion."""
+    if dir_fd is not None:
+        info = os.lstat(child.name, dir_fd=dir_fd)
+    else:
+        info = child.lstat()
+    if not identity[1] or _path_identity(info, stat.S_ISREG) != identity:
+        return False
+    if any(_path_identity(path.lstat(), stat.S_ISDIR) != expected for path, expected in directories.items()):
+        return False
+    if dir_fd is not None:
+        # Even if the path is renamed after the check, unlink stays in the verified directory.
+        os.unlink(child.name, dir_fd=dir_fd)
+    else:
+        child.unlink()
+    return True
+
+
+def _walk_private_rollouts(
+    directory: Path, names: re.Pattern[str], directories: dict[Path, tuple[int, int]], *,
+    use_dir_fd: bool, parent_fd: int | None = None,
+) -> int:
+    deleted = 0
+    fd = None
+    try:
+        if use_dir_fd:
+            fd = os.open(directory.name if parent_fd is not None else directory,
+                         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            if _path_identity(os.fstat(fd), stat.S_ISDIR) != directories[directory]:
+                return 0
+        for name in os.listdir(fd if fd is not None else directory):
+            child = directory / name
+            try:
+                info = os.lstat(name, dir_fd=fd) if fd is not None else child.lstat()
+                if (identity := _path_identity(info, stat.S_ISDIR)) is not None:
+                    if identity[1] and identity not in directories.values():
+                        deleted += _walk_private_rollouts(child, names, {**directories, child: identity},
+                                                          use_dir_fd=use_dir_fd, parent_fd=fd)
+                elif (child.suffix.lower() == ".jsonl" and names.search(name)
+                      and (identity := _path_identity(info, stat.S_ISREG)) is not None):
+                    deleted += _unlink_verified_rollout(child, identity, directories, fd)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return deleted
 
 
 def delete_private_codex_sessions(data_dir: Path, session_ids: Iterable[str]) -> int:
@@ -824,8 +882,12 @@ def delete_private_codex_sessions(data_dir: Path, session_ids: Iterable[str]) ->
     home = codex_catalog.get_private_codex_home(data_dir).absolute()
     sessions = home / "sessions"
     try:
-        if not all(_regular_path(path, stat.S_ISDIR) for path in (sessions, *sessions.parents)):
-            return 0
+        directories = {}
+        for path in (*reversed(sessions.parents), sessions):
+            identity = _path_identity(path.lstat(), stat.S_ISDIR)
+            if not identity or not identity[1]:
+                return 0
+            directories[path] = identity
         if not codex_catalog.is_managed_private_codex_home(home):
             return 0
         if any(codex_catalog._private_home_overlaps(home, personal) for personal in (
@@ -836,33 +898,10 @@ def delete_private_codex_sessions(data_dir: Path, session_ids: Iterable[str]) ->
         receipt = Path(data_dir) / codex_catalog.DATA_RECEIPT_FILENAME
         if codex_catalog._read_json_object(receipt, reject_symlink=True).get("protected_private_codex_home") is True:
             return 0
-        root = sessions.resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
         return 0
 
-    deleted = 0
-    pending = [root]
-    while pending:
-        directory = pending.pop()
-        try:
-            if (not _regular_path(directory, stat.S_ISDIR) or directory.resolve(strict=True) != directory
-                    or not directory.is_relative_to(root)):
-                continue
-            children = list(directory.iterdir())
-        except (OSError, RuntimeError, ValueError):
-            continue
-        for child in children:
-            if _regular_path(child, stat.S_ISDIR):
-                pending.append(child)
-            elif child.suffix.lower() == ".jsonl" and names.search(child.name) and _regular_path(child, stat.S_ISREG):
-                try:
-                    resolved = child.resolve(strict=True)
-                    if resolved == child and resolved.is_relative_to(root):
-                        child.unlink()
-                        deleted += 1
-                except (OSError, RuntimeError, ValueError):
-                    continue
-    return deleted
+    return _walk_private_rollouts(sessions, names, directories, use_dir_fd=os.name == "posix")
 
 
 def retention_reference(data: dict[str, Any], fallback: float | None = None) -> float | None:
@@ -919,12 +958,14 @@ def prune_expired_runs(
                 if retention_reference(data, state_path.stat().st_mtime) >= cutoff:
                     continue
                 data["run_id"] = child.name
-                append_ledger_record(ddir, data)
+                if not data.get("launch_rolled_back"):
+                    append_ledger_record(ddir, data)
                 shutil.rmtree(child)
             except (OSError, ValueError):
                 continue
             pruned_ids.append(child.name)
-            if data.get("codex_home_mode") == "private" and isinstance(data.get("session_id"), str):
+            if (not data.get("launch_rolled_back") and data.get("codex_home_mode") == "private"
+                    and isinstance(data.get("session_id"), str)):
                 session_ids.add(data["session_id"])
     return {"pruned": len(pruned_ids), "pruned_run_ids": pruned_ids, "private_session_ids": sorted(session_ids)}
 
