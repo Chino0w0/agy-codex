@@ -1302,7 +1302,9 @@ class RunManager:
                     codex_run.rollback_new_worktree(worktree_info)
                     raise
             if worktree_info is not None:
-                inherit_policy, profile_env_set = codex_run.extract_shell_env_policy(resolved)
+                inherit_policy, profile_env_set = codex_run.extract_shell_env_policy(
+                    resolved, config_mode=str(eff.get("config_mode") or "isolated"),
+                )
                 codex_run.apply_worktree_git_safe_dirs(
                     cmd, worktree_info, cwd, inherit_policy=inherit_policy, profile_env_set=profile_env_set,
                 )

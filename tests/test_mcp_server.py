@@ -2874,38 +2874,43 @@ finally:
             "-c", 'shell_environment_policy.set.GIT_CONFIG_VALUE_5="orphan.val"',
             "-s", "workspace-write", "-C", wt_info["path"], "-",
         ]
-        parent_env = {
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "user.name",
-            "GIT_CONFIG_VALUE_0": "parent-should-stay-hidden-under-core",
-        }
-        codex_run.apply_worktree_git_safe_dirs(cmd, wt_info, Path(wt_info["path"]), base_env=parent_env)
+        codex_run.apply_worktree_git_safe_dirs(cmd, wt_info, Path(wt_info["path"]))
         overrides = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-c"]
         self.assertIn('shell_environment_policy.set.GIT_CONFIG_COUNT="4"', overrides)
         self.assertIn('shell_environment_policy.set.GIT_CONFIG_KEY_0="core.autocrlf"', overrides)
         self.assertIn('shell_environment_policy.set.GIT_CONFIG_KEY_1="safe.directory"', overrides)
         self.assertFalse(any("orphan.key" in ov for ov in overrides))
-        self.assertFalse(any("parent-should-stay-hidden-under-core" in ov for ov in overrides))
         for expected_dir in (wt_info["path"], wt_info["base_repo"], wt_info["git_common_dir"]):
             expected_posix = Path(expected_dir).resolve().as_posix()
             self.assertTrue(any(expected_posix in ov for ov in overrides), f"Missing {expected_posix} in {overrides}")
         self.assertLess(cmd.index('shell_environment_policy.set.GIT_CONFIG_KEY_1="safe.directory"'), cmd.index("-s"))
 
-        # Under inherit="all", parent GIT_CONFIG_KEY_0 is preserved instead of overwritten by index 0
-        cmd_all = ["codex", "exec", "-c", 'shell_environment_policy.inherit="all"', "-s", "workspace-write", "-C", wt_info["path"], "-"]
-        parent_all = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.autocrlf", "GIT_CONFIG_VALUE_0": "false"}
-        codex_run.apply_worktree_git_safe_dirs(cmd_all, wt_info, Path(wt_info["path"]), base_env=parent_all)
-        ov_all = [cmd_all[i + 1] for i in range(len(cmd_all) - 1) if cmd_all[i] == "-c"]
-        self.assertIn('shell_environment_policy.set.GIT_CONFIG_KEY_0="core.autocrlf"', ov_all)
-        self.assertIn('shell_environment_policy.set.GIT_CONFIG_COUNT="4"', ov_all)
+        # Unused worker_cfg must NOT relax base_cfg policy in `inherit` config_mode
+        resolved_cfg = {
+            "base_cfg": {"shell_environment_policy": {"inherit": "none"}},
+            "worker_cfg": {"shell_environment_policy": {"inherit": "all"}},
+        }
+        self.assertEqual(codex_run.extract_shell_env_policy(resolved_cfg, config_mode="inherit")[0], "none")
+        self.assertEqual(codex_run.extract_shell_env_policy(resolved_cfg, config_mode="isolated")[0], "all")
 
-        # Real git config verification: sparse orphan index + empty safe.directory reset still trust worktree
+        # Under inherit="all" without shell_environment_policy.set.GIT_CONFIG_*, rely on process env and NEVER copy
+        # parent Git env vars (which may contain http.extraHeader secrets) into CLI argv.
+        cmd_all = ["codex", "exec", "-c", 'shell_environment_policy.inherit="all"', "-s", "workspace-write", "-C", wt_info["path"], "-"]
+        with mock.patch.dict(
+            os.environ,
+            {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader", "GIT_CONFIG_VALUE_0": "Authorization: Bearer secret"},
+            clear=False,
+        ):
+            codex_run.apply_worktree_git_safe_dirs(cmd_all, wt_info, Path(wt_info["path"]))
+        self.assertFalse(any("Authorization" in tok or "GIT_CONFIG" in tok for tok in cmd_all))
+
+        # Real git config verification: sparse orphan index + case-insensitive Safe.Directory="" reset still trust worktree
         wt_posix = Path(wt_info["path"]).resolve().as_posix()
         reset_env_patch = {
             "GIT_CONFIG_COUNT": "2",
             "GIT_CONFIG_KEY_0": "safe.directory",
             "GIT_CONFIG_VALUE_0": wt_posix,
-            "GIT_CONFIG_KEY_1": "safe.directory",
+            "GIT_CONFIG_KEY_1": "Safe.Directory",
             "GIT_CONFIG_VALUE_1": "",
             "GIT_CONFIG_KEY_5": "orphan.key",
             "GIT_CONFIG_VALUE_5": "orphan.val",
@@ -2922,27 +2927,35 @@ finally:
             for expected_dir in (wt_info["path"], wt_info["base_repo"], wt_info["git_common_dir"]):
                 self.assertIn(Path(expected_dir).resolve().as_posix(), after_reset)
 
-        # 4. Windows terminate_verified_process returns False if process stays alive after failed kill
+        # 4. Windows terminate_verified_process returns False if process stays alive OR GetExitCodeProcess fails
         if os.name == "nt":
-            fake_kernel = mock.Mock()
-            with (
-                mock.patch.object(codex_run, "has_process_identity", return_value=True),
-                mock.patch.object(codex_run, "_open_windows_process", return_value=(fake_kernel, 123)),
-                mock.patch.object(codex_run, "_windows_process_is_alive", return_value=True),
-                mock.patch.object(codex_run, "_windows_process_create_time", return_value=999),
-                mock.patch.object(codex_run, "terminate_process_tree"),
-                mock.patch.object(codex_run.time, "sleep"),
-                mock.patch.object(codex_run.time, "monotonic", side_effect=[0.0, 1.0]),
-            ):
-                self.assertFalse(codex_run.terminate_verified_process(4321, 999))
-                fake_kernel.CloseHandle.assert_called_once_with(123)
+            for post_status in ("alive", "error"):
+                with self.subTest(post_status=post_status):
+                    fake_kernel = mock.Mock()
+                    with (
+                        mock.patch.object(codex_run, "has_process_identity", return_value=True),
+                        mock.patch.object(codex_run, "_open_windows_process", return_value=(fake_kernel, 123)),
+                        mock.patch.object(codex_run, "_windows_process_exit_status", side_effect=["alive", post_status, post_status]),
+                        mock.patch.object(codex_run, "_windows_process_create_time", return_value=999),
+                        mock.patch.object(codex_run, "terminate_process_tree"),
+                        mock.patch.object(codex_run.time, "sleep"),
+                        mock.patch.object(codex_run.time, "monotonic", side_effect=[0.0, 1.0]),
+                    ):
+                        self.assertFalse(codex_run.terminate_verified_process(4321, 999))
+                        fake_kernel.CloseHandle.assert_called_once_with(123)
 
-        # 5. Version consistency across manifest, servers, and compiled UI bundles (app.html & progress.html)
-        plugin_root = Path(__file__).resolve().parents[1] / "plugin" / "agy-codex"
+        # 5. Version consistency across manifest, servers, shared UI source, compiled HTML bundles, and READMEs
+        repo_root = Path(__file__).resolve().parents[1]
+        plugin_root = repo_root / "plugin" / "agy-codex"
         manifest_ver = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))["version"]
         self.assertEqual(manifest_ver, mcp_server.SERVER_VERSION)
+        self.assertIn(f'SERVER_VERSION = "{manifest_ver}"', (plugin_root / "server" / "sidecar_server.py").read_text(encoding="utf-8"))
+        self.assertIn(f'UI_VERSION = "{manifest_ver}"', (plugin_root / "ui-src" / "version.ts").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads((plugin_root / "ui-src" / "package.json").read_text(encoding="utf-8"))["version"], manifest_ver)
         self.assertIn(f'"{manifest_ver}"', (plugin_root / "assets" / "app.html").read_text(encoding="utf-8"))
         self.assertIn(f'"{manifest_ver}"', (plugin_root / "assets" / "progress.html").read_text(encoding="utf-8"))
+        self.assertIn(f"v{manifest_ver}", (repo_root / "README.md").read_text(encoding="utf-8"))
+        self.assertIn(f"v{manifest_ver}", (repo_root / "README.en.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

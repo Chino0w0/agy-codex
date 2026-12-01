@@ -186,11 +186,11 @@ def _merge_git_config_safe_dirs(
     base_entries: Sequence[tuple[str, str]],
     safe_dirs: Sequence[str],
 ) -> list[tuple[str, str]]:
-    """Append missing safe.directory entries while respecting Git's empty-value reset semantics."""
+    """Append missing safe.directory entries while respecting Git's case-insensitive empty-value reset semantics."""
     merged = list(base_entries)
     active_safe: set[str] = set()
     for key, val in merged:
-        if key == "safe.directory":
+        if key.strip().lower() == "safe.directory":
             if val == "":
                 active_safe.clear()
             else:
@@ -294,11 +294,18 @@ def _open_windows_process(pid: int) -> tuple[Any, Any]:
     return kernel, kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
 
 
-def _windows_process_is_alive(kernel: Any, handle: Any) -> bool:
+def _windows_process_exit_status(kernel: Any, handle: Any) -> str:
+    """Query a verified Windows process handle: returns 'alive', 'exited', or 'error'."""
     kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
     kernel.GetExitCodeProcess.restype = wintypes.BOOL
     exit_code = wintypes.DWORD()
-    return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value == _STILL_ACTIVE)
+    if not kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+        return "error"
+    return "alive" if exit_code.value == _STILL_ACTIVE else "exited"
+
+
+def _windows_process_is_alive(kernel: Any, handle: Any) -> bool:
+    return _windows_process_exit_status(kernel, handle) == "alive"
 
 
 def _windows_process_create_time(kernel: Any, handle: Any) -> int | None:
@@ -393,15 +400,17 @@ def terminate_verified_process(pid: int | None, create_time: int | str | None) -
         if not handle:
             return False
         try:
-            if not _windows_process_is_alive(kernel, handle) or _windows_process_create_time(kernel, handle) != create_time:
+            if _windows_process_exit_status(kernel, handle) != "alive" or _windows_process_create_time(kernel, handle) != create_time:
                 return False
             terminate_process_tree(pid)
             deadline = time.monotonic() + 0.5
-            while _windows_process_is_alive(kernel, handle):
-                if time.monotonic() >= deadline:
+            while True:
+                status = _windows_process_exit_status(kernel, handle)
+                if status == "exited":
+                    return True
+                if status != "alive" or time.monotonic() >= deadline:
                     return False
                 time.sleep(0.02)
-            return True
         finally:
             kernel.CloseHandle(handle)
     if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
@@ -599,13 +608,19 @@ def relocate_command_cwd(cmd: list[str], original: Path, actual: Path) -> None:
     raise RuntimeError("Validated Codex command has no working directory argument.")
 
 
-def extract_shell_env_policy(resolved: Mapping[str, Any] | None) -> tuple[str | None, dict[str, Any]]:
-    """Extract effective shell_environment_policy (inherit, set) merged from base_cfg and worker_cfg."""
+def extract_shell_env_policy(
+    resolved: Mapping[str, Any] | None,
+    *,
+    config_mode: str = "isolated",
+) -> tuple[str | None, dict[str, Any]]:
+    """Extract effective shell_environment_policy (inherit, set) from the active config layers only."""
     inherit: str | None = None
     env_set: dict[str, Any] = {}
     if not isinstance(resolved, Mapping):
         return inherit, env_set
-    for cfg_key in ("base_cfg", "worker_cfg"):
+    # In `inherit` mode, worker.config.toml is not loaded by Codex; never let an unused worker profile alter policy.
+    cfg_keys = ("base_cfg",) if config_mode == "inherit" else ("base_cfg", "worker_cfg")
+    for cfg_key in cfg_keys:
         cfg = resolved.get(cfg_key)
         if not isinstance(cfg, Mapping):
             continue
@@ -627,11 +642,10 @@ def apply_worktree_git_safe_dirs(
     worktree: Mapping[str, str] | None,
     cwd: Path | None = None,
     *,
-    base_env: Mapping[str, str] | None = None,
     inherit_policy: str | None = None,
     profile_env_set: Mapping[str, Any] | None = None,
 ) -> None:
-    """Forward exact worktree safe.directory Git env entries through Codex shell_environment_policy.set."""
+    """Forward exact worktree safe.directory Git env entries through Codex shell_environment_policy.set when needed."""
     safe_dirs = worktree_safe_git_dirs(worktree, cwd)
     if not safe_dirs:
         return
@@ -667,17 +681,21 @@ def apply_worktree_git_safe_dirs(
             continue
         i += 1
 
-    effective_inherit = (cmd_inherit or (inherit_policy or "").strip().lower())
-    effective_git_map: dict[str, str] = {}
-    if effective_inherit not in {"core", "none"}:
-        src_env = os.environ if base_env is None else base_env
-        for k, v in src_env.items():
-            if k == "GIT_CONFIG_COUNT" or re.fullmatch(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+", k):
-                effective_git_map[k] = str(v)
+    profile_git_env: dict[str, str] = {}
     if isinstance(profile_env_set, Mapping):
         for k, v in profile_env_set.items():
             if isinstance(k, str) and (k == "GIT_CONFIG_COUNT" or re.fullmatch(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+", k)):
-                effective_git_map[k] = str(v)
+                profile_git_env[k] = str(v)
+
+    effective_inherit = cmd_inherit or (inherit_policy or "").strip().lower()
+    # When Codex inherits the worker process environment (`inherit` not `core`/`none`) and no explicit
+    # `shell_environment_policy.set.GIT_CONFIG_*` overrides it, rely on build_worker_env's subprocess env
+    # directly so parent Git env vars (including potential credentials) are never copied into CLI argv.
+    if effective_inherit not in {"core", "none"} and not profile_git_env and not cmd_git_env:
+        return
+
+    effective_git_map: dict[str, str] = {}
+    effective_git_map.update(profile_git_env)
     effective_git_map.update(cmd_git_env)
 
     base_entries = _read_git_config_entries(effective_git_map)
@@ -2576,7 +2594,9 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
         )
         cwd = Path(worktree_info["path"])
         relocate_command_cwd(cmd, initial_cwd, cwd)
-        inherit_policy, profile_env_set = extract_shell_env_policy(resolved)
+        inherit_policy, profile_env_set = extract_shell_env_policy(
+            resolved, config_mode=str(meta["effective"].get("config_mode") or "isolated"),
+        )
         apply_worktree_git_safe_dirs(
             cmd, worktree_info, cwd, inherit_policy=inherit_policy, profile_env_set=profile_env_set,
         )
