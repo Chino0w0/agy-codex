@@ -121,7 +121,7 @@ class TestSidecar(unittest.TestCase):
         asset.parent.mkdir()
         asset.write_text("<!doctype html><html><head><title>Fixture</title></head><body>FULL WORKBENCH</body></html>", encoding="utf-8")
         write_json(receipt, {"product": "agy-codex", "commitSha": "a" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.6.1"})
+        write_json(plugin / "plugin.json", {"version": "1.6.2"})
         self._launch(server=installed_server)
         write_json(receipt, {"product": "agy-codex", "commitSha": "b" * 40})
         write_json(plugin / "plugin.json", {"version": "1.7.0"})
@@ -132,12 +132,12 @@ class TestSidecar(unittest.TestCase):
         status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
         self.assertEqual(status, 200)
         payload = json.loads(body)
-        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.1", "a" * 40))
+        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.2", "a" * 40))
         self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.7.0", "b" * 40))
 
     def test_tool_endpoint_checks_auth_origin_content_size_and_exact_allowlist(self) -> None:
         proc = self._launch()
-        _, redirect, _ = self._request("GET", "/?token=" + quote(TOKEN, safe=""))
+        _, redirect, _ = self._request("GET", "/?token=" + quote(TOKEN, safe="") + "&conversationId=conv-123")
         sid = redirect["Location"].partition("=")[2]
         headers = {"Authorization": "Bearer " + sid, "Origin": f"http://127.0.0.1:{self.port}",
                    "Content-Type": "application/json; charset=utf-8"}
@@ -148,10 +148,32 @@ class TestSidecar(unittest.TestCase):
             return code, json.loads(result) if code == 200 else result
 
         valid = b'{"name":"list_runs"}'
-        for patch, expected in (({"Authorization": "Bearer wrong"}, 401), ({"Origin": "null"}, 403),
-                                ({"Origin": f"http://localhost:{self.port}"}, 403),
-                                ({"Origin": "http://127.0.0.1:1"}, 403), ({"Content-Type": "text/plain"}, 415)):
-            self.assertEqual(self._request("POST", "/api/tool", {**headers, **patch}, valid)[0], expected)
+        # Direct loopback origins matching this server's port are allowed (Antigravity Desktop uses http://localhost:<port>).
+        for patch in (
+            {"Origin": f"http://localhost:{self.port}"},
+            {"Origin": f"http://localhost:{self.port}", "Sec-Fetch-Site": "same-origin"},
+            # IPv6 loopback origin header normalization (listener binds IPv4 127.0.0.1; tested via IPv4 socket here).
+            {"Origin": f"http://[::1]:{self.port}", "Sec-Fetch-Site": "same-origin"},
+        ):
+            with self.subTest(allowed=patch):
+                self.assertEqual(self._request("POST", "/api/tool", {**headers, **patch}, valid)[0], 200)
+        for patch, expected in (
+            ({"Authorization": "Bearer wrong"}, 401),
+            ({"Origin": "null"}, 403),
+            ({"Origin": "http://127.0.0.1:1"}, 403),
+            ({"Origin": "http://127.0.0.1:43210", "Sec-Fetch-Site": "same-origin"}, 403),
+            ({"Origin": "http://localhost:1", "Sec-Fetch-Site": "same-site"}, 403),
+            ({"Origin": f"http://localhost:{self.port}", "Sec-Fetch-Site": "cross-site"}, 403),
+            ({"Origin": "https://gw.example.test", "X-Forwarded-Host": "gw.example.test", "Sec-Fetch-Site": "same-origin"}, 403),
+            ({"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}, 403),
+            ({"Origin": "https://evil.example", "Sec-Fetch-Site": "same-origin"}, 403),
+            ({"Origin": f"http://user@localhost:{self.port}", "Sec-Fetch-Site": "same-origin"}, 403),
+            ({"Origin": "http://localhost:99999"}, 403),
+            ({"Origin": "http://localhost:abc"}, 403),
+            ({"Content-Type": "text/plain"}, 415),
+        ):
+            with self.subTest(rejected=patch):
+                self.assertEqual(self._request("POST", "/api/tool", {**headers, **patch}, valid)[0], expected)
         self.assertEqual(self._request("POST", "/api/tool", {k: v for k, v in headers.items() if k != "Origin"}, valid)[0], 403)
         self.assertEqual(self._request("POST", "/api/tool", {**headers, "Content-Length": "262145"}, b"")[0], 413)
         self.assertEqual(self._request("POST", "/api/tool", headers, valid.ljust(262144, b" "))[0], 200)
@@ -171,7 +193,7 @@ class TestSidecar(unittest.TestCase):
         code, panel = tool("open_codex_panel")
         self.assertEqual(code, 200)
         self.assertIs(panel["structuredContent"]["enabled"], False)
-        self.assertEqual(panel["structuredContent"]["server_version"], "1.6.1")
+        self.assertEqual(panel["structuredContent"]["server_version"], "1.6.2")
         out, err = self._stop(proc)
         self.assertEqual(proc.returncode, 0, err)
         self.assertNotIn(sid, out + err)
@@ -309,7 +331,67 @@ class TestSidecar(unittest.TestCase):
         for secret in (bad, TOKEN, quote(TOKEN, safe=""), sid):
             self.assertNotIn(secret, out + err)
 
+    def test_host_configured_external_origin_and_default_port_normalization(self) -> None:
+        spec = importlib.util.spec_from_file_location("tested_sidecar_origin", SERVER)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module._normalize_origin("http://localhost"), ("http", "localhost", 80))
+        self.assertEqual(module._normalize_origin("HTTPS://GW.Example.Test"), ("https", "gw.example.test", 443))
+        self.assertIsNone(module._normalize_origin("http://localhost:99999"))
+        self.assertIsNone(module._normalize_origin("http://localhost:abc"))
+        self.assertIsNone(module._normalize_origin("http://localhost:80/path"))
+
+        self.env["ANTIGRAVITY_SIDECAR_ALLOWED_ORIGINS"] = "https://gw.example.test, http://127.0.0.1:43210"
+        proc = self._launch()
+        _, redirect, _ = self._request("GET", "/?token=" + quote(TOKEN, safe=""))
+        sid = redirect["Location"].partition("=")[2]
+        base_headers = {"Authorization": "Bearer " + sid, "Content-Type": "application/json"}
+        valid = b'{"name":"list_runs"}'
+        self.assertEqual(self._request("POST", "/api/tool", {**base_headers, "Origin": "https://gw.example.test"}, valid)[0], 200)
+        self.assertEqual(self._request("POST", "/api/tool", {**base_headers, "Origin": "http://127.0.0.1:43210"}, valid)[0], 200)
+        self.assertEqual(
+            self._request("POST", "/api/tool", {**base_headers, "Origin": "https://gw.example.test", "Sec-Fetch-Site": "cross-site"}, valid)[0],
+            403,
+        )
+        self.assertEqual(self._request("POST", "/api/tool", {**base_headers, "Origin": "https://other.example.test"}, valid)[0], 403)
+        self._stop(proc)
+
+    @staticmethod
+    def _should_skip_windows_browser_smoke() -> bool:
+        if os.name != "nt":
+            return False
+        if os.environ.get("CODEX_SANDBOX_NETWORK_DISABLED") == "1" or bool(os.environ.get("CODEX_SANDBOX")):
+            return True
+        return os.environ.get("AGY_CODEX_RUN_BROWSER_TESTS") != "1"
+
+    def test_headless_chromium_smoke_skips_on_windows_by_default_and_in_sandbox(self) -> None:
+        for env_patch in (
+            {},
+            {"CODEX_SANDBOX_NETWORK_DISABLED": "1"},
+            {"AGY_CODEX_RUN_BROWSER_TESTS": "1", "CODEX_SANDBOX_NETWORK_DISABLED": "1"},
+        ):
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in {"AGY_CODEX_RUN_BROWSER_TESTS", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_SANDBOX"}
+            }
+            clean_env.update(env_patch)
+            with (
+                self.subTest(env_patch=env_patch),
+                mock.patch.object(os, "name", "nt"),
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError("Must not launch browser on Windows")),
+            ):
+                with self.assertRaises(unittest.SkipTest):
+                    self.test_headless_chromium_isolates_session_storage_between_ports_in_same_tab()
+
     def test_headless_chromium_isolates_session_storage_between_ports_in_same_tab(self) -> None:
+        if self._should_skip_windows_browser_smoke():
+            self.skipTest(
+                "Skipping headless Chromium smoke test on Windows by default "
+                "(set AGY_CODEX_RUN_BROWSER_TESTS=1 on a trusted non-sandbox host to enable)"
+            )
         chrome = next((exe for name in ("msedge", "chromium", "chromium-browser", "google-chrome", "chrome")
                        if (exe := shutil.which(name))), None)
         if not chrome and os.name == "nt":

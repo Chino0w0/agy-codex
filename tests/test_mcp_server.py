@@ -155,7 +155,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
     def test_protocol_and_visibility_separation(self) -> None:
         init = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-codex")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.6.1")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.6.2")
 
         tools_resp = self.server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
@@ -2323,7 +2323,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
             for name in ("open_codex_panel", "list_runs", "get_workbench_config", "get_update_status"):
                 with self.subTest(name=name):
                     payload = self._runtime_tool(name)
-                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.1", "a" * 40))
+                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.2", "a" * 40))
                     self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("2.0.0", "b" * 40))
 
     def test_actual_mcp_access_override_changes_frozen_policy_without_plaintext(self) -> None:
@@ -2776,6 +2776,186 @@ finally:
         after = self.manager.get_run_events(lag_id, since_seq=3)
         self.assertEqual(len(after["events"]), 1)
         self.assertEqual(after["events"][0]["seq"], 4)
+
+    def test_v162_hotfix_regressions(self) -> None:
+        # 1. list_codex_models Quick call reflects active presets (including adversarial-review) and show_codex_progress
+        models_resp = self.server._call_tool("list_codex_models", {})
+        brief = models_resp["content"][0]["text"]
+        quick_line = next(line for line in brief.splitlines() if line.startswith("Quick call:"))
+        self.assertIn("adversarial-review", quick_line)
+        self.assertIn("show_codex_progress", quick_line)
+        self.assertNotIn("open_codex_panel", quick_line)
+
+        # 2. Structured dict risks format cleanly & blocked/partial runs do NOT emit health: error
+        norm, _ = codex_run.normalize_handoff_payload(
+            None,
+            {
+                "status": "blocked",
+                "summary": "Need decision on API mode",
+                "risks": [
+                    {"id": 1, "file": "api.py:42", "conflict": "v1 vs v2", "decision": "pick schema"},
+                    {"message": "plain note"},
+                ],
+            },
+        )
+        self.assertEqual(norm["risks"], ["#1 [api.py:42] | conflict: v1 vs v2 | decision: pick schema", "plain note"])
+        for risk_text in norm["risks"]:
+            self.assertNotIn("{'", risk_text)
+
+        self.assertEqual(mcp_server._run_health("blocked", time.time(), None, time.time())[0], "healthy")
+        self.assertEqual(mcp_server._run_health("partial", time.time(), None, time.time())[0], "healthy")
+        self.assertEqual(mcp_server._run_health("error", time.time(), None, time.time())[0], "error")
+
+        blocked_digest = mcp_server.format_wait_or_status_brief({
+            "run_id": "20261201-120000-blk1",
+            "status": "blocked",
+            "health": "healthy",
+            "resumable": True,
+            "title": "Blocked task",
+            "result": {
+                "summary": "Waiting for decision",
+                "risks": [{"id": 2, "file": "mod.py:9", "issue": "ambiguous rule", "decision": "confirm"}],
+            },
+        })
+        self.assertNotIn("health: error", blocked_digest)
+        self.assertIn("attention: awaiting parent decision (reply via reply_codex_task)", blocked_digest)
+        self.assertIn("#2 [mod.py:9] ambiguous rule | decision: confirm", blocked_digest)
+        self.assertNotIn("{'", blocked_digest)
+
+        non_resumable_digest = mcp_server.format_wait_or_status_brief({
+            "run_id": "20261201-120000-blk2",
+            "status": "blocked",
+            "health": "healthy",
+            "persist": False,
+            "resumable": False,
+            "title": "Temporary blocked task",
+            "result": {"summary": "Need input", "risks": [["item-a", "item-b"]]},
+        })
+        self.assertNotIn("reply_codex_task", non_resumable_digest)
+        self.assertIn("non-resumable run", non_resumable_digest)
+        self.assertIn("item-a, item-b", non_resumable_digest)
+        self.assertNotIn("['item-a'", non_resumable_digest)
+
+        # 2b. Deeply nested handoff payload (420 levels) must never RecursionError or leave worker stuck in running
+        deep: dict[str, Any] = {"detail": "leaf"}
+        for _ in range(420):
+            deep = {"detail": deep}
+        deep_payload = json.dumps({"status": "done", "summary": "deep", "risks": [deep]})
+        deep_state = mcp_server.RunState(
+            run_id="20261201-120000-deep",
+            cwd=str(self.workdir),
+            mode="read-only",
+            config_mode="isolated",
+            model=None,
+            provider=None,
+            effort=None,
+            preset=None,
+            prompt="deep handoff",
+        )
+        (self.manager.runs_dir / deep_state.run_id).mkdir(parents=True, exist_ok=True)
+        self.manager._finish_worker(deep_state, mock.Mock(returncode=0), 0, False, None, deep_payload, {}, deque())
+        self.assertEqual(deep_state.status, "done")
+        self.assertTrue((self.manager.runs_dir / deep_state.run_id / "state.json").is_file())
+        self.assertIn("[...]", deep_state.result["risks"][0])
+
+        # 3. Worktree safe.directory forwarding: valid indices, empty reset semantics, inherit precedence & real git config
+        wt_info = {
+            "path": str(self.root / "wt-path"),
+            "base_repo": str(self.workdir),
+            "git_common_dir": str(self.workdir / ".git"),
+        }
+        cmd = [
+            "codex", "exec", "--ignore-user-config",
+            "-c", 'shell_environment_policy.inherit="core"',
+            "-c", 'shell_environment_policy.set.GIT_CONFIG_COUNT="1"',
+            "-c", 'shell_environment_policy.set.GIT_CONFIG_KEY_0="core.autocrlf"',
+            "-c", 'shell_environment_policy.set.GIT_CONFIG_VALUE_0="false"',
+            "-c", 'shell_environment_policy.set.GIT_CONFIG_KEY_5="orphan.key"',
+            "-c", 'shell_environment_policy.set.GIT_CONFIG_VALUE_5="orphan.val"',
+            "-s", "workspace-write", "-C", wt_info["path"], "-",
+        ]
+        codex_run.apply_worktree_git_safe_dirs(cmd, wt_info, Path(wt_info["path"]))
+        overrides = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-c"]
+        self.assertIn('shell_environment_policy.set.GIT_CONFIG_COUNT="4"', overrides)
+        self.assertIn('shell_environment_policy.set.GIT_CONFIG_KEY_0="core.autocrlf"', overrides)
+        self.assertIn('shell_environment_policy.set.GIT_CONFIG_KEY_1="safe.directory"', overrides)
+        self.assertFalse(any("orphan.key" in ov for ov in overrides))
+        for expected_dir in (wt_info["path"], wt_info["base_repo"], wt_info["git_common_dir"]):
+            expected_posix = Path(expected_dir).resolve().as_posix()
+            self.assertTrue(any(expected_posix in ov for ov in overrides), f"Missing {expected_posix} in {overrides}")
+        self.assertLess(cmd.index('shell_environment_policy.set.GIT_CONFIG_KEY_1="safe.directory"'), cmd.index("-s"))
+
+        # Unused worker_cfg must NOT relax base_cfg policy in `inherit` config_mode
+        resolved_cfg = {
+            "base_cfg": {"shell_environment_policy": {"inherit": "none"}},
+            "worker_cfg": {"shell_environment_policy": {"inherit": "all"}},
+        }
+        self.assertEqual(codex_run.extract_shell_env_policy(resolved_cfg, config_mode="inherit")[0], "none")
+        self.assertEqual(codex_run.extract_shell_env_policy(resolved_cfg, config_mode="isolated")[0], "all")
+
+        # Under inherit="all" without shell_environment_policy.set.GIT_CONFIG_*, rely on process env and NEVER copy
+        # parent Git env vars (which may contain http.extraHeader secrets) into CLI argv.
+        cmd_all = ["codex", "exec", "-c", 'shell_environment_policy.inherit="all"', "-s", "workspace-write", "-C", wt_info["path"], "-"]
+        with mock.patch.dict(
+            os.environ,
+            {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader", "GIT_CONFIG_VALUE_0": "Authorization: Bearer secret"},
+            clear=False,
+        ):
+            codex_run.apply_worktree_git_safe_dirs(cmd_all, wt_info, Path(wt_info["path"]))
+        self.assertFalse(any("Authorization" in tok or "GIT_CONFIG" in tok for tok in cmd_all))
+
+        # Real git config verification: sparse orphan index + case-insensitive Safe.Directory="" reset still trust worktree
+        wt_posix = Path(wt_info["path"]).resolve().as_posix()
+        reset_env_patch = {
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "safe.directory",
+            "GIT_CONFIG_VALUE_0": wt_posix,
+            "GIT_CONFIG_KEY_1": "Safe.Directory",
+            "GIT_CONFIG_VALUE_1": "",
+            "GIT_CONFIG_KEY_5": "orphan.key",
+            "GIT_CONFIG_VALUE_5": "orphan.val",
+        }
+        with mock.patch.dict(os.environ, reset_env_patch, clear=False):
+            worker_env = codex_run.build_worker_env(self.codex_home, self.data_dir, Path(wt_info["path"]), worktree=wt_info)
+        git_bin = codex_run.find_git_bin(worker_env)
+        if git_bin:
+            git_res = subprocess.run([git_bin, "config", "--get-all", "safe.directory"], env=worker_env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(git_res.returncode, 0, git_res.stderr)
+            lines = git_res.stdout.splitlines()
+            last_reset = max(idx for idx, val in enumerate(lines) if val == "")
+            after_reset = lines[last_reset + 1:]
+            for expected_dir in (wt_info["path"], wt_info["base_repo"], wt_info["git_common_dir"]):
+                self.assertIn(Path(expected_dir).resolve().as_posix(), after_reset)
+
+        # 4. Windows terminate_verified_process returns False if process stays alive OR GetExitCodeProcess fails
+        if os.name == "nt":
+            for post_status in ("alive", "error"):
+                with self.subTest(post_status=post_status):
+                    fake_kernel = mock.Mock()
+                    with (
+                        mock.patch.object(codex_run, "has_process_identity", return_value=True),
+                        mock.patch.object(codex_run, "_open_windows_process", return_value=(fake_kernel, 123)),
+                        mock.patch.object(codex_run, "_windows_process_exit_status", side_effect=["alive", post_status, post_status]),
+                        mock.patch.object(codex_run, "_windows_process_create_time", return_value=999),
+                        mock.patch.object(codex_run, "terminate_process_tree"),
+                        mock.patch.object(codex_run.time, "sleep"),
+                        mock.patch.object(codex_run.time, "monotonic", side_effect=[0.0, 1.0]),
+                    ):
+                        self.assertFalse(codex_run.terminate_verified_process(4321, 999))
+                        fake_kernel.CloseHandle.assert_called_once_with(123)
+
+        # 5. Version consistency across manifest, servers, shared UI source, compiled HTML bundles, and READMEs
+        repo_root = Path(__file__).resolve().parents[1]
+        plugin_root = repo_root / "plugin" / "agy-codex"
+        manifest_ver = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(manifest_ver, mcp_server.SERVER_VERSION)
+        self.assertIn(f'SERVER_VERSION = "{manifest_ver}"', (plugin_root / "server" / "sidecar_server.py").read_text(encoding="utf-8"))
+        self.assertIn(f'UI_VERSION = "{manifest_ver}"', (plugin_root / "ui-src" / "version.ts").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads((plugin_root / "ui-src" / "package.json").read_text(encoding="utf-8"))["version"], manifest_ver)
+        self.assertIn(f'"{manifest_ver}"', (plugin_root / "assets" / "app.html").read_text(encoding="utf-8"))
+        self.assertIn(f'"{manifest_ver}"', (plugin_root / "assets" / "progress.html").read_text(encoding="utf-8"))
+        self.assertIn(f"v{manifest_ver}", (repo_root / "README.md").read_text(encoding="utf-8"))
+        self.assertIn(f"v{manifest_ver}", (repo_root / "README.en.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

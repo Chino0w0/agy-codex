@@ -27,7 +27,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 
 SERVER_DIR = Path(__file__).resolve().parent
@@ -39,7 +39,7 @@ import codex_catalog  # noqa: E402
 import codex_updater  # noqa: E402
 import mcp_server  # noqa: E402
 
-SERVER_VERSION = "1.6.1"
+SERVER_VERSION = "1.6.2"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 SIDECAR_ALLOWED_TOOLS = frozenset({
@@ -298,11 +298,57 @@ def _snapshot_filters(query: str) -> tuple[str | None, bool]:
     return parent, closed == "1"
 
 
+def _normalize_origin(raw: str | None) -> tuple[str, str, int] | None:
+    """Normalize an HTTP(S) Origin into (scheme, host, effective_port), rejecting malformed or non-origin values."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or text.lower() == "null":
+        return None
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if (
+        scheme not in {"http", "https"}
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    effective_port = port if port is not None else (80 if scheme == "http" else 443)
+    if not (1 <= effective_port <= 65535):
+        return None
+    return scheme, host, effective_port
+
+
+def _configured_allowed_origins() -> frozenset[tuple[str, str, int]]:
+    """Read optional host-configured trusted external origins from startup environment."""
+    raw = ",".join(
+        part
+        for key in ("ANTIGRAVITY_SIDECAR_ALLOWED_ORIGINS", "ANTIGRAVITY_SIDECAR_ORIGIN")
+        if (part := os.environ.get(key, "").strip())
+    )
+    allowed: set[tuple[str, str, int]] = set()
+    for item in raw.split(","):
+        normalized = _normalize_origin(item)
+        if normalized is not None:
+            allowed.add(normalized)
+    return frozenset(allowed)
+
+
 class SidecarHTTPServer(ThreadingHTTPServer):
     def __init__(self, port: int, token: str, data_dir: Path) -> None:
         self.data_dir = data_dir
         self.token = token.encode("utf-8", errors="surrogateescape")
         self.session = hmac.new(secrets.token_bytes(32), self.token, hashlib.sha256).hexdigest()
+        self.extra_allowed_origins = _configured_allowed_origins()
         super().__init__(("127.0.0.1", port), Handler)
         self.manager = mcp_server.RunManager(data_dir, claim_storage=_ownership_receipt(data_dir) is not None)
         self.mcp_server = mcp_server.McpServer(self.manager)
@@ -402,6 +448,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
 
+    def _is_allowed_origin(self) -> bool:
+        origins = self.headers.get_all("Origin")
+        if not origins or len(origins) != 1:
+            return False
+        normalized = _normalize_origin(origins[0])
+        if normalized is None:
+            return False
+        # When browser Fetch Metadata is present, require an exact same-origin fetch.
+        fetch_sites = self.headers.get_all("Sec-Fetch-Site")
+        if fetch_sites:
+            if len(fetch_sites) != 1 or fetch_sites[0].strip().lower() != "same-origin":
+                return False
+        scheme, host, port = normalized
+        if scheme == "http" and port == self.server.server_port and host in {"127.0.0.1", "localhost", "::1"}:
+            return True
+        # Additional external/proxy origins must come from host startup config, never untrusted request headers.
+        return normalized in self.server.extra_allowed_origins
+
     def do_POST(self) -> None:
         if self.requestline.split()[1] != "/api/tool":
             self._method_not_allowed()
@@ -409,7 +473,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authenticated():
             self.send_error(401)
             return
-        if self.headers.get_all("Origin") != [f"http://127.0.0.1:{self.server.server_port}"]:
+        if not self._is_allowed_origin():
             self.send_error(403)
             return
         content_types = self.headers.get_all("Content-Type", [])

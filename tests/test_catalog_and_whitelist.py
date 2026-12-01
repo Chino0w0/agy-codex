@@ -542,6 +542,11 @@ class TestCatalogAndWhitelist(unittest.TestCase):
             any(tok in prefix_lower for tok in ("reference", "context")),
             f"SUBAGENT_ROLE_PREFIX should instruct reading reference/context files: {prefix!r}",
         )
+        for name, text in (("SUBAGENT_ROLE_PREFIX", codex_catalog.SUBAGENT_ROLE_PREFIX),
+                           ("NESTED_SUBAGENT_PREFIX", codex_catalog.NESTED_SUBAGENT_PREFIX)):
+            low = text.lower()
+            self.assertIn("msedge.exe", low, f"{name} must prohibit headless Edge inside Windows restricted sandbox")
+            self.assertIn("chrome.exe", low, f"{name} must prohibit headless Chrome inside Windows restricted sandbox")
 
         git_keys = (
             "GIT_CONFIG_COUNT",
@@ -1207,6 +1212,24 @@ catalog.save_workbench_config(json.loads(sys.argv[3]), data_dir)
                         {"developer_instructions": text + "\n\nKeep a custom\nparagraph."}, allow_nested=nested
                     )
                     self.assertEqual(actual, policy + " Keep a custom paragraph.")
+                # Previous v1.6.1 stock profile (already has SINGLE-PASS PRECHECK, lacks v1.6.2 Chromium guard)
+                v161_stock = (
+                    '[SUBAGENT ROLE DECLARATION / 子代理身份声明] You are running as a non-interactive LEAF SUBAGENT. '
+                    'Execute this task directly yourself with zero nested subagent spawning. '
+                    '[SINGLE-PASS PRECHECK] Before the first edit, read all whitelisted anchors. '
+                    'Keep the final JSON handoff concise (short summary, key file paths, compact verification notes) '
+                    'and finish writing it well before timeout. Do not ask interactive follow-up questions, and do not '
+                    'modify files outside the requested scope. Run concrete verification commands (tests, linters, or '
+                    'scripts) for every change when possible. Report concise, factual results: changed file paths, '
+                    'exact verification commands and outcomes, and any remaining risks or blockers.'
+                )
+                migrated = codex_catalog.build_worker_developer_instructions(
+                    {"developer_instructions": v161_stock + "\n\nCustom user rule."}, allow_nested=nested,
+                )
+                self.assertEqual(migrated, policy + " Custom user rule.")
+                self.assertEqual(migrated.count("SUBAGENT ROLE DECLARATION"), 1)
+                if nested:
+                    self.assertNotIn("zero nested subagent spawning", migrated)
                 custom_only = codex_catalog.build_worker_developer_instructions(
                     {"developer_instructions": "Keep the user's custom instructions."}, allow_nested=nested
                 )

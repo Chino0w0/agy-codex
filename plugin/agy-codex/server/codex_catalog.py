@@ -91,6 +91,10 @@ SUBAGENT_ROLE_PREFIX = (
     "silently use built-in tools without wasting turns searching for missing tools. "
     "On Windows inside a restricted sandbox, if Git Bash or WSL bash.exe fails with signal-pipe or access errors, "
     "use native PowerShell (pwsh) or Python directly (or any forwarded file/search MCP tools available in this session). "
+    "Never launch headless Chromium browsers (msedge.exe, chrome.exe, chromium, or Playwright/Puppeteer browser binaries) "
+    "inside a Windows restricted sandbox for screenshots or render checks (Named Pipe access denial 0x5 crashes Crashpad/Mojo "
+    "and pops modal desktop error dialogs on the host); restrict sandbox web/UI checks to static HTML/CSS/SVG/JS syntax and "
+    "Node/Python logic tests, and leave live browser rendering verification to the parent host (such as Antigravity's browser subagent). "
     "Keep the final JSON handoff concise (short summary, key file paths, compact verification notes) and finish writing it well before timeout."
 )
 
@@ -101,6 +105,9 @@ NESTED_SUBAGENT_PREFIX = (
     "Ignore unrelated global skills, plugins, or workspace-discovery checklists outside the explicit task scope; start executing directly on the requested paths. "
     + _SINGLE_PASS_PRECHECK
     + " "
+    "On Windows inside a restricted sandbox, never launch headless Chromium browsers (msedge.exe, chrome.exe, chromium, or "
+    "Playwright/Puppeteer browser binaries) for screenshots or render checks (Named Pipe access denial 0x5 triggers host desktop crash popups); "
+    "use static checks and Node/Python logic tests only and defer live browser verification to the parent host. "
     "Keep the final JSON handoff concise (short summary, key file paths, compact verification notes) and finish writing it well before timeout."
 )
 
@@ -144,13 +151,12 @@ def build_worker_developer_instructions(
                 custom = flat[len(stock):].strip()
                 break
         else:
-            if ("SUBAGENT ROLE DECLARATION" in flat and "immediately return" in flat
-                    and "SINGLE-PASS PRECHECK" not in flat):
-                # 旧原厂段落是单行，优先用稳定的交接句分隔，以保留用户在后面追加的内容。
+            if flat.startswith("[SUBAGENT ROLE DECLARATION"):
+                # 旧版原厂前缀统一用稳定的交接句截断，避免升级后同时出现新旧两份身份声明，并保留用户追加段落。
                 legacy_end = _LEGACY_HANDOFF_END.search(flat)
                 if legacy_end:
                     custom = flat[legacy_end.end():].strip()
-                else:
+                elif "immediately return" in flat and "SINGLE-PASS PRECHECK" not in flat:
                     custom = custom.partition("\n")[2].strip()
     return " ".join(f"{policy} {custom or ''} {extra_instructions or ''}".split())
 

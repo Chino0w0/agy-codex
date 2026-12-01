@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
 from pathlib import Path
@@ -142,8 +142,79 @@ def _codex_launcher(codex_bin: str) -> list[str]:
     return [codex_bin]
 
 
-def build_exec_env(repo_root: Path | None = None) -> dict[str, str]:
-    """Prepare the worker environment; only trust the exact validated workspace."""
+def worktree_safe_git_dirs(worktree: Mapping[str, str] | None = None, cwd: Path | None = None) -> list[str]:
+    """Return deduplicated canonical POSIX paths that Git should trust for a workspace/worktree."""
+    candidates: list[Path | str] = []
+    if cwd is not None:
+        candidates.append(cwd)
+    if isinstance(worktree, Mapping):
+        for key in ("path", "base_repo", "git_common_dir"):
+            val = worktree.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val)
+    result: list[str] = []
+    for item in candidates:
+        try:
+            posix = Path(item).resolve().as_posix()
+        except OSError:
+            continue
+        if posix and posix not in result:
+            result.append(posix)
+    return result
+
+
+def _read_git_config_entries(mapping: Mapping[str, str]) -> list[tuple[str, str]]:
+    """Read valid sequential GIT_CONFIG_KEY_i / GIT_CONFIG_VALUE_i pairs within [0, GIT_CONFIG_COUNT)."""
+    raw_count = mapping.get("GIT_CONFIG_COUNT")
+    if raw_count is None:
+        return []
+    try:
+        count = max(0, int(str(raw_count).strip()))
+    except ValueError:
+        return []
+    entries: list[tuple[str, str]] = []
+    for i in range(count):
+        key = mapping.get(f"GIT_CONFIG_KEY_{i}")
+        val = mapping.get(f"GIT_CONFIG_VALUE_{i}")
+        if key is None or val is None:
+            break
+        entries.append((str(key), str(val)))
+    return entries
+
+
+def _merge_git_config_safe_dirs(
+    base_entries: Sequence[tuple[str, str]],
+    safe_dirs: Sequence[str],
+) -> list[tuple[str, str]]:
+    """Append missing safe.directory entries while respecting Git's case-insensitive empty-value reset semantics."""
+    merged = list(base_entries)
+    active_safe: set[str] = set()
+    for key, val in merged:
+        if key.strip().lower() == "safe.directory":
+            if val == "":
+                active_safe.clear()
+            else:
+                active_safe.add(val)
+    for posix in safe_dirs:
+        if posix not in active_safe:
+            merged.append(("safe.directory", posix))
+            active_safe.add(posix)
+    return merged
+
+
+def _write_git_config_entries(env: dict[str, str], entries: Sequence[tuple[str, str]]) -> None:
+    for i, (key, val) in enumerate(entries):
+        env[f"GIT_CONFIG_KEY_{i}"] = key
+        env[f"GIT_CONFIG_VALUE_{i}"] = val
+    env["GIT_CONFIG_COUNT"] = str(len(entries))
+
+
+def build_exec_env(
+    repo_root: Path | None = None,
+    *,
+    extra_safe_dirs: Sequence[Path | str] | None = None,
+) -> dict[str, str]:
+    """Prepare the worker environment; only trust the exact validated workspace/worktree directories."""
     env = os.environ.copy()
     path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
     for directory in reversed(_cli_install_dirs(env)):
@@ -153,14 +224,23 @@ def build_exec_env(repo_root: Path | None = None) -> dict[str, str]:
     env["PATH"] = os.pathsep.join(path_parts)
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    raw_dirs: list[Path | str] = []
     if repo_root is not None:
+        raw_dirs.append(repo_root)
+    if extra_safe_dirs:
+        raw_dirs.extend(extra_safe_dirs)
+    safe_dirs: list[str] = []
+    for raw in raw_dirs:
         try:
-            git_count = max(0, int(env.get("GIT_CONFIG_COUNT", "0")))
-        except ValueError:
-            git_count = 0
-        env[f"GIT_CONFIG_KEY_{git_count}"] = "safe.directory"
-        env[f"GIT_CONFIG_VALUE_{git_count}"] = repo_root.resolve().as_posix()
-        env["GIT_CONFIG_COUNT"] = str(git_count + 1)
+            posix = Path(raw).resolve().as_posix()
+        except OSError:
+            continue
+        if posix and posix not in safe_dirs:
+            safe_dirs.append(posix)
+    if safe_dirs:
+        base_entries = _read_git_config_entries(env)
+        merged = _merge_git_config_safe_dirs(base_entries, safe_dirs)
+        _write_git_config_entries(env, merged)
     return env
 
 
@@ -180,9 +260,15 @@ def find_git_bin(env: Mapping[str, str]) -> str | None:
 
 
 def build_worker_env(
-    codex_home: Path, data_dir: Path, cwd: Path | None = None, *, runtime_codex_home: Path | None = None,
+    codex_home: Path,
+    data_dir: Path,
+    cwd: Path | None = None,
+    *,
+    runtime_codex_home: Path | None = None,
+    worktree: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    env = build_exec_env(cwd)
+    safe_dirs = worktree_safe_git_dirs(worktree, cwd)
+    env = build_exec_env(extra_safe_dirs=safe_dirs)
     env.update(CODEX_HOME=str(runtime_codex_home or codex_home), AGY_CODEX_DATA_DIR=str(data_dir))
     return env
 
@@ -208,11 +294,18 @@ def _open_windows_process(pid: int) -> tuple[Any, Any]:
     return kernel, kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
 
 
-def _windows_process_is_alive(kernel: Any, handle: Any) -> bool:
+def _windows_process_exit_status(kernel: Any, handle: Any) -> str:
+    """Query a verified Windows process handle: returns 'alive', 'exited', or 'error'."""
     kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
     kernel.GetExitCodeProcess.restype = wintypes.BOOL
     exit_code = wintypes.DWORD()
-    return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value == _STILL_ACTIVE)
+    if not kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+        return "error"
+    return "alive" if exit_code.value == _STILL_ACTIVE else "exited"
+
+
+def _windows_process_is_alive(kernel: Any, handle: Any) -> bool:
+    return _windows_process_exit_status(kernel, handle) == "alive"
 
 
 def _windows_process_create_time(kernel: Any, handle: Any) -> int | None:
@@ -307,12 +400,19 @@ def terminate_verified_process(pid: int | None, create_time: int | str | None) -
         if not handle:
             return False
         try:
-            if not _windows_process_is_alive(kernel, handle) or _windows_process_create_time(kernel, handle) != create_time:
+            if _windows_process_exit_status(kernel, handle) != "alive" or _windows_process_create_time(kernel, handle) != create_time:
                 return False
             terminate_process_tree(pid)
+            deadline = time.monotonic() + 0.5
+            while True:
+                status = _windows_process_exit_status(kernel, handle)
+                if status == "exited":
+                    return True
+                if status != "alive" or time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
         finally:
             kernel.CloseHandle(handle)
-        return True
     if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
         return False  # 无安全信号句柄的平台保守地只标记取消。
     try:
@@ -508,6 +608,119 @@ def relocate_command_cwd(cmd: list[str], original: Path, actual: Path) -> None:
     raise RuntimeError("Validated Codex command has no working directory argument.")
 
 
+def extract_shell_env_policy(
+    resolved: Mapping[str, Any] | None,
+    *,
+    config_mode: str = "isolated",
+) -> tuple[str | None, dict[str, Any]]:
+    """Extract effective shell_environment_policy (inherit, set) from the active config layers only."""
+    inherit: str | None = None
+    env_set: dict[str, Any] = {}
+    if not isinstance(resolved, Mapping):
+        return inherit, env_set
+    # In `inherit` mode, worker.config.toml is not loaded by Codex; never let an unused worker profile alter policy.
+    cfg_keys = ("base_cfg",) if config_mode == "inherit" else ("base_cfg", "worker_cfg")
+    for cfg_key in cfg_keys:
+        cfg = resolved.get(cfg_key)
+        if not isinstance(cfg, Mapping):
+            continue
+        policy = cfg.get("shell_environment_policy")
+        if not isinstance(policy, Mapping):
+            continue
+        if isinstance(policy.get("inherit"), str):
+            inherit = policy["inherit"]
+        raw_set = policy.get("set")
+        if isinstance(raw_set, Mapping):
+            for k, v in raw_set.items():
+                if isinstance(k, str) and isinstance(v, (str, bool, int, float)):
+                    env_set[k] = v
+    return inherit, env_set
+
+
+def apply_worktree_git_safe_dirs(
+    cmd: list[str],
+    worktree: Mapping[str, str] | None,
+    cwd: Path | None = None,
+    *,
+    inherit_policy: str | None = None,
+    profile_env_set: Mapping[str, Any] | None = None,
+) -> None:
+    """Forward exact worktree safe.directory Git env entries through Codex shell_environment_policy.set when needed."""
+    safe_dirs = worktree_safe_git_dirs(worktree, cwd)
+    if not safe_dirs:
+        return
+
+    def parse_literal(raw: str) -> str:
+        raw = raw.strip()
+        if raw.startswith('"') and raw.endswith('"'):
+            try:
+                return str(json.loads(raw))
+            except json.JSONDecodeError:
+                pass
+        return raw
+
+    prefix = "shell_environment_policy.set."
+    cmd_inherit: str | None = None
+    cmd_git_env: dict[str, str] = {}
+    git_override_positions: list[int] = []
+
+    i = 0
+    while i < len(cmd) - 1:
+        if cmd[i] == "-c":
+            arg = cmd[i + 1]
+            key_part, sep, raw_val = arg.partition("=")
+            if sep:
+                if key_part == "shell_environment_policy.inherit":
+                    cmd_inherit = parse_literal(raw_val).strip().lower()
+                elif key_part.startswith(prefix):
+                    env_name = key_part[len(prefix):]
+                    if env_name == "GIT_CONFIG_COUNT" or re.fullmatch(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+", env_name):
+                        cmd_git_env[env_name] = parse_literal(raw_val)
+                        git_override_positions.append(i)
+            i += 2
+            continue
+        i += 1
+
+    profile_git_env: dict[str, str] = {}
+    if isinstance(profile_env_set, Mapping):
+        for k, v in profile_env_set.items():
+            if isinstance(k, str) and (k == "GIT_CONFIG_COUNT" or re.fullmatch(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+", k)):
+                profile_git_env[k] = str(v)
+
+    effective_inherit = cmd_inherit or (inherit_policy or "").strip().lower()
+    # When Codex inherits the worker process environment (`inherit` not `core`/`none`) and no explicit
+    # `shell_environment_policy.set.GIT_CONFIG_*` overrides it, rely on build_worker_env's subprocess env
+    # directly so parent Git env vars (including potential credentials) are never copied into CLI argv.
+    if effective_inherit not in {"core", "none"} and not profile_git_env and not cmd_git_env:
+        return
+
+    effective_git_map: dict[str, str] = {}
+    effective_git_map.update(profile_git_env)
+    effective_git_map.update(cmd_git_env)
+
+    base_entries = _read_git_config_entries(effective_git_map)
+    merged_entries = _merge_git_config_safe_dirs(base_entries, safe_dirs)
+
+    # Remove stale GIT_CONFIG_* shell_environment_policy.set pairs before writing the clean contiguous sequence.
+    for pos in reversed(git_override_positions):
+        del cmd[pos:pos + 2]
+
+    insert_at = len(cmd)
+    for flag in ("-s", "-C"):
+        try:
+            insert_at = cmd.index(flag)
+            break
+        except ValueError:
+            continue
+
+    injected: list[str] = []
+    for idx, (cfg_key, cfg_val) in enumerate(merged_entries):
+        injected.extend(["-c", f"{prefix}GIT_CONFIG_KEY_{idx}={codex_catalog.to_toml_literal(cfg_key)}"])
+        injected.extend(["-c", f"{prefix}GIT_CONFIG_VALUE_{idx}={codex_catalog.to_toml_literal(cfg_val)}"])
+    injected.extend(["-c", f"{prefix}GIT_CONFIG_COUNT={codex_catalog.to_toml_literal(str(len(merged_entries)))}"])
+    cmd[insert_at:insert_at] = injected
+
+
 def read_prompt(prompt: str | None, prompt_file: str | None) -> str:
     if prompt_file:
         return Path(prompt_file).read_text(encoding="utf-8")
@@ -638,15 +851,90 @@ def is_structured_handoff_text(text: str) -> bool:
     return isinstance(obj, dict) and ("status" in obj or any(key in obj for key in _HANDOFF_SUMMARIES))
 
 
+_MAX_HANDOFF_FORMAT_DEPTH = 12
+
+
+def format_handoff_list_item(
+    item: Any,
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> str:
+    """Format a handoff list entry (string, scalar, list, or structured dict) with bounded recursion."""
+    if item is None:
+        return ""
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, (list, tuple, dict)):
+        if _depth >= _MAX_HANDOFF_FORMAT_DEPTH:
+            return "[...]"
+        seen = set() if _seen is None else _seen
+        obj_id = id(item)
+        if obj_id in seen:
+            return "[...]"
+        seen.add(obj_id)
+        try:
+            if isinstance(item, (list, tuple)):
+                parts = [p for sub in item if (p := format_handoff_list_item(sub, _depth=_depth + 1, _seen=seen))]
+                return ", ".join(parts)
+            if not item:
+                return ""
+
+            def _val_text(val: Any) -> str:
+                return format_handoff_list_item(val, _depth=_depth + 1, _seen=seen)
+
+            used: set[Any] = set()
+
+            def _take(*keys: str) -> str:
+                for key in keys:
+                    if key in item and key not in used:
+                        used.add(key)
+                        txt = _val_text(item[key])
+                        if txt:
+                            return txt
+                return ""
+
+            segments: list[str] = []
+            prefix_parts: list[str] = []
+            ident = _take("id", "index", "number", "no")
+            if ident:
+                prefix_parts.append(f"#{ident}" if not ident.startswith("#") else ident)
+            loc = _take("file", "path", "location", "where")
+            if loc:
+                prefix_parts.append(f"[{loc}]")
+            main_txt = _take("summary", "title", "issue", "risk", "problem", "description", "message", "text", "detail")
+            lead = " ".join((*prefix_parts, main_txt)).strip()
+            if lead:
+                segments.append(lead)
+            for label, keys in (
+                ("conflict", ("conflict", "mismatch", "sides")),
+                ("options", ("options", "choices")),
+                ("decision", ("decision", "decision_needed", "question", "action", "needed", "recommendation")),
+            ):
+                val = _take(*keys)
+                if val:
+                    segments.append(f"{label}: {val}")
+            for key, val in item.items():
+                if key in used:
+                    continue
+                txt = _val_text(val)
+                if txt:
+                    segments.append(f"{key}: {txt}")
+            return " | ".join(segments)
+        finally:
+            seen.discard(obj_id)
+    return str(item).strip()
+
+
 def normalize_handoff_payload(raw_text: str | None, parsed: Any) -> tuple[Any, list[str]]:
     """Normalize successful structured-mode output into the six handoff fields."""
     def clean(value: Any) -> str:
         return value.strip() if isinstance(value, str) else ""
 
     def text_list(value: Any) -> list[str]:
-        if isinstance(value, str):
+        if isinstance(value, (str, dict)):
             value = [value]
-        return [s for item in value if item is not None and (s := str(item).strip())] if isinstance(value, list) else []
+        return [s for item in value if (s := format_handoff_list_item(item))] if isinstance(value, list) else []
 
     text = clean(raw_text) or clean(parsed)
     if not isinstance(parsed, dict) and text:
@@ -1510,7 +1798,7 @@ def run_codex(
     worktree: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute Codex CLI via Popen, stream milestones to stderr, and capture telemetry."""
-    env = build_worker_env(get_codex_home(codex_home), get_plugin_data_dir(data_dir), cwd)
+    env = build_worker_env(get_codex_home(codex_home), get_plugin_data_dir(data_dir), cwd, worktree=worktree)
     start = time.monotonic()
     timed_out = False
     log_lines: list[str] = []
@@ -2306,6 +2594,12 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
         )
         cwd = Path(worktree_info["path"])
         relocate_command_cwd(cmd, initial_cwd, cwd)
+        inherit_policy, profile_env_set = extract_shell_env_policy(
+            resolved, config_mode=str(meta["effective"].get("config_mode") or "isolated"),
+        )
+        apply_worktree_git_safe_dirs(
+            cmd, worktree_info, cwd, inherit_policy=inherit_policy, profile_env_set=profile_env_set,
+        )
         emit_progress(
             args.quiet,
             f"worktree={worktree_info['path']} (branch={worktree_info['branch']})",

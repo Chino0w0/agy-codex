@@ -41,11 +41,16 @@ consolidated decision. If an optional MCP tool referenced in AGENTS.md (such as 
 is unavailable in this session, silently use built-in tools without wasting turns searching for missing
 tools. On Windows inside a restricted sandbox, if Git Bash or WSL bash.exe fails with signal-pipe or access
 errors, use native PowerShell (pwsh) or Python directly (or any forwarded file/search MCP tools available in
-this session). Keep the final JSON handoff concise (short summary, key file paths, compact verification
-notes) and finish writing it well before timeout. Do not ask interactive follow-up questions, and do not
-modify files outside the requested scope. Run concrete verification commands (tests, linters, or scripts)
-for every change when possible. Report concise, factual results: changed file paths, exact verification
-commands and outcomes, and any remaining risks or blockers.
+this session). Never launch headless Chromium browsers (msedge.exe, chrome.exe, chromium, or
+Playwright/Puppeteer browser binaries) inside a Windows restricted sandbox for screenshots or render checks
+(Named Pipe access denial 0x5 crashes Crashpad/Mojo and pops modal desktop error dialogs on the host);
+restrict sandbox web/UI checks to static HTML/CSS/SVG/JS syntax and Node/Python logic tests, and leave live
+browser rendering verification to the parent host (such as Antigravity's browser subagent). Keep the final
+JSON handoff concise (short summary, key file paths, compact verification notes) and finish writing it well
+before timeout. Do not ask interactive follow-up questions, and do not modify files outside the requested
+scope. Run concrete verification commands (tests, linters, or scripts) for every change when possible.
+Report concise, factual results: changed file paths, exact verification commands and outcomes, and any
+remaining risks or blockers.
 """
 
 # --- Settings below apply when running in `--config-mode profile` (`codex exec -p worker`) ---

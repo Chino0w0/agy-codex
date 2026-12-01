@@ -2,6 +2,15 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.6.2
+
+- Fixed interactive Sidecar workbench `HTTP 403` errors when Antigravity loads the Sidecar webview via `http://localhost:<port>` (plus optional host-configured `ANTIGRAVITY_SIDECAR_ALLOWED_ORIGINS`), normalized port/scheme checks cleanly, and rejected malformed or untrusted cross-site origins.
+- Prevented Windows restricted-sandbox `msedge.exe` desktop crash dialogs (`0x80000003`) by prohibiting headless Chromium launches in `SUBAGENT_ROLE_PREFIX` / `NESTED_SUBAGENT_PREFIX` (and dispatch rules), migrating pre-`v1.6.2` stock `worker.config.toml` headers cleanly without duplication, and skipping the headless browser smoke test on Windows by default (opt-in via `AGY_CODEX_RUN_BROWSER_TESTS=1` on a trusted host).
+- Forwarded exact worktree/repository `safe.directory` entries (`path`, `base_repo`, `git_common_dir`) via both worker process env and Codex `shell_environment_policy.set` while honoring valid `GIT_CONFIG_COUNT` bounds, `safe.directory=""` resets, and `shell_environment_policy.inherit` precedence so `git status` inside Windows worktrees works reliably without overwriting user Git settings.
+- Updated `list_codex_models` `Quick call:` to list active presets (including `adversarial-review`) and `show_codex_progress`, bounded handoff `risks` formatting against deep recursion while formatting structured objects/lists cleanly, stopped labeling expected `blocked` / `partial` states as `health: error`, and aligned resumable vs non-resumable next-step guidance.
+- Hardened Windows cross-process cancel verification (`terminate_verified_process` now confirms the verified process handle exits) and synced `1.6.2` across `app.html`, `progress.html`, servers, and docs.
+- Upgrade note: Because the built-in Windows sandbox developer instruction changed, `reply` / `retry` on sessions frozen before `v1.6.2` may return `policy_changed`; use Edit and Create or start a new task to continue.
+
 ## v1.6.1
 
 - Fixed three real-world runtime bugs: `reply_codex_task` now uses per-thread `reply_token` verification when Antigravity runs MCP in single-process mode without `ANTIGRAVITY_CONVERSATION_ID`; image attachments use `--image=<path>` so `codex exec` / `exec resume` no longer misread stdin `-` as a second image; non-OpenAI gateways (such as DeepSeek) now tolerate Markdown code fences, status aliases, and plain-text outputs on `exit_code=0` without misclassifying successful runs as errors.
