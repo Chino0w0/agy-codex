@@ -47,7 +47,7 @@ _SINGLE_PASS_PRECHECK = (
 _WORKFLOW_GUIDANCE = (
     "单个任务或一批任务派发后，只调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)` "
     "显示单张紧凑内联进度卡；用 `wait_codex_task(..., timeout=120)` 等待验收，不刷新进度卡。"
-    "仅当 `start_codex_task` 或 `show_codex_progress` 明确回报 `sidecar_ready=true` 时，才在回复附上工具返回的「打开 Agy Codex」胶囊。"
+    "当且仅当 `start_codex_task` 或 `show_codex_progress` 明确回报 `sidecar_ready=true` 时，必须在本次派发进度消息与最终回复末尾独立一行输出 `[Open Agy Codex]` 侧边栏胶囊链接（未就绪时不输出）。"
     "收到 `blocked` 或 `partial` 的编号裁决单时，用 `reply_codex_task(run_id, prompt, request_id, images?)` "
     "在原线程一次回应全部编号；同一问题无新证据或无进展则由主 Agent 接管，禁止盲目 R3 或销毁重起。"
     "启动和续聊的 `images` 可传本地 PNG/JPEG 路径；`write` 模式默认使用私有 CODEX_HOME 自动持久化，"

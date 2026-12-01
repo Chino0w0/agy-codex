@@ -14,7 +14,7 @@ description: >-
 
 - **开箱即用与开关尊重**：在 `enabled=true` 且 `intercept_native_subagents=true` 且本地 Codex CLI 已就绪时，独立只读审查与根因会诊子任务默认优先走 `agy-codex` MCP（`preset="review"` / `"adversarial-review"` / `"debug"`）；当用户或工具返回 Codex 子代理已暂停（`enabled=false`，或 `intercept_native_subagents=false` 且用户未指定 Codex）时，立刻改用 Antigravity 原生子 Agent 完成审查，不得强行绕过开关。
 - **合规默认模型优先沿用与 Orchestrator 防嵌套排除**：模型选择依次遵循「用户当轮指定 -> `preset.model` -> 工作台 `defaults.model` -> `~/.codex/config.toml` 合规默认模型」（符合 `exclude_orchestrator_models=true` 与 `excluded_models`，绝不选择 Orchestrator 编排类模型），有本地候选但未解析出合规默认模型时，先调用 `list_codex_models` 列给用户选定。若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。
-- **结构化传参**：调用 `start_codex_task` 时传入可选参数 `title`、`role`、`conversation_id`、`conversation_title`、`context_files`、`acceptance_criteria`、`non_goals`；需要视觉证据时用 `images` 传本地 PNG/JPEG 路径列表。派发后调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)` 展示单张紧凑内联卡，`wait_codex_task` 等待时不刷卡。仅当 `start_codex_task` 或 `show_codex_progress` 明确回报 `sidecar_ready=true` 时，才在回复附上 `[打开 Agy Codex](sidecar://agy-codex/workbench/)` 胶囊。
+- **结构化传参**：调用 `start_codex_task` 时传入可选参数 `title`、`role`、`conversation_id`、`conversation_title`、`context_files`、`acceptance_criteria`、`non_goals`；需要视觉证据时用 `images` 传本地 PNG/JPEG 路径列表。派发后调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)` 展示单张紧凑内联卡，`wait_codex_task` 等待时不刷卡。只要 `start_codex_task` 或 `show_codex_progress` 的返回结果包含 `sidecar://agy-codex/workbench/` 链接（或 `sidecar_ready=true`），必须在本次派发进度消息及最终回复的末尾独立一行输出 `[Open Agy Codex](sidecar://agy-codex/workbench/)` 胶囊按钮；未就绪时不输出该链接。
 - **档位纪律与粒度**：常规合并前代码审查（`review`）使用 `medium` 或 `high`，仅将 `xhigh` 留给复杂疑难根因会诊（`debug`）；单次会诊聚焦 1 个有界问题域（2–5 分钟）。
 
 ## 按审查目标选择预设

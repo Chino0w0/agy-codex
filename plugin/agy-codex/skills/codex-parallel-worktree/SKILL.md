@@ -34,7 +34,7 @@ description: >-
 - **写任务**：为每个分支传唯一的 `worktree` 名称（例如 `worktree="auth-fix"`、`worktree="cli-flags"`），每个子 Agent 会在独立 Git worktree（分支 `codex/<name>`）中工作，主工作区保持干净。
 - **只读任务**：可传 `mode="read-only"`，无需创建 `worktree`。独立找反证时选用 `preset="adversarial-review"`，默认 `high` 且严格只读。
 - 调用 `start_codex_task`（保持默认 `timeout=0` 不限总时长）时传入可选结构化参数 `title`、`role`、`conversation_id`、`conversation_title`、`context_files`、`acceptance_criteria`、`non_goals`；需要截图或设计稿时通过 `images` 传本地 PNG/JPEG 路径列表。按任务复杂度混搭模型与档位（例如轻量批量脚本用 `preset="fast"`，核心模块用 `preset="coding"`，避免常规编码滥用 `xhigh`）。
-- 一批任务发出后，只调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，将该批进度汇总为一张紧凑内联卡。滚动等待不刷新进度卡。仅当 `start_codex_task` 或 `show_codex_progress` 明确回报 `sidecar_ready=true` 时，才在回复附上 `[打开 Agy Codex](sidecar://agy-codex/workbench/)` 胶囊。
+- 一批任务发出后，只调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，将该批进度汇总为一张紧凑内联卡。滚动等待不刷新进度卡。只要 `start_codex_task` 或 `show_codex_progress` 的返回结果包含 `sidecar://agy-codex/workbench/` 链接（或 `sidecar_ready=true`），必须在本次派发进度消息及最终回复的末尾独立一行输出 `[Open Agy Codex](sidecar://agy-codex/workbench/)` 胶囊按钮；未就绪时不输出该链接。
 
 ### 3. 滚动验收（Rolling Verification）
 不要死等所有分支全部跑完才开始看结果：
