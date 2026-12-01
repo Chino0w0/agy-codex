@@ -56,7 +56,10 @@ const transport: WorkbenchTransport = isSidecarSurface ? {
     });
     if (response.status === 401) handleSidecarAuthLoss();
     if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
-    if (!response.ok) throw new Error(`工作台请求失败（${name}，HTTP ${response.status}）`);
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).trim().replace(/\s+/g, " ").slice(0, 100);
+      throw new Error(`工作台请求失败（${name}，HTTP ${response.status}${detail ? ` - ${detail}` : ""}）`);
+    }
     const result = await response.json();
     if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
     return result;

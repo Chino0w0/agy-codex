@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-**A native Antigravity 2.0 ↔ OpenAI Codex CLI multi-model subagent workbench plugin (v1.6.2).**
+**A native Antigravity 2.0 ↔ OpenAI Codex CLI multi-model subagent workbench plugin (v1.6.3).**
 
 > Forked from [Silhouette-my/codex-in-anti](https://github.com/Silhouette-my/codex-in-anti) under the MIT License. **Agy Codex** upgrades the whitelist-isolated MCP App architecture into a **true out-of-the-box** Antigravity plugin: default Codex subagent routing on install, 4-source model discovery, instant Codex/native switching, and a clean 4-tab native workbench.
 
@@ -168,7 +168,7 @@ agy-codex/
 │   └── worker.config.toml                      # Lightweight Codex worker config template
 ├── plugin/
 │   └── agy-codex/                              # Native Antigravity plugin bundle
-│       ├── plugin.json                         # Plugin manifest (v1.6.2)
+│       ├── plugin.json                         # Plugin manifest (v1.6.3)
 │       ├── mcp_config.json                     # MCP server entrypoint
 │       ├── hooks.json                          # SessionStart / PreToolUse default routing hooks
 │       ├── assets/

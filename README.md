@@ -4,7 +4,7 @@
 
 # Agy Codex (`agy-codex`)
 
-**Antigravity 2.0 ↔ OpenAI Codex CLI 原生多模型子 Agent 协同与监控工作台插件（v1.6.2）**
+**Antigravity 2.0 ↔ OpenAI Codex CLI 原生多模型子 Agent 协同与监控工作台插件（v1.6.3）**
 
 [简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
 
@@ -202,7 +202,7 @@ agy-codex/
 │   └── worker.config.toml                      # Codex CLI Worker 轻量配置模板
 ├── plugin/
 │   └── agy-codex/                              # Antigravity 一体化原生插件
-│       ├── plugin.json                         # 插件元数据 (v1.6.2)
+│       ├── plugin.json                         # 插件元数据 (v1.6.3)
 │       ├── mcp_config.json                     # MCP Server 配置
 │       ├── hooks.json                          # SessionStart / PreToolUse 路由钩子
 │       ├── assets/

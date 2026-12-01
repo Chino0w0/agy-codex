@@ -2,6 +2,10 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.6.3
+
+- Fixed interactive Sidecar workbench `HTTP 403` errors when Antigravity hosts the Sidecar pane through its agent-host proxy (`plugin://` custom protocol, opaque custom-scheme `Origin: null`, local host loopback proxy port, or remote same-origin gateway), while still rejecting unauthenticated calls (`401`), cross-site/same-site browser fetches (`Sec-Fetch-Site`), untrusted web origins, dangerous schemes (`file://`, `data:`, `javascript:`), malformed origins, and disallowed tools (`403`) with non-secret diagnostic reason codes.
+
 ## v1.6.2
 
 - Fixed interactive Sidecar workbench `HTTP 403` errors when Antigravity loads the Sidecar webview via `http://localhost:<port>` (plus optional host-configured `ANTIGRAVITY_SIDECAR_ALLOWED_ORIGINS`), normalized port/scheme checks cleanly, and rejected malformed or untrusted cross-site origins.
