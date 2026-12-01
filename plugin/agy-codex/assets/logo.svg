@@ -1,6 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
-  <rect x="12" y="12" width="104" height="104" rx="24" fill="#14181F" stroke="#30363D" stroke-width="2.5"/>
-  <path d="M36 46L54 64L36 82" stroke="#3FB950" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M62 82H92" stroke="#58A6FF" stroke-width="7.5" stroke-linecap="round"/>
-  <circle cx="88" cy="44" r="7.5" fill="#A371F7"/>
+  <defs>
+    <linearGradient id="agy-bg" x1="10" y1="6" x2="118" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#064E3B"/>
+      <stop offset="52%" stop-color="#0F766E"/>
+      <stop offset="100%" stop-color="#0891B2"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#agy-bg)"/>
+  <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="#5EEAD4" stroke-opacity="0.45" stroke-width="3"/>
+  <path d="M64 22L100 43V85L64 106L28 85V43L64 22Z" fill="#FFFFFF" fill-opacity="0.12" stroke="#CCFBF1" stroke-width="8.5" stroke-linejoin="round"/>
+  <path d="M52 47L76 64L52 81" stroke="#FFFFFF" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
