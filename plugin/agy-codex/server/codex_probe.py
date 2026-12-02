@@ -490,12 +490,62 @@ def _win32_job_api() -> Any | None:
     kernel32.AssignProcessToJobObject.restype = wt.BOOL
     kernel32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
     kernel32.TerminateJobObject.restype = wt.BOOL
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    kernel32.Thread32First.argtypes = [wt.HANDLE, wt.LPVOID]
+    kernel32.Thread32First.restype = wt.BOOL
+    kernel32.Thread32Next.argtypes = [wt.HANDLE, wt.LPVOID]
+    kernel32.Thread32Next.restype = wt.BOOL
+    kernel32.OpenThread.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel32.OpenThread.restype = wt.HANDLE
+    kernel32.ResumeThread.argtypes = [wt.HANDLE]
+    kernel32.ResumeThread.restype = wt.DWORD
     kernel32.CloseHandle.argtypes = [wt.HANDLE]
     kernel32.CloseHandle.restype = wt.BOOL
     return kernel32
 
 
-def _attach_windows_job(proc: Any) -> int | None:
+def _resume_windows_process_threads(pid: int) -> bool:
+    """Resume the primary thread of a newly created CREATE_SUSPENDED Windows process."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    class _THREADENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ThreadID", wt.DWORD),
+            ("th32OwnerProcessID", wt.DWORD), ("tpBasePri", wt.LONG), ("tpDeltaPri", wt.LONG),
+            ("dwFlags", wt.DWORD),
+        ]
+
+    kernel32 = _win32_job_api()
+    if kernel32 is None:
+        return False
+    invalid_handle = ctypes.c_void_p(-1).value
+    snap = kernel32.CreateToolhelp32Snapshot(0x00000004, 0)  # TH32CS_SNAPTHREAD
+    if snap in (None, 0, invalid_handle):
+        return False
+    resumed = 0
+    try:
+        entry = _THREADENTRY32()
+        entry.dwSize = ctypes.sizeof(entry)
+        if kernel32.Thread32First(snap, ctypes.byref(entry)):
+            while True:
+                if int(entry.th32OwnerProcessID) == pid:
+                    th = kernel32.OpenThread(0x0002, False, int(entry.th32ThreadID))  # THREAD_SUSPEND_RESUME
+                    if th:
+                        try:
+                            if int(kernel32.ResumeThread(th)) != 0xFFFFFFFF:
+                                resumed += 1
+                        finally:
+                            kernel32.CloseHandle(th)
+                if not kernel32.Thread32Next(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+    return resumed > 0
+
+
+def _attach_windows_job(proc: Any, *, required: bool = False) -> int | None:
     """Bind a Windows subprocess tree to a KILL_ON_JOB_CLOSE Job Object so descendants survive no timeout or exit."""
     if os.name != "nt":
         return None
@@ -543,21 +593,25 @@ def _attach_windows_job(proc: Any) -> int | None:
 
     kernel32 = _win32_job_api()
     if kernel32 is None:
+        if required:
+            raise OSError("Windows Job Object API is unavailable.")
         return None
     job = kernel32.CreateJobObjectW(None, None)
     if not job:
+        if required:
+            raise OSError("CreateJobObjectW failed.")
         return None
     try:
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            kernel32.CloseHandle(job)
-            return None
+            raise OSError("SetInformationJobObject failed.")
         if not kernel32.AssignProcessToJobObject(job, int(raw_handle)):
-            kernel32.CloseHandle(job)
-            return None
+            raise OSError("AssignProcessToJobObject failed.")
     except OSError:
         kernel32.CloseHandle(job)
+        if required:
+            raise
         return None
     with _WINDOWS_JOBS_LOCK:
         _WINDOWS_INSTALL_JOBS[proc] = int(job)
@@ -588,16 +642,42 @@ def _close_windows_job(proc: Any) -> None:
         kernel32.CloseHandle(job)
 
 
-def _launch_cli_install(npm_bin: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
+def _launch_popen_in_windows_job(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
+    """Launch a subprocess bound to a Windows Job Object BEFORE its primary thread runs any instruction."""
     kwargs = codex_run._silent_subprocess_kwargs()
-    if os.name != "nt":
+    if os.name == "nt":
+        kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | 0x00000004  # CREATE_SUSPENDED
+    else:
         kwargs["start_new_session"] = True
-    proc = subprocess.Popen(
-        [npm_bin, "install", "-g", "@openai/codex@latest"], shell=False, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, **kwargs,
-    )
-    _attach_windows_job(proc)
+    popen_kwargs: dict[str, Any] = {
+        "shell": False, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "bufsize": 0, **kwargs,
+    }
+    if env is not None:
+        popen_kwargs["env"] = env
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    if os.name == "nt" and isinstance(getattr(proc, "_handle", None), int) and proc._handle > 0:
+        try:
+            _attach_windows_job(proc, required=True)
+            if not _resume_windows_process_threads(int(proc.pid)):
+                raise OSError("Failed to resume suspended Windows CLI installer thread.")
+        except Exception:
+            _terminate_windows_job(proc)
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            raise
     return proc
+
+
+def _launch_cli_install(npm_bin: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
+    return _launch_popen_in_windows_job([npm_bin, "install", "-g", "@openai/codex@latest"], env=env)
 
 
 class CliInstaller:
@@ -741,7 +821,7 @@ class CliInstaller:
                 if current.get("job_id") != job_id or current["status"] != "running":
                     return
                 proc = _launch_cli_install(npm_bin, env)
-                _attach_windows_job(proc)
+                _attach_windows_job(proc, required=True)
                 install_pid = proc.pid if type(getattr(proc, "pid", None)) is int and proc.pid > 0 else None
                 install_create_time = codex_run.get_process_create_time(install_pid) if install_pid is not None else None
                 current.update(install_pid=install_pid, install_pid_create_time=install_create_time)

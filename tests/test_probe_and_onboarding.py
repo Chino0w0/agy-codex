@@ -694,14 +694,10 @@ print(json.dumps([installer.get_status(*sys.argv[2:]), installer.start_install(*
             "p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(15)']); "
             "print(p.pid, flush=True)"
         )
-        proc = subprocess.Popen(
-            [sys.executable, "-B", "-c", shim_code],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
-            **codex_run._silent_subprocess_kwargs(),
-        )
+        # Launch via _launch_popen_in_windows_job (CREATE_SUSPENDED -> Job bind -> ResumeThread).
+        proc = codex_probe._launch_popen_in_windows_job([sys.executable, "-B", "-c", shim_code])
         child_pid = None
         try:
-            self.assertIsNotNone(codex_probe._attach_windows_job(proc))
             assert proc.stdout is not None
             child_pid = int(proc.stdout.readline().decode("utf-8").strip())
             proc.wait(timeout=5)
@@ -737,6 +733,14 @@ print(json.dumps([installer.get_status(*sys.argv[2:]), installer.start_install(*
                 codex_run.terminate_process_tree(child_pid, force=True)
             if proc.stdout is not None:
                 proc.stdout.close()
+
+        # If Job binding fails, the CREATE_SUSPENDED process must be killed before executing a single instruction.
+        marker = self.root / "must-not-run.txt"
+        marker_code = f"from pathlib import Path; Path({str(marker)!r}).write_text('ran', encoding='utf-8')"
+        with mock.patch.object(codex_probe, "_attach_windows_job", side_effect=OSError("job assign denied")):
+            with self.assertRaisesRegex(OSError, "job assign denied"):
+                codex_probe._launch_popen_in_windows_job([sys.executable, "-B", "-c", marker_code])
+        self.assertFalse(marker.exists())
 
     def test_probe_fingerprint_ignores_code_query_and_includes_standalone_query_params(self) -> None:
         slug = "remote/model"

@@ -659,6 +659,55 @@ class TestTelemetry(unittest.TestCase):
             hook.assert_called_once()
         self.assertEqual((outside_dir / f"rollout-{sid}.jsonl").read_text(encoding="utf-8"), "do-not-delete")
 
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS directory handle DELETE exclusion")
+    def test_private_session_cleanup_pins_directory_against_concurrent_delete(self) -> None:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        catalog = codex_telemetry.codex_catalog
+        sid = "77777777-abcd-1234-beef-123456789012"
+        sessions = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        directory = sessions / "2026"
+        directory.mkdir(parents=True)
+        rollout = directory / f"rollout-{sid}.jsonl"
+        rollout.write_text("pinned", encoding="utf-8")
+        outside_dir = self.root / "moved-while-pinned"
+        before = codex_telemetry._unlink_verified_rollout
+        orig_lstat = Path.lstat
+        checked = {"delete_err": None, "rename_blocked": False}
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE]
+        k32.CreateFileW.restype = wt.HANDLE
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+        inv = ctypes.c_void_p(-1).value
+
+        def verify_pinned_during_unlink(child, identity, directories, fd):
+            def lstat_while_pinned(path, *args, **kwargs):
+                if path == child.parent and checked["delete_err"] is None:
+                    h_del = k32.CreateFileW(str(child.parent), 0x00010000, 0x7, None, 3, 0x02000000, None)
+                    if h_del not in (None, 0, inv):
+                        k32.CloseHandle(h_del)
+                        checked["delete_err"] = 0
+                    else:
+                        checked["delete_err"] = ctypes.get_last_error()
+                    try:
+                        child.parent.rename(outside_dir)
+                    except PermissionError:
+                        checked["rename_blocked"] = True
+                return orig_lstat(path, *args, **kwargs)
+
+            with patch.object(Path, "lstat", lstat_while_pinned):
+                return before(child, identity, directories, fd)
+
+        with patch.object(codex_telemetry, "_unlink_verified_rollout", side_effect=verify_pinned_during_unlink):
+            self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, [sid]), 1)
+        self.assertEqual(checked["delete_err"], 32)  # ERROR_SHARING_VIOLATION
+        self.assertTrue(checked["rename_blocked"])
+        self.assertFalse(rollout.exists())
+        self.assertFalse(outside_dir.exists())
+
     def test_partial_status_counted_as_non_done_issue(self) -> None:
         now = time.time()
         plugin_runs = [

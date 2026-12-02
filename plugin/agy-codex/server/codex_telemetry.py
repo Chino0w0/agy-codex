@@ -921,9 +921,9 @@ def _unlink_windows_verified_rollout(
     file_handle = None
     try:
         for path, expected in dir_items[pin_start:]:
-            # FILE_READ_ATTRIBUTES (0x80), share read|write only (0x3), OPEN_EXISTING (3),
-            # FILE_FLAG_BACKUP_SEMANTICS (0x02000000) | FILE_FLAG_OPEN_REPARSE_POINT (0x00200000).
-            dh = kernel32.CreateFileW(os.fsdecode(path), 0x00000080, 0x3, None, 3, 0x02200000, None)
+            # FILE_LIST_DIRECTORY (0x1) | FILE_READ_ATTRIBUTES (0x80) participates in NTFS share-mode
+            # enforcement so omitting FILE_SHARE_DELETE (0x3) blocks concurrent DELETE/rename (error 32).
+            dh = kernel32.CreateFileW(os.fsdecode(path), 0x00000081, 0x3, None, 3, 0x02200000, None)
             if dh in (None, 0, invalid_handle):
                 return False
             attrs = _handle_attrs(dh)
