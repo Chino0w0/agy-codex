@@ -2265,6 +2265,107 @@ class TestMcpServerAndRunner(unittest.TestCase):
         self.assertIsNone(invalid["context_window"])
         self.assertIsNone(invalid["context_usage_pct"])
 
+    def test_round2_explicit_zero_last_token_usage_clears_stale_context(self) -> None:
+        state = self._test_state("zero-turn")
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "context_window": 200, "last_token_usage": {"input_tokens": 100, "total_tokens": 120},
+        }}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (100, 50.0))
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "last_token_usage": {"input_tokens": 0, "total_tokens": 0},
+        }}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (None, None))
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "last_token_usage": {"input_tokens": 0, "total_tokens": 80},
+        }}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (80, 40.0))
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "last_token_usage": {},
+        }}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (80, 40.0))
+
+    def test_round2_reconcile_preserves_legacy_events_and_respects_live_owner_pid(self) -> None:
+        dead_cli = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_cli.wait(timeout=5)
+        legacy_events = [{"seq": 1, "kind": "commentary", "text": "legacy embedded event"}]
+        legacy_path = self._write_lifecycle_state(
+            "legacy-embedded", status="running", pid=dead_cli.pid,
+            owner_instance_id="old-manager", events=legacy_events, seq=1,
+        )
+        with self.manager._locked_run_storage():
+            reconciled = self.manager._reconcile_dead_persisted_run("legacy-embedded")
+        self.assertIsNotNone(reconciled)
+        self.assertEqual(reconciled["status"], "error")
+        self.assertNotIn("events", reconciled)
+        on_disk = json.loads(legacy_path.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["status"], "error")
+        self.assertEqual(on_disk["events"], legacy_events)
+        self.assertEqual(on_disk["seq"], 1)
+
+        live_owner_ct = codex_run.get_process_create_time(os.getpid())
+        finishing_path = self._write_lifecycle_state(
+            "finishing-other-manager", status="running", pid=dead_cli.pid,
+            owner_instance_id="other-live-manager",
+            owner_pid=os.getpid(), owner_process_create_time=live_owner_ct,
+        )
+        self.assertEqual(self.manager._get_summary("finishing-other-manager")["status"], "running")
+        with self.assertRaisesRegex(ValueError, "Cannot destroy a running task"):
+            self.manager.destroy_run("finishing-other-manager")
+        self.assertEqual(json.loads(finishing_path.read_text(encoding="utf-8"))["status"], "running")
+
+        dead_owner = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_owner.wait(timeout=5)
+        self._write_lifecycle_state(
+            "crashed-other-manager", status="running", pid=dead_cli.pid,
+            owner_instance_id="dead-manager", owner_pid=dead_owner.pid,
+        )
+        self.assertEqual(self.manager.destroy_run("crashed-other-manager")["destroyed_ids"], ["crashed-other-manager"])
+
+    def test_round2_evict_destroyed_when_state_missing_but_parent_dir_exists(self) -> None:
+        state = self._test_state("orphan-dir", status="done")
+        self.manager._persist_state(state, force=True)
+        self.manager._runs[state.run_id] = state
+        self.manager._get_summary(state.run_id)
+        state_path = self.manager._state_path(state.run_id)
+        state_path.unlink()
+        # Keep the run directory present (e.g., recreated by a concurrent lock file).
+        (state_path.parent / ".state.lock").write_text("", encoding="utf-8")
+        self.assertTrue(state_path.parent.is_dir())
+        with self.assertRaisesRegex(ValueError, "Unknown run_id: orphan-dir"):
+            self.manager._get_summary(state.run_id)
+        self.assertNotIn(state.run_id, self.manager._runs)
+        self.assertNotIn(state.run_id, self.manager._summary_cache)
+
+    def test_round2_unclaimed_storage_blocks_cli_install_and_keeps_status_read_only(self) -> None:
+        foreign = self.root / "foreign-unclaimed"
+        foreign.mkdir()
+        install_state = foreign / "cli-install-state.json"
+        original_payload = json.dumps({
+            "status": "running", "owner_pid": 999991, "started_at": time.time(), "logs": ["kept"],
+        })
+        install_state.write_text(original_payload, encoding="utf-8")
+        unclaimed_mgr = mcp_server.RunManager(foreign, self.codex_home, claim_storage=False)
+        self.assertIsNotNone(unclaimed_mgr.storage_error)
+        srv = mcp_server.McpServer(unclaimed_mgr)
+        res = srv.handle_request({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "start_cli_install", "arguments": {"confirm": True}},
+        })
+        self.assertIn("error", res)
+        self.assertIn("not writable", res["error"]["message"])
+        status_res = srv.handle_request({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "get_cli_install_status", "arguments": {}},
+        })
+        self.assertEqual(status_res["result"]["structuredContent"]["status"], "idle")
+        cfg_res = srv.handle_request({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "get_workbench_config", "arguments": {}},
+        })
+        self.assertEqual(cfg_res["result"]["structuredContent"]["cli_install"]["status"], "idle")
+        self.assertEqual(install_state.read_text(encoding="utf-8"), original_payload)
+        self.assertFalse((foreign / ".cli-install.lock").exists())
+
     def test_image_validation_command_placement_and_archive(self) -> None:
         png = self.workdir / "attachment.png"
         png.write_bytes(b"\x89PNG\r\n\x1a\n")

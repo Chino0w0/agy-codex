@@ -680,6 +680,16 @@ def is_sensitive_key(key_path: str) -> bool:
     return _is_sensitive_path(_key_path_parts(key_path))
 
 
+_SENSITIVE_QUERY_KEY_RE = re.compile(
+    r"key|token|secret|password|passwd|credential|signature|(?:^|[-_])(?:sig|code|auth)(?:$|[-_])",
+    re.I,
+)
+
+
+def _is_sensitive_query_key(key: str) -> bool:
+    return is_sensitive_key(key.lower()) or bool(_SENSITIVE_QUERY_KEY_RE.search(key))
+
+
 def redact_url(url: str | None) -> str | None:
     """Redact credentials and sensitive query strings without changing the execution URL."""
     if url is None:
@@ -687,35 +697,41 @@ def redact_url(url: str | None) -> str | None:
     try:
         parts = urlsplit(url)
         query = parts.query
-        if any(
-            is_sensitive_key(key.lower())
-            or re.search(r"key|signature|(?:^|[-_])(?:sig|code|auth)(?:$|[-_])", key, re.I)
-            for key, _ in parse_qsl(query, keep_blank_values=True)
-        ):
+        if any(_is_sensitive_query_key(key) for key, _ in parse_qsl(query, keep_blank_values=True)):
             query = ""
         return urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1], query=query, fragment=""))
     except ValueError:
         return "<redacted>"
 
 
-def _fingerprint_base_url(value: str | None) -> str:
+def _fingerprint_base_url(
+    value: str | None,
+    query_params: Mapping[str, Any] | None = None,
+) -> str:
     """Normalize a configured route for hashing only, not for display or storage."""
-    if not value:
+    if not value and not isinstance(query_params, Mapping):
         return ""
     try:
-        parts = urlsplit(value)
-        query = sorted(
-            (key, val) for key, val in parse_qsl(parts.query, keep_blank_values=True)
-            if not is_sensitive_key(key) and not re.search(r"key|token|secret|auth|sig|password", key, re.I)
-        )
+        parts = urlsplit(value or "")
+        raw_pairs = list(parse_qsl(parts.query, keep_blank_values=True))
+        if isinstance(query_params, Mapping):
+            for key, val in query_params.items():
+                if isinstance(key, str) and val is not None and not isinstance(val, (dict, list)):
+                    raw_pairs.append((key, str(val)))
+        query = sorted((key, val) for key, val in raw_pairs if not _is_sensitive_query_key(key))
         netloc = parts.netloc.rsplit("@", 1)[-1].lower()
         return urlunsplit((parts.scheme.lower(), netloc, parts.path.rstrip("/"), urlencode(query), ""))
     except ValueError:
         return ""
 
 
-def _probe_base_url_digest(value: str | None) -> str:
-    return hashlib.sha256(_fingerprint_base_url(_clean_optional_str(value)).encode("utf-8")).hexdigest()
+def _probe_base_url_digest(
+    value: str | None,
+    query_params: Mapping[str, Any] | None = None,
+) -> str:
+    return hashlib.sha256(
+        _fingerprint_base_url(_clean_optional_str(value), query_params).encode("utf-8")
+    ).hexdigest()
 
 
 def _redact_config_value(parts: list[str], value: Any) -> Any:
@@ -1162,7 +1178,10 @@ def _collect_providers(
                 "name": _clean_optional_str(pdata.get("name")) or pid,
                 "base_url": redact_url(_clean_optional_str(pdata.get("base_url"))),
                 # Public URLs may lose their entire query during redaction. Pass only a route digest for probes.
-                "probe_base_url_digest": _probe_base_url_digest(pdata.get("base_url")),
+                "probe_base_url_digest": _probe_base_url_digest(
+                    pdata.get("base_url"),
+                    pdata.get("query_params") if isinstance(pdata.get("query_params"), Mapping) else None,
+                ),
                 "wire_api": _clean_optional_str(pdata.get("wire_api")),
                 "requires_openai_auth": bool(pdata.get("requires_openai_auth", False)),
                 "env_key": _clean_optional_str(pdata.get("env_key")),

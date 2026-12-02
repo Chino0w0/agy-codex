@@ -642,6 +642,88 @@ print(json.dumps([installer.get_status(*sys.argv[2:]), installer.start_install(*
                    if arg.startswith("shell_environment_policy.set.GIT_CONFIG_VALUE_")]
         self.assertEqual(entries, [repo.resolve().as_posix(), (repo / ".git").resolve().as_posix()])
 
+    def test_cli_installer_keeps_running_while_detached_install_pid_is_alive(self) -> None:
+        installer = codex_probe.CliInstaller()
+        self.data.mkdir()
+        path = self.data / codex_probe.CLI_INSTALL_STATE_FILENAME
+        dead_owner = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_owner.wait(timeout=5)
+        now = time.time()
+        live_ct = codex_run.get_process_create_time(os.getpid())
+        path.write_text(json.dumps({
+            "status": "running", "owner_pid": dead_owner.pid,
+            "install_pid": os.getpid(), "install_pid_create_time": live_ct,
+            "started_at": now, "updated_at": now, "logs": ["npm running"], "job_id": "detached-1",
+        }), encoding="utf-8")
+        status = installer.get_status(self.home, self.data)
+        self.assertEqual(status["status"], "running")
+        with mock.patch.object(codex_run, "find_npm_bin", side_effect=AssertionError("must not start second install")):
+            second = installer.start_install(self.home, self.data, confirm=True)
+        self.assertTrue(second.get("already_running"))
+        self.assertEqual(second["status"], "running")
+
+        # Once install_pid identity no longer matches (reused PID), recovery marks the stale job failed.
+        path.write_text(json.dumps({
+            "status": "running", "owner_pid": dead_owner.pid,
+            "install_pid": os.getpid(), "install_pid_create_time": 1,
+            "started_at": now, "updated_at": now, "logs": ["stale"], "job_id": "detached-2",
+        }), encoding="utf-8")
+        with mock.patch.object(codex_run, "get_process_create_time", return_value=2):
+            recovered = installer.get_status(self.home, self.data)
+        self.assertEqual(recovered["status"], "failed")
+
+    def test_cli_installer_windows_terminate_cleans_exited_parent_and_closes_stdout(self) -> None:
+        proc = mock.MagicMock()
+        proc.pid = 42424
+        proc.poll.return_value = 0
+        proc.stdout = mock.MagicMock()
+        with (mock.patch.object(codex_probe.os, "name", "nt"),
+              mock.patch.object(codex_run, "terminate_process_tree") as terminate):
+            codex_probe.CliInstaller._terminate(proc)
+        self.assertEqual(terminate.call_args_list, [
+            mock.call(proc, force=True),
+            mock.call(42424, force=True),
+        ])
+        proc.stdout.close.assert_called_once()
+
+    def test_probe_fingerprint_ignores_code_query_and_includes_standalone_query_params(self) -> None:
+        slug = "remote/model"
+        url_a = "https://relay.invalid/v1?deployment=blue&code=secret-code-1"
+        url_b = "https://relay.invalid/v1?deployment=blue&code=secret-code-2"
+        self.assertEqual(codex_catalog.redact_url(url_a), "https://relay.invalid/v1")
+        self.assertEqual(codex_catalog._probe_base_url_digest(url_a), codex_catalog._probe_base_url_digest(url_b))
+
+        def write_cfg(deployment: str, code_val: str) -> None:
+            (self.home / "config.toml").write_text(
+                'model = "default-model"\nmodel_provider = "openai"\n'
+                '[model_providers.relay]\nname = "Relay"\n'
+                'base_url = "https://relay.invalid/v1"\nwire_api = "responses"\n'
+                '[model_providers.relay.query_params]\n'
+                f'deployment = "{deployment}"\ncode = "{code_val}"\n',
+                encoding="utf-8",
+            )
+            codex_catalog.save_workbench_config({
+                "custom_models": [{"slug": slug, "provider": "relay"}],
+                "defaults": {"provider": None},
+            }, self.data)
+
+        write_cfg("blue", "secret-code-1")
+        done = (json.dumps({"type": "turn.completed"}), "", 0, False)
+        with (mock.patch.object(codex_run, "find_codex_bin", return_value="codex"),
+              mock.patch.object(codex_run, "probe_cli_capabilities", return_value=self.capabilities()),
+              mock.patch.object(codex_probe, "_run_probe", return_value=done)):
+            result = codex_probe.probe_model_connectivity(self.home, self.data, model=slug)
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.discovered_state(slug)["status"], "verified")
+        cache_text = (self.data / codex_probe.PROBE_CACHE_FILENAME).read_text(encoding="utf-8")
+        self.assertNotIn("secret-code-1", cache_text)
+        self.assertNotIn("deployment", cache_text)
+        # Rotating sensitive query_params.code keeps verified badge; changing routing query_params invalidates it.
+        write_cfg("blue", "secret-code-2")
+        self.assertEqual(self.discovered_state(slug)["status"], "verified")
+        write_cfg("green", "secret-code-2")
+        self.assertEqual(self.discovered_state(slug)["status"], "untested")
+
 
 if __name__ == "__main__":
     unittest.main()

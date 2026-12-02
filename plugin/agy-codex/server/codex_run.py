@@ -1794,6 +1794,8 @@ class PanelStateSyncer:
             "pid": None,
             "process_create_time": None,
             "owner_instance_id": None,
+            "owner_pid": os.getpid(),
+            "owner_process_create_time": get_process_create_time(os.getpid()),
             "ok": False,
             "status": "running",
             "title": meta.get("title") or derive_short_title(prompt_str, 16),
@@ -1933,8 +1935,13 @@ def run_codex(
             _LOG.warning("Could not roll back the new worktree: %s", worktree["path"])
         raise
     if syncer is not None:
-        syncer.state.update(pid=proc.pid, process_create_time=get_process_create_time(proc.pid),
-                            owner_instance_id=syncer.owner_instance_id)
+        syncer.state.update(
+            pid=proc.pid,
+            process_create_time=get_process_create_time(proc.pid),
+            owner_instance_id=syncer.owner_instance_id,
+            owner_pid=os.getpid(),
+            owner_process_create_time=get_process_create_time(os.getpid()),
+        )
         syncer.write(force=True)
     write_prompt_to_stdin(proc, stdin_prompt)
 

@@ -614,6 +614,28 @@ class TestTelemetry(unittest.TestCase):
             unlink.assert_not_called()
         self.assertEqual(rollout.read_text(encoding="utf-8"), "original")
 
+    def test_private_session_cleanup_refuses_file_identity_swap(self) -> None:
+        catalog = codex_telemetry.codex_catalog
+        sid = "87654321-abcd-1234-beef-123456789012"
+        sessions = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        directory = sessions / "2026"
+        directory.mkdir(parents=True)
+        rollout = directory / f"rollout-{sid}.jsonl"
+        rollout.write_text("original", encoding="utf-8")
+        before = codex_telemetry._unlink_verified_rollout
+
+        def swap_file_before_unlink(child, identity, directories, fd):
+            replacement = child.with_name("replacement.tmp")
+            replacement.write_text("victim", encoding="utf-8")
+            os.replace(replacement, child)
+            # Passing original identity must fail against the newly swapped file object.
+            return before(child, identity, directories, fd)
+
+        with patch.object(codex_telemetry, "_unlink_verified_rollout", side_effect=swap_file_before_unlink) as hook:
+            self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, [sid]), 0)
+            hook.assert_called_once()
+        self.assertEqual(rollout.read_text(encoding="utf-8"), "victim")
+
     def test_partial_status_counted_as_non_done_issue(self) -> None:
         now = time.time()
         plugin_runs = [

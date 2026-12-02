@@ -820,20 +820,112 @@ def _regular_path(path: Path, kind: Any) -> bool:
         return False
 
 
+def _unlink_windows_verified_rollout(
+    child: Path, identity: tuple[int, int], directories: dict[Path, tuple[int, int]],
+) -> bool:
+    """Delete an already-verified Windows file via its open handle to eliminate path-swap TOCTOU."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    class _FILE_BASIC_INFO(ctypes.Structure):
+        _fields_ = [
+            ("CreationTime", ctypes.c_int64),
+            ("LastAccessTime", ctypes.c_int64),
+            ("LastWriteTime", ctypes.c_int64),
+            ("ChangeTime", ctypes.c_int64),
+            ("FileAttributes", wt.DWORD),
+        ]
+
+    class _FILE_ID_INFO(ctypes.Structure):
+        _fields_ = [
+            ("VolumeSerialNumber", ctypes.c_uint64),
+            ("FileId", ctypes.c_ubyte * 16),
+        ]
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wt.DWORD), ("dwHighDateTime", wt.DWORD)]
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wt.DWORD),
+            ("ftCreationTime", _FILETIME),
+            ("ftLastAccessTime", _FILETIME),
+            ("ftLastWriteTime", _FILETIME),
+            ("dwVolumeSerialNumber", wt.DWORD),
+            ("nFileSizeHigh", wt.DWORD),
+            ("nFileSizeLow", wt.DWORD),
+            ("nNumberOfLinks", wt.DWORD),
+            ("nFileIndexHigh", wt.DWORD),
+            ("nFileIndexLow", wt.DWORD),
+        ]
+
+    class _FILE_DISPOSITION_INFO(ctypes.Structure):
+        _fields_ = [("DeleteFile", ctypes.c_ubyte)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wt.HANDLE
+    kernel32.GetFileInformationByHandleEx.argtypes = [wt.HANDLE, wt.DWORD, wt.LPVOID, wt.DWORD]
+    kernel32.GetFileInformationByHandleEx.restype = wt.BOOL
+    kernel32.GetFileInformationByHandle.argtypes = [wt.HANDLE, wt.LPVOID]
+    kernel32.GetFileInformationByHandle.restype = wt.BOOL
+    kernel32.SetFileInformationByHandle.argtypes = [wt.HANDLE, wt.DWORD, wt.LPVOID, wt.DWORD]
+    kernel32.SetFileInformationByHandle.restype = wt.BOOL
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    # DELETE (0x10000) | FILE_READ_ATTRIBUTES (0x80), share all, OPEN_EXISTING (3), FILE_FLAG_OPEN_REPARSE_POINT.
+    handle = kernel32.CreateFileW(os.fsdecode(child), 0x00010000 | 0x00000080, 0x7, None, 3, 0x00200000, None)
+    if handle in (None, 0, invalid_handle):
+        return False
+    try:
+        basic = _FILE_BASIC_INFO()
+        if not kernel32.GetFileInformationByHandleEx(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+            return False
+        # Reject directories (0x10) and reparse points / symlinks (0x400) on the opened object itself.
+        if basic.FileAttributes & (0x00000010 | stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return False
+        file_id = _FILE_ID_INFO()
+        if kernel32.GetFileInformationByHandleEx(handle, 18, ctypes.byref(file_id), ctypes.sizeof(file_id)):
+            opened_identity = (int(file_id.VolumeSerialNumber), int.from_bytes(bytes(file_id.FileId), "little"))
+            if opened_identity != identity:
+                return False
+        else:
+            legacy = _BY_HANDLE_FILE_INFORMATION()
+            if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(legacy)):
+                return False
+            opened_ino = (int(legacy.nFileIndexHigh) << 32) | int(legacy.nFileIndexLow)
+            if int(legacy.dwVolumeSerialNumber) != (identity[0] & 0xFFFFFFFF) or opened_ino != identity[1]:
+                return False
+        if any(_path_identity(path.lstat(), stat.S_ISDIR) != expected for path, expected in directories.items()):
+            return False
+        disp = _FILE_DISPOSITION_INFO(1)
+        return bool(kernel32.SetFileInformationByHandle(handle, 4, ctypes.byref(disp), ctypes.sizeof(disp)))
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _unlink_verified_rollout(
     child: Path, identity: tuple[int, int], directories: dict[Path, tuple[int, int]], dir_fd: int | None,
 ) -> bool:
     """Recheck the file and its full directory chain immediately before deletion."""
+    if not identity[1]:
+        return False
+    if dir_fd is None and os.name == "nt":
+        return _unlink_windows_verified_rollout(child, identity, directories)
     if dir_fd is not None:
         info = os.lstat(child.name, dir_fd=dir_fd)
     else:
         info = child.lstat()
-    if not identity[1] or _path_identity(info, stat.S_ISREG) != identity:
+    if _path_identity(info, stat.S_ISREG) != identity:
         return False
     if any(_path_identity(path.lstat(), stat.S_ISDIR) != expected for path, expected in directories.items()):
         return False
     if dir_fd is not None:
-        # Even if the path is renamed after the check, unlink stays in the verified directory.
+        # POSIX lacks funlink(fd); unlinkat on the pinned dir_fd is the strongest kernel-supported primitive.
         os.unlink(child.name, dir_fd=dir_fd)
     else:
         child.unlink()

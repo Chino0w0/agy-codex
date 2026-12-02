@@ -515,6 +515,8 @@ class RunState:
     pid: int | None = None
     process_create_time: int | str | None = None
     owner_instance_id: str | None = None
+    owner_pid: int | None = None
+    owner_process_create_time: int | str | None = None
     started_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     finished_at: float | None = None
@@ -682,6 +684,8 @@ class RunState:
             "pid": self.pid,
             "process_create_time": self.process_create_time,
             "owner_instance_id": self.owner_instance_id,
+            "owner_pid": self.owner_pid,
+            "owner_process_create_time": self.owner_process_create_time,
             "ok": self.status == "done" and (self.exit_code == 0 or self.exit_code is None),
             "status": self.status,
             "title": self.title or codex_run.derive_short_title(preview or self.prompt, 16),
@@ -803,6 +807,8 @@ class RunManager:
         self.codex_home = codex_home
         self.runs_dir = data_dir / "runs"
         self.owner_instance_id = uuid.uuid4().hex
+        self.owner_pid = os.getpid()
+        self.owner_process_create_time = codex_run.get_process_create_time(self.owner_pid)
         self.storage_error: str | None = None
         try:
             if _data_path_is_link(self.runs_dir):
@@ -965,11 +971,10 @@ class RunManager:
         return codex_run.run_state_lock(self._groups_path, lock_name=".run-lifecycle.lock")
 
     @staticmethod
-    def _persisted_process_identity(data: dict[str, Any]) -> str:
-        pid = data.get("pid")
+    def _pid_identity_status(pid: Any, create_time: Any) -> str:
         if type(pid) is not int or not 0 < pid <= (0xFFFFFFFF if os.name == "nt" else 0x7FFFFFFF):
             return "unverified"
-        identity = codex_run.process_identity_status(pid, data.get("process_create_time"))
+        identity = codex_run.process_identity_status(pid, create_time)
         if identity != "exited":
             return identity
         # The shared boolean liveness probe can also return false on an OS query error.
@@ -991,6 +996,18 @@ class RunManager:
                 pass
         return "unverified"
 
+    @classmethod
+    def _persisted_process_identity(cls, data: dict[str, Any]) -> str:
+        return cls._pid_identity_status(data.get("pid"), data.get("process_create_time"))
+
+    def _owner_process_may_be_alive(self, data: dict[str, Any]) -> bool:
+        owner_pid = data.get("owner_pid")
+        if owner_pid is None:
+            return False  # Legacy snapshots without owner_pid cannot prove a live owning manager.
+        if data.get("owner_instance_id") == self.owner_instance_id:
+            return False  # Same RunManager instance: local worker liveness is authoritative.
+        return self._pid_identity_status(owner_pid, data.get("owner_process_create_time")) not in ("exited", "reused")
+
     def _reconcile_dead_persisted_run(self, rid: str) -> dict[str, Any] | None:
         """Caller holds the lifecycle lock. Never acquire a live worker's lock here."""
         if codex_telemetry.verified_run_directory(self.runs_dir, rid) is None:
@@ -1007,25 +1024,30 @@ class RunManager:
                 return data
         with codex_run.run_state_lock(path):
             self._invalidate_summary(rid)
-            data = self._load_persisted_state(rid)
-            if not data or data.get("status") != "running":
-                return data
-            if self._persisted_process_identity(data) not in ("exited", "reused"):
-                return data
-            if not self._apply_cancellation(data, rid):
+            raw = codex_catalog._read_json_object(path, reject_symlink=True)
+            if not raw:
+                return None
+            if raw.get("status") != "running":
+                return self._load_persisted_state(rid)
+            if self._owner_process_may_be_alive(raw) or self._persisted_process_identity(raw) not in ("exited", "reused"):
+                return self._load_persisted_state(rid)
+            if not self._apply_cancellation(raw, rid):
                 # The actual exit time is unknown. Use the last observed activity for retention.
                 now = time.time()
                 finished_at = max((float(value) for key in ("started_at", "updated_at", "last_activity_at")
-                                   if type(value := data.get(key)) in (int, float) and 0 < value <= now),
+                                   if type(value := raw.get(key)) in (int, float) and 0 < value <= now),
                                   default=min(now, path.stat().st_mtime))
-                data.update(status="error", ok=False, pid=None, process_verified=False, finished_at=finished_at,
-                            updated_at=now, remaining_timeout_sec=None, in_flight_command=None,
-                            error="Process exited unexpectedly.")
-                if type(started_at := data.get("started_at")) in (int, float) and 0 < started_at <= finished_at:
-                    data["duration_sec"] = data["elapsed_sec"] = round(finished_at - started_at, 2)
-            codex_catalog.atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+                raw.update(status="error", ok=False, pid=None, process_verified=False, finished_at=finished_at,
+                           updated_at=now, remaining_timeout_sec=None, in_flight_command=None,
+                           error="Process exited unexpectedly.")
+                if type(started_at := raw.get("started_at")) in (int, float) and 0 < started_at <= finished_at:
+                    raw["duration_sec"] = raw["elapsed_sec"] = round(finished_at - started_at, 2)
+            # Write the full raw snapshot back intact so legacy embedded events and seq are preserved.
+            codex_catalog.atomic_write_text(path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
             self._evict_runs([rid])
-            return data
+            summary = {key: value for key, value in raw.items() if key != "events"}
+            summary["run_id"] = rid
+            return summary
 
     def _has_running_worker(self, rid: str) -> bool:
         # Takes no RunState lock; the worker may hold that lock while waiting on lifecycle storage.
@@ -1151,8 +1173,8 @@ class RunManager:
             try:
                 if path.is_file():
                     return False
-                path.parent.lstat()
-            except FileNotFoundError:
+                path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
                 pass
             except OSError:
                 return False
@@ -1603,6 +1625,9 @@ class RunManager:
                 warnings=warnings,
                 timeout_sec=timeout,
                 idle_timeout_sec=idle_timeout,
+                owner_instance_id=self.owner_instance_id,
+                owner_pid=self.owner_pid,
+                owner_process_create_time=self.owner_process_create_time,
                 log_file=str(log_file),
                 output_file=str(output_file),
             )
@@ -1841,6 +1866,8 @@ class RunManager:
                 state.pid = proc.pid
                 state.process_create_time = codex_run.get_process_create_time(proc.pid)
                 state.owner_instance_id = self.owner_instance_id
+                state.owner_pid = self.owner_pid
+                state.owner_process_create_time = self.owner_process_create_time
                 state.launch_confirmed = True
                 state.updated_at = time.time()
                 self._persist_state(state, force=True)
@@ -2081,9 +2108,12 @@ class RunManager:
                         force_write = True
             if isinstance(info, dict):
                 last = info.get("last_token_usage")
-                if isinstance(last, dict) and any(_positive_int(last.get(key)) for key in ("input_tokens", "total_tokens")):
+                if isinstance(last, dict) and any(
+                    type(last.get(key)) is int and last.get(key) >= 0
+                    for key in (*_USAGE_KEYS, "total_tokens")
+                ):
                     state.last_turn_usage = _usage_snapshot(last)
-                    if (total := _positive_int(last.get("total_tokens"))) is not None:
+                    if type(total := last.get("total_tokens")) is int and total >= 0:
                         state.last_turn_usage["total_tokens"] = total
                     force_write = True
             if isinstance(evt.get("model"), str) and evt["model"].strip():
@@ -2231,7 +2261,7 @@ class RunManager:
             now = time.time()
             identity = self._persisted_process_identity(data)
             data["process_verified"] = identity == "verified"
-            if identity in ("verified", "unverified"):
+            if identity in ("verified", "unverified") or self._owner_process_may_be_alive(data):
                 started_at = data.get("started_at")
                 elapsed = data.get("elapsed_sec")
                 if isinstance(started_at, (int, float)):
@@ -4444,13 +4474,16 @@ class McpServer:
             ))
 
         if name == "start_cli_install":
+            self.manager._require_writable_storage()
             confirm = arguments.get("confirm", False)
             if type(confirm) is not bool:
                 raise ValueError("'confirm' must be a boolean.")
             return self._tool_ok(codex_probe.start_cli_install(chome, ddir, confirm=confirm))
 
         if name == "get_cli_install_status":
-            return self._tool_ok(codex_probe.get_cli_install_status(chome, ddir))
+            return self._tool_ok(codex_probe.get_cli_install_status(
+                chome, ddir, read_only=bool(self.manager.storage_error),
+            ))
 
         if name == "preview_resolved_command":
             preview = codex_run.preview_command_report(
@@ -4511,7 +4544,10 @@ class McpServer:
         )
         version_meta = _runtime_version_meta()
         return {
-            **disc, "doctor": doc, "cli_install": codex_probe.get_cli_install_status(chome, ddir),
+            **disc, "doctor": doc,
+            "cli_install": codex_probe.get_cli_install_status(
+                chome, ddir, read_only=bool(self.manager.storage_error),
+            ),
             **self.manager.persistence_meta(chome, disc["workbench_config"]),
             **version_meta, "plugin_version": version_meta["disk_version"],
             "default_cwd": self.manager.infer_default_cwd(parent_session_id) if parent_session_id else "",

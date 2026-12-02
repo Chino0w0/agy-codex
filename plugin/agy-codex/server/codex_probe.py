@@ -77,7 +77,10 @@ def probe_fingerprint(
     # Discovery can omit the built-in provider when a custom provider is active.
     builtin = {"wire_api": "responses"} if effective_provider == "openai" else {}
     config = next((entry for entry in providers if entry.get("id") == effective_provider), builtin)
-    route = config.get("probe_base_url_digest") or codex_catalog._probe_base_url_digest(config.get("base_url"))
+    route = config.get("probe_base_url_digest") or codex_catalog._probe_base_url_digest(
+        config.get("base_url"),
+        config.get("query_params") if isinstance(config.get("query_params"), Mapping) else None,
+    )
     fields = [model.strip(), effective_provider, route,
               _clean_str(config.get("wire_api")) or "", _clean_str(config.get("env_key")) or ""]
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -393,15 +396,30 @@ def _write_cli_install_state(data_dir: Path, state: dict[str, Any]) -> None:
                                     json.dumps(state, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
 
 
+def _pid_is_still_active(pid: Any, create_time: Any = None) -> bool:
+    if type(pid) is not int or pid <= 0:
+        return False
+    if create_time is not None:
+        return codex_run.process_identity_status(pid, create_time) in ("verified", "unverified")
+    return codex_run.is_pid_alive(pid)
+
+
 def _recover_cli_install_state(data_dir: Path) -> dict[str, Any]:
     """Read and recover an interrupted job while holding the state lock."""
     state = _read_cli_install_state(data_dir)
     if state["status"] == "running":
         now = time.time()
         started_at = state["started_at"]
-        if (type(started_at) not in (int, float) or not now - _CLI_INSTALL_STALE_SEC <= started_at <= now
-                or not codex_run.is_pid_alive(state["owner_pid"])):
-            state.update(ok=False, status="failed", error="上次 CLI 安装进程异常退出或已超时，请重试。")
+        within_window = type(started_at) in (int, float) and now - _CLI_INSTALL_STALE_SEC <= started_at <= now
+        still_active = within_window and (
+            _pid_is_still_active(state.get("owner_pid"), state.get("owner_process_create_time"))
+            or _pid_is_still_active(state.get("install_pid"), state.get("install_pid_create_time"))
+        )
+        if not still_active:
+            state.update(
+                ok=False, status="failed", install_pid=None, install_pid_create_time=None,
+                error="上次 CLI 安装进程异常退出或已超时，请重试。",
+            )
             _write_cli_install_state(data_dir, state)
     return state
 
@@ -467,8 +485,15 @@ class CliInstaller:
             previous = _recover_cli_install_state(ddir)
             if previous["status"] == "running":
                 return {**_cli_install_snapshot(previous), "already_running": True}
-            state = {**_CLI_INSTALL_IDLE, "logs": [], "started_at": time.time(),
-                     "owner_pid": os.getpid(), "job_id": uuid.uuid4().hex}
+            owner_pid = os.getpid()
+            state = {
+                **_CLI_INSTALL_IDLE, "logs": [], "started_at": time.time(),
+                "owner_pid": owner_pid,
+                "owner_process_create_time": codex_run.get_process_create_time(owner_pid),
+                "install_pid": None,
+                "install_pid_create_time": None,
+                "job_id": uuid.uuid4().hex,
+            }
             npm_bin = codex_run.find_npm_bin()
             if not npm_bin:
                 state.update(ok=False, status="failed", error="未检测到 npm，请先安装 Node.js (https://nodejs.org/) 后重试。")
@@ -484,7 +509,11 @@ class CliInstaller:
                 _write_cli_install_state(ddir, state)
             return _cli_install_snapshot(state)
 
-    def get_status(self, codex_home: Path | str | None, data_dir: Path | str | None) -> dict[str, Any]:
+    def get_status(
+        self, codex_home: Path | str | None, data_dir: Path | str | None, *, read_only: bool = False,
+    ) -> dict[str, Any]:
+        if read_only:
+            return {**_CLI_INSTALL_IDLE, "logs": []}
         ddir = codex_run.get_plugin_data_dir(data_dir).absolute()
         _assert_safe_cache_paths(ddir, CLI_INSTALL_STATE_FILENAME, _CLI_INSTALL_LOCK_FILENAME)
         # A status request before any install should not create an unclaimed data directory.
@@ -576,6 +605,14 @@ class CliInstaller:
             secrets = sorted(_env_secrets(env), key=len, reverse=True)
             tail = _InstallLogTail(secrets)
             proc = _launch_cli_install(npm_bin, env)
+            install_pid = proc.pid if type(getattr(proc, "pid", None)) is int and proc.pid > 0 else None
+            install_create_time = codex_run.get_process_create_time(install_pid) if install_pid is not None else None
+            if not self._publish(
+                data_dir, job_id,
+                install_pid=install_pid, install_pid_create_time=install_create_time,
+            ):
+                self._terminate(proc)
+                return
             exit_code = self._capture_output(proc, tail, data_dir, job_id, deadline)
             state["exit_code"] = exit_code
             if exit_code == 0:
@@ -594,12 +631,18 @@ class CliInstaller:
             if proc is not None:
                 self._terminate(proc)
         finally:
-            self._publish(data_dir, job_id, logs=list(tail.lines), **state)
+            self._publish(data_dir, job_id, install_pid=None, install_pid_create_time=None,
+                          logs=list(tail.lines), **state)
 
     @staticmethod
     def _terminate(proc: subprocess.Popen[bytes]) -> None:
         try:
+            already_exited = os.name == "nt" and proc.poll() is not None
             codex_run.terminate_process_tree(proc, force=True)
+            if already_exited and type(getattr(proc, "pid", None)) is int and proc.pid > 0:
+                # On Windows, terminate_process_tree(Popen) skips taskkill once the parent shim exits,
+                # even when descendants still hold the inherited stdout pipe open.
+                codex_run.terminate_process_tree(proc.pid, force=True)
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             try:
@@ -609,6 +652,12 @@ class CliInstaller:
                 pass
         except OSError:
             pass
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
 
 
 _CLI_INSTALLER = CliInstaller()
@@ -620,5 +669,7 @@ def start_cli_install(
     return _CLI_INSTALLER.start_install(codex_home, data_dir, confirm=confirm)
 
 
-def get_cli_install_status(codex_home: Path | str | None, data_dir: Path | str | None) -> dict[str, Any]:
-    return _CLI_INSTALLER.get_status(codex_home, data_dir)
+def get_cli_install_status(
+    codex_home: Path | str | None, data_dir: Path | str | None, *, read_only: bool = False,
+) -> dict[str, Any]:
+    return _CLI_INSTALLER.get_status(codex_home, data_dir, read_only=read_only)
