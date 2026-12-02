@@ -2110,7 +2110,7 @@ class RunManager:
                 last = info.get("last_token_usage")
                 if isinstance(last, dict) and any(
                     type(last.get(key)) is int and last.get(key) >= 0
-                    for key in (*_USAGE_KEYS, "total_tokens")
+                    for key in ("input_tokens", "total_tokens")
                 ):
                     state.last_turn_usage = _usage_snapshot(last)
                     if type(total := last.get("total_tokens")) is int and total >= 0:

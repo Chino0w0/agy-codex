@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -396,6 +397,12 @@ def _write_cli_install_state(data_dir: Path, state: dict[str, Any]) -> None:
                                     json.dumps(state, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
 
 
+def _pid_is_verified_alive(pid: Any, create_time: Any) -> bool:
+    if type(pid) is not int or pid <= 0 or create_time is None:
+        return False
+    return codex_run.process_identity_status(pid, create_time) == "verified"
+
+
 def _pid_is_still_active(pid: Any, create_time: Any = None) -> bool:
     if type(pid) is not int or pid <= 0:
         return False
@@ -410,10 +417,16 @@ def _recover_cli_install_state(data_dir: Path) -> dict[str, Any]:
     if state["status"] == "running":
         now = time.time()
         started_at = state["started_at"]
+        # Never mark a kernel-verified live install subprocess failed or start a duplicate global npm install.
+        install_verified = _pid_is_verified_alive(
+            state.get("install_pid"), state.get("install_pid_create_time"),
+        )
         within_window = type(started_at) in (int, float) and now - _CLI_INSTALL_STALE_SEC <= started_at <= now
-        still_active = within_window and (
-            _pid_is_still_active(state.get("owner_pid"), state.get("owner_process_create_time"))
-            or _pid_is_still_active(state.get("install_pid"), state.get("install_pid_create_time"))
+        still_active = install_verified or (
+            within_window and (
+                _pid_is_still_active(state.get("owner_pid"), state.get("owner_process_create_time"))
+                or _pid_is_still_active(state.get("install_pid"), state.get("install_pid_create_time"))
+            )
         )
         if not still_active:
             state.update(
@@ -458,14 +471,133 @@ class _InstallLogTail:
         return changed
 
 
+_WINDOWS_JOBS_LOCK = threading.Lock()
+_WINDOWS_INSTALL_JOBS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+
+
+def _win32_job_api() -> Any | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+    import ctypes.wintypes as wt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wt.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [wt.HANDLE, wt.DWORD, wt.LPVOID, wt.DWORD]
+    kernel32.SetInformationJobObject.restype = wt.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wt.BOOL
+    kernel32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
+    kernel32.TerminateJobObject.restype = wt.BOOL
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+    return kernel32
+
+
+def _attach_windows_job(proc: Any) -> int | None:
+    """Bind a Windows subprocess tree to a KILL_ON_JOB_CLOSE Job Object so descendants survive no timeout or exit."""
+    if os.name != "nt":
+        return None
+    raw_handle = getattr(proc, "_handle", None)
+    if not isinstance(raw_handle, int) or raw_handle <= 0:
+        return None
+    with _WINDOWS_JOBS_LOCK:
+        if existing := _WINDOWS_INSTALL_JOBS.get(proc):
+            return existing
+    import ctypes
+    import ctypes.wintypes as wt
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wt.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wt.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wt.DWORD),
+            ("SchedulingClass", wt.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = _win32_job_api()
+    if kernel32 is None:
+        return None
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    try:
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(job)
+            return None
+        if not kernel32.AssignProcessToJobObject(job, int(raw_handle)):
+            kernel32.CloseHandle(job)
+            return None
+    except OSError:
+        kernel32.CloseHandle(job)
+        return None
+    with _WINDOWS_JOBS_LOCK:
+        _WINDOWS_INSTALL_JOBS[proc] = int(job)
+    return int(job)
+
+
+def _terminate_windows_job(proc: Any) -> bool:
+    with _WINDOWS_JOBS_LOCK:
+        job = _WINDOWS_INSTALL_JOBS.pop(proc, None)
+    if not job:
+        return False
+    kernel32 = _win32_job_api()
+    if kernel32 is None:
+        return False
+    try:
+        return bool(kernel32.TerminateJobObject(job, 1))
+    finally:
+        kernel32.CloseHandle(job)
+
+
+def _close_windows_job(proc: Any) -> None:
+    with _WINDOWS_JOBS_LOCK:
+        job = _WINDOWS_INSTALL_JOBS.pop(proc, None)
+    if not job:
+        return
+    kernel32 = _win32_job_api()
+    if kernel32 is not None:
+        kernel32.CloseHandle(job)
+
+
 def _launch_cli_install(npm_bin: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
     kwargs = codex_run._silent_subprocess_kwargs()
     if os.name != "nt":
         kwargs["start_new_session"] = True
-    return subprocess.Popen(
+    proc = subprocess.Popen(
         [npm_bin, "install", "-g", "@openai/codex@latest"], shell=False, env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, **kwargs,
     )
+    _attach_windows_job(proc)
+    return proc
 
 
 class CliInstaller:
@@ -604,15 +736,16 @@ class CliInstaller:
             env = codex_run.build_exec_env()
             secrets = sorted(_env_secrets(env), key=len, reverse=True)
             tail = _InstallLogTail(secrets)
-            proc = _launch_cli_install(npm_bin, env)
-            install_pid = proc.pid if type(getattr(proc, "pid", None)) is int and proc.pid > 0 else None
-            install_create_time = codex_run.get_process_create_time(install_pid) if install_pid is not None else None
-            if not self._publish(
-                data_dir, job_id,
-                install_pid=install_pid, install_pid_create_time=install_create_time,
-            ):
-                self._terminate(proc)
-                return
+            with _cli_install_lock(data_dir):
+                current = _read_cli_install_state(data_dir)
+                if current.get("job_id") != job_id or current["status"] != "running":
+                    return
+                proc = _launch_cli_install(npm_bin, env)
+                _attach_windows_job(proc)
+                install_pid = proc.pid if type(getattr(proc, "pid", None)) is int and proc.pid > 0 else None
+                install_create_time = codex_run.get_process_create_time(install_pid) if install_pid is not None else None
+                current.update(install_pid=install_pid, install_pid_create_time=install_create_time)
+                _write_cli_install_state(data_dir, current)
             exit_code = self._capture_output(proc, tail, data_dir, job_id, deadline)
             state["exit_code"] = exit_code
             if exit_code == 0:
@@ -631,6 +764,8 @@ class CliInstaller:
             if proc is not None:
                 self._terminate(proc)
         finally:
+            if proc is not None:
+                _close_windows_job(proc)
             self._publish(data_dir, job_id, install_pid=None, install_pid_create_time=None,
                           logs=list(tail.lines), **state)
 
@@ -639,9 +774,8 @@ class CliInstaller:
         try:
             already_exited = os.name == "nt" and proc.poll() is not None
             codex_run.terminate_process_tree(proc, force=True)
-            if already_exited and type(getattr(proc, "pid", None)) is int and proc.pid > 0:
-                # On Windows, terminate_process_tree(Popen) skips taskkill once the parent shim exits,
-                # even when descendants still hold the inherited stdout pipe open.
+            killed_via_job = _terminate_windows_job(proc)
+            if not killed_via_job and already_exited and type(getattr(proc, "pid", None)) is int and proc.pid > 0:
                 codex_run.terminate_process_tree(proc.pid, force=True)
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -652,12 +786,6 @@ class CliInstaller:
                 pass
         except OSError:
             pass
-        finally:
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
 
 
 _CLI_INSTALLER = CliInstaller()

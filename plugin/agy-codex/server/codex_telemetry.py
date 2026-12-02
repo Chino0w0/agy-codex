@@ -823,7 +823,7 @@ def _regular_path(path: Path, kind: Any) -> bool:
 def _unlink_windows_verified_rollout(
     child: Path, identity: tuple[int, int], directories: dict[Path, tuple[int, int]],
 ) -> bool:
-    """Delete an already-verified Windows file via its open handle to eliminate path-swap TOCTOU."""
+    """Pin the approved Windows session subtree and delete the verified file via its open handle."""
     import ctypes
     import ctypes.wintypes as wt
 
@@ -871,41 +871,104 @@ def _unlink_windows_verified_rollout(
     kernel32.GetFileInformationByHandleEx.restype = wt.BOOL
     kernel32.GetFileInformationByHandle.argtypes = [wt.HANDLE, wt.LPVOID]
     kernel32.GetFileInformationByHandle.restype = wt.BOOL
+    kernel32.GetFinalPathNameByHandleW.argtypes = [wt.HANDLE, wt.LPWSTR, wt.DWORD, wt.DWORD]
+    kernel32.GetFinalPathNameByHandleW.restype = wt.DWORD
     kernel32.SetFileInformationByHandle.argtypes = [wt.HANDLE, wt.DWORD, wt.LPVOID, wt.DWORD]
     kernel32.SetFileInformationByHandle.restype = wt.BOOL
     kernel32.CloseHandle.argtypes = [wt.HANDLE]
     kernel32.CloseHandle.restype = wt.BOOL
 
     invalid_handle = ctypes.c_void_p(-1).value
-    # DELETE (0x10000) | FILE_READ_ATTRIBUTES (0x80), share all, OPEN_EXISTING (3), FILE_FLAG_OPEN_REPARSE_POINT.
-    handle = kernel32.CreateFileW(os.fsdecode(child), 0x00010000 | 0x00000080, 0x7, None, 3, 0x00200000, None)
-    if handle in (None, 0, invalid_handle):
-        return False
-    try:
+    dir_flag = 0x00000010
+
+    def _handle_attrs(handle: Any) -> int | None:
         basic = _FILE_BASIC_INFO()
         if not kernel32.GetFileInformationByHandleEx(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
-            return False
-        # Reject directories (0x10) and reparse points / symlinks (0x400) on the opened object itself.
-        if basic.FileAttributes & (0x00000010 | stat.FILE_ATTRIBUTE_REPARSE_POINT):
-            return False
+            return None
+        return int(basic.FileAttributes)
+
+    def _handle_matches_identity(handle: Any, expected: tuple[int, int]) -> bool:
+        # Python 3.12+ populates st_dev from 64-bit FileIdInfo.VolumeSerialNumber;
+        # Python 3.11 populates st_dev from 32-bit BY_HANDLE_FILE_INFORMATION.dwVolumeSerialNumber.
         file_id = _FILE_ID_INFO()
         if kernel32.GetFileInformationByHandleEx(handle, 18, ctypes.byref(file_id), ctypes.sizeof(file_id)):
-            opened_identity = (int(file_id.VolumeSerialNumber), int.from_bytes(bytes(file_id.FileId), "little"))
-            if opened_identity != identity:
+            vol64 = int(file_id.VolumeSerialNumber)
+            ino128 = int.from_bytes(bytes(file_id.FileId), "little")
+            if (vol64, ino128) == expected:
+                return True
+        legacy = _BY_HANDLE_FILE_INFORMATION()
+        if kernel32.GetFileInformationByHandle(handle, ctypes.byref(legacy)):
+            legacy_ino = (int(legacy.nFileIndexHigh) << 32) | int(legacy.nFileIndexLow)
+            if (int(legacy.dwVolumeSerialNumber), legacy_ino) == expected:
+                return True
+        return False
+
+    def _final_path(handle: Any) -> str:
+        buf = ctypes.create_unicode_buffer(1024)
+        length = int(kernel32.GetFinalPathNameByHandleW(handle, buf, len(buf), 0))
+        if length >= len(buf):
+            buf = ctypes.create_unicode_buffer(length + 1)
+            length = int(kernel32.GetFinalPathNameByHandleW(handle, buf, len(buf), 0))
+        return buf.value if length > 0 else ""
+
+    dir_items = list(directories.items())
+    if not dir_items or dir_items[-1][0] != child.parent:
+        return False
+    # Pin directories from the private sessions root down to child.parent without FILE_SHARE_DELETE (0x3)
+    # so no directory in the approved subtree or the file itself can be renamed/moved during verification.
+    pin_start = next((idx for idx, (path, _) in enumerate(dir_items) if path.name == "sessions"), len(dir_items) - 1)
+    pinned_handles: list[tuple[Path, Any, str]] = []
+    file_handle = None
+    try:
+        for path, expected in dir_items[pin_start:]:
+            # FILE_READ_ATTRIBUTES (0x80), share read|write only (0x3), OPEN_EXISTING (3),
+            # FILE_FLAG_BACKUP_SEMANTICS (0x02000000) | FILE_FLAG_OPEN_REPARSE_POINT (0x00200000).
+            dh = kernel32.CreateFileW(os.fsdecode(path), 0x00000080, 0x3, None, 3, 0x02200000, None)
+            if dh in (None, 0, invalid_handle):
                 return False
-        else:
-            legacy = _BY_HANDLE_FILE_INFORMATION()
-            if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(legacy)):
+            attrs = _handle_attrs(dh)
+            if attrs is None or not (attrs & dir_flag) or (attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                kernel32.CloseHandle(dh)
                 return False
-            opened_ino = (int(legacy.nFileIndexHigh) << 32) | int(legacy.nFileIndexLow)
-            if int(legacy.dwVolumeSerialNumber) != (identity[0] & 0xFFFFFFFF) or opened_ino != identity[1]:
+            if not _handle_matches_identity(dh, expected):
+                kernel32.CloseHandle(dh)
                 return False
-        if any(_path_identity(path.lstat(), stat.S_ISDIR) != expected for path, expected in directories.items()):
+            fp = _final_path(dh)
+            if not fp:
+                kernel32.CloseHandle(dh)
+                return False
+            if pinned_handles:
+                prev_fp = pinned_handles[-1][2]
+                if os.path.normcase(fp) != os.path.normcase(prev_fp.rstrip("\\") + "\\" + path.name):
+                    kernel32.CloseHandle(dh)
+                    return False
+            pinned_handles.append((path, dh, fp))
+
+        # DELETE (0x10000) | FILE_READ_ATTRIBUTES (0x80), share read|write only (0x3),
+        # OPEN_EXISTING (3), FILE_FLAG_OPEN_REPARSE_POINT (0x00200000).
+        file_handle = kernel32.CreateFileW(os.fsdecode(child), 0x00010000 | 0x00000080, 0x3, None, 3, 0x00200000, None)
+        if file_handle in (None, 0, invalid_handle):
+            file_handle = None
+            return False
+        attrs = _handle_attrs(file_handle)
+        if attrs is None or (attrs & (dir_flag | stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            return False
+        if not _handle_matches_identity(file_handle, identity):
+            return False
+        file_fp = _final_path(file_handle)
+        parent_fp = pinned_handles[-1][2]
+        if not file_fp or os.path.normcase(file_fp) != os.path.normcase(parent_fp.rstrip("\\") + "\\" + child.name):
+            return False
+        if any(_path_identity(path.lstat(), stat.S_ISDIR) != expected for path, expected in dir_items):
             return False
         disp = _FILE_DISPOSITION_INFO(1)
-        return bool(kernel32.SetFileInformationByHandle(handle, 4, ctypes.byref(disp), ctypes.sizeof(disp)))
+        return bool(kernel32.SetFileInformationByHandle(file_handle, 4, ctypes.byref(disp), ctypes.sizeof(disp)))
     finally:
-        kernel32.CloseHandle(handle)
+        # Close file handle first so the disposition delete executes while parent directories remain pinned.
+        if file_handle is not None:
+            kernel32.CloseHandle(file_handle)
+        for _, dh, _ in reversed(pinned_handles):
+            kernel32.CloseHandle(dh)
 
 
 def _unlink_verified_rollout(

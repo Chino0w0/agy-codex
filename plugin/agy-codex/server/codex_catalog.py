@@ -681,7 +681,7 @@ def is_sensitive_key(key_path: str) -> bool:
 
 
 _SENSITIVE_QUERY_KEY_RE = re.compile(
-    r"key|token|secret|password|passwd|credential|signature|(?:^|[-_])(?:sig|code|auth)(?:$|[-_])",
+    r"key|token|secret|password|passwd|credential|signature|oauth|verifier|(?:^|[-_])(?:sig|code|auth)(?:$|[-_])",
     re.I,
 )
 

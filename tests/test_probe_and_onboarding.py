@@ -662,6 +662,21 @@ print(json.dumps([installer.get_status(*sys.argv[2:]), installer.start_install(*
         self.assertTrue(second.get("already_running"))
         self.assertEqual(second["status"], "running")
 
+        # Even past the stale TTL (>360s), a kernel-verified live install_pid must remain running.
+        path.write_text(json.dumps({
+            "status": "running", "owner_pid": None,
+            "install_pid": os.getpid(), "install_pid_create_time": live_ct,
+            "started_at": now - codex_probe._CLI_INSTALL_STALE_SEC - 10,
+            "updated_at": now - codex_probe._CLI_INSTALL_STALE_SEC - 10,
+            "logs": ["long download"], "job_id": "detached-long",
+        }), encoding="utf-8")
+        long_status = installer.get_status(self.home, self.data)
+        self.assertEqual(long_status["status"], "running")
+        with mock.patch.object(codex_run, "find_npm_bin", side_effect=AssertionError("must not start duplicate install")):
+            dup = installer.start_install(self.home, self.data, confirm=True)
+        self.assertTrue(dup.get("already_running"))
+        self.assertEqual(dup["status"], "running")
+
         # Once install_pid identity no longer matches (reused PID), recovery marks the stale job failed.
         path.write_text(json.dumps({
             "status": "running", "owner_pid": dead_owner.pid,
@@ -672,25 +687,64 @@ print(json.dumps([installer.get_status(*sys.argv[2:]), installer.start_install(*
             recovered = installer.get_status(self.home, self.data)
         self.assertEqual(recovered["status"], "failed")
 
-    def test_cli_installer_windows_terminate_cleans_exited_parent_and_closes_stdout(self) -> None:
-        proc = mock.MagicMock()
-        proc.pid = 42424
-        proc.poll.return_value = 0
-        proc.stdout = mock.MagicMock()
-        with (mock.patch.object(codex_probe.os, "name", "nt"),
-              mock.patch.object(codex_run, "terminate_process_tree") as terminate):
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object descendant cleanup")
+    def test_cli_installer_windows_job_kills_descendant_after_shim_exits(self) -> None:
+        shim_code = (
+            "import subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(15)']); "
+            "print(p.pid, flush=True)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", shim_code],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
+            **codex_run._silent_subprocess_kwargs(),
+        )
+        child_pid = None
+        try:
+            self.assertIsNotNone(codex_probe._attach_windows_job(proc))
+            assert proc.stdout is not None
+            child_pid = int(proc.stdout.readline().decode("utf-8").strip())
+            proc.wait(timeout=5)
+            self.assertEqual(proc.returncode, 0)
+            self.assertTrue(codex_run.is_pid_alive(child_pid))
+
+            reader_done = threading.Event()
+
+            def drain_stdout() -> None:
+                try:
+                    assert proc.stdout is not None
+                    while proc.stdout.read(4096):
+                        pass
+                finally:
+                    reader_done.set()
+
+            reader = threading.Thread(target=drain_stdout, daemon=True)
+            reader.start()
+            time.sleep(0.05)
+
+            started = time.monotonic()
             codex_probe.CliInstaller._terminate(proc)
-        self.assertEqual(terminate.call_args_list, [
-            mock.call(proc, force=True),
-            mock.call(42424, force=True),
-        ])
-        proc.stdout.close.assert_called_once()
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.5)
+            self.assertTrue(reader_done.wait(timeout=1.5), "blocked stdout reader did not unblock promptly")
+            deadline = time.monotonic() + 1.5
+            while codex_run.is_pid_alive(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(codex_run.is_pid_alive(child_pid))
+        finally:
+            codex_probe._close_windows_job(proc)
+            if child_pid and codex_run.is_pid_alive(child_pid):
+                codex_run.terminate_process_tree(child_pid, force=True)
+            if proc.stdout is not None:
+                proc.stdout.close()
 
     def test_probe_fingerprint_ignores_code_query_and_includes_standalone_query_params(self) -> None:
         slug = "remote/model"
-        url_a = "https://relay.invalid/v1?deployment=blue&code=secret-code-1"
-        url_b = "https://relay.invalid/v1?deployment=blue&code=secret-code-2"
+        url_a = "https://relay.invalid/v1?deployment=blue&code=secret-code-1&oauth_verifier=ver-1"
+        url_b = "https://relay.invalid/v1?deployment=blue&code=secret-code-2&oauth_verifier=ver-2"
         self.assertEqual(codex_catalog.redact_url(url_a), "https://relay.invalid/v1")
+        self.assertEqual(codex_catalog.redact_url("https://relay.invalid/v1?deployment=blue&oauth_verifier=ver-1"),
+                         "https://relay.invalid/v1")
         self.assertEqual(codex_catalog._probe_base_url_digest(url_a), codex_catalog._probe_base_url_digest(url_b))
 
         def write_cfg(deployment: str, code_val: str) -> None:

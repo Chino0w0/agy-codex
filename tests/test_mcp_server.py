@@ -2271,6 +2271,11 @@ class TestMcpServerAndRunner(unittest.TestCase):
             "context_window": 200, "last_token_usage": {"input_tokens": 100, "total_tokens": 120},
         }}})
         self.assertEqual((state.context_tokens, state.context_usage_pct), (100, 50.0))
+        # Output-only events do not report input/total context occupancy and must preserve the last known value.
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "last_token_usage": {"output_tokens": 7},
+        }}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (100, 50.0))
         self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
             "last_token_usage": {"input_tokens": 0, "total_tokens": 0},
         }}})
