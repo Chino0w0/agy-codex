@@ -532,12 +532,17 @@ def _resume_windows_process_threads(pid: int) -> bool:
             while True:
                 if int(entry.th32OwnerProcessID) == pid:
                     th = kernel32.OpenThread(0x0002, False, int(entry.th32ThreadID))  # THREAD_SUSPEND_RESUME
-                    if th:
-                        try:
-                            if int(kernel32.ResumeThread(th)) != 0xFFFFFFFF:
-                                resumed += 1
-                        finally:
-                            kernel32.CloseHandle(th)
+                    if not th:
+                        return False
+                    try:
+                        prev_count = int(kernel32.ResumeThread(th))
+                    finally:
+                        kernel32.CloseHandle(th)
+                    # prev_count == 0xFFFFFFFF is an error; prev_count > 1 means the thread remains suspended.
+                    if prev_count == 0xFFFFFFFF or prev_count > 1:
+                        return False
+                    if prev_count == 1:
+                        resumed += 1
                 if not kernel32.Thread32Next(snap, ctypes.byref(entry)):
                     break
     finally:

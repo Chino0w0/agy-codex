@@ -742,6 +742,34 @@ print(json.dumps([installer.get_status(*sys.argv[2:]), installer.start_install(*
                 codex_probe._launch_popen_in_windows_job([sys.executable, "-B", "-c", marker_code])
         self.assertFalse(marker.exists())
 
+        # _resume_windows_process_threads must reject still-suspended counts (>1), errors (0xFFFFFFFF), and OpenThread failures.
+        for label, returns, expected in (
+            ("single-resumed", [1], True),
+            ("still-suspended", [2], False),
+            ("error-not-masked-by-zero", [0xFFFFFFFF, 0], False),
+            ("only-zero-not-suspended", [0], False),
+        ):
+            with self.subTest(label=label):
+                fake_k32 = mock.MagicMock()
+                fake_k32.CreateToolhelp32Snapshot.return_value = 99
+                idx = {"n": 0}
+
+                def _fill(snap, ptr):
+                    import ctypes as _ct
+                    ent = _ct.cast(ptr, _ct.POINTER(_ct.c_uint32 * 4)).contents
+                    ent[2] = 100 + idx["n"]  # th32ThreadID
+                    ent[3] = 4242            # th32OwnerProcessID
+                    idx["n"] += 1
+                    return 1
+
+                fake_k32.Thread32First.side_effect = _fill
+                fake_k32.Thread32Next.side_effect = lambda s, p: _fill(s, p) if idx["n"] < len(returns) else 0
+                fake_k32.OpenThread.return_value = 55
+                fake_k32.ResumeThread.side_effect = list(returns)
+                with mock.patch.object(codex_probe, "_win32_job_api", return_value=fake_k32):
+                    self.assertIs(codex_probe._resume_windows_process_threads(4242), expected)
+                fake_k32.CloseHandle.assert_any_call(99)
+
     def test_probe_fingerprint_ignores_code_query_and_includes_standalone_query_params(self) -> None:
         slug = "remote/model"
         url_a = "https://relay.invalid/v1?deployment=blue&code=secret-code-1&oauth_verifier=ver-1"
