@@ -1,6 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
 import type {
+  ActiveSessionSummary,
   CatalogModel,
   CliInstallStatus,
   DoctorReport,
@@ -25,7 +26,7 @@ import type {
 import { buildThreadGroups, createClientRequestId, escapeHtml, formatDuration, getRunShortTitle, groupHead, groupRunning, MAX_RUN_IMAGES, renderCodexToggleButton, runThreadId } from "./utils";
 import { renderHistoryView, visibleHistorySessions, type HistoryFilter } from "./views/history";
 import { isBuiltinPreset, isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning, visibleCatalogModels } from "./views/models";
-import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher } from "./views/monitor";
+import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, renderScopeSelectOptions } from "./views/monitor";
 import { renderStatsView } from "./views/stats";
 import { canFollowup, renderTraceView, type FollowupDraft, type TraceViewState, type TransitionFeedback } from "./views/trace";
 import { UI_VERSION } from "./version";
@@ -124,8 +125,13 @@ let activeRunsCount = 0;
 let globalActiveRuns = 0;
 let totalUnclosedRuns = 0;
 let otherSessionsRuns = 0;
+let activeSessions: ActiveSessionSummary[] = [];
+let latestSessionId: string | null = null;
+let latestSessionTitle: string | null = null;
 let scopeSessionId: string | null = null;
+let scopeSessionTitle: string | null = null;
 let scopeMode: "session" | "all" = "all";
+let scopePinnedByUser = false;
 let closed24hCount = 0;
 let newArchiveBadge = false;
 let maxConcurrentRuns = 5;
@@ -579,11 +585,15 @@ function activeScopeParentSessionId(): string | undefined {
 }
 
 function getMonitorScopeInfo() {
+  const matched = scopeSessionId ? activeSessions.find((s) => s.session_id === scopeSessionId) : undefined;
   return {
     sessionId: scopeSessionId,
+    sessionTitle: matched?.title || scopeSessionTitle || (scopeSessionId && scopeSessionId === latestSessionId ? latestSessionTitle : null),
     mode: scopeMode,
     otherSessionsRuns,
     totalUnclosedRuns,
+    sessions: activeSessions,
+    latestSessionId,
   };
 }
 
@@ -602,7 +612,8 @@ function computeMonitorSnapshotSig(): string {
     })
     .join(",");
   const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}:${g.pinned}:${g.total_tokens}:${g.total_duration_sec}`).join(",");
-  return `${runsSig}|g=${groupSig}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
+  const sessSig = activeSessions.map((s) => `${s.session_id}:${s.group_count}:${s.running_count}:${s.title}`).join(",");
+  return `${runsSig}|g=${groupSig}|sess=${sessSig}|ls=${latestSessionId ?? ""}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
 }
 
 async function fetchIncrementalEvents(): Promise<void> {
@@ -687,30 +698,33 @@ async function fetchHistoryLiveMetrics(): Promise<void> {
   }
 }
 
-function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configReadSeq?: number): void {
-  if (Array.isArray(data.runs)) {
-    panelRuns = data.runs;
-    monitorServerGroups = data.groups;
+function clearMonitorForScopeSwitch(): void {
+  narrowPickerOpen = false;
+  monitorRunMutationSeq++;
+  panelRuns = [];
+  monitorServerGroups = undefined;
+  activeRunsCount = 0;
+  otherSessionsRuns = 0;
+  resetMonitorSelection(null, null);
+}
+
+function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configReadSeq?: number): boolean {
+  if (Array.isArray(data.active_sessions)) {
+    activeSessions = data.active_sessions;
   }
-  if (typeof data.active_runs === "number") {
-    activeRunsCount = data.active_runs;
-  } else if (Array.isArray(data.runs)) {
-    activeRunsCount = data.runs.filter((r) => r.status === "running").length;
+  if ("latest_session_id" in data) {
+    latestSessionId = typeof data.latest_session_id === "string" && data.latest_session_id.trim()
+      ? data.latest_session_id.trim() : null;
+  }
+  if ("latest_session_title" in data) {
+    latestSessionTitle = typeof data.latest_session_title === "string" && data.latest_session_title.trim()
+      ? data.latest_session_title.trim() : null;
   }
   if (typeof data.global_active_runs === "number") {
     globalActiveRuns = data.global_active_runs;
-  } else if (scopeMode === "all") {
-    globalActiveRuns = activeRunsCount;
   }
   if (typeof data.total_unclosed_runs === "number") {
     totalUnclosedRuns = data.total_unclosed_runs;
-  } else if (scopeMode === "all") {
-    totalUnclosedRuns = panelRuns.length;
-  }
-  if (typeof data.other_sessions_runs === "number") {
-    otherSessionsRuns = data.other_sessions_runs;
-  } else if (scopeMode === "all") {
-    otherSessionsRuns = 0;
   }
   if (typeof data.closed_24h_count === "number") {
     closed24hCount = data.closed_24h_count;
@@ -724,6 +738,39 @@ function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configRea
   if ("retention_hours" in data && typeof data.retention_hours === "number") {
     retentionHours = data.retention_hours;
   }
+  if (isSidecarSurface && !scopePinnedByUser && latestSessionId && latestSessionId !== scopeSessionId) {
+    scopeSessionId = latestSessionId;
+    scopeSessionTitle = latestSessionTitle ?? activeSessions.find((s) => s.session_id === latestSessionId)?.title ?? null;
+    scopeMode = "session";
+    // Discard runs belonging to the previous scope before re-fetching for the newly active conversation.
+    clearMonitorForScopeSwitch();
+    return true;
+  }
+  if (scopeSessionId) {
+    const matched = activeSessions.find((s) => s.session_id === scopeSessionId);
+    if (matched?.title) scopeSessionTitle = matched.title;
+  }
+  if (Array.isArray(data.runs)) {
+    panelRuns = data.runs;
+    monitorServerGroups = data.groups;
+  }
+  if (typeof data.active_runs === "number") {
+    activeRunsCount = data.active_runs;
+  } else if (Array.isArray(data.runs)) {
+    activeRunsCount = data.runs.filter((r) => r.status === "running").length;
+  }
+  if (typeof data.global_active_runs !== "number" && scopeMode === "all") {
+    globalActiveRuns = activeRunsCount;
+  }
+  if (typeof data.total_unclosed_runs !== "number" && scopeMode === "all") {
+    totalUnclosedRuns = panelRuns.length;
+  }
+  if (typeof data.other_sessions_runs === "number") {
+    otherSessionsRuns = data.other_sessions_runs;
+  } else if (scopeMode === "all") {
+    otherSessionsRuns = 0;
+  }
+  return false;
 }
 
 function refreshMonitorRuns(force = false): Promise<void> {
@@ -751,10 +798,16 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
       throw new Error(extractToolErrorMessage(res, "任务列表接口返回空数据"));
     }
     // 列表请求期间如果发生续接、归档或范围切换，不覆盖较新的本地状态。
-    if (listReadSeq !== monitorRunMutationSeq) return;
+    if (listReadSeq !== monitorRunMutationSeq || parentSid !== activeScopeParentSessionId()) return;
     const oldHeadGroup = getMonitorGroups().find((group) => group.head_run_id === activeRunId);
     checkVersionMismatch(data);
-    applyRunListMetadata(data, configReadSeq);
+    const scopeAutoSwitched = applyRunListMetadata(data, configReadSeq);
+    if (scopeAutoSwitched) {
+      syncPollingTimers();
+      render();
+      void refreshMonitorRuns(true);
+      return;
+    }
     const groups = getMonitorGroups();
     const nextHeadGroup = oldHeadGroup && groups.find((group) => group.thread_group_id === oldHeadGroup.thread_group_id);
     const followedId = nextHeadGroup && oldHeadGroup && nextHeadGroup.head_run_id !== oldHeadGroup.head_run_id
@@ -839,13 +892,14 @@ async function selectRun(runId: string, force = false): Promise<void> {
   }
 }
 
-function applyArchiveResult(data: CloseRunPayload, closedIds: string[]): void {
+function applyArchiveResult(data: CloseRunPayload, closedIds: string[]): boolean {
   monitorRunMutationSeq++;
   const closed = new Set(closedIds);
-  applyRunListMetadata({ ...data, runs: (data.runs ?? panelRuns).filter((run) => !closed.has(run.run_id)) });
+  const switched = applyRunListMetadata({ ...data, runs: (data.runs ?? panelRuns).filter((run) => !closed.has(run.run_id)) });
   if (typeof data.closed_24h_count !== "number") closed24hCount += closed.size;
   newArchiveBadge = true;
   if (panelRuns.length === 0) narrowPickerOpen = false;
+  return switched;
 }
 
 async function handleCloseRun(runId: string): Promise<void> {
@@ -857,8 +911,16 @@ async function handleCloseRun(runId: string): Promise<void> {
     if (res?.isError || !Array.isArray(data?.closed_ids) || !data.closed_ids.includes(runId)) {
       throw new Error(extractToolErrorMessage(res, "服务端未确认关闭任务"));
     }
-    applyArchiveResult(data, data.closed_ids);
-    if (!panelRuns.some((r) => r.run_id === activeRunId)) {
+    if (parentSid !== activeScopeParentSessionId()) {
+      if (Array.isArray(data.active_sessions)) activeSessions = data.active_sessions;
+      if (typeof data.closed_24h_count === "number") closed24hCount = data.closed_24h_count;
+      newArchiveBadge = true;
+      void refreshMonitorRuns(true);
+    } else if (applyArchiveResult(data, data.closed_ids)) {
+      syncPollingTimers();
+      render();
+      void refreshMonitorRuns(true);
+    } else if (!panelRuns.some((r) => r.run_id === activeRunId)) {
       if (panelRuns.length > 0) {
         await selectRun(groupHead(getMonitorGroups()[0]).run_id);
       } else {
@@ -892,9 +954,17 @@ async function handleCloseAllFinished(): Promise<void> {
     if (res?.isError || !Array.isArray(data?.closed_ids) || data.closed_ids.length === 0) {
       throw new Error(extractToolErrorMessage(res, "服务端未确认关闭任何任务"));
     }
-    applyArchiveResult(data, data.closed_ids);
     const closedCount = data.closed_ids.length;
-    if (!panelRuns.some((r) => r.run_id === activeRunId)) {
+    if (parentSid !== activeScopeParentSessionId()) {
+      if (Array.isArray(data.active_sessions)) activeSessions = data.active_sessions;
+      if (typeof data.closed_24h_count === "number") closed24hCount = data.closed_24h_count;
+      newArchiveBadge = true;
+      void refreshMonitorRuns(true);
+    } else if (applyArchiveResult(data, data.closed_ids)) {
+      syncPollingTimers();
+      render();
+      void refreshMonitorRuns(true);
+    } else if (!panelRuns.some((r) => r.run_id === activeRunId)) {
       if (panelRuns.length > 0) {
         await selectRun(groupHead(getMonitorGroups()[0]).run_id);
       } else {
@@ -2345,21 +2415,28 @@ function render(): void {
   const wideTablistHtml = renderMonitorTablist(groups, activeRunId, "wide");
 
   const scopeInfo = getMonitorScopeInfo();
-  const narrowScopePillHtml = isMonitor && scopeSessionId
-    ? `<button type="button" id="narrow-scope-toggle" data-toggle-scope class="scope-pill-btn${scopeMode === "session" ? " is-scoped" : ""}" title="${escapeHtml(
-        scopeMode === "session"
-          ? `当前已按本对话隔离显示${otherSessionsRuns > 0 ? `；其他并行对话另有 ${otherSessionsRuns} 个活跃任务` : ""}，点击切换查看全部`
-          : "当前显示全部并行对话的活跃任务，点击切回仅看当前对话",
-      )}">${scopeMode === "session" ? "本对话" : "全部"}${scopeMode === "session" && otherSessionsRuns > 0 ? `<span class="scope-other-badge tabular-nums">+${otherSessionsRuns}</span>` : ""}</button>`
+  const scopeSelectOptionsHtml = renderScopeSelectOptions(scopeInfo);
+  const canToggleScope = Boolean(scopeSessionId || latestSessionId || activeSessions.length > 0);
+  const narrowScopePillHtml = isMonitor && canToggleScope
+    ? (scopeMode === "session" && otherSessionsRuns > 0
+      ? `<button type="button" id="narrow-scope-toggle" data-toggle-scope class="scope-pill-btn is-scoped" title="其他并行对话另有 ${otherSessionsRuns} 个活跃任务，点击查看全部">+${otherSessionsRuns} 其他</button>`
+      : scopeMode === "all" && (scopeSessionId || latestSessionId)
+        ? `<button type="button" id="narrow-scope-toggle" data-toggle-scope class="scope-pill-btn" title="切回仅看当前对话">仅本对话</button>`
+        : "")
     : "";
-  const wideScopePillHtml = scopeSessionId
-    ? `<button type="button" id="wide-scope-toggle" data-toggle-scope class="scope-pill-btn${scopeMode === "session" ? " is-scoped" : ""}" title="${escapeHtml(
-        scopeMode === "session"
-          ? "当前已按本对话隔离，点击查看全部并行对话"
-          : "当前显示全部对话，点击切回仅看本对话",
-      )}">${scopeMode === "session"
-        ? `仅本对话${otherSessionsRuns > 0 ? ` (+${otherSessionsRuns} 其他)` : ""}`
-        : `全部对话 (${totalUnclosedRuns || panelRuns.length})`}</button>`
+  const wideScopePillHtml = canToggleScope
+    ? (scopeMode === "session" && otherSessionsRuns > 0
+      ? `<button type="button" id="wide-scope-toggle" data-toggle-scope class="scope-pill-btn is-scoped" title="当前已按对话隔离，点击查看全部并行对话">+${otherSessionsRuns} 其他</button>`
+      : scopeMode === "all" && (scopeSessionId || latestSessionId)
+        ? `<button type="button" id="wide-scope-toggle" data-toggle-scope class="scope-pill-btn" title="切回仅看当前对话">仅本对话</button>`
+        : "")
+    : "";
+  const narrowScopeBarHtml = isMonitor
+    ? `<div id="narrow-scope-bar" class="narrow-only-nav monitor-scope-bar">
+        <label class="scope-bar-label" for="monitor-scope-select">会话</label>
+        <select id="monitor-scope-select" data-scope-select class="scope-select" aria-label="按 Antigravity 大对话隔离子 Agent">${scopeSelectOptionsHtml}</select>
+        ${narrowScopePillHtml}
+      </div>`
     : "";
   const slotTooltip = scopeSessionId && scopeMode === "session"
     ? `全局并发槽位 ${globalActiveRuns}/${maxConcurrentRuns} | 当前对话 ${activeRunsCount} 运行中`
@@ -2369,7 +2446,7 @@ function render(): void {
   const topbarHtml = `<div class="topbar">
     <div class="narrow-subpage-bar">
       ${isMonitor
-        ? `<span class="narrow-monitor-title">${subTitleMap.subagents}</span><span class="tab-count-pill tabular-nums" title="当前视图线程组数量">${groups.length}</span>${narrowScopePillHtml}`
+        ? `<span class="narrow-monitor-title">${subTitleMap.subagents}</span><span class="tab-count-pill tabular-nums" title="当前视图线程组数量">${groups.length}</span>`
         : `<button type="button" id="narrow-back-btn" class="btn btn-sm">← 返回监控</button><span class="narrow-subpage-title">${subTitleMap[activeTab]}</span>`}
     </div>
 
@@ -2436,8 +2513,8 @@ function render(): void {
     ? `<div id="wide-subagent-strip" class="wide-only-nav wide-subagent-strip">
         <div id="wide-agent-tablist" class="agent-tablist" role="tablist" aria-label="活跃子 Agent 对话标签">${wideTablistHtml}</div>
         <div class="wide-subagent-right">
+          <select id="wide-scope-select" data-scope-select class="scope-select" aria-label="按 Antigravity 大对话隔离子 Agent">${scopeSelectOptionsHtml}</select>
           ${wideScopePillHtml}
-          <span class="wide-subagent-hint">活跃 Codex 会话</span>
         </div>
       </div>`
     : "";
@@ -2504,7 +2581,7 @@ function render(): void {
   }
 
   const narrowSwitcherHtml = isMonitor ? renderNarrowAgentSwitcher(groups, activeRunId, narrowPickerOpen, scopeInfo) : "";
-  root.innerHTML = `${topbarHtml}<div id="version-mismatch-banner" class="version-mismatch-banner" role="status" hidden></div><div id="panel-update-region">${renderUpdateBanner()}</div>${narrowSwitcherHtml}${pausedBannerHtml}${wideStripHtml}<div class="panel-body">${bodyHtml}</div>`;
+  root.innerHTML = `${topbarHtml}<div id="version-mismatch-banner" class="version-mismatch-banner" role="status" hidden></div><div id="panel-update-region">${renderUpdateBanner()}</div>${narrowScopeBarHtml}${narrowSwitcherHtml}${pausedBannerHtml}${wideStripHtml}<div class="panel-body">${bodyHtml}</div>`;
   updateVersionBanner();
   bindInteractions();
   const newConfigRoot = root.querySelector<HTMLElement>(".config-view-root");
@@ -2630,12 +2707,48 @@ function bindInteractions(): void {
     switchTab("history");
   });
 
+  document.querySelectorAll<HTMLSelectElement>("[data-scope-select]").forEach((select) => {
+    select.addEventListener("change", () => {
+      const value = select.value;
+      if (!value || value === "__current__") return;
+      if (value === "__all__") {
+        scopeMode = "all";
+        scopePinnedByUser = true;
+      } else {
+        scopeSessionId = value;
+        scopeSessionTitle = activeSessions.find((s) => s.session_id === value)?.title ?? value;
+        scopeMode = "session";
+        scopePinnedByUser = true;
+      }
+      clearMonitorForScopeSwitch();
+      syncPollingTimers();
+      render();
+      void refreshMonitorRuns(true).then(() => {
+        const label = scopeMode === "session"
+          ? `已切换至对话「${scopeSessionTitle || scopeSessionId}」(${getMonitorGroups().length} 个线程)`
+          : `已切换为显示全部并行对话 (${getMonitorGroups().length} 个线程)`;
+        showToast(label);
+      }).catch((err) => showToast(`切换会话过滤失败: ${errorText(err)}`));
+    });
+  });
+
   document.querySelectorAll<HTMLElement>("[data-toggle-scope]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (!scopeSessionId) return;
-      scopeMode = scopeMode === "session" ? "all" : "session";
-      narrowPickerOpen = false;
-      monitorRunMutationSeq++;
+      if (scopeMode === "session") {
+        scopeMode = "all";
+        scopePinnedByUser = true;
+      } else {
+        const targetSid = scopeSessionId || latestSessionId || activeSessions[0]?.session_id || null;
+        if (!targetSid) return;
+        scopeSessionId = targetSid;
+        scopeSessionTitle = activeSessions.find((s) => s.session_id === targetSid)?.title
+          ?? (targetSid === latestSessionId ? latestSessionTitle : null)
+          ?? targetSid;
+        scopeMode = "session";
+        scopePinnedByUser = true;
+      }
+      clearMonitorForScopeSwitch();
+      syncPollingTimers();
       render();
       void refreshMonitorRuns(true).then(() => {
         showToast(
@@ -3328,23 +3441,54 @@ function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
       ? sc.tab
       : "subagents";
   monitorRunMutationSeq++;
-  panelRuns = Array.isArray(sc.runs) ? (sc.runs as RunSnapshot[]) : [];
-  monitorServerGroups = Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined;
+  activeSessions = Array.isArray(sc.active_sessions) ? (sc.active_sessions as ActiveSessionSummary[]) : [];
+  latestSessionId = typeof sc.latest_session_id === "string" && sc.latest_session_id.trim()
+    ? sc.latest_session_id.trim() : null;
+  latestSessionTitle = typeof sc.latest_session_title === "string" && sc.latest_session_title.trim()
+    ? sc.latest_session_title.trim() : null;
+  const rawRuns = Array.isArray(sc.runs) ? (sc.runs as RunSnapshot[]) : [];
   const incomingScopeId = typeof sc.scope_session_id === "string" && sc.scope_session_id.trim()
     ? sc.scope_session_id.trim() : null;
-  scopeSessionId = incomingScopeId;
-  scopeMode = incomingScopeId && sc.scope_mode !== "all" ? "session" : "all";
-  activeRunsCount = Number(sc.active_runs ?? panelRuns.filter((r) => r.status === "running").length);
+  const incomingScopeTitle = typeof sc.scope_session_title === "string" && sc.scope_session_title.trim()
+    ? sc.scope_session_title.trim() : null;
+  const sidecarAutoScoped = Boolean(isSidecarSurface && !incomingScopeId && latestSessionId);
+  if (incomingScopeId) {
+    scopeSessionId = incomingScopeId;
+    scopeSessionTitle = incomingScopeTitle ?? activeSessions.find((s) => s.session_id === incomingScopeId)?.title ?? null;
+    scopeMode = sc.scope_mode !== "all" ? "session" : "all";
+    scopePinnedByUser = false;
+    panelRuns = rawRuns;
+    monitorServerGroups = Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined;
+  } else if (sidecarAutoScoped) {
+    scopeSessionId = latestSessionId;
+    scopeSessionTitle = latestSessionTitle ?? activeSessions.find((s) => s.session_id === latestSessionId)?.title ?? null;
+    scopeMode = "session";
+    scopePinnedByUser = false;
+    panelRuns = rawRuns.filter((r) => String(r.parent_session_id || "") === latestSessionId);
+    monitorServerGroups = undefined;
+  } else {
+    scopeSessionId = null;
+    scopeSessionTitle = null;
+    scopeMode = "all";
+    scopePinnedByUser = false;
+    panelRuns = rawRuns;
+    monitorServerGroups = Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined;
+  }
+  totalUnclosedRuns = Number(sc.total_unclosed_runs ?? rawRuns.length);
+  activeRunsCount = sidecarAutoScoped
+    ? panelRuns.filter((r) => r.status === "running").length
+    : Number(sc.active_runs ?? panelRuns.filter((r) => r.status === "running").length);
   globalActiveRuns = Number(sc.global_active_runs ?? activeRunsCount);
-  totalUnclosedRuns = Number(sc.total_unclosed_runs ?? panelRuns.length);
-  otherSessionsRuns = Number(sc.other_sessions_runs ?? 0);
+  otherSessionsRuns = sidecarAutoScoped
+    ? Math.max(0, totalUnclosedRuns - panelRuns.length)
+    : Number(sc.other_sessions_runs ?? 0);
   closed24hCount = Number(sc.closed_24h_count ?? closed24hCount);
   maxConcurrentRuns = Number(sc.max_concurrent_runs ?? 5);
   if (!configWritePending) applyConfigFlags(sc as ConfigFlags);
   if (typeof sc.retention_hours === "number") retentionHours = sc.retention_hours;
 
   const targetId =
-    typeof sc.selected_run_id === "string" && sc.selected_run_id
+    !sidecarAutoScoped && typeof sc.selected_run_id === "string" && sc.selected_run_id
       ? sc.selected_run_id
       : getMonitorGroups()[0]?.head_run_id ?? null;
 
@@ -3368,6 +3512,9 @@ function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
     } else {
       syncPollingTimers();
       render();
+    }
+    if (sidecarAutoScoped) {
+      void refreshMonitorRuns(true);
     }
   }
   if (!updateInitialized) {

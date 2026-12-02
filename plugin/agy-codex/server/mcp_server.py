@@ -762,7 +762,7 @@ _LEGACY_DATA_FILES = frozenset({
     codex_catalog.DATA_RECEIPT_FILENAME, "workbench-config.json", "stats-ledger.jsonl",
     "telemetry-cache.json", "update-state.json", "update-check.json", "update.lock", "update-lock.guard",
     ".stats-ledger.lock", ".workbench-config.lock", "model-probes.json", ".model-probes.lock",
-    "cli-install-state.json", ".cli-install.lock",
+    "cli-install-state.json", ".cli-install.lock", "active-scope.json",
 })
 
 
@@ -1187,6 +1187,124 @@ class RunManager:
     def active_count(self) -> int:
         with self._lock:
             return sum(1 for s in self._runs.values() if s.status == "running")
+
+    @staticmethod
+    def _clean_scope_title(value: Any, limit: int = 120) -> str | None:
+        cleaned = codex_catalog._clean_optional_str(value)
+        if not cleaned:
+            return None
+        cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 and ch != "\u00b7").strip()
+        return cleaned[:limit] if cleaned else None
+
+    def record_active_scope(
+        self, conversation_id: str | None, conversation_title: str | None = None,
+    ) -> None:
+        if self.storage_error is not None:
+            return
+        # Keep the exact raw conversation_id so parent_session_id filtering round-trips verbatim.
+        cid = codex_catalog._clean_optional_str(conversation_id)
+        if not cid or cid == "default":
+            return
+        title = self._clean_scope_title(conversation_title)
+        path = self.data_dir / "active-scope.json"
+        try:
+            if _data_path_is_link(self.data_dir) or _data_path_is_link(path):
+                return
+            existing = codex_catalog._read_json_object(path, reject_symlink=True)
+            if not title and existing.get("conversation_id") == cid:
+                title = self._clean_scope_title(existing.get("conversation_title"))
+            payload = {"conversation_id": cid, "conversation_title": title, "updated_at": time.time()}
+            codex_catalog.atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        except (OSError, ValueError):
+            pass
+
+    def read_active_scope(self) -> tuple[str | None, str | None]:
+        if self.storage_error is not None:
+            return None, None
+        path = self.data_dir / "active-scope.json"
+        try:
+            if _data_path_is_link(self.data_dir) or _data_path_is_link(path):
+                return None, None
+            data = codex_catalog._read_json_object(path, reject_symlink=True)
+        except (OSError, ValueError):
+            return None, None
+        cid = codex_catalog._clean_optional_str(data.get("conversation_id"))
+        if not cid or cid == "default":
+            return None, None
+        return cid, self._clean_scope_title(data.get("conversation_title"))
+
+    @staticmethod
+    def _run_parent_session_id(run: Mapping[str, Any]) -> str:
+        return codex_catalog._clean_optional_str(run.get("parent_session_id")) or "default"
+
+    @classmethod
+    def summarize_active_sessions(
+        cls,
+        all_unclosed: list[dict[str, Any]],
+        *,
+        extra_sessions: Iterable[tuple[str | None, str | None]] = (),
+    ) -> list[dict[str, Any]]:
+        buckets: dict[str, dict[str, Any]] = {}
+        for run in all_unclosed:
+            sid = cls._run_parent_session_id(run)
+            title = cls._clean_scope_title(run.get("parent_session_title"))
+            gid = str(run.get("thread_group_id") or run.get("run_id") or "")
+            ts = max(
+                float(v) for v in (run.get("updated_at"), run.get("started_at"))
+                if type(v) in (int, float) and math.isfinite(v)
+            ) if any(type(v) in (int, float) and math.isfinite(v) for v in (run.get("updated_at"), run.get("started_at"))) else 0.0
+            entry = buckets.get(sid)
+            if entry is None:
+                entry = {
+                    "session_id": sid,
+                    "title": title or ("默认会话" if sid == "default" else sid),
+                    "running_count": 0,
+                    "total_count": 0,
+                    "latest_ts": ts,
+                    "_groups": set(),
+                }
+                buckets[sid] = entry
+            if title and (entry["title"] in (sid, "默认会话") or ts >= entry["latest_ts"]):
+                entry["title"] = title
+            entry["total_count"] += 1
+            if run.get("status") == "running":
+                entry["running_count"] += 1
+            if gid:
+                entry["_groups"].add(gid)
+            if ts > entry["latest_ts"]:
+                entry["latest_ts"] = ts
+        for raw_sid, raw_title in extra_sessions:
+            extra_sid = codex_catalog._clean_optional_str(raw_sid)
+            if not extra_sid or extra_sid == "default":
+                continue
+            extra_title = cls._clean_scope_title(raw_title)
+            if extra_sid not in buckets:
+                buckets[extra_sid] = {
+                    "session_id": extra_sid,
+                    "title": extra_title or extra_sid,
+                    "running_count": 0,
+                    "total_count": 0,
+                    "latest_ts": 0.0,
+                    "_groups": set(),
+                }
+            elif extra_title and buckets[extra_sid]["title"] == extra_sid:
+                buckets[extra_sid]["title"] = extra_title
+        ordered = sorted(
+            buckets.values(),
+            key=lambda item: (item["latest_ts"], item["total_count"], item["session_id"]),
+            reverse=True,
+        )
+        return [
+            {
+                "session_id": item["session_id"],
+                "title": item["title"],
+                "running_count": item["running_count"],
+                "total_count": item["total_count"],
+                "group_count": len(item["_groups"]) or item["total_count"],
+                "latest_ts": item["latest_ts"],
+            }
+            for item in ordered
+        ]
 
     def infer_default_cwd(self, parent_session_id: str | None = None) -> str:
         worktrees_root = codex_run.get_worktree_root(self.data_dir)
@@ -2541,7 +2659,7 @@ class RunManager:
             items = [r for r in items if not r.get("closed")]
         scope_sid = codex_catalog._clean_optional_str(parent_session_id)
         if scope_sid:
-            items = [r for r in items if str(r.get("parent_session_id") or "") == scope_sid]
+            items = [r for r in items if self._run_parent_session_id(r) == scope_sid]
         if status and status != "all":
             items = [r for r in items if r.get("status") == status]
         if include_closed:
@@ -2696,11 +2814,12 @@ class RunManager:
     ) -> dict[str, Any]:
         if close_all_finished:
             self._maybe_prune_expired()
+        scope_sid = codex_catalog._clean_optional_str(parent_session_id)
         with self._locked_groups() as groups:
             requested = [self._validate_run_id(run_id) for run_id in run_ids]
             if close_all_finished:
                 requested = [run["run_id"] for run in self.list_runs(
-                    status="all", limit=1000, include_closed=False, parent_session_id=parent_session_id, _prune=False,
+                    status="all", limit=1000, include_closed=False, parent_session_id=scope_sid, _prune=False,
                 )]
             if not requested and not close_all_finished:
                 raise ValueError("Provide 'run_id', 'run_ids', or 'close_all_finished=true'.")
@@ -2710,9 +2829,11 @@ class RunManager:
                 group_id, group = self._group_for_run(groups, run_id)
                 if not group:
                     summary = self._get_summary(run_id)
+                    if scope_sid and self._run_parent_session_id(summary) != scope_sid:
+                        continue
                     (running if summary.get("status") == "running" else targets).append(run_id)
                     continue
-                if parent_session_id and group.get("parent_session_id") != parent_session_id:
+                if scope_sid and self._run_parent_session_id(group) != scope_sid:
                     continue
                 if group_id in visited:
                     continue
@@ -3225,7 +3346,7 @@ class RunManager:
             run = self._summary_if_present(head_id)
             if not run or run.get("status") not in _ISSUE_STATUSES | {"running", "done"}:
                 continue
-            if scope and run.get("parent_session_id") not in (scope, "unscoped"):
+            if scope and self._run_parent_session_id(run) not in (scope, "unscoped"):
                 continue
             if model_visible and run.get("origin") not in (None, "agent"):
                 continue
@@ -3293,7 +3414,7 @@ class RunManager:
 
         grouped: dict[str, dict[str, Any]] = {}
         for r in sliced:
-            pid = str(r.get("parent_session_id") or "default")
+            pid = self._run_parent_session_id(r)
             ptitle = str(r.get("parent_session_title") or pid)
             cwd_str = str(r.get("cwd") or "")
             grp = grouped.get(pid)
@@ -4054,6 +4175,8 @@ class McpServer:
                                                          model_visible=name == "show_codex_progress")
             if name == "get_progress_snapshot":
                 return self._tool_ok(payload)
+            if payload.get("conversation_id"):
+                self.manager.record_active_scope(payload.get("conversation_id"))
             brief = f"Codex progress: {payload['running_count']} running, {payload['done_count']} done, {payload['attention_count']} need attention."
             if payload["sidecar_ready"]:
                 brief += "\n[打开 Agy Codex](sidecar://agy-codex/workbench/)"
@@ -4068,6 +4191,10 @@ class McpServer:
                 reply_credentials: dict[str, str] = {}
                 state = self.manager.start_run({**arguments, "origin": "agent"}, reply_credentials=reply_credentials)
                 summary = {**state.to_summary_dict(), **reply_credentials}
+            self.manager.record_active_scope(
+                summary.get("parent_session_id") or arguments.get("conversation_id"),
+                summary.get("parent_session_title") or arguments.get("conversation_title"),
+            )
             wb_cfg = codex_catalog.load_workbench_config(ddir)
             summary["active_runs"] = self.manager.active_count()
             summary["max_concurrent_runs"] = int(
@@ -4138,7 +4265,7 @@ class McpServer:
 
             all_unclosed = self.manager.list_runs(limit=500, include_closed=False)
             if scope_sid:
-                runs = [r for r in all_unclosed if str(r.get("parent_session_id") or "") == scope_sid][:40]
+                runs = [r for r in all_unclosed if self.manager._run_parent_session_id(r) == scope_sid][:40]
                 if not scope_title and runs:
                     scope_title = codex_catalog._clean_optional_str(runs[0].get("parent_session_title"))
             else:
@@ -4155,6 +4282,7 @@ class McpServer:
             payload = {
                 **_runtime_version_meta(),
                 **self.manager.persistence_meta(chome, wb_cfg),
+                **self._active_session_meta(all_unclosed, scope_sid=scope_sid, scope_title=scope_title),
                 "view": "panel",
                 "tab": tab,
                 "runs": runs,
@@ -4207,7 +4335,7 @@ class McpServer:
             wb_cfg = codex_catalog.load_workbench_config(ddir)
             all_unclosed = self.manager.list_runs(limit=500, include_closed=False)
             scoped_runs = (
-                [r for r in all_unclosed if str(r.get("parent_session_id") or "") == conv_id][:40]
+                [r for r in all_unclosed if self.manager._run_parent_session_id(r) == conv_id][:40]
                 if conv_id
                 else all_unclosed[:40]
             )
@@ -4287,7 +4415,7 @@ class McpServer:
                 max(
                     0,
                     total_unclosed
-                    - sum(1 for r in all_unclosed if str(r.get("parent_session_id") or "") == scope_sid),
+                    - sum(1 for r in all_unclosed if self.manager._run_parent_session_id(r) == scope_sid),
                 )
                 if scope_sid
                 else 0
@@ -4296,6 +4424,7 @@ class McpServer:
                 {
                     **_runtime_version_meta(),
                     **self.manager.persistence_meta(chome, wb_cfg),
+                    **self._active_session_meta(all_unclosed, scope_sid=scope_sid),
                     "runs": runs,
                     "groups": self.manager.group_summaries(runs),
                     "scope_session_id": scope_sid,
@@ -4336,11 +4465,12 @@ class McpServer:
             all_unclosed = self.manager.list_runs(limit=500)
             all_disk = self.manager.list_runs(limit=500, include_closed=True)
             runs = (
-                [r for r in all_unclosed if str(r.get("parent_session_id") or "") == scope_sid][:40]
+                [r for r in all_unclosed if self.manager._run_parent_session_id(r) == scope_sid][:40]
                 if scope_sid
                 else all_unclosed[:40]
             )
             res.update(
+                **self._active_session_meta(all_unclosed, scope_sid=scope_sid),
                 runs=runs, groups=self.manager.group_summaries(runs), scope_session_id=scope_sid,
                 other_sessions_runs=max(0, len(all_unclosed) - len(runs)) if scope_sid else 0,
                 total_unclosed_runs=len(all_unclosed),
@@ -4360,12 +4490,13 @@ class McpServer:
             )
             all_unclosed = self.manager.list_runs(limit=500, include_closed=False)
             runs = (
-                [r for r in all_unclosed if str(r.get("parent_session_id") or "") == scope_sid][:40]
+                [r for r in all_unclosed if self.manager._run_parent_session_id(r) == scope_sid][:40]
                 if scope_sid
                 else all_unclosed[:40]
             )
             all_disk = self.manager.list_runs(limit=500, include_closed=True)
             closed_24h = sum(1 for r in all_disk if (r.get("closed") or r.get("closed_at")))
+            res.update(self._active_session_meta(all_unclosed, scope_sid=scope_sid))
             res["runs"] = runs
             res["groups"] = self.manager.group_summaries(runs)
             res["scope_session_id"] = scope_sid
@@ -4551,6 +4682,33 @@ class McpServer:
             **self.manager.persistence_meta(chome, disc["workbench_config"]),
             **version_meta, "plugin_version": version_meta["disk_version"],
             "default_cwd": self.manager.infer_default_cwd(parent_session_id) if parent_session_id else "",
+        }
+
+    def _active_session_meta(
+        self,
+        all_unclosed: list[dict[str, Any]],
+        *,
+        scope_sid: str | None = None,
+        scope_title: str | None = None,
+    ) -> dict[str, Any]:
+        latest_sid, latest_title = self.manager.read_active_scope()
+        sessions = self.manager.summarize_active_sessions(
+            all_unclosed,
+            extra_sessions=((scope_sid, scope_title), (latest_sid, latest_title)),
+        )
+        if not latest_sid:
+            first_real = next((s for s in sessions if s["session_id"] != "default"), None)
+            if first_real is not None:
+                latest_sid = first_real["session_id"]
+                latest_title = first_real["title"]
+        elif not latest_title:
+            matched = next((s for s in sessions if s["session_id"] == latest_sid), None)
+            if matched is not None:
+                latest_title = matched["title"]
+        return {
+            "active_sessions": sessions,
+            "latest_session_id": latest_sid,
+            "latest_session_title": latest_title,
         }
 
     def _tool_ok(self, payload: dict[str, Any], *, text: str | None = None) -> dict[str, Any]:

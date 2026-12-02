@@ -234,11 +234,22 @@ export function renderMetricStrip(run: RunSnapshot, group?: ThreadGroupSummary |
   const pct = typeof rawPct === "number" && Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : null;
   const compact = (n: number | null | undefined) => n == null ? "--" : formatNumber(n);
   const usage = run.usage ?? run.last_turn_usage ?? head?.last_turn_usage;
-  const tokens = run.total_tokens ?? run.tokens_used ?? (usage ? usage.input_tokens + usage.output_tokens : null);
+  const hasIn = typeof usage?.input_tokens === "number" && Number.isFinite(usage.input_tokens);
+  const hasCached = typeof usage?.cached_input_tokens === "number" && Number.isFinite(usage.cached_input_tokens);
+  const hasOut = typeof usage?.output_tokens === "number" && Number.isFinite(usage.output_tokens);
+  const uIn = hasIn ? usage!.input_tokens : 0;
+  const uCached = hasCached ? usage!.cached_input_tokens : 0;
+  const uOut = hasOut ? usage!.output_tokens : 0;
+  const tokens = run.total_tokens ?? run.tokens_used ?? (usage && hasIn && hasOut ? uIn + uOut : null);
   const multi = (group?.turn_count ?? 1) > 1;
   const groupTokens = multi && (group?.total_tokens || tokens != null) ? group?.total_tokens : null;
-  const cache = usage && usage.input_tokens > 0 ? `缓存命中 ${Math.round(usage.cached_input_tokens / usage.input_tokens * 100)}%` : "缓存未知";
-  const tokenTip = [usage && `输入 ${usage.input_tokens.toLocaleString()} / 缓存 ${usage.cached_input_tokens.toLocaleString()} / 输出 ${usage.output_tokens.toLocaleString()}`,
+  const cache = usage && hasIn && hasCached && uIn > 0 ? `缓存命中 ${Math.round(uCached / uIn * 100)}%` : "缓存未知";
+  const usageParts = [
+    hasIn && `输入 ${uIn.toLocaleString()}`,
+    hasCached && `缓存 ${uCached.toLocaleString()}`,
+    hasOut && `输出 ${uOut.toLocaleString()}`,
+  ].filter(Boolean).join(" / ");
+  const tokenTip = [usageParts,
     groupTokens != null && `本轮 ${compact(tokens)} / 整组累计 ${compact(groupTokens)}`].filter(Boolean).join(" | ");
   const elapsed = run.duration_sec ?? run.total_duration_sec ?? run.elapsed_sec;
   const started = run.started_at && run.started_at > 0 ? run.started_at : Date.now() / 1000 - (elapsed ?? 0);
@@ -250,7 +261,7 @@ export function renderMetricStrip(run: RunSnapshot, group?: ThreadGroupSummary |
       <small>${pct == null ? "未知" : `${compact(run.context_tokens ?? head?.context_tokens)} / ${compact(run.context_window ?? head?.context_window)}`}</small>
       ${pct == null ? "" : `<div class="context-track" role="progressbar" aria-label="上下文占用" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div class="context-fill${pct >= 90 ? " is-critical" : pct >= 75 ? " is-warn" : ""}" style="width:${pct}%"></div></div>`}
     </div>
-    <div class="metric-cell" title="${escapeHtml(tokenTip)}"><span>已消耗 Token</span><strong>${compact(tokens ?? groupTokens)}</strong>
+    <div class="metric-cell" title="${escapeHtml(tokenTip)}"><span>已消耗 Token</span><strong>${compact(tokens)}</strong>
       <small>${cache}${groupTokens != null ? ` | 累计 ${compact(groupTokens)}` : ""}</small>
     </div>
     <div class="metric-cell"><span>工作时长</span><strong${running ? ` id="metric-elapsed-timer" data-started-at="${started}"` : ""}>${current == null ? "--" : formatDuration(current)}</strong>

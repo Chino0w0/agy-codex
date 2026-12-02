@@ -238,12 +238,24 @@ export interface PrivatePersistence {
   private_persist_reason?: string | null;
 }
 
+export interface ActiveSessionSummary {
+  session_id: string;
+  title: string;
+  running_count: number;
+  total_count: number;
+  group_count: number;
+  latest_ts?: number;
+}
+
 export interface ListRunsPayload extends RuntimeVersion, PrivatePersistence {
   default_cwd?: string;
   runs: RunSnapshot[];
   scope_session_id?: string | null;
   scope_session_title?: string | null;
   scope_mode?: "session" | "all";
+  active_sessions?: ActiveSessionSummary[];
+  latest_session_id?: string | null;
+  latest_session_title?: string | null;
   total_unclosed_runs?: number;
   other_sessions_runs?: number;
   global_active_runs?: number;
@@ -261,6 +273,9 @@ export interface CloseRunPayload {
   closed_ids?: string[];
   runs?: RunSnapshot[];
   scope_session_id?: string | null;
+  active_sessions?: ActiveSessionSummary[];
+  latest_session_id?: string | null;
+  latest_session_title?: string | null;
   total_unclosed_runs?: number;
   other_sessions_runs?: number;
   global_active_runs?: number;

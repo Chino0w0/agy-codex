@@ -1,4 +1,4 @@
-import type { CliOnboardingInfo, RunSnapshot, ThreadGroupSummary } from "../types";
+import type { ActiveSessionSummary, CliOnboardingInfo, RunSnapshot, ThreadGroupSummary } from "../types";
 import {
   groupHead,
   groupRunning,
@@ -16,9 +16,12 @@ import { renderTraceView, type TraceViewState } from "./trace";
 
 export interface MonitorScopeInfo {
   sessionId: string | null;
+  sessionTitle: string | null;
   mode: "session" | "all";
   otherSessionsRuns: number;
   totalUnclosedRuns: number;
+  sessions: ActiveSessionSummary[];
+  latestSessionId: string | null;
 }
 
 export interface MonitorViewState {
@@ -31,13 +34,42 @@ export interface MonitorViewState {
   onboarding?: CliOnboardingInfo;
 }
 
+function shortScopeTitle(title: string, maxLen = 22): string {
+  const clean = title.trim();
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
+export function renderScopeSelectOptions(scope?: MonitorScopeInfo): string {
+  const sessions = scope?.sessions ?? [];
+  const selectedId = scope?.mode === "session" ? scope.sessionId : null;
+  const totalRuns = scope?.totalUnclosedRuns ?? 0;
+  if (sessions.length === 0 && !selectedId) {
+    return `<option value="__current__" selected>当前对话 (暂无活跃任务)</option>`;
+  }
+  const hasSelected = Boolean(selectedId && sessions.some((s) => s.session_id === selectedId));
+  const items: ActiveSessionSummary[] = hasSelected || !selectedId
+    ? sessions
+    : [{ session_id: selectedId, title: scope?.sessionTitle || selectedId, running_count: 0, total_count: 0, group_count: 0 }, ...sessions];
+  const sessionOptions = items
+    .map((session) => {
+      const counts = session.running_count > 0
+        ? `${session.group_count} 线程, ${session.running_count} 运行中`
+        : `${session.group_count} 线程`;
+      const label = `${shortScopeTitle(session.title || session.session_id)} (${counts})`;
+      return `<option value="${escapeHtml(session.session_id)}"${selectedId === session.session_id ? " selected" : ""}>${escapeHtml(label)}</option>`;
+    })
+    .join("");
+  const allOption = `<option value="__all__"${!selectedId ? " selected" : ""}>全部并行对话 (${totalRuns})</option>`;
+  return `${sessionOptions}${allOption}`;
+}
+
 export function renderMonitorTablist(
   groups: ThreadGroupSummary[],
   activeRunId: string | null,
   idPrefix: string,
 ): string {
   if (groups.length === 0) {
-    return `<span class="tablist-empty">当前无活跃会话</span>`;
+    return `<span class="tablist-empty">当前对话暂无活跃子 Agent</span>`;
   }
   return groups
     .map((group, index) => {
@@ -77,26 +109,36 @@ export function renderNarrowAgentSwitcher(
   scope?: MonitorScopeInfo,
 ): string {
   const activeGroup = groups.find((group) => group.runs.some((run) => run.run_id === activeRunId)) ?? groups[0];
-  if (!activeGroup) return "";
+  if (!activeGroup) {
+    return `<div class="narrow-agent-switcher-bar is-standby">
+      <div class="switcher-standby-row">
+        <span class="status-dot is-idle" aria-hidden="true"></span>
+        <span class="switcher-standby-title">暂无活跃子 Agent</span>
+        <span class="tab-count-pill switcher-count tabular-nums">0 个线程 | 0 运行中</span>
+      </div>
+    </div>`;
+  }
   const activeRun = groupHead(activeGroup);
   const activeTitle = getRunDisplayTitle(activeRun);
   const runningCount = groups.filter(groupRunning).length;
-  const counts = `${groups.length} 个会话 | ${runningCount} 运行中`;
+  const counts = `${groups.length} 个线程 | ${runningCount} 运行中`;
   const otherAlerts = groups.filter((group) => group !== activeGroup).flatMap((group) => group.runs.map(getRunAlert));
   const hasError = otherAlerts.some((alert) => alert?.badgeClass === "badge-err");
   const alertDot = otherAlerts.some(Boolean)
     ? `<span class="switcher-alert-dot${hasError ? " is-error" : ""}" role="img" aria-label="其他任务有异常" title="其他任务有异常"></span>`
     : "";
-  const scopeLabel = scope?.sessionId
-    ? (scope.mode === "session" ? "当前对话子 Agent" : "全部对话子 Agent")
-    : "活跃子 Agent";
-  const scopeActionBtn = scope?.sessionId
-    ? (scope.mode === "session" && scope.otherSessionsRuns > 0
+  const scopeLabel = scope?.mode === "session" && scope?.sessionId
+    ? `对话: ${shortScopeTitle(scope.sessionTitle || scope.sessionId, 16)}`
+    : "全部对话子 Agent";
+  const canToggleScope = Boolean(scope?.sessionId || scope?.latestSessionId || (scope?.sessions.length ?? 0) > 0);
+  const scopeActionBtn = canToggleScope
+    ? (scope?.mode === "session" && (scope.otherSessionsRuns ?? 0) > 0
       ? `<button type="button" data-toggle-scope class="link-btn">查看全部 (+${scope.otherSessionsRuns})</button>`
-      : scope.mode === "all"
+      : scope?.mode === "all"
         ? `<button type="button" data-toggle-scope class="link-btn">仅看本对话</button>`
         : "")
     : "";
+  const showSessionTag = scope?.mode === "all" && (scope.sessions.length ?? 0) > 1;
 
   return `<div class="narrow-agent-switcher-bar">
     <button type="button" id="narrow-agent-picker-btn" aria-haspopup="listbox" aria-controls="narrow-agent-options" aria-expanded="${open}" title="${escapeHtml(activeTitle)}">
@@ -112,7 +154,7 @@ export function renderNarrowAgentSwitcher(
     ` : ""}
     <div id="narrow-agent-popover" class="custom-scroll"${open ? "" : " hidden"}>
       <div class="switcher-popover-head">
-        <span id="narrow-agent-options-label">${scopeLabel} (共 ${counts})</span>
+        <span id="narrow-agent-options-label">${escapeHtml(scopeLabel)} (共 ${counts})</span>
         <div class="switcher-popover-actions">
           ${scopeActionBtn}
           ${runningCount < groups.length ? `<button type="button" id="narrow-archive-finished" class="btn btn-sm">清空已完成</button>` : ""}
@@ -128,7 +170,10 @@ export function renderNarrowAgentSwitcher(
           const model = run.observed?.model || run.model || run.effective?.model || "默认模型";
           const effort = run.observed?.effort || run.effort || run.effective?.effort || "默认";
           const alert = group.runs.map(getRunAlert).sort((a, b) => Number(b?.badgeClass === "badge-err") - Number(a?.badgeClass === "badge-err")).find(Boolean);
-          const meta = `${model} | ${effort} | ${isRunning ? "已运行" : "用时"} ${formatDuration(run.duration_sec ?? run.elapsed_sec ?? 0)}`;
+          const sessionPrefix = showSessionTag
+            ? `${shortScopeTitle(run.parent_session_title || run.parent_session_id || "默认会话", 14)} | `
+            : "";
+          const meta = `${sessionPrefix}${model} | ${effort} | ${isRunning ? "已运行" : "用时"} ${formatDuration(run.duration_sec ?? run.elapsed_sec ?? 0)}`;
           return `<div class="switcher-option-row${selected ? " is-selected" : ""}" role="presentation">
             <button type="button" role="option" id="narrow-option-${id}" data-narrow-run="${id}" aria-selected="${selected}" tabindex="${selected ? 0 : -1}" class="switcher-option">
               <span class="${statusDotClass(isRunning ? "running" : run.status)}" aria-hidden="true"></span>
@@ -160,24 +205,52 @@ export function renderMonitorView(st: MonitorViewState): string {
   if (st.groups.length === 0) {
     const isolatedOther = Boolean(st.scope?.sessionId && st.scope.mode === "session" && st.scope.otherSessionsRuns > 0);
     const otherCount = st.scope?.otherSessionsRuns ?? 0;
-    return `${cliHint}<div class="empty-state-center">
-      <div class="empty-state-card s-card"><div class="empty-state-icon" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 16 16" fill="none">
-          <path d="M3 8l3.2 3.2L13 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
+    const scopeHeading = st.scope?.mode === "session" && st.scope.sessionId
+      ? (st.scope.sessionTitle || st.scope.sessionId)
+      : "等待主对话派发任务";
+    return `${cliHint}<div role="tabpanel" class="monitor-tabpanel">
+      <div class="trace-view is-standby">
+        <div class="trace-ctx-bar">
+          <div class="trace-ctx-row">
+            <div class="trace-ctx-left">
+              <span class="status-dot is-idle" aria-hidden="true"></span>
+              <span class="badge badge-muted">待命</span>
+              <span class="trace-model-name">${escapeHtml(scopeHeading)}</span>
+              <span class="badge badge-muted">未归档 ${st.retentionHours}h 后销毁</span>
+            </div>
+          </div>
+        </div>
+        <div class="metric-strip is-standby" aria-label="子 Agent 实时指标">
+          <div class="metric-cell">
+            <span>上下文占用</span>
+            <strong class="tabular-nums">--</strong>
+            <small>未知</small>
+            <div class="context-track" aria-hidden="true"><div class="context-fill" style="width:0%"></div></div>
+          </div>
+          <div class="metric-cell">
+            <span>已消耗 Token</span>
+            <strong class="tabular-nums">0</strong>
+            <small>缓存命中 --</small>
+          </div>
+          <div class="metric-cell">
+            <span>工作时长</span>
+            <strong class="tabular-nums">0s</strong>
+            <small>等待派发</small>
+          </div>
+        </div>
+        <div class="trace-scroll custom-scroll empty-conversation-canvas">
+          <div class="empty-conversation-hint">
+            <p class="empty-conversation-title">${isolatedOther ? "当前对话暂无子 Agent 执行记录" : "暂无子 Agent 执行记录"}</p>
+            <p class="empty-conversation-sub">${
+              isolatedOther
+                ? `其他并行对话另有 ${otherCount} 个活跃任务已自动隔离。`
+                : "在 Antigravity 主对话派发任务后，子 Agent 的思考、命令与输出将在此实时呈现。"
+            }</p>
+            ${isolatedOther ? `<button type="button" id="empty-show-all-scope" data-toggle-scope class="link-btn">查看全部并行对话 (${otherCount})</button>` : ""}
+          </div>
+        </div>
       </div>
-      <div class="empty-state-title">${isolatedOther ? "当前对话暂无活跃 Codex 会话" : "当前无活跃 Codex 会话"}</div>
-      <p class="empty-state-desc">${
-        isolatedOther
-          ? `其他并行 Antigravity 对话中另有 ${otherCount} 个活跃任务已自动隔离；你也可以随时点击下方切换查看全部对话。`
-          : "在主对话派发子任务后，运行进度和日志会实时显示在这里。"
-      } 未手动归档的会话在运行结束后 ${st.retentionHours} 小时自动销毁。</p>
-      <div class="empty-state-actions">
-        ${isolatedOther ? `<button type="button" id="empty-show-all-scope" data-toggle-scope class="btn">查看全部对话 (${otherCount})</button>` : ""}
-        <button type="button" id="empty-to-history" class="btn">查看历史记录</button>
-        <button type="button" data-nav-tab="models" class="btn">模型与设置</button>
-      </div>
-    </div></div>`;
+    </div>`;
   }
 
   const group = st.groups.find((group) => group.runs.some((run) => run.run_id === st.activeRunId)) ?? st.groups[0];

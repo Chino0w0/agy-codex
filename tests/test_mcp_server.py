@@ -2370,6 +2370,112 @@ class TestMcpServerAndRunner(unittest.TestCase):
         self.assertEqual(cfg_res["result"]["structuredContent"]["cli_install"]["status"], "idle")
         self.assertEqual(install_state.read_text(encoding="utf-8"), original_payload)
         self.assertFalse((foreign / ".cli-install.lock").exists())
+        unclaimed_mgr.record_active_scope("conv-blocked", "Blocked")
+        self.assertFalse((foreign / "active-scope.json").exists())
+        self.assertEqual(unclaimed_mgr.read_active_scope(), (None, None))
+
+    def test_active_sessions_and_active_scope_marker_for_sidecar_isolation(self) -> None:
+        conv_a, conv_b = "conv-sidecar-a", "conv-sidecar-b"
+        run_a = self._call_tool_raw(
+            901,
+            "start_codex_task",
+            {
+                "prompt": "Sidecar scope task A",
+                "cwd": str(self.workdir),
+                "mode": "read-only",
+                "conversation_id": conv_a,
+                "conversation_title": "Conversation Alpha",
+            },
+        )["result"]["structuredContent"]
+        run_b = self._call_tool_raw(
+            902,
+            "start_codex_task",
+            {
+                "prompt": "Sidecar scope task B",
+                "cwd": str(self.workdir),
+                "mode": "read-only",
+                "conversation_id": conv_b,
+                "conversation_title": "Conversation Beta",
+            },
+        )["result"]["structuredContent"]
+        self._call_tool_raw(903, "wait_codex_task", {"run_ids": [run_a["run_id"], run_b["run_id"]], "timeout": 10})
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": ""}):
+            panel = self._call_tool_raw(904, "open_codex_panel", {"tab": "subagents"})["result"]["structuredContent"]
+        # Global open_codex_panel stays backward-compatible while exposing latest_session_id & active_sessions for Sidecar isolation.
+        self.assertIsNone(panel["scope_session_id"])
+        self.assertEqual(panel["scope_mode"], "all")
+        self.assertEqual(panel["latest_session_id"], conv_b)
+        self.assertEqual(panel["latest_session_title"], "Conversation Beta")
+        by_sid = {item["session_id"]: item for item in panel["active_sessions"]}
+        self.assertIn(conv_a, by_sid)
+        self.assertIn(conv_b, by_sid)
+        self.assertEqual(by_sid[conv_a]["title"], "Conversation Alpha")
+        self.assertEqual(by_sid[conv_b]["group_count"], 1)
+
+        # Calling show_codex_progress from conv_a switches latest_session_id to conv_a while keeping its title.
+        self._call_tool_raw(905, "show_codex_progress", {"run_ids": [run_a["run_id"]], "conversation_id": conv_a})
+        listed = self._call_tool_raw(906, "list_runs", {"parent_session_id": conv_a})["result"]["structuredContent"]
+        self.assertEqual(listed["latest_session_id"], conv_a)
+        self.assertEqual(listed["latest_session_title"], "Conversation Alpha")
+        self.assertEqual([r["run_id"] for r in listed["runs"]], [run_a["run_id"]])
+        self.assertGreaterEqual(listed["other_sessions_runs"], 1)
+        self.assertGreaterEqual(len(listed["active_sessions"]), 2)
+
+        # Symlink active-scope.json or data_dir must be ignored safely on both read and write,
+        # and transient PermissionError during link checks must never escape record_active_scope.
+        scope_file = self.data_dir / "active-scope.json"
+        with mock.patch.object(mcp_server, "_data_path_is_link", side_effect=lambda p: p == scope_file):
+            self.manager.record_active_scope("conv-evil", "Evil")
+        self.assertEqual(self.manager.read_active_scope()[0], conv_a)
+        with mock.patch.object(mcp_server, "_data_path_is_link", side_effect=lambda p: p == self.data_dir):
+            self.assertEqual(self.manager.read_active_scope(), (None, None))
+        with mock.patch.object(mcp_server, "_data_path_is_link", side_effect=PermissionError("denied")):
+            self.manager.record_active_scope("conv-perm", "Perm")
+
+        # show_codex_progress records authoritative host scope only after validation succeeds.
+        bad_prog = self._call_tool_raw(907, "show_codex_progress", {"run_ids": [], "conversation_id": "conv-bad"})
+        self.assertIn("error", bad_prog)
+        self.assertEqual(self.manager.read_active_scope()[0], conv_a)
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": conv_b}):
+            self._call_tool_raw(908, "show_codex_progress", {"run_ids": [run_b["run_id"]], "conversation_id": conv_a})
+        self.assertEqual(self.manager.read_active_scope()[0], conv_b)
+
+        # Long conversation IDs sharing a 128-char prefix stay distinct and round-trip into list_runs.
+        prefix = "x" * 130
+        long_1, long_2 = prefix + "-one", prefix + "-two"
+        self._write_lifecycle_state("long-1", parent_session_id=long_1, parent_session_title="Long One")
+        self._write_lifecycle_state("long-2", parent_session_id=long_2, parent_session_title="Long Two")
+        long_list = self._call_tool_raw(909, "list_runs", {})["result"]["structuredContent"]
+        long_sids = {item["session_id"]: item for item in long_list["active_sessions"]}
+        self.assertIn(long_1, long_sids)
+        self.assertIn(long_2, long_sids)
+        self.assertEqual(long_sids[long_1]["total_count"], 1)
+        filtered_long = self._call_tool_raw(910, "list_runs", {"parent_session_id": long_1})["result"]["structuredContent"]
+        self.assertEqual([r["run_id"] for r in filtered_long["runs"]], ["long-1"])
+
+        # Persisted runs with padded parent_session_id normalize identically across active_sessions, filtering, and ungrouped close.
+        self._write_lifecycle_state("padded-1", parent_session_id="  conv-padded  ", parent_session_title="Padded")
+        self._write_lifecycle_state("padded-other", parent_session_id="  conv-other  ", parent_session_title="Other")
+        padded_list = self._call_tool_raw(911, "list_runs", {})["result"]["structuredContent"]
+        padded_sid = next(item["session_id"] for item in padded_list["active_sessions"] if item["title"] == "Padded")
+        self.assertEqual(padded_sid, "conv-padded")
+        filtered_padded = self._call_tool_raw(912, "list_runs", {"parent_session_id": padded_sid})["result"]["structuredContent"]
+        self.assertEqual([r["run_id"] for r in filtered_padded["runs"]], ["padded-1"])
+        cross_close = self.manager.close_runs(["padded-other"], closed_by="agent", parent_session_id="  conv-padded  ")
+        self.assertEqual(cross_close["closed_ids"], [])
+        self.assertEqual(
+            [r["run_id"] for r in self.manager.list_runs(include_closed=False, parent_session_id="conv-other")],
+            ["padded-other"],
+        )
+        same_close = self.manager.close_runs(["padded-1"], closed_by="agent", parent_session_id=padded_sid)
+        self.assertEqual(same_close["closed_ids"], ["padded-1"])
+
+        # An empty scoped conversation never inherits another conversation's latest_session_title.
+        empty_meta = self.server._active_session_meta([], scope_sid="empty-conv", scope_title=None)
+        empty_by_sid = {item["session_id"]: item for item in empty_meta["active_sessions"]}
+        self.assertEqual(empty_by_sid["empty-conv"]["title"], "empty-conv")
+        self.assertIn(conv_b, empty_by_sid)
 
     def test_image_validation_command_placement_and_archive(self) -> None:
         png = self.workdir / "attachment.png"
