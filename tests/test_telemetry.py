@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SERVER_DIR = Path(__file__).resolve().parent.parent / "plugin" / "agy-codex" / "server"
@@ -521,7 +523,24 @@ class TestTelemetry(unittest.TestCase):
             (rdir / "state.json").write_text(json.dumps(r), encoding="utf-8", newline="\n")
             (rdir / "events.jsonl").write_text('{"seq":1,"kind":"status"}\n', encoding="utf-8", newline="\n")
 
-        codex_telemetry.prune_expired_runs(self.data_dir, retention_hours=24)
+        expired_run.update(codex_home_mode="private", session_id="12345678-abcd-1234-beef-123456789012")
+        (runs_dir / "run-expired" / "state.json").write_text(json.dumps(expired_run), encoding="utf-8")
+        for rid, pinned in (("disk-pin", True), ("argument-pin", False), ("protected", False)):
+            path = runs_dir / rid / "state.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps({**expired_run, "run_id": rid, "pinned": pinned}), encoding="utf-8")
+        rolled_back = runs_dir / "rolled-back" / "state.json"
+        rolled_back.parent.mkdir()
+        rolled_back.write_text(json.dumps({**expired_run, "launch_rolled_back": True,
+                                          "session_id": "12345678-abcd-1234-beef-123456789013"}), encoding="utf-8")
+        pruned = codex_telemetry.prune_expired_runs(
+            self.data_dir, retention_hours=24, pinned_run_ids={"argument-pin"}, protected_run_ids={"protected"},
+        )
+        self.assertEqual(pruned, {"pruned": 2, "pruned_run_ids": ["rolled-back", "run-expired"],
+                                  "private_session_ids": [expired_run["session_id"]]})
+        self.assertFalse(rolled_back.parent.exists())
+        for rid in ("disk-pin", "argument-pin", "protected"):
+            self.assertTrue((runs_dir / rid / "state.json").is_file())
 
         self.assertFalse((runs_dir / "run-expired").exists())
         self.assertTrue((runs_dir / "run-fresh").is_dir())
@@ -529,13 +548,165 @@ class TestTelemetry(unittest.TestCase):
         self.assertTrue((self.data_dir / "stats-ledger.jsonl").is_file())
 
         ledger = codex_telemetry.read_ledger_records(self.data_dir)
-        self.assertTrue(any(r.get("run_id") == "run-expired" for r in ledger))
+        self.assertEqual([r.get("run_id") for r in ledger], ["run-expired"])
 
         stats = codex_telemetry.compute_stats(
             [fresh_run, running_old_run], self.codex_home, self.data_dir, time_range="7d"
         )
         self.assertEqual(stats["overview"]["plugin_run_count"], 3)
         self.assertEqual(stats["overview"]["total_tokens"], 2200)
+
+    def test_private_session_cleanup_requires_managed_home_and_valid_uuid(self) -> None:
+        catalog = codex_telemetry.codex_catalog
+        sid = "12345678-abcd-1234-beef-123456789012"
+        name = f"rollout-2026-12-01-{sid.upper()}.jsonl"
+        unrelated = f"rollout-{sid}.txt"
+        private = catalog.get_private_codex_home(self.data_dir)
+        personal = self.codex_home / "sessions" / name
+        personal.parent.mkdir()
+        personal.touch()
+        rollout = private / "sessions" / "2026" / "12" / "01" / name
+        rollout.parent.mkdir(parents=True)
+        rollout.touch()
+        self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, [sid]), 0)
+        marker = {"plugin": "agy-codex", "schema": 1, "kind": "private-codex-home", "created_at": "2026-01-01T00:00:00Z"}
+        (private / catalog.PRIVATE_CODEX_HOME_MARKER).write_text(json.dumps(marker), encoding="utf-8")
+        unsafe = rollout.with_name("rollout-not-a-uuid.jsonl")
+        unsafe.touch()
+        rollout.with_name(unrelated).touch()
+        (private / name).touch()  # Never scan outside sessions/.
+        try:
+            (private / "sessions" / "outside").symlink_to(personal.parent, target_is_directory=True)
+        except OSError:  # Windows sandbox may disallow creating symbolic links.
+            pass
+        self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, ["not-a-uuid", "../" + sid]), 0)
+        self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, [sid, sid.upper()]), 1)
+        self.assertFalse(rollout.exists())
+        for path in (personal, unsafe, rollout.with_name(unrelated), private / name):
+            self.assertTrue(path.is_file(), path)
+
+    def test_private_session_cleanup_refuses_directory_identity_swap(self) -> None:
+        catalog = codex_telemetry.codex_catalog
+        sid = "12345678-abcd-1234-beef-123456789012"
+        sessions = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        directory = sessions / "2026"
+        directory.mkdir(parents=True)
+        rollout = directory / f"rollout-{sid}.jsonl"
+        rollout.write_text("original", encoding="utf-8")
+        before = codex_telemetry._unlink_verified_rollout
+        lstat = Path.lstat
+
+        def swap_directory_identity(child, identity, directories, fd):
+            def changed_lstat(path, *args, **kwargs):
+                info = lstat(path, *args, **kwargs)
+                if path == child.parent:
+                    return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino + 1)
+                return info
+
+            # Keep file identity unchanged so only the parent identity check can refuse the unlink.
+            with patch.object(Path, "lstat", changed_lstat):
+                return before(child, identity, directories, fd)
+
+        with (patch.object(codex_telemetry, "_unlink_verified_rollout", side_effect=swap_directory_identity) as hook,
+              patch.object(os, "unlink", wraps=os.unlink) as unlink):
+            self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, [sid]), 0)
+            hook.assert_called_once()
+            unlink.assert_not_called()
+        self.assertEqual(rollout.read_text(encoding="utf-8"), "original")
+
+    def test_private_session_cleanup_refuses_file_identity_swap(self) -> None:
+        catalog = codex_telemetry.codex_catalog
+        sid = "87654321-abcd-1234-beef-123456789012"
+        sessions = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        directory = sessions / "2026"
+        directory.mkdir(parents=True)
+        rollout = directory / f"rollout-{sid}.jsonl"
+        rollout.write_text("original", encoding="utf-8")
+        before = codex_telemetry._unlink_verified_rollout
+
+        def swap_file_before_unlink(child, identity, directories, fd):
+            replacement = child.with_name("replacement.tmp")
+            replacement.write_text("victim", encoding="utf-8")
+            os.replace(replacement, child)
+            # Passing original identity must fail against the newly swapped file object.
+            return before(child, identity, directories, fd)
+
+        with patch.object(codex_telemetry, "_unlink_verified_rollout", side_effect=swap_file_before_unlink) as hook:
+            self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, [sid]), 0)
+            hook.assert_called_once()
+        self.assertEqual(rollout.read_text(encoding="utf-8"), "victim")
+
+    def test_private_session_cleanup_refuses_moved_directory_outside_sessions(self) -> None:
+        catalog = codex_telemetry.codex_catalog
+        sid = "99999999-abcd-1234-beef-123456789012"
+        sessions = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        directory = sessions / "2026"
+        directory.mkdir(parents=True)
+        rollout = directory / f"rollout-{sid}.jsonl"
+        rollout.write_text("do-not-delete", encoding="utf-8")
+        outside_dir = self.root / "outside-2026"
+        before = codex_telemetry._unlink_verified_rollout
+
+        def move_dir_outside(child, identity, directories, fd):
+            directory.rename(outside_dir)
+            # Even if called with the moved path or original path, cleanup must refuse to delete outside sessions.
+            moved_res = before(outside_dir / child.name, identity, directories, fd)
+            orig_res = before(child, identity, directories, fd)
+            return bool(moved_res or orig_res)
+
+        with patch.object(codex_telemetry, "_unlink_verified_rollout", side_effect=move_dir_outside) as hook:
+            self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, [sid]), 0)
+            hook.assert_called_once()
+        self.assertEqual((outside_dir / f"rollout-{sid}.jsonl").read_text(encoding="utf-8"), "do-not-delete")
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS directory handle DELETE exclusion")
+    def test_private_session_cleanup_pins_directory_against_concurrent_delete(self) -> None:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        catalog = codex_telemetry.codex_catalog
+        sid = "77777777-abcd-1234-beef-123456789012"
+        sessions = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        directory = sessions / "2026"
+        directory.mkdir(parents=True)
+        rollout = directory / f"rollout-{sid}.jsonl"
+        rollout.write_text("pinned", encoding="utf-8")
+        outside_dir = self.root / "moved-while-pinned"
+        before = codex_telemetry._unlink_verified_rollout
+        orig_lstat = Path.lstat
+        checked = {"delete_err": None, "rename_blocked": False}
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE]
+        k32.CreateFileW.restype = wt.HANDLE
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+        inv = ctypes.c_void_p(-1).value
+
+        def verify_pinned_during_unlink(child, identity, directories, fd):
+            def lstat_while_pinned(path, *args, **kwargs):
+                if path == child.parent and checked["delete_err"] is None:
+                    h_del = k32.CreateFileW(str(child.parent), 0x00010000, 0x7, None, 3, 0x02000000, None)
+                    if h_del not in (None, 0, inv):
+                        k32.CloseHandle(h_del)
+                        checked["delete_err"] = 0
+                    else:
+                        checked["delete_err"] = ctypes.get_last_error()
+                    try:
+                        child.parent.rename(outside_dir)
+                    except PermissionError:
+                        checked["rename_blocked"] = True
+                return orig_lstat(path, *args, **kwargs)
+
+            with patch.object(Path, "lstat", lstat_while_pinned):
+                return before(child, identity, directories, fd)
+
+        with patch.object(codex_telemetry, "_unlink_verified_rollout", side_effect=verify_pinned_during_unlink):
+            self.assertEqual(codex_telemetry.delete_private_codex_sessions(self.data_dir, [sid]), 1)
+        self.assertEqual(checked["delete_err"], 32)  # ERROR_SHARING_VIOLATION
+        self.assertTrue(checked["rename_blocked"])
+        self.assertFalse(rollout.exists())
+        self.assertFalse(outside_dir.exists())
 
     def test_partial_status_counted_as_non_done_issue(self) -> None:
         now = time.time()

@@ -12,7 +12,12 @@
       --ink: var(--color-text-primary, CanvasText);
       --muted: var(--color-text-secondary, color-mix(in srgb, var(--ink) 72%, var(--surface)));
       --line: var(--color-border-primary, color-mix(in srgb, var(--ink) 19%, transparent));
-      --blue: var(--color-text-info, #3675c5);
+      --agy-accent: #14b8a6;
+      --agy-accent-strong: #0d9488;
+      --agy-accent-deep: #0f766e;
+      --agy-accent-soft: color-mix(in srgb, #14b8a6 15%, transparent);
+      --agy-accent-border: color-mix(in srgb, #14b8a6 44%, transparent);
+      --teal-ink: light-dark(var(--agy-accent-deep), #5eead4);
       --green: var(--color-text-success, #24814c);
       --amber: var(--color-text-warning, #956000);
       --red: var(--color-text-danger, #c23f3f);
@@ -23,12 +28,13 @@
     #progress {
       display: flex; flex-direction: column;
       min-height: 74px; max-height: 260px;
-      border: 1px solid var(--line); border-radius: 9px;
+      border: 1px solid var(--line); border-radius: 12px;
       background: var(--surface); overflow: hidden;
     }
     header {
       flex: none; display: flex; align-items: center; gap: 8px;
       padding: 5px 9px; border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--ink) 3%, var(--surface));
     }
     .counts { display: flex; flex: none; gap: 4px; font-variant-numeric: tabular-nums; }
     .pill, .warning {
@@ -38,13 +44,16 @@
     .hint { flex: 1; color: var(--muted); }
     .ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     button {
-      margin-inline-start: auto; flex: none; padding: 3px 8px;
-      border: 1px solid var(--line); border-radius: 5px;
-      background: transparent; color: var(--ink); font: inherit; cursor: pointer;
-      transition: background-color 120ms ease;
+      margin-inline-start: auto; flex: none; height: 26px; padding: 0 8px;
+      border: 1px solid var(--line); border-radius: 8px;
+      background: linear-gradient(color-mix(in srgb, var(--ink) 7%, var(--surface)), color-mix(in srgb, var(--ink) 2%, var(--surface)));
+      color: var(--ink); font: inherit; cursor: pointer;
+      box-shadow: inset 0 1px 0 #ffffff17, 0 1px 2px #0002;
+      transition: box-shadow 120ms ease, transform 120ms ease;
     }
-    button:hover:not(:disabled) { background: color-mix(in srgb, var(--blue) 13%, var(--surface)); }
-    :focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+    button:hover:not(:disabled) { background: var(--agy-accent-soft); border-color: var(--agy-accent-border); box-shadow: inset 0 1px 0 #ffffff26, 0 2px 4px #0002; }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    :focus-visible { outline: 2px solid var(--teal-ink); outline-offset: -2px; }
     button:disabled { opacity: .55; cursor: default; }
     #rows {
       min-height: 0; margin: 0; padding: 3px 9px;
@@ -53,7 +62,7 @@
     .row { display: flex; align-items: center; gap: 7px; min-height: 31px; white-space: nowrap; }
     .row + .row { border-top: 1px solid var(--line); }
     .dot { flex: 0 0 7px; height: 7px; border-radius: 50%; background: var(--tint); }
-    .running { --tint: var(--blue); }
+    .running { --tint: var(--agy-accent-strong); }
     .done { --tint: var(--green); }
     .attention, .blocked, .partial, .warning { --tint: var(--amber); }
     .error { --tint: var(--red); }

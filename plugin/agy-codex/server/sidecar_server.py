@@ -39,15 +39,16 @@ import codex_catalog  # noqa: E402
 import codex_updater  # noqa: E402
 import mcp_server  # noqa: E402
 
-SERVER_VERSION = "1.6.3"
+SERVER_VERSION = "1.7.0"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 SIDECAR_ALLOWED_TOOLS = frozenset({
     "open_codex_panel", "list_runs", "get_run_events", "get_history", "get_stats",
     "get_workbench_config", "save_workbench_config", "toggle_codex_enabled",
     "toggle_exclude_orchestrator", "toggle_intercept_native_subagents", "preview_resolved_command",
-    "run_doctor", "start_user_task", "send_followup", "retry_run", "get_clone_draft", "close_run",
-    "reopen_run", "cancel_run", "check_for_updates", "start_plugin_update", "get_update_status",
+    "run_doctor", "probe_model_connectivity", "start_cli_install", "get_cli_install_status",
+    "start_user_task", "send_followup", "retry_run", "get_clone_draft", "close_run",
+    "reopen_run", "pin_run", "destroy_run", "cancel_run", "check_for_updates", "start_plugin_update", "get_update_status",
 })
 MAX_TOOL_BODY_BYTES = 256 * 1024
 

@@ -1,18 +1,19 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
 import type {
-  CloneDraftPayload,
+  CatalogModel,
+  CliInstallStatus,
+  DoctorReport,
   CloseRunPayload,
   CommandPreviewPayload,
   HistoryPayload,
   ListRunsPayload,
-  PrivatePersistence,
   RetryRunPayload,
   RunSnapshot,
   RuntimeVersion,
   ServerToolName,
   SendFollowupPayload,
-  StartUserTaskPayload,
+  ModelProbeState,
   StatsPayload,
   ThreadGroupSummary,
   TimelineEvent,
@@ -21,10 +22,10 @@ import type {
   WorkbenchConfig,
   WorkbenchPayload,
 } from "./types";
-import { buildThreadGroups, createClientRequestId, escapeHtml, formatDuration, getRunShortTitle, groupRunning, MAX_RUN_IMAGES, renderCodexToggleButton, runThreadId } from "./utils";
+import { buildThreadGroups, createClientRequestId, escapeHtml, formatDuration, getRunShortTitle, groupHead, groupRunning, MAX_RUN_IMAGES, renderCodexToggleButton, runThreadId } from "./utils";
 import { renderHistoryView, visibleHistorySessions, type HistoryFilter } from "./views/history";
-import { isBuiltinPreset, isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning } from "./views/models";
-import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, type PreservedCloneExtras, type UserTaskDraft } from "./views/monitor";
+import { isBuiltinPreset, isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning, visibleCatalogModels } from "./views/models";
+import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher } from "./views/monitor";
 import { renderStatsView } from "./views/stats";
 import { canFollowup, renderTraceView, type FollowupDraft, type TraceViewState, type TransitionFeedback } from "./views/trace";
 import { UI_VERSION } from "./version";
@@ -124,7 +125,6 @@ let globalActiveRuns = 0;
 let totalUnclosedRuns = 0;
 let otherSessionsRuns = 0;
 let scopeSessionId: string | null = null;
-let scopeSessionTitle: string | null = null;
 let scopeMode: "session" | "all" = "all";
 let closed24hCount = 0;
 let newArchiveBadge = false;
@@ -150,7 +150,6 @@ const pendingFollowupRequestIds = new Map<string, { sig: string; requestId: stri
 let retrySending = false;
 let pendingWriteRetryRunId: string | null = null;
 let transitionFeedback: TransitionFeedback | null = null;
-let cloneLoading = false;
 let followupSending = false;
 let monitorUserPinnedToBottom = true;
 let monitorSavedScrollTop = 0;
@@ -158,19 +157,11 @@ let latestSeq = 0;
 let localStartedMs = Date.now();
 let localTimeoutDeadlineMs: number | null = null;
 let actionFeedback: string | null = null;
-let defaultCwd = "";
-let subagentStorageMode: PrivatePersistence["subagent_storage_mode"];
-let privatePersistEligible: PrivatePersistence["private_persist_eligible"];
-let privatePersistReason: PrivatePersistence["private_persist_reason"];
 let manualRefreshing = false;
 let monitorRunMutationSeq = 0;
-let composerOpen = false;
-let composerSending = false;
-let composerError: string | null = null;
-let composerCwdEdited = false;
-let composerDraft = blankUserTaskDraft();
-let composerTriggerId = "";
-let composerImageInput = "";
+let pendingDestroyRunId: string | null = null;
+let destroyFromList = false;
+let lifecycleBusy = false;
 
 // Timers & strict per-endpoint in-flight guards (zero polling when hidden!)
 let pollTimer: number | null = null;
@@ -184,6 +175,8 @@ let resourcesActive = !isSidecarSurface;
 let appConnected = false;
 let disconnectSizeObserver: (() => void) | null = null;
 let historyDetailSeq = 0;
+let historyMutationSeq = 0;
+let historyMetricPollInFlight = false;
 const monitorRefresh = createRefreshQueue();
 const historyRefresh = createRefreshQueue();
 const statsRefresh = createRefreshQueue();
@@ -225,6 +218,17 @@ let previewError: string | null = null;
 let modelSearchQuery = "";
 let modelsLoading = false;
 let modelsLoadError: string | null = null;
+let cliInstall: CliInstallStatus | null = null;
+let cliStarting = false;
+let cliConfirmOpen = false;
+let doctorBusy = false;
+let cliInstallPollTimer: number | null = null;
+let cliStatusRequestPending = false;
+let cliInstallRevision = 0;
+let settingsSession = 0;
+let probingModel: string | null = null;
+let batchProbeAbort: AbortController | null = null;
+let batchProbeProgress: { done: number; total: number; stopping: boolean } | null = null;
 let configMutationSeq = 0;
 let configWritePending = false;
 let savingConfig = false;
@@ -305,12 +309,6 @@ function checkVersionMismatch(payload: RuntimeVersion): void {
     versionMismatchReason = `服务提交 ${runningCommit.slice(0, 8)}，已安装提交 ${diskCommit.slice(0, 8)}`;
   } else versionMismatchReason = null;
   updateVersionBanner();
-}
-
-function applyPrivatePersistence(payload: PrivatePersistence): void {
-  subagentStorageMode = payload.subagent_storage_mode ?? subagentStorageMode;
-  privatePersistEligible = payload.private_persist_eligible ?? privatePersistEligible;
-  if (payload.private_persist_reason !== undefined) privatePersistReason = payload.private_persist_reason;
 }
 
 function canSendMessage(): boolean {
@@ -444,7 +442,10 @@ function applyIncomingEvents(events: TimelineEvent[]): void {
 // 每次替换监控目标都使上一代请求失效，即使后来又切回同一任务。
 function resetMonitorSelection(runId: string | null, summary: RunSnapshot | null): number {
   const token = ++selectRunSeq;
-  if (activeRunId !== runId) pendingWriteRetryRunId = null;
+  if (activeRunId !== runId) {
+    pendingWriteRetryRunId = null;
+    if (activeTab === "subagents") pendingDestroyRunId = null;
+  }
   monitorSelectionPending = false;
   activeRunId = runId;
   currentRun = summary;
@@ -496,15 +497,27 @@ function stopPanelRefresh(): void {
   }
 }
 
+function canPollHistoryRun(): boolean {
+  return resourcesActive && !document.hidden && viewMode === "panel" && activeTab === "history" &&
+    !historyLoading && historySelectedRunDetail?.status === "running" &&
+    historyTimelineRunId === historySelectedRunId;
+}
+
 function syncTickTimer(): void {
-  if (canPollActiveRun()) {
+  if (canPollActiveRun() || canPollHistoryRun()) {
     if (tickTimer === null) {
       tickTimer = window.setInterval(() => {
-        if (!currentRun || currentRun.status !== "running" || document.hidden) return;
+        if (!resourcesActive || document.hidden) return;
+        const metric = document.querySelector<HTMLElement>("#metric-elapsed-timer");
+        if (metric) {
+          const live = Math.max(0, Date.now() / 1000 - Number(metric.dataset.startedAt));
+          metric.textContent = formatDuration(live);
+          const total = metric.parentElement?.querySelector<HTMLElement>("[data-metric-duration-base]");
+          if (total) total.textContent = `累计 ${formatDuration(Number(total.dataset.metricDurationBase) + live)}`;
+        }
+        if (!canPollActiveRun()) return;
         const sec = Math.max(0, (Date.now() - localStartedMs) / 1000);
         const durText = formatDuration(sec);
-        const ctxTimer = document.getElementById("elapsed-timer");
-        if (ctxTimer) ctxTimer.textContent = `已运行 ${durText}`;
         const footerTimer = document.getElementById("running-footer-elapsed");
         if (footerTimer) footerTimer.textContent = `已运行 ${durText}`;
         const remEl = document.getElementById("timeout-remaining-hint");
@@ -525,11 +538,13 @@ function scheduleNextEventPoll(): void {
     window.clearTimeout(pollTimer);
     pollTimer = null;
   }
-  if (!canPollActiveRun() || pollInFlight) return;
+  const monitor = canPollActiveRun();
+  if (monitor ? pollInFlight : !canPollHistoryRun() || historyMetricPollInFlight) return;
   pollTimer = window.setTimeout(() => {
     pollTimer = null;
-    void fetchIncrementalEvents();
-  }, 1000);
+    if (monitor) void fetchIncrementalEvents();
+    else void fetchHistoryLiveMetrics();
+  }, monitor ? 1000 : 2500);
 }
 
 function scheduleNextMonitorListRefresh(): void {
@@ -555,6 +570,10 @@ function runAlertSignature(run: RunSnapshot | null): string {
   return JSON.stringify([run?.health, run?.health_reason, run?.in_flight_command, run?.recent_errors]);
 }
 
+function runMetricSignature(run: RunSnapshot | null): string {
+  return JSON.stringify([run?.context_usage_pct, run?.context_tokens, run?.context_window, run?.last_turn_usage, run?.usage, run?.pinned]);
+}
+
 function activeScopeParentSessionId(): string | undefined {
   return scopeMode === "session" && scopeSessionId ? scopeSessionId : undefined;
 }
@@ -562,7 +581,6 @@ function activeScopeParentSessionId(): string | undefined {
 function getMonitorScopeInfo() {
   return {
     sessionId: scopeSessionId,
-    sessionTitle: scopeSessionTitle,
     mode: scopeMode,
     otherSessionsRuns,
     totalUnclosedRuns,
@@ -580,11 +598,11 @@ function computeMonitorSnapshotSig(): string {
         typeof r.latest_seq === "number"
           ? `s${r.latest_seq}`
           : `e${Math.floor((r.duration_sec ?? r.elapsed_sec ?? 0) / 5)}`;
-      return `${r.run_id}:${r.status}:${r.closed ? 1 : 0}:${r.tokens_used ?? 0}:${seqOrBucket}:${runAlertSignature(r)}`;
+      return `${r.run_id}:${r.status}:${r.closed ? 1 : 0}:${r.tokens_used ?? 0}:${seqOrBucket}:${runAlertSignature(r)}:${runMetricSignature(r)}`;
     })
     .join(",");
-  const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}`).join(",");
-  return `${runsSig}|g=${groupSig}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}|cwd=${defaultCwd}|storage=${subagentStorageMode}|persist=${privatePersistEligible}|reason=${privatePersistReason}`;
+  const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}:${g.pinned}:${g.total_tokens}:${g.total_duration_sec}`).join(",");
+  return `${runsSig}|g=${groupSig}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
 }
 
 async function fetchIncrementalEvents(): Promise<void> {
@@ -605,6 +623,7 @@ async function fetchIncrementalEvents(): Promise<void> {
     const prevTokens = currentRun?.tokens_used ?? null;
     const prevError = currentRun?.error ?? null;
     const prevAlerts = runAlertSignature(currentRun);
+    const prevMetrics = runMetricSignature(currentRun);
     const prevSeq = latestSeq;
     const incomingEvents = Array.isArray(data.events) ? data.events : [];
 
@@ -619,6 +638,7 @@ async function fetchIncrementalEvents(): Promise<void> {
       (data.tokens_used ?? null) !== prevTokens ||
       (data.error ?? null) !== prevError ||
       runAlertSignature(data) !== prevAlerts ||
+      runMetricSignature(data) !== prevMetrics ||
       latestSeq !== prevSeq;
 
     if (data.status !== "running" && viewMode === "panel" && prevStatus === "running") {
@@ -633,6 +653,37 @@ async function fetchIncrementalEvents(): Promise<void> {
     pollInFlight = false;
     syncTickTimer();
     scheduleNextEventPoll();
+  }
+}
+
+async function fetchHistoryLiveMetrics(): Promise<void> {
+  const previous = historySelectedRunDetail;
+  if (!canPollHistoryRun() || historyMetricPollInFlight || !previous) return;
+  const sequence = historyDetailSeq;
+  historyMetricPollInFlight = true;
+  try {
+    const res = await callTool("get_run_events", { run_id: previous.run_id, since_seq: previous.latest_seq ?? 0 });
+    const data = res?.structuredContent as RunSnapshot | undefined;
+    if (!canPollHistoryRun() || historyDetailSeq !== sequence || res?.isError || data?.run_id !== previous.run_id) return;
+    historySelectedRunDetail = { ...previous, ...data };
+    const getItemId = (event: TimelineEvent) => "item_id" in event && typeof event.item_id === "string" ? event.item_id : "";
+    const byItem = new Map(historyTimeline.map((event, index) => [getItemId(event), index] as const));
+    for (const event of data.events ?? []) {
+      if (event.kind === "session" || event.kind === "turn_done") continue;
+      const id = getItemId(event);
+      const index = id ? byItem.get(id) : undefined;
+      if (index === undefined) {
+        if (id) byItem.set(id, historyTimeline.length);
+        historyTimeline.push(event);
+      } else historyTimeline[index] = event;
+    }
+    if (data.status !== "running") void refreshHistory(historyInspecting ? previous.run_id : undefined, true);
+    render();
+  } catch {
+    // Keep the existing trace visible if a background refresh fails.
+  } finally {
+    historyMetricPollInFlight = false;
+    syncPollingTimers();
   }
 }
 
@@ -703,11 +754,7 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
     if (listReadSeq !== monitorRunMutationSeq) return;
     const oldHeadGroup = getMonitorGroups().find((group) => group.head_run_id === activeRunId);
     checkVersionMismatch(data);
-    if (configReadSeq === configMutationSeq && !configWritePending) applyPrivatePersistence(data);
     applyRunListMetadata(data, configReadSeq);
-    if (data.scope_session_id === (parentSid ?? null) && typeof data.default_cwd === "string") {
-      setDefaultCwd(data.default_cwd);
-    }
     const groups = getMonitorGroups();
     const nextHeadGroup = oldHeadGroup && groups.find((group) => group.thread_group_id === oldHeadGroup.thread_group_id);
     const followedId = nextHeadGroup && oldHeadGroup && nextHeadGroup.head_run_id !== oldHeadGroup.head_run_id
@@ -721,7 +768,7 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
       if (focusedChanged) resetMonitorSelection(null, null);
       narrowPickerOpen = false;
     } else if (followedId || !activeRunId || !panelRuns.some((r) => r.run_id === activeRunId)) {
-      const nextId = followedId || groups[0].head_run_id;
+      const nextId = followedId || groupHead(groups[0]).run_id;
       if (force || activeTab === "subagents") {
         await selectRun(nextId, force);
         return;
@@ -808,12 +855,12 @@ async function handleCloseRun(runId: string): Promise<void> {
     const res = await callTool("close_run", { run_id: runId, ...(parentSid ? { parent_session_id: parentSid } : {}) });
     const data = res?.structuredContent as CloseRunPayload | undefined;
     if (res?.isError || !Array.isArray(data?.closed_ids) || !data.closed_ids.includes(runId)) {
-      throw new Error(extractToolErrorMessage(res, "服务端未确认此任务已归档"));
+      throw new Error(extractToolErrorMessage(res, "服务端未确认关闭任务"));
     }
     applyArchiveResult(data, data.closed_ids);
     if (!panelRuns.some((r) => r.run_id === activeRunId)) {
       if (panelRuns.length > 0) {
-        await selectRun(getMonitorGroups()[0].head_run_id);
+        await selectRun(groupHead(getMonitorGroups()[0]).run_id);
       } else {
         resetMonitorSelection(null, null);
         syncPollingTimers();
@@ -824,18 +871,18 @@ async function handleCloseRun(runId: string): Promise<void> {
       render();
     }
     const label = closingRun ? getRunShortTitle(closingRun) : runId;
-    showToast(`已归档「${label}」(留存 ${retentionHours}h)`, "去历史对话", () => {
+    showToast(`已关闭「${label}」`, "去历史对话", () => {
       switchTab("history", runId);
     });
   } catch (err) {
-    showToast(`归档失败: ${String(err)}`);
+    showToast(`关闭标签失败: ${String(err)}`);
   }
 }
 
 async function handleCloseAllFinished(): Promise<void> {
   const finishedCount = getMonitorGroups().filter((group) => !groupRunning(group)).length;
   if (finishedCount === 0) {
-    showToast("当前没有已完成的子 Agent 需要归档");
+    showToast("当前没有已完成的子 Agent 需要关闭");
     return;
   }
   const parentSid = activeScopeParentSessionId();
@@ -843,13 +890,13 @@ async function handleCloseAllFinished(): Promise<void> {
     const res = await callTool("close_run", { close_all_finished: true, ...(parentSid ? { parent_session_id: parentSid } : {}) });
     const data = res?.structuredContent as CloseRunPayload | undefined;
     if (res?.isError || !Array.isArray(data?.closed_ids) || data.closed_ids.length === 0) {
-      throw new Error(extractToolErrorMessage(res, "服务端未确认任何任务已归档"));
+      throw new Error(extractToolErrorMessage(res, "服务端未确认关闭任何任务"));
     }
     applyArchiveResult(data, data.closed_ids);
     const closedCount = data.closed_ids.length;
     if (!panelRuns.some((r) => r.run_id === activeRunId)) {
       if (panelRuns.length > 0) {
-        await selectRun(getMonitorGroups()[0].head_run_id);
+        await selectRun(groupHead(getMonitorGroups()[0]).run_id);
       } else {
         resetMonitorSelection(null, null);
         syncPollingTimers();
@@ -859,11 +906,11 @@ async function handleCloseAllFinished(): Promise<void> {
       syncPollingTimers();
       render();
     }
-    showToast(`已归档 ${closedCount} 个已完成任务至「历史对话」`, "去历史对话", () => {
+    showToast(`已关闭 ${closedCount} 个已完成任务，仍可查看历史`, "去历史对话", () => {
       switchTab("history");
     });
   } catch (err) {
-    showToast(`批量归档失败: ${String(err)}`);
+    showToast(`批量关闭失败: ${String(err)}`);
   }
 }
 
@@ -906,6 +953,8 @@ function applyConfigFlags(flags: ConfigFlags): void {
 function beginConfigWrite(): boolean {
   if (!resourcesActive || configWritePending) return false;
   configMutationSeq++;
+  batchProbeAbort?.abort();
+  if (batchProbeProgress) batchProbeProgress.stopping = true;
   configWritePending = true;
   if (activeTab === "models") syncDraftFromDom();
   return true;
@@ -976,6 +1025,7 @@ function refreshHistory(focusRunId?: string, queueIfBusy = false): Promise<void>
 
 async function loadHistory(focusRunId?: string): Promise<void> {
   if (!resourcesActive) return;
+  const mutation = historyMutationSeq;
   historyLoading = true;
   historyLoadError = null;
   if (!historyPayload && activeTab === "history") {
@@ -987,6 +1037,7 @@ async function loadHistory(focusRunId?: string): Promise<void> {
       filter: historyFilter,
       limit: 80,
     });
+    if (!resourcesActive || mutation !== historyMutationSeq) return;
     const data = res?.structuredContent as HistoryPayload | undefined;
     if ((res as { isError?: boolean } | undefined)?.isError || !data) {
       historyLoadError = extractToolErrorMessage(res, "历史对话接口返回空数据");
@@ -1007,7 +1058,7 @@ async function loadHistory(focusRunId?: string): Promise<void> {
       }
       const flatRuns = sessions.flatMap((s) => s.runs || []);
       if (!historySelectedRunId || !flatRuns.some((r) => r.run_id === historySelectedRunId)) {
-        historySelectedRunId = sessions[0]?.groups[0]?.head_run_id ?? null;
+        historySelectedRunId = sessions[0]?.groups[0] ? groupHead(sessions[0].groups[0]).run_id : null;
       }
       if (historySelectedRunId) {
         const target = flatRuns.find((r) => r.run_id === historySelectedRunId) || null;
@@ -1026,6 +1077,7 @@ async function loadHistory(focusRunId?: string): Promise<void> {
     historyLoadError = err instanceof Error ? err.message : String(err);
   } finally {
     historyLoading = false;
+    syncPollingTimers();
     if (activeTab === "history" && viewMode === "panel") {
       render();
     }
@@ -1034,7 +1086,10 @@ async function loadHistory(focusRunId?: string): Promise<void> {
 
 async function loadHistoryRunDetail(runId: string): Promise<void> {
   const detailToken = ++historyDetailSeq;
-  if (historySelectedRunId !== runId) pendingWriteRetryRunId = null;
+  if (historySelectedRunId !== runId) {
+    pendingWriteRetryRunId = null;
+    pendingDestroyRunId = null;
+  }
   historySelectedRunId = runId;
   const flatRuns = visibleHistorySessions(historyPayload, historyFilter).flatMap((s) => s.runs);
   const summaryRun = flatRuns.find((r) => r.run_id === runId) || null;
@@ -1055,7 +1110,7 @@ async function loadHistoryRunDetail(runId: string): Promise<void> {
     const res = await callTool("get_run_events", { run_id: runId, since_seq: 0 });
     if (detailToken !== historyDetailSeq || historySelectedRunId !== runId) return;
     const detail = res?.structuredContent as RunSnapshot | undefined;
-    if (detail?.run_id === runId) {
+    if (!res?.isError && detail?.run_id === runId) {
       historySelectedRunDetail = { ...summaryRun, ...detail };
       populateHistoryTimelineFromRun(historySelectedRunDetail);
     } else {
@@ -1068,6 +1123,7 @@ async function loadHistoryRunDetail(runId: string): Promise<void> {
     populateHistoryTimelineFromRun(summaryRun);
   }
   if (activeTab === "history" && viewMode === "panel") {
+    syncPollingTimers();
     render();
   }
 }
@@ -1108,6 +1164,8 @@ function refreshWorkbenchConfig(keepDraft = false): Promise<void> {
 async function loadWorkbenchConfig(): Promise<void> {
   if (!resourcesActive) return;
   const configReadSeq = configMutationSeq;
+  const installReadRevision = cliInstallRevision;
+  const previousOnboarding = workbenchData?.doctor?.onboarding;
   modelsLoading = true;
   modelsLoadError = null;
   if (!workbenchData && activeTab === "models" && viewMode === "panel") {
@@ -1125,13 +1183,19 @@ async function loadWorkbenchConfig(): Promise<void> {
       if (freshConfig || !workbenchData) {
         if (activeTab === "models") syncDraftFromDom();
         const keepDraft = isWorkbenchDirty();
+        if (installReadRevision !== cliInstallRevision && workbenchData?.doctor) data.doctor = workbenchData.doctor;
+        if (installReadRevision === cliInstallRevision && !cliStarting && data.cli_install) cliInstall = data.cli_install;
+        data.models = data.models.map((model) => {
+          const cached = workbenchData?.models.find((current) => current.slug === model.slug)?.probe;
+          return cached && cached.fingerprint === model.probe?.fingerprint && (cached.checked_at ?? 0) > (model.probe.checked_at ?? 0)
+            ? { ...model, probe: cached } : model;
+        });
         workbenchData = data;
         if (!keepDraft) workbenchDraft = cloneConfig(data.workbench_config);
       }
       if (freshConfig) {
         maxConcurrentRuns = data.max_concurrent_runs || maxConcurrentRuns;
         if (typeof data.retention_hours === "number") retentionHours = data.retention_hours;
-        applyPrivatePersistence(data);
       }
       applyConfigFlags(freshConfig ? data : {});
     }
@@ -1139,9 +1203,170 @@ async function loadWorkbenchConfig(): Promise<void> {
     modelsLoadError = err instanceof Error ? err.message : String(err);
   } finally {
     modelsLoading = false;
-    if (activeTab === "models" && viewMode === "panel") {
-      render();
+    scheduleCliInstallPolling();
+    if (viewMode === "panel" && (activeTab === "models" || (activeTab === "subagents" &&
+        JSON.stringify(previousOnboarding) !== JSON.stringify(workbenchData?.doctor?.onboarding)))) render();
+  }
+}
+
+function canUseSettings(): boolean {
+  return resourcesActive && !document.hidden && navigator.onLine !== false && viewMode === "panel" && activeTab === "models";
+}
+
+function stopCliInstallPolling(): void {
+  if (cliInstallPollTimer !== null) window.clearTimeout(cliInstallPollTimer);
+  cliInstallPollTimer = null;
+}
+
+function suspendSettingsWork(): void {
+  settingsSession++;
+  cliConfirmOpen = false;
+  stopCliInstallPolling();
+  if (batchProbeProgress) batchProbeProgress.stopping = true;
+  batchProbeAbort?.abort();
+}
+
+function scheduleCliInstallPolling(): void {
+  stopCliInstallPolling();
+  if (!canUseSettings() || cliStarting || cliStatusRequestPending || cliInstall?.status !== "running") return;
+  cliInstallPollTimer = window.setTimeout(() => {
+    cliInstallPollTimer = null;
+    void pollCliInstall();
+  }, 1100);
+}
+
+function acceptCliInstall(status: CliInstallStatus): void {
+  cliInstallRevision++;
+  cliInstall = status;
+  if (workbenchData) {
+    workbenchData.cli_install = status;
+    if (status.doctor) workbenchData.doctor = status.doctor;
+  }
+}
+
+async function pollCliInstall(): Promise<void> {
+  if (!canUseSettings() || cliStatusRequestPending || cliStarting) return;
+  const session = settingsSession;
+  cliStatusRequestPending = true;
+  let retry = true;
+  try {
+    const res = await callTool("get_cli_install_status", {});
+    if (!canUseSettings() || session !== settingsSession) return;
+    const status = res?.structuredContent as CliInstallStatus | undefined;
+    if (res?.isError || !status?.status) throw new Error(extractToolErrorMessage(res, "未收到 CLI 安装状态"));
+    acceptCliInstall(status);
+    if (status.status === "completed") void refreshWorkbenchConfig(true);
+  } catch (err) {
+    if (session === settingsSession) {
+      retry = false;
+      suspendSettingsWork();
+      showToast(`无法刷新 CLI 安装状态：${errorText(err)}。请手动刷新。`);
     }
+  } finally {
+    cliStatusRequestPending = false;
+    if (retry) scheduleCliInstallPolling();
+    if (canUseSettings()) render();
+  }
+}
+
+async function installCli(): Promise<void> {
+  const onboarding = workbenchData?.doctor?.onboarding;
+  if (!canUseSettings() || cliStarting || doctorBusy || cliInstall?.status === "running" || !onboarding?.npm_available ||
+      (onboarding.status !== "missing_cli" && onboarding.status !== "outdated_cli")) return;
+  if (!cliConfirmOpen) return;
+  cliConfirmOpen = false;
+  cliStarting = true;
+  cliInstallRevision++;
+  stopCliInstallPolling();
+  render();
+  try {
+    const res = await callTool("start_cli_install", { confirm: true });
+    if (!resourcesActive) return;
+    const status = res?.structuredContent as CliInstallStatus | undefined;
+    if (res?.isError || !status?.status) throw new Error(extractToolErrorMessage(res, "未收到 CLI 安装状态"));
+    acceptCliInstall(status);
+    if (status.status === "completed") void refreshWorkbenchConfig(true);
+  } catch (err) {
+    showToast(`启动 CLI 安装失败：${errorText(err)}`);
+  } finally {
+    cliStarting = false;
+    scheduleCliInstallPolling();
+    if (canUseSettings() || (resourcesActive && activeTab === "subagents")) render();
+  }
+}
+
+async function runDoctorCheck(): Promise<void> {
+  if (!canUseSettings() || doctorBusy || cliStarting || cliInstall?.status === "running") return;
+  doctorBusy = true;
+  render();
+  try {
+    const res = await callTool("run_doctor", {});
+    if (!resourcesActive) return;
+    const doctor = res?.structuredContent as DoctorReport | undefined;
+    if (res?.isError || !doctor?.checks) throw new Error(extractToolErrorMessage(res, "未收到环境体检结果"));
+    if (workbenchData) workbenchData.doctor = doctor;
+    showToast(doctor.onboarding?.title ?? "已完成环境体检");
+    await refreshWorkbenchConfig(true);
+  } catch (err) {
+    showToast(`环境体检失败：${errorText(err)}`);
+  } finally {
+    doctorBusy = false;
+    if (resourcesActive && (activeTab === "models" || activeTab === "subagents")) render();
+  }
+}
+
+async function probeModel(model: CatalogModel): Promise<void> {
+  const configReadSeq = configMutationSeq;
+  probingModel = model.slug;
+  render();
+  try {
+    const res = await callTool("probe_model_connectivity", {
+      model: model.slug, timeout: 25,
+    });
+    const result = res?.structuredContent as ModelProbeState | undefined;
+    if (res?.isError || (result?.status !== "verified" && result?.status !== "failed")) {
+      throw new Error(extractToolErrorMessage(res, "未收到有效探测结果"));
+    }
+    if (!resourcesActive || configReadSeq !== configMutationSeq) return;
+    const row = workbenchData?.models.find((item) => item.slug === model.slug);
+    if (row && (!row.probe || row.probe.fingerprint === result.fingerprint)) row.probe = result;
+    else if (row) void refreshWorkbenchConfig(true);
+  } catch (err) {
+    // An interrupted request must not cause the rest of the queued probes to fire.
+    batchProbeAbort?.abort();
+    showToast(`${model.slug} 测试失败：${errorText(err)}`);
+  } finally {
+    probingModel = null;
+    if (canUseSettings()) render();
+  }
+}
+
+async function toggleBatchProbe(): Promise<void> {
+  if (batchProbeAbort) {
+    batchProbeAbort.abort();
+    if (batchProbeProgress) batchProbeProgress.stopping = true;
+    render();
+    return;
+  }
+  if (!canUseSettings() || probingModel || configWritePending || !workbenchData || !workbenchDraft) return;
+  const queue = visibleCatalogModels(workbenchData.models, modelSearchQuery).filter((model) =>
+    !workbenchDraft!.excluded_models.includes(model.slug) && !(excludeOrchestratorModels && model.orchestrator_excluded));
+  if (!queue.length) return;
+  const batch = new AbortController();
+  batchProbeAbort = batch;
+  batchProbeProgress = { done: 0, total: queue.length, stopping: false };
+  try {
+    for (const model of queue) {
+      if (batch.signal.aborted || !canUseSettings()) break;
+      if (workbenchDraft?.excluded_models.includes(model.slug)) continue;
+      await probeModel(model);
+      batchProbeProgress.done++;
+      if (canUseSettings()) render();
+    }
+  } finally {
+    batchProbeAbort = null;
+    batchProbeProgress = null;
+    if (canUseSettings()) render();
   }
 }
 
@@ -1191,149 +1416,6 @@ async function handleManualRefresh(): Promise<void> {
   showToast(message);
 }
 
-function blankUserTaskDraft(): UserTaskDraft {
-  return {
-    prompt: "", cwd: "", model: "", effort: "", mode: "write", worktree: "", persist: true,
-    preset: "", images: [], cloned_from_run_id: null, preservedExtras: {}, clonedAddDirs: [], allowClonedAddDirs: false,
-  };
-}
-
-function setDefaultCwd(cwd: string): void {
-  defaultCwd = cwd.trim();
-  if (!composerCwdEdited) composerDraft.cwd = defaultCwd;
-}
-
-function getComposerDraft(): UserTaskDraft {
-  return composerCwdEdited ? composerDraft : { ...composerDraft, cwd: defaultCwd || "" };
-}
-
-function getComposerModels() {
-  return (workbenchData?.models ?? []).filter((model) => !model.excluded && !model.orchestrator_excluded);
-}
-
-function getComposerPresets() {
-  return workbenchData?.presets ?? {};
-}
-
-function openComposer(trigger?: HTMLElement): void {
-  if (composerOpen) {
-    document.getElementById("composer-prompt")?.focus();
-    return;
-  }
-  narrowPickerOpen = false;
-  composerOpen = true;
-  composerTriggerId = trigger?.id ?? "";
-  render();
-  document.getElementById("composer-prompt")?.focus();
-  if (!workbenchData) {
-    void refreshWorkbenchConfig().then(() => {
-      if (composerOpen && viewMode === "panel" && activeTab === "subagents") render();
-    });
-  }
-}
-
-function closeComposer(): void {
-  if (!composerOpen || composerSending) return;
-  composerOpen = false;
-  composerError = null;
-  render();
-  const trigger = document.getElementById(composerTriggerId);
-  const visibleTrigger = trigger?.getClientRects().length ? trigger :
-    Array.from(document.querySelectorAll<HTMLElement>("[data-open-composer]")).find((button) => button.getClientRects().length);
-  visibleTrigger?.focus({ preventScroll: true });
-}
-
-async function submitUserTask(): Promise<void> {
-  if (composerSending || !composerOpen) return;
-  const draft = getComposerDraft();
-  const prompt = draft.prompt.trim();
-  const cwd = draft.cwd.trim();
-  const normalizedCwd = cwd.replace(/\\/g, "/");
-  const isAbsolute = cwd.startsWith("/") || /^[A-Za-z]:[/]/.test(normalizedCwd) || /^[/]{2}[^/]+[/][^/]+/.test(normalizedCwd);
-  // 冻结契约可能包含目录列表中没有的显式模型；沿用时由后端重新核验策略。
-  const unavailableModel = !draft.cloned_from_run_id && Boolean(draft.model) && !getComposerModels().some((model) => model.slug === draft.model);
-  const unavailablePreset = Boolean(draft.preset) && !Object.prototype.hasOwnProperty.call(getComposerPresets(), draft.preset);
-  if (!prompt || !isAbsolute || unavailableModel || unavailablePreset) {
-    const [field, message] = !prompt ? ["prompt", "请输入任务指令。"]
-      : !isAbsolute ? ["cwd", "请输入有效的工作目录绝对路径。"]
-      : unavailableModel ? ["model", "当前模型已不可用，请重新选择。"]
-      : ["preset", "原角色预设不可用，请选择其他预设或继承默认。"];
-    composerError = message;
-    render();
-    document.getElementById(`composer-${field}`)?.focus();
-    return;
-  }
-
-  composerSending = true;
-  composerError = null;
-  render();
-  let started = false;
-  try {
-    const parentSid = draft.conversation_id ?? activeScopeParentSessionId();
-    const parentTitle = draft.conversation_title ?? (parentSid === scopeSessionId ? scopeSessionTitle : null);
-    const extras = Object.fromEntries(Object.entries(draft.preservedExtras).filter(([, value]) => value != null));
-    const res = await callTool("start_user_task", {
-      ...extras,
-      prompt, cwd, mode: draft.preset === "adversarial-review" ? "read-only" : draft.mode,
-      persist: draft.persist, raw: true,
-      ...(parentSid ? { conversation_id: parentSid, ...(parentTitle ? { conversation_title: parentTitle } : {}) } : {}),
-      ...(draft.preset ? { preset: draft.preset } : {}),
-      ...(draft.images.length ? { images: draft.images } : {}),
-      ...(draft.cloned_from_run_id ? { cloned_from_run_id: draft.cloned_from_run_id } : {}),
-      ...(draft.allowClonedAddDirs && draft.clonedAddDirs.length ? { add_dir: draft.clonedAddDirs } : {}),
-      ...(draft.model ? { model: draft.model } : {}),
-      ...(draft.effort ? { effort: draft.effort } : {}),
-      ...(draft.worktree.trim() ? { worktree: draft.worktree.trim() } : {}),
-    });
-    const data = res?.structuredContent as StartUserTaskPayload | undefined;
-    if (res?.isError || !data?.run_id) throw new Error(extractToolErrorMessage(res, "服务端未返回新任务"));
-    if (!resourcesActive || viewMode !== "panel") return;
-    const {
-      active_runs,
-      max_concurrent_runs,
-      runs,
-      global_active_runs,
-      total_unclosed_runs,
-      other_sessions_runs,
-      groups,
-      scope_session_id: resultScopeSid,
-      ...newRun
-    } = data;
-    composerOpen = false;
-    composerCwdEdited = false;
-    composerDraft = blankUserTaskDraft();
-    composerImageInput = "";
-    activeTab = "subagents";
-    monitorRunMutationSeq++;
-    revealMonitorRunScope(newRun);
-    const matchingScope = (resultScopeSid ?? null) === (activeScopeParentSessionId() ?? null);
-    if (matchingScope) monitorServerGroups = groups;
-    const scopedRuns = matchingScope ? runs : undefined;
-    panelRuns = Array.isArray(scopedRuns) && scopedRuns.some((run) => run.run_id === newRun.run_id)
-      ? scopedRuns.map((run) => run.run_id === newRun.run_id ? { ...run, ...newRun } : run)
-      : [newRun, ...(scopedRuns ?? panelRuns).filter((run) => run.run_id !== newRun.run_id)];
-    activeRunsCount = matchingScope ? active_runs : panelRuns.filter((run) => run.status === "running").length;
-    if (typeof global_active_runs === "number") globalActiveRuns = global_active_runs;
-    else globalActiveRuns = Math.max(globalActiveRuns, active_runs);
-    if (typeof total_unclosed_runs === "number") totalUnclosedRuns = total_unclosed_runs;
-    if (matchingScope && typeof other_sessions_runs === "number") otherSessionsRuns = other_sessions_runs;
-    maxConcurrentRuns = max_concurrent_runs;
-    resetMonitorSelection(newRun.run_id, newRun);
-    resetRunTimeline(newRun);
-    syncPollingTimers();
-    started = true;
-  } catch (err) {
-    composerError = errorText(err);
-  } finally {
-    composerSending = false;
-    render();
-    if (started) {
-      showToast("已发起 Codex 直连会话");
-      void refreshMonitorRuns();
-    }
-  }
-}
-
 function addRunImage(images: string[], value: string): string[] {
   const path = value.trim();
   if (!path || /^(?:https?:|data:|file:)/i.test(path)) throw new Error("请输入本地图片路径，而不是 URL。");
@@ -1342,82 +1424,9 @@ function addRunImage(images: string[], value: string): string[] {
   return [...images, path];
 }
 
-function bindComposer(): void {
-  document.querySelectorAll<HTMLElement>("[data-open-composer]").forEach((trigger) => {
-    trigger.setAttribute("aria-expanded", String(composerOpen));
-    if (composerOpen) trigger.setAttribute("aria-controls", "user-task-drawer");
-    trigger.addEventListener("click", () => openComposer(trigger));
-  });
-  const form = document.querySelector<HTMLFormElement>("#user-task-form");
-  if (!form) return;
-  const read = <T extends HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(id: string) => form.querySelector<T>(`#composer-${id}`)!;
-  const prompt = read<HTMLTextAreaElement>("prompt");
-  const cwd = read<HTMLInputElement>("cwd");
-  for (const eventType of ["input", "change"]) {
-    form.addEventListener(eventType, (event) => {
-      if (event.target === cwd) composerCwdEdited = true;
-      const preset = read<HTMLSelectElement>("preset");
-      const presetChanged = event.target === preset && eventType === "change";
-      const lockMode = preset.value === "adversarial-review" ||
-        (presetChanged && getComposerPresets()[preset.value]?.mode === "read-only");
-      Object.assign(composerDraft, {
-        prompt: prompt.value, cwd: cwd.value, model: read("model").value,
-        effort: read("effort").value, worktree: read("worktree").value, preset: preset.value,
-        mode: lockMode || read("mode").value === "read-only" ? "read-only" : "write",
-        persist: read<HTMLInputElement>("persist").checked,
-        allowClonedAddDirs: form.querySelector<HTMLInputElement>("#composer-allow-add-dirs")?.checked === true,
-      });
-      if (presetChanged) render();
-    });
-  }
-  const imageInput = read<HTMLInputElement>("image-input");
-  imageInput.addEventListener("input", () => { composerImageInput = imageInput.value; });
-  const addImage = () => {
-    if (!imageInput.value.trim() || composerSending) return;
-    try {
-      composerDraft.images = addRunImage(composerDraft.images, imageInput.value);
-      composerImageInput = "";
-      composerError = null;
-    } catch (err) {
-      composerError = errorText(err);
-    }
-    render();
-    document.getElementById("composer-image-input")?.focus();
-  };
-  document.getElementById("composer-add-image-btn")?.addEventListener("click", addImage);
-  imageInput.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || event.isComposing) return;
-    event.preventDefault();
-    addImage();
-  });
-  form.querySelectorAll<HTMLElement>("[data-composer-del-image]").forEach((button) => {
-    button.addEventListener("click", () => {
-      composerDraft.images = composerDraft.images.filter((_, index) => index !== Number(button.dataset.composerDelImage));
-      render();
-      document.getElementById("composer-image-input")?.focus();
-    });
-  });
-  document.getElementById("composer-clear-extras")?.addEventListener("click", () => {
-    composerDraft.preservedExtras = {};
-    render();
-  });
-  prompt.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
-      event.preventDefault();
-      void submitUserTask();
-    }
-  });
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void submitUserTask();
-  });
-  document.getElementById("cancel-user-task-btn")?.addEventListener("click", closeComposer);
-}
-
 function revealMonitorRunScope(run: RunSnapshot): void {
   if (activeScopeParentSessionId() && activeScopeParentSessionId() !== run.parent_session_id) {
     scopeMode = "all";
-    setDefaultCwd("");
   }
 }
 
@@ -1439,6 +1448,78 @@ function focusTransitionRun(run: RunSnapshot): void {
   resetRunTimeline(run);
   syncPollingTimers();
   void refreshMonitorRuns(true).catch((err) => showToast(`新轮次已启动，刷新失败: ${errorText(err)}`));
+}
+
+async function mutateRunLifecycle(runId: string, pinned?: boolean): Promise<void> {
+  const destroy = pinned === undefined;
+  if (!resourcesActive || lifecycleBusy || (destroy && pendingDestroyRunId !== runId)) return;
+  const scopeAtRequest = activeScopeParentSessionId();
+  lifecycleBusy = true;
+  render();
+  try {
+    const res = destroy
+      ? await callTool("destroy_run", { run_id: runId, ...(scopeAtRequest ? { parent_session_id: scopeAtRequest } : {}) })
+      : await callTool("pin_run", { run_id: runId, pinned });
+    const result = res?.structuredContent as (CloseRunPayload & {
+      ok: boolean;
+      destroyed_ids?: string[];
+      group?: ThreadGroupSummary | null;
+    }) | undefined;
+    if (res?.isError || !result?.ok) throw new Error(extractToolErrorMessage(res, "未能更新会话状态"));
+    if (!resourcesActive || viewMode !== "panel") return;
+    monitorRunMutationSeq++;
+    historyMutationSeq++;
+    if (destroy) {
+      const removed = new Set(result.destroyed_ids ?? [runId]);
+      if (scopeAtRequest === activeScopeParentSessionId()) applyRunListMetadata(result);
+      panelRuns = panelRuns.filter((run) => !removed.has(run.run_id));
+      if (activeRunId && removed.has(activeRunId)) resetMonitorSelection(null, null);
+      if (historyPayload) {
+        historyPayload = { ...historyPayload, sessions: historyPayload.sessions.map((session) => ({
+          ...session, runs: session.runs.filter((run) => !removed.has(run.run_id)),
+        })), total_runs: Math.max(0, historyPayload.total_runs - removed.size) };
+      }
+      if (historySelectedRunId && removed.has(historySelectedRunId)) {
+        historyDetailSeq++;
+        historySelectedRunId = historySelectedRunDetail = null;
+        historyInspecting = false;
+        populateHistoryTimelineFromRun(null);
+      }
+      pendingDestroyRunId = null;
+    }
+    const historyFocus = historySelectedRunId ?? undefined;
+    render();
+    const [monitorResult] = await Promise.allSettled([
+      refreshMonitorRuns(true), refreshHistory(historyInspecting ? historyFocus : undefined, true),
+    ]);
+    const message = destroy ? "会话已销毁，统计数据已保留" : pinned ? "会话已归档保留" : "已取消归档，恢复自动销毁";
+    showToast(monitorResult.status === "rejected" || historyLoadError ? `${message}；列表刷新失败，请手动刷新。` : message);
+  } catch (err) {
+    showToast(`${destroy ? "销毁失败" : "更新归档状态失败"}：${errorText(err)}`);
+  } finally {
+    lifecycleBusy = false;
+    if (activeTab === "history" || activeTab === "subagents") render();
+  }
+}
+
+function bindRunLifecycle(): void {
+  document.querySelectorAll<HTMLButtonElement>("[data-pin-run], [data-destroy-run], [data-confirm-destroy-run], [data-cancel-destroy-run]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const { pinRun, pinNext, destroyRun, confirmDestroyRun, cancelDestroyRun } = button.dataset;
+      if (lifecycleBusy) return;
+      if (pinRun) void mutateRunLifecycle(pinRun, pinNext === "1");
+      else if (confirmDestroyRun) void mutateRunLifecycle(confirmDestroyRun);
+      else {
+        pendingDestroyRunId = destroyRun ?? null;
+        destroyFromList = button.dataset.destroyFromList === "true";
+        render();
+        const action = destroyRun ? "confirm-destroy-run" : "destroy-run";
+        const id = destroyRun ?? cancelDestroyRun;
+        const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>(`[data-${action}]`));
+        buttons.find((candidate) => candidate.getAttribute(`data-${action}`) === id && candidate.getClientRects().length)?.focus();
+      }
+    });
+  });
 }
 
 function findActionRun(runId: string): RunSnapshot | undefined {
@@ -1512,10 +1593,6 @@ async function submitRetry(runId: string, confirmed: boolean): Promise<void> {
     if (result?.ok === false && result.reason_code === "idempotency_conflict") {
       throw new Error(`${result.error} 请再次点击「原参数重试」。`);
     }
-    if (result?.ok === false && result.reason_code === "non_git_write_retry_requires_clone") {
-      transitionFeedback = { runId, error: `非 Git 工作目录不能安全地独立重试。${result.error}`, offerClone: true };
-      return;
-    }
     if (res?.isError || result?.ok !== true || !result.run_id) throw new Error(extractToolErrorMessage(res, "服务端未返回重试轮次"));
     if (!resourcesActive || viewMode !== "panel") return;
     focusTransitionRun(result);
@@ -1525,50 +1602,6 @@ async function submitRetry(runId: string, confirmed: boolean): Promise<void> {
   } finally {
     retrySending = false;
     render();
-  }
-}
-
-async function loadCloneDraft(runId: string): Promise<void> {
-  const sourceRun = findActionRun(runId);
-  if (cloneLoading || composerSending || sourceRun?.expired) return;
-  cloneLoading = true;
-  transitionFeedback = null;
-  try {
-    const res = await callTool("get_clone_draft", { run_id: runId });
-    const result = res?.structuredContent as CloneDraftPayload | undefined;
-    if (res?.isError || !result?.ok || !result.draft) throw new Error(extractToolErrorMessage(res, "服务端未返回冻结契约"));
-    if (!resourcesActive || viewMode !== "panel" || composerSending) return;
-    const draft = result.draft;
-    const preservedExtras: PreservedCloneExtras = {
-      provider: draft.provider, config_mode: draft.config_mode, search: draft.search, timeout: draft.timeout,
-      title: draft.title, role: draft.role, context_files: draft.context_files,
-      acceptance_criteria: draft.acceptance_criteria, non_goals: draft.non_goals,
-    };
-    composerDraft = {
-      ...blankUserTaskDraft(),
-      prompt: draft.prompt ?? "", cwd: draft.cwd ?? "", model: draft.model ?? "", effort: draft.effort ?? "",
-      mode: draft.mode ?? (sourceRun?.mode === "read-only" ? "read-only" : "write"),
-      worktree: draft.worktree ?? "", persist: typeof draft.persist === "boolean" ? draft.persist : true,
-      preset: draft.preset ?? "", images: Array.isArray(draft.images) ? draft.images.slice(0, MAX_RUN_IMAGES) : [],
-      cloned_from_run_id: draft.cloned_from_run_id || runId, preservedExtras,
-      clonedAddDirs: Array.isArray(draft.add_dir) ? [...draft.add_dir] : [], allowClonedAddDirs: false,
-      conversation_id: draft.conversation_id, conversation_title: draft.conversation_title,
-    };
-    composerCwdEdited = true;
-    composerImageInput = "";
-    composerError = null;
-    composerOpen = false;
-    pendingWriteRetryRunId = null;
-    const wasHistory = activeTab === "history";
-    activeTab = "subagents";
-    if (wasHistory && activeRunId) void selectRun(activeRunId);
-    syncPollingTimers();
-    openComposer();
-  } catch (err) {
-    transitionFeedback = { runId, error: `加载新建草稿失败: ${errorText(err)}` };
-    render();
-  } finally {
-    cloneLoading = false;
   }
 }
 
@@ -1634,6 +1667,7 @@ function getUpdateViewState() {
     check: updateCheck,
     status: updateStatus,
     pluginVersion: workbenchData?.plugin_version ?? UI_VERSION,
+    pluginCommit: workbenchData?.disk_commit,
     checking: updateChecking,
     starting: updateStarting,
     error: updateStartError || updateCheckError || updateStatusError,
@@ -1777,11 +1811,10 @@ function renderUpdateBanner(): string {
 }
 
 function bindUpdateActions(container: ParentNode): void {
-  container.querySelectorAll<HTMLAnchorElement>("#plugin-update-repo-link, #plugin-update-release-link").forEach((link) => {
+  container.querySelectorAll<HTMLAnchorElement>("#plugin-update-release-link").forEach((link) => {
     link.addEventListener("click", (event) => {
       if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      if (!isSidecarSurface && !app.getHostCapabilities()?.openLinks) return;
-      event.preventDefault();
+        event.preventDefault();
       void openExternalUrl(link.href).catch((err) => showToast(`打开 GitHub 链接失败: ${errorText(err)}`));
     });
   });
@@ -1826,20 +1859,15 @@ function renderUpdateUi(): void {
     const autoCheckUpdates = workbenchDraft ? workbenchDraft.mapping.auto_check_updates !== false : undefined;
     const html = renderUpdateCard(getUpdateViewState(), autoCheckUpdates);
     if (html !== updateMarkup.get(card)) {
-      const previousNotes = card.querySelector<HTMLDetailsElement>("#plugin-update-notes");
-      const notesOpen = Boolean(previousNotes?.open);
-      const notesScrollTop = previousNotes?.querySelector("div")?.scrollTop ?? 0;
+      const previousOptions = card.querySelector<HTMLDetailsElement>("#plugin-update-options");
+      const optionsOpen = Boolean(previousOptions?.open);
       card.outerHTML = html;
       const newCard = document.getElementById("plugin-update-card");
       if (newCard) {
         updateMarkup.set(newCard, html);
         bindUpdateActions(newCard);
-        const notes = newCard.querySelector<HTMLDetailsElement>("#plugin-update-notes");
-        if (notes && notesOpen) {
-          notes.open = true;
-          const body = notes.querySelector("div");
-          if (body) body.scrollTop = notesScrollTop;
-        }
+        const options = newCard.querySelector<HTMLDetailsElement>("#plugin-update-options");
+        if (options) options.open = optionsOpen;
       }
     }
   }
@@ -1975,9 +2003,13 @@ async function openFileInAuxPane(filePath: string): Promise<void> {
 }
 
 function switchTab(tab: PanelTab, focusHistoryRunId?: string): void {
-  if (activeTab === "models") syncDraftFromDom();
+  if (activeTab === "models") {
+    syncDraftFromDom();
+    if (tab !== "models") suspendSettingsWork();
+  }
   const wasMonitoring = activeTab === "subagents";
   pendingWriteRetryRunId = null;
+  pendingDestroyRunId = null;
   activeTab = tab;
   if (tab !== "subagents") narrowPickerOpen = false;
   if (tab === "history") {
@@ -2009,6 +2041,9 @@ function getMonitorTraceViewState(): TraceViewState {
     followupDrafts,
     retrySending,
     pendingWriteRetryRunId,
+    pendingDestroyRunId,
+    destroyFromList,
+    lifecycleBusy,
     transitionFeedback,
     followupSending,
     userPinnedToBottom: monitorUserPinnedToBottom,
@@ -2030,6 +2065,9 @@ function getHistoryTraceViewState(): TraceViewState {
     followupDrafts,
     retrySending,
     pendingWriteRetryRunId,
+    pendingDestroyRunId,
+    destroyFromList,
+    lifecycleBusy,
     transitionFeedback,
     followupSending: false,
     userPinnedToBottom: false,
@@ -2247,15 +2285,18 @@ function render(): void {
   const wasFocused = document.activeElement as HTMLElement | null;
   const configRoot = root.querySelector<HTMLElement>(".config-view-root");
   const configScroll = configRoot?.scrollTop ?? 0;
-  const advancedOpen = configRoot?.querySelector<HTMLDetailsElement>(".advanced-cfg")?.open ?? false;
-  const updateNotesOpen = configRoot?.querySelector<HTMLDetailsElement>("#plugin-update-notes")?.open ?? false;
+  const detailKeys = (pane: HTMLElement | null) => Array.from(pane?.querySelectorAll<HTMLDetailsElement>("details") ?? []);
+  const detailKey = (detail: HTMLDetailsElement) => detail.id || detail.dataset.presetEditor || (detail.classList.contains("advanced-cfg") ? "advanced-cfg" : "");
+  const openSettingsDetails = new Set(detailKeys(configRoot ?? null).filter((detail) => detail.open).map(detailKey));
+  const customInputIds = ["new-cm-slug", "new-cm-provider", "new-cm-efforts"];
+  const customInputValues = customInputIds.map((id) => configRoot?.querySelector<HTMLInputElement>(`#${id}`)?.value);
+  const sessionListScroll = root.querySelector<HTMLElement>("#session-accordion")?.scrollTop ?? 0;
+  const cliLog = configRoot?.querySelector<HTMLElement>(".cli-log pre");
+  const cliLogOffset = cliLog ? cliLog.scrollHeight - cliLog.scrollTop - cliLog.clientHeight : 0;
+  const settingsPreset = wasFocused?.closest<HTMLDetailsElement>("[data-preset-editor]")?.dataset.presetEditor;
+  const settingsPresetField = wasFocused?.dataset.presetField;
   const configFocus = wasFocused && configRoot?.contains(wasFocused) ? wasFocused.id : "";
   const configSelection = configFocus && wasFocused instanceof HTMLInputElement
-    ? [wasFocused.selectionStart, wasFocused.selectionEnd] : null;
-  const composerBox = document.getElementById("user-task-drawer");
-  const composerScrollTop = composerBox?.scrollTop ?? 0;
-  const composerFocus = wasFocused && composerBox?.contains(wasFocused) ? wasFocused.id : "";
-  const composerSelection = composerFocus && (wasFocused instanceof HTMLInputElement || wasFocused instanceof HTMLTextAreaElement)
     ? [wasFocused.selectionStart, wasFocused.selectionEnd] : null;
   const turnStripFocus = wasFocused?.closest(".turn-strip") instanceof HTMLElement;
   const followupFocus = wasFocused?.closest("[data-followup-form]") ? wasFocused.id : "";
@@ -2301,7 +2342,7 @@ function render(): void {
   };
 
   const groups = getMonitorGroups();
-  const wideTablistHtml = renderMonitorTablist(groups, activeRunId, "wide", retentionHours);
+  const wideTablistHtml = renderMonitorTablist(groups, activeRunId, "wide");
 
   const scopeInfo = getMonitorScopeInfo();
   const narrowScopePillHtml = isMonitor && scopeSessionId
@@ -2371,7 +2412,7 @@ function render(): void {
         ${updateDot}
       </button>
 
-      <button type="button" id="btn-archive-all" class="icon-btn" title="归档所有已完成标签" aria-label="清空已完成标签">
+      <button type="button" id="btn-archive-all" class="icon-btn" title="关闭所有已完成标签" aria-label="清空已完成标签">
         <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path d="M2.5 4.5h11M5.5 4.5V3h5v1.5M4.5 7l.6 6h5.8l.6-6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
@@ -2396,8 +2437,7 @@ function render(): void {
         <div id="wide-agent-tablist" class="agent-tablist" role="tablist" aria-label="活跃子 Agent 对话标签">${wideTablistHtml}</div>
         <div class="wide-subagent-right">
           ${wideScopePillHtml}
-          <span class="wide-subagent-hint">活跃 Codex 会话 (留存 ${retentionHours}h)</span>
-          <button type="button" id="wide-new-chat-btn" data-open-composer class="btn btn-primary btn-sm">+ 新建对话</button>
+          <span class="wide-subagent-hint">活跃 Codex 会话</span>
         </div>
       </div>`
     : "";
@@ -2411,18 +2451,7 @@ function render(): void {
       traceState: getMonitorTraceViewState(),
       retentionHours,
       scope: scopeInfo,
-      composer: composerOpen ? {
-        draft: getComposerDraft(),
-        models: getComposerModels(),
-        presets: getComposerPresets(),
-        efforts: workbenchData?.standard_efforts ?? ["low", "medium", "high", "xhigh"],
-        imageInput: composerImageInput,
-        sending: composerSending,
-        error: composerError,
-        subagentStorageMode,
-        privatePersistEligible,
-        privatePersistReason,
-      } : null,
+      onboarding: workbenchData?.doctor?.onboarding,
     });
   } else if (activeTab === "history") {
     bodyHtml = renderHistoryView({
@@ -2465,6 +2494,12 @@ function render(): void {
       statusMsg: configStatusMsg,
       errorMsg: configErrorMsg,
       update: getUpdateViewState(),
+      cliInstall,
+      cliStarting,
+      cliConfirmOpen,
+      doctorBusy,
+      probingModel,
+      batchProgress: batchProbeProgress,
     });
   }
 
@@ -2474,10 +2509,19 @@ function render(): void {
   bindInteractions();
   const newConfigRoot = root.querySelector<HTMLElement>(".config-view-root");
   if (newConfigRoot) {
-    const advanced = newConfigRoot.querySelector<HTMLDetailsElement>(".advanced-cfg");
-    if (advanced) advanced.open = advancedOpen;
-    const notes = newConfigRoot.querySelector<HTMLDetailsElement>("#plugin-update-notes");
-    if (notes) notes.open = updateNotesOpen;
+    for (const detail of detailKeys(newConfigRoot)) detail.open = openSettingsDetails.has(detailKey(detail));
+    for (const [index, id] of customInputIds.entries()) {
+      const input = newConfigRoot.querySelector<HTMLInputElement>(`#${id}`);
+      const value = customInputValues[index];
+      if (input && value !== undefined) input.value = value;
+    }
+    const newLog = newConfigRoot.querySelector<HTMLElement>(".cli-log pre");
+    if (newLog) newLog.scrollTop = Math.max(0, newLog.scrollHeight - newLog.clientHeight - cliLogOffset);
+    if (settingsPreset && settingsPresetField) {
+      const select = Array.from(newConfigRoot.querySelectorAll<HTMLSelectElement>("[data-preset-field]")).find((item) =>
+        item.dataset.presetName === settingsPreset && item.dataset.presetField === settingsPresetField);
+      select?.focus({ preventScroll: true });
+    }
     newConfigRoot.scrollTop = configScroll;
     const field = configFocus ? document.getElementById(configFocus) : null;
     field?.focus({ preventScroll: true });
@@ -2485,21 +2529,14 @@ function render(): void {
       field.setSelectionRange(configSelection[0], configSelection[1]);
     }
   }
+  const newSessionList = document.getElementById("session-accordion");
+  if (newSessionList) newSessionList.scrollTop = sessionListScroll;
   restoreTimelineScroll();
   if (narrowPickerOpen) {
     const popover = document.getElementById("narrow-agent-popover");
     if (popover) popover.scrollTop = pickerScroll;
   }
-  const newComposerBox = document.getElementById("user-task-drawer");
-  if (newComposerBox) newComposerBox.scrollTop = composerScrollTop;
-  if (composerFocus) {
-    const field = document.getElementById(composerFocus);
-    field?.focus({ preventScroll: true });
-    if ((field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) &&
-        composerSelection && composerSelection[0] !== null && composerSelection[1] !== null) {
-      field.setSelectionRange(composerSelection[0], composerSelection[1]);
-    }
-  } else if (turnStripFocus) {
+  if (turnStripFocus) {
     document.querySelector<HTMLElement>(".turn-strip .turn-pill.is-active")?.focus({ preventScroll: true });
   } else if (followupFocus && trace?.dataset.traceRun === activeRunId) {
     const field = document.getElementById(followupFocus);
@@ -2558,11 +2595,10 @@ function bindInteractions(): void {
 
   paintManualRefreshButton();
   document.getElementById("panel-refresh-btn")?.addEventListener("click", () => void handleManualRefresh());
-  bindComposer();
   bindUpdateActions(document);
 
   document.querySelectorAll<HTMLInputElement | HTMLButtonElement>(
-    "[data-toggle-codex-master], #cfg-intercept-switch, #cfg-orch-switch, #save-workbench-btn, #save-workbench-btn-sticky, #discard-workbench-btn",
+    "[data-toggle-codex-master], #cfg-intercept-switch, #cfg-orch-switch, #save-workbench-btn-sticky, #discard-workbench-btn",
   ).forEach((btn) => { btn.disabled = configWritePending; });
 
   document.querySelectorAll<HTMLElement>("[data-toggle-codex-master]").forEach((btn) => {
@@ -2598,7 +2634,6 @@ function bindInteractions(): void {
     btn.addEventListener("click", () => {
       if (!scopeSessionId) return;
       scopeMode = scopeMode === "session" ? "all" : "session";
-      setDefaultCwd("");
       narrowPickerOpen = false;
       monitorRunMutationSeq++;
       render();
@@ -2626,7 +2661,7 @@ function bindInteractions(): void {
     const index = Math.max(0, groups.findIndex((group) => group.runs.some((run) => run.run_id === activeRunId)));
     const target = groups[(index + offset + groups.length) % groups.length];
     setNarrowPickerOpen(false);
-    void selectRun(target.head_run_id);
+    void selectRun(groupHead(target).run_id);
   };
   document.getElementById("narrow-agent-prev")?.addEventListener("click", () => stepAgent(-1));
   document.getElementById("narrow-agent-next")?.addEventListener("click", () => stepAgent(1));
@@ -2835,6 +2870,7 @@ function bindInteractions(): void {
   });
 
   bindFollowup();
+  bindRunLifecycle();
   document.querySelectorAll<HTMLElement>("[data-select-turn]").forEach((button) => {
     button.addEventListener("click", () => {
       const id = button.dataset.selectTurn;
@@ -2853,12 +2889,6 @@ function bindInteractions(): void {
       render();
     });
   });
-  document.querySelectorAll<HTMLElement>("[data-clone-run]").forEach((button) => {
-    button.addEventListener("click", () => {
-      if (button.dataset.cloneRun) void loadCloneDraft(button.dataset.cloneRun);
-    });
-  });
-
   document.querySelectorAll<HTMLElement>("[data-reopen-run]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.getAttribute("data-reopen-run");
@@ -2900,7 +2930,7 @@ function bindInteractions(): void {
           const again = document.getElementById("history-search-input") as HTMLInputElement | null;
           if (again) {
             again.focus();
-            again.setSelectionRange(pos, pos);
+            if (again.selectionStart !== null) again.setSelectionRange(pos, pos);
           }
         });
       }, 220);
@@ -2912,6 +2942,8 @@ function bindInteractions(): void {
       const f = btn.getAttribute("data-hfilter") as HistoryFilter | null;
       if (!f) return;
       historyFilter = f;
+      pendingDestroyRunId = null;
+      render();
       pendingWriteRetryRunId = null;
       historyInspecting = false;
       void refreshHistory(undefined, true);
@@ -2929,6 +2961,7 @@ function bindInteractions(): void {
 
   document.getElementById("history-back-list")?.addEventListener("click", () => {
     historyInspecting = false;
+    pendingDestroyRunId = null;
     render();
   });
 
@@ -3015,22 +3048,36 @@ function bindInteractions(): void {
       "toggle_exclude_orchestrator", ["已开启 Orchestrator 模型排除保护", "已解除 Orchestrator 模型派发限制"]);
   });
 
-  document.getElementById("run-doctor-btn")?.addEventListener("click", async () => {
-    configStatusMsg = null;
-    configErrorMsg = null;
-    try {
-      await callTool("run_doctor", {});
-    } catch {
-      // Refresh full workbench config regardless
-    }
-    await refreshWorkbenchConfig(true);
-    configStatusMsg = "已完成环境体检";
+  document.getElementById("run-doctor-btn")?.addEventListener("click", () => void runDoctorCheck());
+  document.getElementById("start-cli-install-btn")?.addEventListener("click", () => {
+    cliConfirmOpen = true;
     render();
+    document.getElementById("confirm-cli-install-btn")?.focus();
+  });
+  document.getElementById("confirm-cli-install-btn")?.addEventListener("click", () => void installCli());
+  document.getElementById("cancel-cli-install-btn")?.addEventListener("click", () => {
+    cliConfirmOpen = false;
+    render();
+    document.getElementById("start-cli-install-btn")?.focus();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-cli-docs-url]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const url = button.dataset.cliDocsUrl;
+      if (url && /^https:\/\/developers\.openai\.com\//i.test(url)) {
+        void openExternalUrl(url).catch((err) => showToast(`打开官方文档失败：${errorText(err)}`));
+      }
+    });
+  });
+  document.getElementById("batch-probe-btn")?.addEventListener("click", () => void toggleBatchProbe());
+  document.querySelectorAll<HTMLButtonElement>("[data-probe-model]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (!canUseSettings() || probingModel || batchProbeAbort || configWritePending) return;
+      const model = workbenchData?.models.find((row) => row.slug === button.dataset.probeModel);
+      if (model) void probeModel(model);
+    });
   });
 
-  for (const id of ["save-workbench-btn", "save-workbench-btn-sticky"]) {
-    document.getElementById(id)?.addEventListener("click", () => void saveWorkbenchConfig());
-  }
+  document.getElementById("save-workbench-btn-sticky")?.addEventListener("click", () => void saveWorkbenchConfig());
   document.getElementById("discard-workbench-btn")?.addEventListener("click", () => {
     if (!workbenchData || configWritePending) return;
     workbenchDraft = cloneConfig(workbenchData.workbench_config);
@@ -3054,7 +3101,7 @@ function bindInteractions(): void {
       if (input.checked) disabled.delete(key);
       else disabled.add(key);
       workbenchDraft.disabled_presets = [...disabled];
-      const row = input.closest("tr");
+      const row = input.closest(".preset-row");
       row?.classList.toggle("is-disabled-preset", !input.checked);
       if (Object.prototype.hasOwnProperty.call(workbenchDraft.presets, key)) {
         row?.querySelectorAll<HTMLSelectElement>("[data-preset-field]").forEach((field) => { field.disabled = !input.checked; });
@@ -3088,6 +3135,8 @@ function bindInteractions(): void {
       when_to_use: "自定义任务预设",
     };
     render();
+    const editor = Array.from(document.querySelectorAll<HTMLDetailsElement>("[data-preset-editor]")).find((item) => item.dataset.presetEditor === baseName);
+    if (editor) { editor.open = true; editor.querySelector("select")?.focus(); }
   });
 
   document.getElementById("add-custom-model-btn")?.addEventListener("click", () => {
@@ -3114,6 +3163,7 @@ function bindInteractions(): void {
       supported_reasoning_levels: levels,
       context_window: null,
     });
+    for (const field of document.querySelectorAll<HTMLInputElement>("#new-cm-slug, #new-cm-provider, #new-cm-efforts")) field.value = "";
     configStatusMsg = `已添加到草稿：${slug}（点击“保存配置”持久化）`;
     configErrorMsg = null;
     render();
@@ -3162,7 +3212,7 @@ function bindInteractions(): void {
     const el = document.getElementById("model-search-input") as HTMLInputElement | null;
     if (el) {
       el.focus();
-      el.setSelectionRange(pos, pos);
+      if (el.selectionStart !== null) el.setSelectionRange(pos, pos);
     }
   });
 }
@@ -3184,12 +3234,11 @@ async function saveWorkbenchConfig(): Promise<void> {
     });
     const data = res?.structuredContent as (WorkbenchPayload & { saved?: WorkbenchConfig }) | undefined;
     if (res?.isError || !data?.saved) throw new Error(extractToolErrorMessage(res, "服务端未确认配置已保存"));
-    workbenchData = { ...data, workbench_config: data.workbench_config ?? data.saved };
+    workbenchData = { ...workbenchData, ...data, workbench_config: data.workbench_config ?? data.saved };
     workbenchDraft = cloneConfig(data.saved);
     maxConcurrentRuns = data.max_concurrent_runs || maxConcurrentRuns;
     if (typeof data.retention_hours === "number") retentionHours = data.retention_hours;
     applyConfigFlags({ ...data.saved, ...data });
-    applyPrivatePersistence({ ...data, subagent_storage_mode: data.subagent_storage_mode ?? data.saved.mapping.subagent_storage_mode });
     configStatusMsg = "配置已保存并立即生效";
     showToast(configStatusMsg);
   } catch (err) {
@@ -3245,6 +3294,7 @@ app.ontoolinput = ({ arguments: args }) => {
   if (typeof a.prompt === "string") {
     activateUiResources();
     viewMode = "inline";
+    suspendSettingsWork();
     stopUpdatePolling();
     narrowPickerOpen = false;
     const pendingRun: RunSnapshot = {
@@ -3267,10 +3317,10 @@ app.ontoolinput = ({ arguments: args }) => {
   }
 };
 
-function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion & PrivatePersistence): void {
+function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
   activateUiResources();
+  suspendSettingsWork();
   checkVersionMismatch(sc);
-  applyPrivatePersistence(sc);
   viewMode = "panel";
   narrowPickerOpen = false;
   activeTab =
@@ -3283,10 +3333,7 @@ function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion & Privat
   const incomingScopeId = typeof sc.scope_session_id === "string" && sc.scope_session_id.trim()
     ? sc.scope_session_id.trim() : null;
   scopeSessionId = incomingScopeId;
-  scopeSessionTitle = typeof sc.scope_session_title === "string" && sc.scope_session_title.trim()
-    ? sc.scope_session_title.trim() : null;
   scopeMode = incomingScopeId && sc.scope_mode !== "all" ? "session" : "all";
-  setDefaultCwd(typeof sc.default_cwd === "string" ? sc.default_cwd : "");
   activeRunsCount = Number(sc.active_runs ?? panelRuns.filter((r) => r.status === "running").length);
   globalActiveRuns = Number(sc.global_active_runs ?? activeRunsCount);
   totalUnclosedRuns = Number(sc.total_unclosed_runs ?? panelRuns.length);
@@ -3349,6 +3396,7 @@ app.ontoolresult = (result) => {
   if (typeof sc.run_id === "string") {
     activateUiResources();
     viewMode = "inline";
+    suspendSettingsWork();
     stopUpdatePolling();
     narrowPickerOpen = false;
     stopPanelRefresh();
@@ -3362,6 +3410,7 @@ app.ontoolresult = (result) => {
 
 function cleanupUiResources(): void {
   resourcesActive = false;
+  suspendSettingsWork();
   stopUpdatePolling();
   updateLifecycleSeq++;
   updateStatusSeq++;
@@ -3370,6 +3419,8 @@ function cleanupUiResources(): void {
   updateInitialized = updateChecking = updateStarting = false;
   selectRunSeq++;
   historyDetailSeq++;
+  historyMutationSeq++;
+  pendingDestroyRunId = null;
   for (const queue of [monitorRefresh, historyRefresh, statsRefresh, configRefresh]) queue.cancelPending();
   stopPolling();
   stopPanelRefresh();
@@ -3390,6 +3441,7 @@ function cleanupUiResources(): void {
   disconnectAllTablistObservers();
 }
 
+app.onclose = cleanupUiResources;
 app.ontoolcancelled = cleanupUiResources;
 app.onteardown = () => {
   cleanupUiResources();
@@ -3431,14 +3483,20 @@ function handlePageWakeup(): void {
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    suspendSettingsWork();
     stopPolling();
     stopPanelRefresh();
     stopUpdatePolling();
   } else {
     scheduleUpdatePolling();
+    scheduleCliInstallPolling();
     handlePageWakeup();
   }
 });
+
+window.addEventListener("offline", suspendSettingsWork);
+window.addEventListener("online", handlePageWakeup);
+window.addEventListener("pagehide", suspendSettingsWork);
 
 window.addEventListener("focus", () => {
   if (!document.hidden) {
@@ -3456,9 +3514,6 @@ document.addEventListener("keydown", (event) => {
   if (narrowPickerOpen) {
     event.preventDefault();
     setNarrowPickerOpen(false, true);
-  } else if (viewMode === "panel" && activeTab === "subagents" && composerOpen && !composerSending) {
-    event.preventDefault();
-    closeComposer();
   }
 });
 

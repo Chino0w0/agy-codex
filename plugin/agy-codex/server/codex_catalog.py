@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:
     import tomllib  # Python 3.11+
@@ -41,6 +41,7 @@ _WORKBENCH_LOCK_FILENAME = ".workbench-config.lock"
 _LEGACY_DATA_ENTRIES = frozenset({
     _WORKBENCH_CONFIG_FILENAME, _WORKBENCH_LOCK_FILENAME, "stats-ledger.jsonl", "telemetry-cache.json",
     "runs", "worktrees", "update.lock", "update-lock.guard", "update-jobs", ".stats-ledger.lock",
+    "model-probes.json", ".model-probes.lock", "cli-install-state.json", ".cli-install.lock",
 })
 _WORKBENCH_ENUMS = {
     "defaults": {"mode": ("write", "read-only"), "config_mode": ("isolated", "profile", "inherit")},
@@ -679,6 +680,16 @@ def is_sensitive_key(key_path: str) -> bool:
     return _is_sensitive_path(_key_path_parts(key_path))
 
 
+_SENSITIVE_QUERY_KEY_RE = re.compile(
+    r"key|token|secret|password|passwd|credential|signature|oauth|verifier|(?:^|[-_])(?:sig|code|auth)(?:$|[-_])",
+    re.I,
+)
+
+
+def _is_sensitive_query_key(key: str) -> bool:
+    return is_sensitive_key(key.lower()) or bool(_SENSITIVE_QUERY_KEY_RE.search(key))
+
+
 def redact_url(url: str | None) -> str | None:
     """Redact credentials and sensitive query strings without changing the execution URL."""
     if url is None:
@@ -686,15 +697,41 @@ def redact_url(url: str | None) -> str | None:
     try:
         parts = urlsplit(url)
         query = parts.query
-        if any(
-            is_sensitive_key(key.lower())
-            or re.search(r"key|signature|(?:^|[-_])(?:sig|code|auth)(?:$|[-_])", key, re.I)
-            for key, _ in parse_qsl(query, keep_blank_values=True)
-        ):
+        if any(_is_sensitive_query_key(key) for key, _ in parse_qsl(query, keep_blank_values=True)):
             query = ""
         return urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1], query=query, fragment=""))
     except ValueError:
         return "<redacted>"
+
+
+def _fingerprint_base_url(
+    value: str | None,
+    query_params: Mapping[str, Any] | None = None,
+) -> str:
+    """Normalize a configured route for hashing only, not for display or storage."""
+    if not value and not isinstance(query_params, Mapping):
+        return ""
+    try:
+        parts = urlsplit(value or "")
+        raw_pairs = list(parse_qsl(parts.query, keep_blank_values=True))
+        if isinstance(query_params, Mapping):
+            for key, val in query_params.items():
+                if isinstance(key, str) and val is not None and not isinstance(val, (dict, list)):
+                    raw_pairs.append((key, str(val)))
+        query = sorted((key, val) for key, val in raw_pairs if not _is_sensitive_query_key(key))
+        netloc = parts.netloc.rsplit("@", 1)[-1].lower()
+        return urlunsplit((parts.scheme.lower(), netloc, parts.path.rstrip("/"), urlencode(query), ""))
+    except ValueError:
+        return ""
+
+
+def _probe_base_url_digest(
+    value: str | None,
+    query_params: Mapping[str, Any] | None = None,
+) -> str:
+    return hashlib.sha256(
+        _fingerprint_base_url(_clean_optional_str(value), query_params).encode("utf-8")
+    ).hexdigest()
 
 
 def _redact_config_value(parts: list[str], value: Any) -> Any:
@@ -1140,6 +1177,11 @@ def _collect_providers(
                 "id": pid,
                 "name": _clean_optional_str(pdata.get("name")) or pid,
                 "base_url": redact_url(_clean_optional_str(pdata.get("base_url"))),
+                # Public URLs may lose their entire query during redaction. Pass only a route digest for probes.
+                "probe_base_url_digest": _probe_base_url_digest(
+                    pdata.get("base_url"),
+                    pdata.get("query_params") if isinstance(pdata.get("query_params"), Mapping) else None,
+                ),
                 "wire_api": _clean_optional_str(pdata.get("wire_api")),
                 "requires_openai_auth": bool(pdata.get("requires_openai_auth", False)),
                 "env_key": _clean_optional_str(pdata.get("env_key")),
@@ -1329,7 +1371,13 @@ def discover_models_and_config(
     warnings.extend(
         w for w in resolved.get("warnings") or [] if w not in warnings
     )
-    effective_defaults = resolved["effective"]
+    effective_defaults = {
+        **resolved["effective"],
+        "fallback_provider": resolve_effective_provider(
+            worker_provider=resolved["worker_cfg"].get("model_provider"),
+            base_provider=resolved["base_cfg"].get("model_provider"),
+        ),
+    }
     providers = _collect_providers(base_cfg, worker_cfg, effective_defaults.get("provider"))
     mcp_servers = _collect_mcp_servers(
         base_cfg, worker_cfg, (wb_cfg.get("mapping") or {}).get("forwarded_mcp_servers") or []
@@ -1411,6 +1459,23 @@ def _clamp_effort(
     return chosen, f"effort clamped: {effort} -> {chosen} (model supports {', '.join(supported)})"
 
 
+def resolve_effective_provider(
+    explicit_provider: Any = None,
+    *,
+    preset_provider: Any = None,
+    workbench_default_provider: Any = None,
+    model_row_provider: Any = None,
+    worker_provider: Any = None,
+    base_provider: Any = None,
+) -> str:
+    """Resolve the provider for a dispatch, connectivity probe, or model badge."""
+    for value in (explicit_provider, preset_provider, workbench_default_provider,
+                  model_row_provider, worker_provider, base_provider):
+        if provider := _clean_optional_str(value):
+            return provider
+    return "openai"
+
+
 def resolve_effective_run_config(
     codex_home: Path | str | None = None,
     data_dir: Path | str | None = None,
@@ -1488,14 +1553,14 @@ def resolve_effective_run_config(
             break
 
     matched_model = models_by_slug.get(eff_model) if eff_model else None
-    eff_provider = pick(
+    eff_provider = resolve_effective_provider(
         req_provider,
-        preset_obj.get("provider"),
-        wb_defaults.get("provider"),
-        (matched_model or {}).get("provider"),
-        worker_cfg.get("model_provider"),
-        base_cfg.get("model_provider"),
-    ) or "openai"
+        preset_provider=preset_obj.get("provider"),
+        workbench_default_provider=wb_defaults.get("provider"),
+        model_row_provider=(matched_model or {}).get("provider"),
+        worker_provider=worker_cfg.get("model_provider"),
+        base_provider=base_cfg.get("model_provider"),
+    )
     eff_effort = pick(
         req_effort,
         preset_obj.get("effort"),
@@ -1682,9 +1747,11 @@ def collect_isolated_overrides(
     cli_mode: str | None = None,
     cli_config_mode: str | None = None,
     extra_instructions: str | None = None,
+    probe_minimal: bool = False,
+    resolved_config: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[str, Any]], dict[str, Any]]:
     """Build whitelisted `(dotted_key, scalar_value)` overrides for `--ignore-user-config`."""
-    resolved = resolve_effective_run_config(
+    resolved = resolved_config if resolved_config is not None else resolve_effective_run_config(
         codex_home,
         data_dir,
         cli_model=cli_model,
@@ -1703,37 +1770,35 @@ def collect_isolated_overrides(
 
     overrides: dict[str, Any] = {}
 
-    # 先应用用户扩展白名单，禁止它改写强制策略或伪造策略键的父级。
-    for extra_key in mapping.get("extra_whitelist_keys") or []:
-        if not _valid_extra_key(extra_key):
-            continue
-        for src in (base_cfg, worker_cfg):
-            val = src.get(extra_key)
-            if isinstance(val, (str, bool, int, float)):
-                overrides[extra_key] = val
+    if not probe_minimal:
+        # 先应用用户扩展白名单，禁止它改写强制策略或伪造策略键的父级。
+        for extra_key in mapping.get("extra_whitelist_keys") or []:
+            if not _valid_extra_key(extra_key):
+                continue
+            for src in (base_cfg, worker_cfg):
+                val = src.get(extra_key)
+                if isinstance(val, (str, bool, int, float)):
+                    overrides[extra_key] = val
 
     if eff.get("model"):
         overrides["model"] = eff["model"]
     if eff.get("provider"):
         overrides["model_provider"] = eff["provider"]
-    if eff.get("effort"):
+    if eff.get("effort") and not probe_minimal:
         overrides["model_reasoning_effort"] = eff["effort"]
 
-    # Scalar preferences whitelisted from config.toml -> worker.config.toml
-    for key in (
-        "model_reasoning_summary",
-        "service_tier",
-        "personality",
-        "tool_output_token_limit",
-        "allow_login_shell",
-    ):
+    # Keep the configured credential backend available even with --ignore-user-config.
+    preferences = ("cli_auth_credentials_store",) if probe_minimal else (
+        "model_reasoning_summary", "service_tier", "personality", "tool_output_token_limit", "allow_login_shell",
+    )
+    for key in preferences:
         for src in (base_cfg, worker_cfg):
             val = src.get(key)
             if isinstance(val, (str, bool, int, float)):
                 overrides[key] = val
 
     # Windows & workspace-write sandbox settings needed for --ignore-user-config execution
-    for section in ("windows", "sandbox_workspace_write"):
+    for section in (("windows",) if probe_minimal else ("windows", "sandbox_workspace_write")):
         for src in (base_cfg, worker_cfg):
             tbl = src.get(section)
             if isinstance(tbl, dict):
@@ -1741,23 +1806,24 @@ def collect_isolated_overrides(
                     if isinstance(s_key, str) and isinstance(s_val, (str, bool, int, float)):
                         overrides[f"{section}.{to_toml_key(s_key)}"] = s_val
 
-    # Context window policy
-    cw_policy = mapping.get("context_window_policy") or "same_model_only"
-    base_default_model = _clean_optional_str(base_cfg.get("model"))
-    should_forward_cw = (
-        cw_policy == "always_forward"
-        or (
-            cw_policy == "same_model_only"
-            and eff.get("model") is not None
-            and eff.get("model") == base_default_model
+    if not probe_minimal:
+        # Context window policy
+        cw_policy = mapping.get("context_window_policy") or "same_model_only"
+        base_default_model = _clean_optional_str(base_cfg.get("model"))
+        should_forward_cw = (
+            cw_policy == "always_forward"
+            or (
+                cw_policy == "same_model_only"
+                and eff.get("model") is not None
+                and eff.get("model") == base_default_model
+            )
         )
-    )
-    if should_forward_cw:
-        for key in ("model_context_window", "model_auto_compact_token_limit"):
-            for src in (base_cfg, worker_cfg):
-                val = src.get(key)
-                if isinstance(val, (int, float)) and int(val) > 0:
-                    overrides[key] = int(val)
+        if should_forward_cw:
+            for key in ("model_context_window", "model_auto_compact_token_limit"):
+                for src in (base_cfg, worker_cfg):
+                    val = src.get(key)
+                    if isinstance(val, (int, float)) and int(val) > 0:
+                        overrides[key] = int(val)
 
     # Resolved model_catalog_json (absolute path when present and not off)
     if resolved["catalog_path"]:
@@ -1765,20 +1831,24 @@ def collect_isolated_overrides(
 
     # Safe non-interactive worker defaults
     overrides["approval_policy"] = "never"
-    overrides["sandbox_mode"] = "read-only" if eff["mode"] == "read-only" else "workspace-write"
+    overrides["sandbox_mode"] = "read-only" if probe_minimal or eff["mode"] == "read-only" else "workspace-write"
     overrides["suppress_unstable_features_warning"] = True
 
-    allow_nested = bool(mapping.get("allow_nested_subagents", False))
+    allow_nested = not probe_minimal and bool(mapping.get("allow_nested_subagents", False))
     if not allow_nested:
         overrides["agents.enabled"] = False
         overrides["features.multi_agent"] = False
         overrides["features.multi_agent_v2"] = False
 
-    instruction_parts = (extra_instructions, resolved["preset_instructions"])
-    overrides["developer_instructions"] = build_worker_developer_instructions(
-        worker_cfg, allow_nested=allow_nested,
-        extra_instructions=" ".join(dict.fromkeys(part for part in instruction_parts if part)),
-    )
+    if probe_minimal:
+        overrides["web_search"] = "disabled"
+        overrides["developer_instructions"] = "You are responding to a minimal connectivity check. Reply briefly with OK."
+    else:
+        instruction_parts = (extra_instructions, resolved["preset_instructions"])
+        overrides["developer_instructions"] = build_worker_developer_instructions(
+            worker_cfg, allow_nested=allow_nested,
+            extra_instructions=" ".join(dict.fromkeys(part for part in instruction_parts if part)),
+        )
 
     # Active model provider table (scalars + 1-level string maps)
     active_provider = eff.get("provider")
@@ -1803,7 +1873,7 @@ def collect_isolated_overrides(
 
     # Shell environment policy (inherit + proxy/env `set` scalars)
     env_policy_keys: list[str] = []
-    for src in (base_cfg, worker_cfg):
+    for src in (() if probe_minimal else (base_cfg, worker_cfg)):
         policy = src.get("shell_environment_policy")
         if not isinstance(policy, dict):
             continue
@@ -1819,7 +1889,7 @@ def collect_isolated_overrides(
                         env_policy_keys.append(e_key)
 
     # Selectively forwarded [mcp_servers.*] entries (opt-in; empty by default)
-    forwarded_mcps = mapping.get("forwarded_mcp_servers") or []
+    forwarded_mcps = [] if probe_minimal else mapping.get("forwarded_mcp_servers") or []
     if forwarded_mcps:
         merged_mcps: dict[str, dict[str, Any]] = {}
         for src in (base_cfg, worker_cfg):

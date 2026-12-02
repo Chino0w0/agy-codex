@@ -121,10 +121,10 @@ class TestSidecar(unittest.TestCase):
         asset.parent.mkdir()
         asset.write_text("<!doctype html><html><head><title>Fixture</title></head><body>FULL WORKBENCH</body></html>", encoding="utf-8")
         write_json(receipt, {"product": "agy-codex", "commitSha": "a" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.6.3"})
+        write_json(plugin / "plugin.json", {"version": "1.7.0"})
         self._launch(server=installed_server)
         write_json(receipt, {"product": "agy-codex", "commitSha": "b" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.7.0"})
+        write_json(plugin / "plugin.json", {"version": "1.8.0"})
         status, _, html = self._request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b'<meta name="agy-codex-surface" content="sidecar">\n</head>', html)
@@ -132,8 +132,106 @@ class TestSidecar(unittest.TestCase):
         status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
         self.assertEqual(status, 200)
         payload = json.loads(body)
-        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.3", "a" * 40))
-        self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.7.0", "b" * 40))
+        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.0", "a" * 40))
+        self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.8.0", "b" * 40))
+
+    def test_authenticated_sidecar_can_pin_and_destroy_runs(self) -> None:
+        run_dir = self.data / "runs" / "retained-run"
+        write_json(run_dir / "state.json", {"run_id": run_dir.name, "status": "done", "started_at": time.time()})
+        self._launch()
+        headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",
+                   "Origin": f"http://127.0.0.1:{self.port}"}
+
+        def call(name, **arguments):
+            code, _, body = self._request("POST", "/api/tool", headers, json.dumps({
+                "name": name, "arguments": {"run_id": run_dir.name, **arguments},
+            }).encode())
+            self.assertEqual(code, 200, body)
+            payload = json.loads(body)
+            self.assertFalse(payload.get("isError"), payload)
+            return payload["structuredContent"]
+
+        self.assertTrue(call("pin_run")["pinned"])
+        self.assertFalse(call("pin_run", pinned=False)["pinned"])
+        result = call("destroy_run")
+        self.assertEqual(result["destroyed_ids"], [run_dir.name])
+        self.assertEqual(result["runs"], [])
+        self.assertFalse(run_dir.exists())
+        self.assertTrue((self.data / "stats-ledger.jsonl").is_file())
+
+    def test_sidecar_destroy_evicts_cached_mcp_state_from_all_read_paths(self) -> None:
+        if str(SERVER.parent) not in sys.path:
+            sys.path.insert(0, str(SERVER.parent))
+        import mcp_server
+
+        seed = mcp_server.RunManager(self.data, self.codex_home)
+        rid = "cached-completed-run"
+        state = mcp_server.RunState(
+            run_id=rid, cwd=str(self.root), mode="read-only", config_mode="isolated", model=None,
+            provider=None, effort=None, preset=None, prompt="sensitive prompt", status="done",
+        )
+        seed._append_event(state, {"kind": "commentary", "text": "sensitive event"})
+        seed._persist_state(state, force=True)
+        readers = []
+        for method in ("get_run_events", "_get_summary", "get_status", "wait_runs", "list_runs"):
+            reader = mcp_server.RunManager(self.data, self.codex_home)
+            reader._runs[rid] = state
+            before = reader.get_run_events(rid)
+            self.assertEqual(before["prompt"], "sensitive prompt")
+            self.assertEqual(before["events"][0]["text"], "sensitive event")
+            self.assertIn(rid, reader._summary_cache)
+            readers.append((method, reader))
+
+        self._launch()
+        headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",
+                   "Origin": f"http://127.0.0.1:{self.port}"}
+        status, _, body = self._request("POST", "/api/tool", headers,
+                                        json.dumps({"name": "destroy_run", "arguments": {"run_id": rid}}).encode())
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["structuredContent"]["destroyed_ids"], [rid])
+        for method, reader in readers:
+            with self.subTest(method=method):
+                read = getattr(reader, method)
+                if method == "list_runs":
+                    self.assertEqual(read(_prune=False), [])
+                else:
+                    arg = [rid] if method in ("get_status", "wait_runs") else rid
+                    with self.assertRaisesRegex(ValueError, f"Unknown run_id: {rid}"):
+                        read(arg)
+                self.assertNotIn(rid, reader._runs)
+                self.assertNotIn(rid, reader._summary_cache)
+
+    def test_authenticated_sidecar_exposes_probe_and_cli_install_tools(self) -> None:
+        self._launch()
+        headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",
+                   "Origin": f"http://127.0.0.1:{self.port}"}
+
+        def call_raw(name, arguments):
+            code, _, body = self._request("POST", "/api/tool", headers, json.dumps({
+                "name": name, "arguments": arguments,
+            }).encode())
+            self.assertEqual(code, 200, body)
+            return json.loads(body)
+
+        cfg = call_raw("get_workbench_config", {})
+        self.assertFalse(cfg.get("isError"), cfg)
+        sc = cfg["structuredContent"]
+        self.assertIn("onboarding", sc["doctor"])
+        self.assertIn("npm", sc["doctor"]["checks"])
+        self.assertEqual(sc["cli_install"]["status"], "idle")
+        for model in sc.get("models") or []:
+            self.assertIn("probe", model)
+            self.assertIn(model["probe"]["status"], ("untested", "verified", "failed"))
+
+        install_status = call_raw("get_cli_install_status", {})
+        self.assertFalse(install_status.get("isError"), install_status)
+        self.assertEqual(install_status["structuredContent"]["status"], "idle")
+
+        rejected = call_raw("start_cli_install", {"confirm": False})
+        self.assertTrue(rejected.get("isError"), rejected)
+
+        bad_probe = call_raw("probe_model_connectivity", {"model": "", "timeout": 10})
+        self.assertTrue(bad_probe.get("isError"), bad_probe)
 
     def test_tool_endpoint_checks_auth_origin_content_size_and_exact_allowlist(self) -> None:
         proc = self._launch()
@@ -206,7 +304,7 @@ class TestSidecar(unittest.TestCase):
         code, panel = tool("open_codex_panel")
         self.assertEqual(code, 200)
         self.assertIs(panel["structuredContent"]["enabled"], False)
-        self.assertEqual(panel["structuredContent"]["server_version"], "1.6.3")
+        self.assertEqual(panel["structuredContent"]["server_version"], "1.7.0")
         out, err = self._stop(proc)
         self.assertEqual(proc.returncode, 0, err)
         self.assertNotIn(sid, out + err)

@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from collections import deque, namedtuple
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -155,7 +156,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
     def test_protocol_and_visibility_separation(self) -> None:
         init = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-codex")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.6.3")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.0")
 
         tools_resp = self.server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
@@ -183,6 +184,8 @@ class TestMcpServerAndRunner(unittest.TestCase):
             "list_runs",
             "close_run",
             "reopen_run",
+            "pin_run",
+            "destroy_run",
             "get_history",
             "send_followup",
             "toggle_codex_enabled",
@@ -527,10 +530,13 @@ class TestMcpServerAndRunner(unittest.TestCase):
                     "run_id": run_id, "status": "running", "pid": 4242, "process_create_time": created,
                     "owner_instance_id": "previous-manager", "started_at": time.time(),
                 }))
-                with (mock.patch.object(codex_run, "is_pid_alive", return_value=alive),
+                exit_check = (mock.patch.object(codex_run, "_open_windows_process",
+                                                return_value=(mock.Mock(GetLastError=mock.Mock(return_value=87)), None))
+                              if os.name == "nt" and not alive else nullcontext())
+                with (exit_check, mock.patch.object(codex_run, "is_pid_alive", return_value=alive),
                       mock.patch.object(codex_run, "get_process_create_time", return_value=current),
                       mock.patch.object(codex_run, "terminate_verified_process") as terminate,
-                      mock.patch.object(os, "kill") as kill):
+                      mock.patch.object(os, "kill", side_effect=ProcessLookupError) as kill):
                     summary = self.manager._get_summary(run_id)
                     self.assertEqual(summary["status"], status)
                     self.assertIs(summary["process_verified"], False)
@@ -541,7 +547,10 @@ class TestMcpServerAndRunner(unittest.TestCase):
                     self.assertEqual(flag["reason"], cancelled["error"])
                     self.assertEqual(flag["cancelled_at"], cancelled["finished_at"])
                     terminate.assert_not_called()
-                    kill.assert_not_called()
+                    if not alive and os.name != "nt":
+                        kill.assert_called_once_with(4242, 0)
+                    else:
+                        kill.assert_not_called()
 
     def test_macos_process_start_time_uses_controlled_ps_and_matches_snapshot(self) -> None:
         started = "Fri May 1 12:34:56 2026"
@@ -781,6 +790,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
         snapshot(first, total_token_usage=total)
         snapshot(resumed, total_token_usage=total)
         self.assertEqual((first.tokens_used, first.usage_source), (1350, "total_token_usage"))
+        self.assertIsNone(first.context_tokens)
         self.assertEqual((resumed.tokens_used, resumed.usage_source), (None, "none"))
         for st in (first, resumed):
             snapshot(st, total_token_usage=total, last_token_usage=last)
@@ -1965,6 +1975,402 @@ class TestMcpServerAndRunner(unittest.TestCase):
         self.assertEqual(self.manager.wait_runs([run["run_id"]], timeout=10)["status"], "done")
         return self.manager._get_summary(run["run_id"])
 
+    def test_pin_preserves_group_until_unpinned_and_history_excludes_destroyed_runs(self) -> None:
+        first = self._completed_runtime_run(persist=True)
+        rid = first["run_id"]
+        self.assertEqual(first["codex_home_mode"], "private")
+        pinned = self._runtime_tool("pin_run", run_id=rid)
+        self.assertTrue(pinned["pinned"])
+        self.assertFalse(pinned["group"]["closed"])
+        reply = self._runtime_tool("send_followup", run_id=rid, prompt="Continue the work")
+        reply_id = reply["run_id"]
+        self.manager.wait_runs([reply_id], timeout=10)
+        self.assertTrue(reply["pinned"])
+        self.assertEqual(reply["pinned_at"], pinned["pinned_at"])
+        self._runtime_tool("close_run", run_id=reply_id)
+        temporary = self._completed_runtime_run(persist=False)
+        tmp_id = temporary["run_id"]
+        stats_before = self._runtime_tool("get_stats", time_range="all")["overview"]
+        self.assertEqual(stats_before["plugin_run_count"], 3)
+        self.assertEqual(stats_before["total_tokens"], 4050)
+        catalog = mcp_server.codex_catalog
+        private_rollout = catalog.get_private_codex_home(self.data_dir) / "sessions" / f'rollout-{first["session_id"]}.jsonl'
+        personal_rollout = self.codex_home / "sessions" / private_rollout.name
+        for path in (private_rollout, personal_rollout):
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+        fresh = mcp_server.RunManager(self.data_dir, self.codex_home)
+        self.addCleanup(fresh.shutdown)
+        future = time.time() + 25 * 3600
+        with mock.patch.object(time, "time", return_value=future):
+            fresh._maybe_prune_expired(force=True)
+            self.assertEqual(set(fresh._read_groups()), {rid})
+            history = fresh.get_history()
+            self.assertEqual((history["pinned_count"], history["temporary_count"]), (2, 0))
+            self.assertEqual(history["sessions"][0]["pinned_count"], 2)
+            self.assertEqual({run["run_id"] for run in history["runs"]}, {rid, reply_id})
+            self.assertEqual(fresh.get_history(filter_mode="pinned")["total_runs"], 2)
+            self.assertEqual(fresh.get_history(filter_mode="closed")["total_runs"], 2)
+            for mode in ("temporary", "active", "issue"):
+                self.assertEqual(fresh.get_history(filter_mode=mode)["total_runs"], 0)
+            self.assertTrue(private_rollout.is_file())
+            self.assertFalse((fresh.runs_dir / tmp_id).exists())
+            self.assertIsNone(history["groups"][0]["expires_at"])
+            unpinned = fresh.pin_run(reply_id, False)
+            self.assertIsNone(unpinned["pinned_at"])
+            self.assertEqual(unpinned["group"]["ttl_remaining_sec"], 0)
+            fresh._maybe_prune_expired(force=True)
+            self.assertEqual(fresh._read_groups(), {})
+            self.assertEqual(fresh.get_history()["runs"], [])
+            self.assertEqual(self.manager.get_history()["runs"], [])  # Stale in-memory states are not history.
+            self.assertFalse(private_rollout.exists())
+            self.assertTrue(personal_rollout.is_file())
+        stats_after = self._runtime_tool("get_stats", time_range="all")["overview"]
+        for key in ("plugin_run_count", "total_tokens"):
+            self.assertEqual(stats_after[key], stats_before[key])
+        self.assertEqual(set(fresh.runs_dir.iterdir()), set())
+
+    def test_running_or_recent_turn_protects_group_and_destroy_refreshes(self) -> None:
+        first = self._completed_runtime_run(persist=True)
+        rid = first["run_id"]
+        fresh = mcp_server.RunManager(self.data_dir, self.codex_home)
+        self.addCleanup(fresh.shutdown)
+        snap = fresh._state_path(rid)
+        old = json.loads(snap.read_text(encoding="utf-8"))
+        old.update(started_at=time.time() - 90000, finished_at=time.time() - 90000)
+        codex_run.write_run_snapshot(snap, old)
+        reply = self._runtime_tool("send_followup", run_id=rid, prompt="SLEEP_LONG live turn")
+        reply_id = reply["run_id"]
+        fresh._maybe_prune_expired(force=True)
+        self.assertTrue(snap.is_file())
+        with self.assertRaisesRegex(ValueError, "Cannot destroy a running task; stop it first"):
+            fresh.destroy_run(rid)
+        self.assertTrue(fresh.pin_run(reply_id)["group"]["pinned"])
+        self.manager.wait_runs([reply_id], timeout=10)
+        self.assertTrue(json.loads(fresh._state_path(reply_id).read_text(encoding="utf-8"))["pinned"])
+        fresh.pin_run(rid, False)
+        fresh._maybe_prune_expired(force=True)
+        self.assertTrue(snap.is_file())  # The latest turn, not the first, controls expiry.
+        active = self._runtime_tool("destroy_run", run_id=rid)
+        self.assertEqual(active["destroyed_ids"], [rid, reply_id])
+        self.assertEqual(active["runs"], [])
+        self.assertEqual(active["total_unclosed_runs"], 0)
+        self.assertEqual(fresh._read_groups(), {})
+        self.assertTrue((self.data_dir / "stats-ledger.jsonl").is_file())
+
+    def test_destroy_never_cleans_session_for_shared_or_temporary_run(self) -> None:
+        catalog = mcp_server.codex_catalog
+        private = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        private.mkdir()
+        sid = "12345678-abcd-1234-beef-123456789012"
+        rollout = private / f"rollout-{sid}.jsonl"
+        rollout.touch()
+        for mode in ("shared", "temporary", "private"):
+            path = self.manager._state_path(mode)
+            path.parent.mkdir()
+            data = {"status": "done", "codex_home_mode": mode, "session_id": sid, "started_at": time.time()}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(self.manager.destroy_run(mode)["deleted_private_sessions"], int(mode == "private"))
+            self.assertEqual(rollout.exists(), mode != "private")
+            self.assertFalse(path.parent.exists())
+        for bad_id in (None, "../run", 123):
+            with self.assertRaises(ValueError):
+                self.manager.destroy_run(bad_id)
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            self.manager.pin_run("not-a-run", "false")
+
+    def _write_lifecycle_state(self, rid, **fields):
+        path = self.manager._state_path(rid)
+        mcp_server.codex_catalog.atomic_write_text(path, json.dumps({
+            "run_id": rid, "status": "done", "started_at": time.time(), **fields,
+        }))
+        return path
+
+    def test_prune_rolled_back_followup_preserves_original_session_without_ledger_entry(self) -> None:
+        catalog = mcp_server.codex_catalog
+        sessions = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        sessions.mkdir()
+        sid = "12345678-abcd-1234-beef-123456789012"
+        rollout = sessions / f"rollout-{sid}.jsonl"
+        rollout.write_text("original", encoding="utf-8")
+        now = time.time()
+        original = self._write_lifecycle_state("pinned-root", pinned=True, codex_home_mode="private", session_id=sid)
+        rolled_back = self._write_lifecycle_state("rolled-back", status="error", started_at=now - 100000,
+                                                  session_id=sid, codex_home_mode="private", launch_rolled_back=True)
+        self.manager._write_groups({"pinned-root": {"turns": ["pinned-root"], "head_run_id": "pinned-root",
+                                                    "session_id": sid, "codex_home_mode": "private", "pinned": True}})
+        with mock.patch.object(mcp_server.codex_telemetry, "delete_private_codex_sessions",
+                               wraps=mcp_server.codex_telemetry.delete_private_codex_sessions) as delete:
+            self.manager._maybe_prune_expired(force=True)
+            delete.assert_not_called()
+        self.assertFalse(rolled_back.parent.exists())
+        self.assertFalse((self.data_dir / mcp_server.codex_telemetry.LEDGER_FILENAME).exists())
+        self.assertTrue(original.is_file())
+        self.assertEqual(rollout.read_text(encoding="utf-8"), "original")
+
+    def test_private_cleanup_subtracts_surviving_disk_and_group_references(self) -> None:
+        catalog = mcp_server.codex_catalog
+        sessions = catalog.ensure_private_codex_home(self.data_dir, self.codex_home) / "sessions"
+        sessions.mkdir()
+        now = time.time()
+        for source, method in (("group", "prune"), ("disk", "destroy")):
+            with self.subTest(source=source, method=method):
+                sid = "12345678-abcd-1234-beef-123456789012"
+                rollout = sessions / f"rollout-{sid}.jsonl"
+                rollout.touch()
+                survivor = self._write_lifecycle_state("survivor", session_id=sid.upper() if source == "disk" else None)
+                if source == "group":
+                    self.manager._write_groups({"surviving-group": {"turns": ["survivor"], "head_run_id": "survivor",
+                                                                      "session_id": sid.upper()}})
+                candidate = self._write_lifecycle_state(f"candidate-{method}", started_at=now - 100000,
+                                                        codex_home_mode="private", session_id=sid)
+                if method == "prune":
+                    self.manager._maybe_prune_expired(force=True)
+                else:
+                    self.assertEqual(self.manager.destroy_run(candidate.parent.name)["deleted_private_sessions"], 0)
+                self.assertFalse(candidate.parent.exists())
+                self.assertTrue(rollout.is_file())
+                self.manager._write_groups({})
+                # A rollback's inherited session ID does not count as a surviving reference.
+                survivor.write_text(json.dumps({"status": "error", "launch_rolled_back": True, "session_id": sid}),
+                                    encoding="utf-8")
+                self._write_lifecycle_state("last-owner", codex_home_mode="private", session_id=sid)
+                self.assertEqual(self.manager.destroy_run("last-owner")["deleted_private_sessions"], 1)
+                self.assertFalse(rollout.exists())
+
+    def test_reconcile_exited_and_reused_pid_before_destroy_and_prune(self) -> None:
+        worker = subprocess.Popen([sys.executable, "-c", "pass"])
+        worker.wait(timeout=5)
+        stale = self._write_lifecycle_state("exited-worker", status="running", pid=worker.pid,
+                                            owner_instance_id="old-manager")
+        self.assertEqual(self.manager.destroy_run("exited-worker")["destroyed_ids"], ["exited-worker"])
+        self.assertFalse(stale.parent.exists())
+        now = time.time()
+        stale = self._write_lifecycle_state("reused-worker", status="running", pid=os.getpid(),
+                                            process_create_time=1, started_at=now - 100000)
+        self.manager._write_groups({"orphan-group": {"turns": ["reused-worker"], "head_run_id": "reused-worker"}})
+        original_prune = mcp_server.codex_telemetry.prune_expired_runs
+
+        def prune_after_check(*args, **kwargs):
+            persisted = json.loads(stale.read_bytes())
+            self.assertEqual(persisted["status"], "error")
+            self.assertEqual(persisted["error"], "Process exited unexpectedly.")
+            self.assertIsInstance(persisted["finished_at"], float)
+            return original_prune(*args, **kwargs)
+
+        with (mock.patch.object(codex_run, "get_process_create_time", return_value=2),
+              mock.patch.object(mcp_server.codex_telemetry, "prune_expired_runs", side_effect=prune_after_check) as prune):
+            self.manager._maybe_prune_expired(force=True)
+            prune.assert_called_once()
+        self.assertFalse(stale.parent.exists())
+        ledger = mcp_server.codex_telemetry.read_ledger_records(self.data_dir)
+        self.assertEqual({r["run_id"]: r["status"] for r in ledger}, {"exited-worker": "error", "reused-worker": "error"})
+
+    def test_lifecycle_protects_live_and_unverifiable_running_states(self) -> None:
+        for label, fields in (("live", {"pid": os.getpid(), "process_create_time": 2}),
+                              ("unverified", {"pid": os.getpid()}), ("no-pid", {}),
+                              ("probe-denied", {"pid": 4242, "process_create_time": 2})):
+            with self.subTest(label=label):
+                path = self._write_lifecycle_state(label, status="running", started_at=time.time() - 100000, **fields)
+                with (mock.patch.object(codex_run, "get_process_create_time", return_value=2),
+                      mock.patch.object(codex_run, "is_pid_alive", side_effect=lambda pid: pid == os.getpid()),
+                      mock.patch.object(codex_run, "_open_windows_process", return_value=(mock.Mock(GetLastError=lambda: 5), None)),
+                      mock.patch.object(os, "kill", side_effect=PermissionError)):
+                    self.assertEqual(self.manager._get_summary(label)["status"], "running")
+                    with self.assertRaisesRegex(ValueError, "Cannot destroy a running task"):
+                        self.manager.destroy_run(label)
+                    self.manager._maybe_prune_expired(force=True)
+                self.assertEqual(json.loads(path.read_bytes())["status"], "running")
+
+    def test_history_filters_all_disk_runs_before_pagination(self) -> None:
+        now = time.time()
+        for i in range(505):
+            self._write_lifecycle_state(f"history-{i:03}", started_at=now - i, pinned=i == 504,
+                                        title="Matched keyword" if i < 90 else "Other title")
+        pinned = self.manager.get_history(filter_mode="pinned")
+        self.assertEqual([r["run_id"] for r in pinned["runs"]], ["history-504"])
+        self.assertEqual((pinned["total_runs"], pinned["matched_runs"], pinned["returned_runs"]), (1, 1, 1))
+        self.assertEqual((pinned["pinned_count"], pinned["temporary_count"]), (1, 504))
+        matching = self.manager.get_history(query="keyword", limit=80)
+        self.assertEqual((matching["total_runs"], matching["matched_runs"], matching["returned_runs"]), (90, 90, 80))
+        self.assertEqual((matching["pinned_count"], matching["temporary_count"]), (1, 504))
+
+    def test_workbench_config_returns_diagnostics_for_broken_toml(self) -> None:
+        for filename in ("config.toml", "worker.config.toml"):
+            with self.subTest(filename=filename):
+                path = self.codex_home / filename
+                original = path.read_bytes() if path.exists() else None
+                path.write_text("[broken", encoding="utf-8")
+                try:
+                    payload = self._runtime_tool("get_workbench_config")
+                    self.assertEqual(payload["doctor"]["onboarding"]["status"], "config_error")
+                    self.assertEqual(payload["models"], [])
+                    self.assertEqual(payload["effective_defaults"], {})
+                    self.assertFalse(payload["catalog_loaded"])
+                    self.assertIn(filename, payload["warnings"][0])
+                finally:
+                    if original is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(original)
+
+    def test_save_workbench_config_keeps_excluded_models_and_get_metadata(self) -> None:
+        saved = self._runtime_tool("save_workbench_config", excluded_models=["demo/model-a"])
+        current = self._runtime_tool("get_workbench_config")
+        for payload in (saved, current):
+            model = next(m for m in payload["models"] if m["slug"] == "demo/model-a")
+            self.assertTrue(model["excluded"])
+            self.assertIn("probe", model)
+            for field in ("doctor", "cli_install", "private_persist_eligible", "server_version", "plugin_version"):
+                self.assertIn(field, payload)
+        self.assertEqual(saved["saved"]["excluded_models"], ["demo/model-a"])
+
+    def test_normal_git_run_invokes_exact_safe_directory_forwarding(self) -> None:
+        if not codex_run.find_git_bin(codex_run.build_exec_env()):
+            self.skipTest("Git is not installed")
+        init = codex_run.run_git(self.workdir, ["init"])
+        self.assertEqual(init.returncode, 0, init.stderr)
+        with (mock.patch.object(codex_run, "is_git_repo", return_value=False),
+              mock.patch.object(codex_run, "apply_worktree_git_safe_dirs",
+                                wraps=codex_run.apply_worktree_git_safe_dirs) as forward):
+            self._completed_runtime_run()
+        forward.assert_called_once()
+        self.assertEqual(forward.call_args.args[1:], (None, self.workdir.resolve()))
+
+    def test_context_metrics_use_reported_latest_turn_and_persist(self) -> None:
+        self.manager.save_workbench_config({"custom_models": [{"slug": "demo/model-a", "context_window": 2400}]})
+        configured = self._completed_runtime_run()
+        self.assertEqual((configured["context_window"], configured["context_tokens"], configured["context_usage_pct"]),
+                         (2400, None, None))
+        state = self._test_state("latest-turn", turn_index=2)
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "context_window": 200, "last_token_usage": {"input_tokens": 100},
+            "total_token_usage": {"input_tokens": 5000},
+        }}})
+        self.manager._handle_json_event(state, {"type": "turn.completed", "usage": {"input_tokens": 400}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct, state.tokens_used), (100, 50.0, 400))
+        state.status = "done"
+        self.manager._persist_state(state, force=True)
+        disk = mcp_server.RunManager(self.data_dir, self.codex_home)._get_summary(state.run_id)
+        self.assertEqual((disk["context_tokens"], disk["context_usage_pct"], disk["tokens_used"]), (100, 50.0, 400))
+        self.assertEqual(disk["last_turn_usage"]["input_tokens"], 100)
+        # These snapshots may have been copied from cumulative turn usage by older versions.
+        legacy = self.manager._normalize_persisted_state({
+            "status": "done", "context_window": 100, "usage": {"input_tokens": 25},
+            "last_turn_usage": {"input_tokens": 25}, "usage_source": "turn.completed",
+        })
+        self.assertIsNone(legacy["context_tokens"])
+        self.assertIsNone(legacy["context_usage_pct"])
+        invalid = self.manager._normalize_persisted_state({"status": "done", "context_window": True})
+        self.assertIsNone(invalid["context_window"])
+        self.assertIsNone(invalid["context_usage_pct"])
+
+    def test_round2_explicit_zero_last_token_usage_clears_stale_context(self) -> None:
+        state = self._test_state("zero-turn")
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "context_window": 200, "last_token_usage": {"input_tokens": 100, "total_tokens": 120},
+        }}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (100, 50.0))
+        # Output-only events do not report input/total context occupancy and must preserve the last known value.
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "last_token_usage": {"output_tokens": 7},
+        }}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (100, 50.0))
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "last_token_usage": {"input_tokens": 0, "total_tokens": 0},
+        }}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (None, None))
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "last_token_usage": {"input_tokens": 0, "total_tokens": 80},
+        }}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (80, 40.0))
+        self.manager._handle_json_event(state, {"type": "event_msg", "payload": {"info": {
+            "last_token_usage": {},
+        }}})
+        self.assertEqual((state.context_tokens, state.context_usage_pct), (80, 40.0))
+
+    def test_round2_reconcile_preserves_legacy_events_and_respects_live_owner_pid(self) -> None:
+        dead_cli = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_cli.wait(timeout=5)
+        legacy_events = [{"seq": 1, "kind": "commentary", "text": "legacy embedded event"}]
+        legacy_path = self._write_lifecycle_state(
+            "legacy-embedded", status="running", pid=dead_cli.pid,
+            owner_instance_id="old-manager", events=legacy_events, seq=1,
+        )
+        with self.manager._locked_run_storage():
+            reconciled = self.manager._reconcile_dead_persisted_run("legacy-embedded")
+        self.assertIsNotNone(reconciled)
+        self.assertEqual(reconciled["status"], "error")
+        self.assertNotIn("events", reconciled)
+        on_disk = json.loads(legacy_path.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["status"], "error")
+        self.assertEqual(on_disk["events"], legacy_events)
+        self.assertEqual(on_disk["seq"], 1)
+
+        live_owner_ct = codex_run.get_process_create_time(os.getpid())
+        finishing_path = self._write_lifecycle_state(
+            "finishing-other-manager", status="running", pid=dead_cli.pid,
+            owner_instance_id="other-live-manager",
+            owner_pid=os.getpid(), owner_process_create_time=live_owner_ct,
+        )
+        self.assertEqual(self.manager._get_summary("finishing-other-manager")["status"], "running")
+        with self.assertRaisesRegex(ValueError, "Cannot destroy a running task"):
+            self.manager.destroy_run("finishing-other-manager")
+        self.assertEqual(json.loads(finishing_path.read_text(encoding="utf-8"))["status"], "running")
+
+        dead_owner = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_owner.wait(timeout=5)
+        self._write_lifecycle_state(
+            "crashed-other-manager", status="running", pid=dead_cli.pid,
+            owner_instance_id="dead-manager", owner_pid=dead_owner.pid,
+        )
+        self.assertEqual(self.manager.destroy_run("crashed-other-manager")["destroyed_ids"], ["crashed-other-manager"])
+
+    def test_round2_evict_destroyed_when_state_missing_but_parent_dir_exists(self) -> None:
+        state = self._test_state("orphan-dir", status="done")
+        self.manager._persist_state(state, force=True)
+        self.manager._runs[state.run_id] = state
+        self.manager._get_summary(state.run_id)
+        state_path = self.manager._state_path(state.run_id)
+        state_path.unlink()
+        # Keep the run directory present (e.g., recreated by a concurrent lock file).
+        (state_path.parent / ".state.lock").write_text("", encoding="utf-8")
+        self.assertTrue(state_path.parent.is_dir())
+        with self.assertRaisesRegex(ValueError, "Unknown run_id: orphan-dir"):
+            self.manager._get_summary(state.run_id)
+        self.assertNotIn(state.run_id, self.manager._runs)
+        self.assertNotIn(state.run_id, self.manager._summary_cache)
+
+    def test_round2_unclaimed_storage_blocks_cli_install_and_keeps_status_read_only(self) -> None:
+        foreign = self.root / "foreign-unclaimed"
+        foreign.mkdir()
+        install_state = foreign / "cli-install-state.json"
+        original_payload = json.dumps({
+            "status": "running", "owner_pid": 999991, "started_at": time.time(), "logs": ["kept"],
+        })
+        install_state.write_text(original_payload, encoding="utf-8")
+        unclaimed_mgr = mcp_server.RunManager(foreign, self.codex_home, claim_storage=False)
+        self.assertIsNotNone(unclaimed_mgr.storage_error)
+        srv = mcp_server.McpServer(unclaimed_mgr)
+        res = srv.handle_request({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "start_cli_install", "arguments": {"confirm": True}},
+        })
+        self.assertIn("error", res)
+        self.assertIn("not writable", res["error"]["message"])
+        status_res = srv.handle_request({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "get_cli_install_status", "arguments": {}},
+        })
+        self.assertEqual(status_res["result"]["structuredContent"]["status"], "idle")
+        cfg_res = srv.handle_request({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "get_workbench_config", "arguments": {}},
+        })
+        self.assertEqual(cfg_res["result"]["structuredContent"]["cli_install"]["status"], "idle")
+        self.assertEqual(install_state.read_text(encoding="utf-8"), original_payload)
+        self.assertFalse((foreign / ".cli-install.lock").exists())
+
     def test_image_validation_command_placement_and_archive(self) -> None:
         png = self.workdir / "attachment.png"
         png.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -2198,6 +2604,11 @@ class TestMcpServerAndRunner(unittest.TestCase):
         self.assertNotIn('"images"', (self.data_dir / "stats-ledger.jsonl").read_text(encoding="utf-8"))
         history = self._runtime_tool("get_history")
         self.assertEqual(history["groups"][0]["head_run_id"], reply_id)
+        self.assertIsNone(history["groups"][0]["context_tokens"])
+        self.assertEqual(history["groups"][0]["total_tokens"], 2700)
+        limited_group = self.manager.get_history(limit=1)["groups"][0]
+        self.assertEqual(limited_group["total_tokens"], 2700)
+        self.assertGreater(limited_group["total_duration_sec"], 0)
         self.assertEqual(len(history["runs"]), 2)
 
     def test_reply_rejects_user_thread_and_unowned_uuid_even_while_paused(self) -> None:
@@ -2323,7 +2734,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
             for name in ("open_codex_panel", "list_runs", "get_workbench_config", "get_update_status"):
                 with self.subTest(name=name):
                     payload = self._runtime_tool(name)
-                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.6.3", "a" * 40))
+                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.0", "a" * 40))
                     self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("2.0.0", "b" * 40))
 
     def test_actual_mcp_access_override_changes_frozen_policy_without_plaintext(self) -> None:
@@ -2464,6 +2875,7 @@ finally:
         rid = first["run_id"]
         blocked = self._runtime_tool("retry_run", run_id=rid, request_id="non-git")
         self.assertEqual(blocked["reason_code"], "non_git_write_retry_requires_clone")
+        self.assertIn("dispatch a new task from the main conversation or enable allow_in_place", blocked["error"])
         clone = self._runtime_tool("get_clone_draft", run_id=rid)["draft"]
         self.assertEqual((clone["prompt"], clone["context_files"], clone["acceptance_criteria"], clone["non_goals"]),
                          (prompt, ["docs/design.md"], ["keep full contract"], ["no unrelated edits"]))

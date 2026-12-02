@@ -14,13 +14,14 @@ import {
   getRunWorkDigest,
   statusDotClass,
 } from "../utils";
-import { renderTraceView, type TraceViewState } from "./trace";
+import { renderLifecycleActions, renderTraceView, type TraceViewState } from "./trace";
 
-export type HistoryFilter = "all" | "closed" | "active" | "issue";
+export type HistoryFilter = "all" | "pinned" | "temporary" | "issue";
 
 function matchesHistoryFilter(run: RunSnapshot, filter: HistoryFilter): boolean {
-  if (filter === "closed") return Boolean(run.closed);
-  if (filter === "active") return !run.closed && !run.expired;
+  if (run.expired) return false;
+  if (filter === "pinned") return Boolean(run.pinned);
+  if (filter === "temporary") return !run.pinned;
   if (filter === "issue") {
     return (
       run.status === "error" ||
@@ -88,9 +89,9 @@ export function renderHistoryView(st: HistoryViewState): string {
 
   const filterPills: Array<{ key: HistoryFilter; label: string }> = [
     { key: "all", label: "全部" },
-    { key: "closed", label: `${retentionHours}h 归档` },
-    { key: "active", label: "活跃中" },
-    { key: "issue", label: "仅异常" },
+    { key: "pinned", label: "已归档" },
+    { key: "temporary", label: `${retentionHours}h 临时` },
+    { key: "issue", label: "需裁决" },
   ];
 
   const toolbarHtml = `<div class="history-toolbar">
@@ -99,16 +100,21 @@ export function renderHistoryView(st: HistoryViewState): string {
       <button type="button" id="acc-toggle-all" class="btn btn-sm" aria-expanded="${allOpen ? "true" : "false"}">${allOpen ? "全部收起" : "全部展开"}</button>
     </div>
     <div class="history-filter-row">
-      ${filterPills
+      <div class="seg-group" role="group" aria-label="历史筛选">${filterPills
         .map(
           (fp) =>
-            `<button type="button" class="pill${st.filter === fp.key ? " active" : ""}" data-hfilter="${fp.key}">${escapeHtml(fp.label)}</button>`,
+            `<button type="button" class="seg-btn${st.filter === fp.key ? " is-active" : ""}" aria-pressed="${st.filter === fp.key}" data-hfilter="${fp.key}">${escapeHtml(fp.label)}</button>`,
         )
-        .join("")}
+        .join("")}</div>
       <div class="history-filter-right">
         ${
           st.payload
-            ? `<span class="history-total-hint">共 ${st.payload.total_runs} 条记录 (留存 ${retentionHours}h)</span>`
+            ? (() => {
+                const total = st.payload.matched_runs ?? st.payload.total_runs;
+                const returned = st.payload.returned_runs ?? total;
+                const countLabel = returned < total ? `显示 ${returned} / 共 ${total} 条` : `共 ${total} 条`;
+                return `<span class="history-total-hint">${countLabel} | 到期自动销毁，统计保留</span>`;
+              })()
             : ""
         }
       </div>
@@ -136,10 +142,6 @@ export function renderHistoryView(st: HistoryViewState): string {
           typeof sess.active_count === "number"
             ? sess.active_count
             : runs.filter((r) => !r.closed).length;
-        const closedCount =
-          typeof sess.closed_count === "number"
-            ? sess.closed_count
-            : Math.max(0, runs.length - actCount);
         const issueCount = runs.filter(
           (r) =>
             r.status === "error" ||
@@ -155,7 +157,7 @@ export function renderHistoryView(st: HistoryViewState): string {
           sess.title && sess.title !== "default" ? sess.title : "未关联大会话 (default)";
         const subParts = [
           actCount > 0 ? `${actCount} 活跃` : "",
-          `${closedCount} 归档`,
+          `${sess.groups.filter((group) => group.pinned).length} 已归档`,
           issueCount > 0 ? `${issueCount} 异常` : "",
         ].filter(Boolean);
 
@@ -173,37 +175,29 @@ export function renderHistoryView(st: HistoryViewState): string {
               r.status === "cancelled";
             const title = getRunDisplayTitle(r);
             const digest = getRunWorkDigest(r);
-            const ttlText = formatTtlRemaining(r, retentionHours);
-            const stateFullLabel = !r.closed
-              ? `活跃中 | ${ttlText}`
-              : `${r.closed_by === "agent" ? "Agent 已关闭" : "已归档"} | ${ttlText}`;
-            const ttlChip = !r.closed ? (r.status === "running" ? "运行中" : "活跃中") : ttlText;
-            const archiveChip = r.closed
-              ? `<span class="history-state-chip">${r.closed_by === "agent" ? "Agent 归档" : "手动归档"}</span>`
-              : "";
+            const ttlText = formatTtlRemaining(group, retentionHours);
             const model = r.observed?.model || r.model || r.effective?.model || "默认模型";
             const effort = r.observed?.effort || r.effort || r.effective?.effort || "默认";
             const metaLine = [model, effort, ...summarizeGroupMetrics(group)]
               .filter(Boolean)
               .join(" | ");
 
-            return `<button type="button" data-hselect="${escapeHtml(r.run_id)}" class="history-run-item${isSel ? " is-selected" : ""}">
+            return `<div class="history-run-row${isSel ? " is-selected" : ""}"><button type="button" data-hselect="${escapeHtml(r.run_id)}" class="history-run-item${isSel ? " is-selected" : ""}">
               <div class="history-run-head">
                 <div class="history-run-head-left">
                   <span class="${statusDotClass(r.status)}" aria-hidden="true"></span>
                   <span class="history-run-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
                 </div>
-                <span class="history-run-ttl" title="${escapeHtml(stateFullLabel)}">${escapeHtml(ttlChip)}</span>
+                <span class="badge ${group.pinned ? "badge-ok" : "badge-warn"}"${group.pinned ? ' title="归档已保留，不会自动销毁"' : ""}>${escapeHtml(ttlText)}</span>
               </div>
               <div class="history-run-badges">
                 <span class="badge badge-info badge-nowrap" title="${escapeHtml(role)}">${escapeHtml(role)}</span>
                 ${showStatusBadge ? `<span class="badge ${statusMeta.badgeClass} badge-nowrap">${escapeHtml(statusMeta.label)}</span>` : ""}
-                ${archiveChip}
                 ${renderTurnCountBadge(group)}
               </div>
               <div class="history-run-digest">${escapeHtml(digest)}</div>
               <div class="history-run-meta" title="${escapeHtml(metaLine)}">${escapeHtml(metaLine)}</div>
-            </button>`;
+            </button><div class="history-row-actions">${renderLifecycleActions(r, group, st.traceState, true)}</div></div>`;
           })
           .join("");
 
@@ -241,7 +235,7 @@ export function renderHistoryView(st: HistoryViewState): string {
       <div class="history-detail-col">
         <div class="history-back-bar">
           <button type="button" id="history-back-list" class="link-btn">← 返回会话列表</button>
-          <span class="trace-muted">子 Agent 只读审计</span>
+          <span class="trace-muted">子 Agent 审计</span>
         </div>
         ${detailInnerHtml}
       </div>

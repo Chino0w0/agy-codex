@@ -1,5 +1,5 @@
-import type { CommandPreviewPayload, UpdateCheckPayload, UpdateStatusPayload, WorkbenchConfig, WorkbenchPayload } from "../types";
-import { escapeHtml, formatNumber, formatTimestamp, renderCodexToggleButton, renderHelpTip, renderSafeReleaseNotesHtml } from "../utils";
+import type { CatalogModel, CliInstallStatus, DoctorReport, CommandPreviewPayload, UpdateCheckPayload, UpdateStatusPayload, WorkbenchConfig, WorkbenchPayload } from "../types";
+import { escapeHtml, formatNumber, formatTimestamp, renderCodexToggleButton, renderHelpTip } from "../utils";
 
 const BUILTIN_PRESET_LABELS = {
   explore: "只读探索", coding: "编码实现", frontend: "前端迭代", review: "独立审查",
@@ -14,6 +14,7 @@ export interface PluginUpdateViewState {
   check: UpdateCheckPayload | null;
   status: UpdateStatusPayload | null;
   pluginVersion?: string;
+  pluginCommit?: string | null;
   checking: boolean;
   starting: boolean;
   error: string | null;
@@ -60,52 +61,69 @@ function githubReleaseUrl(value?: string | null): string | null {
 
 export function renderUpdateCard(st: PluginUpdateViewState, autoCheckUpdates?: boolean): string {
   const { check, status, checking, starting } = st;
-  const running = isUpdateRunning(status);
-  const blocked = updateBlockReason(st);
-  const busy = starting || running;
-  const currentVersion = versionLabel(status?.current_version || check?.current_version || st.pluginVersion);
-  const currentCommit = (status?.current_commit || check?.current_commit)?.slice(0, 8);
-  const channel = check?.channel || status?.channel;
-  const repo = check?.repo.replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "") || "";
-  const repoLink = /^[\w.-]+\/[\w.-]+$/.test(repo)
-    ? `<a id="plugin-update-repo-link" href="https://github.com/${escapeHtml(repo)}" target="_blank" rel="noopener noreferrer">${escapeHtml(repo)}</a>` : "—";
-  const releaseUrl = githubReleaseUrl(check?.release_url);
-  const target = versionLabel(status?.target_version) || status?.target_commit?.slice(0, 8);
-  const completedText = status?.message
-    ? (status.message.includes("MCP Servers") ? status.message : `${status.message} ${MCP_REFRESH_GUIDANCE}`)
-    : `${target ? `已同步至 ${target}。` : "插件已更新。"} ${MCP_REFRESH_GUIDANCE}`;
-  const completion = status?.status === "completed"
-    ? `<div class="banner-ok">${escapeHtml(completedText)}</div>` : "";
-  const failure = status?.status === "failed"
-    ? `<div class="banner-warn">更新失败: ${escapeHtml(status.error || status.message || status.phase_label)}</div>` : "";
-  const error = st.error || check?.error;
-  const comparisonWarning = updateComparisonWarning(check);
-  return `<section id="plugin-update-card" class="section-card plugin-update-card" aria-labelledby="plugin-update-title">
-    <div class="section-title"><span id="plugin-update-title">插件版本与在线更新同步</span></div>
-    <dl class="update-version-grid">
-      <div><dt>当前版本</dt><dd>${escapeHtml(currentVersion)}${currentCommit ? ` / <code>${escapeHtml(currentCommit)}</code>` : ""}</dd></div>
-      <div><dt>远端最新</dt><dd>${escapeHtml(check ? remoteUpdateLabel(check) || "—" : "—")}</dd></div>
-      <div><dt>检测渠道</dt><dd>${channel === "release" ? "GitHub Release" : channel === "main" ? "main 分支" : "自动"}</dd></div>
-      <div><dt>上次检查</dt><dd>${escapeHtml(formatTimestamp(check?.checked_at))}${check?.from_cache ? "（缓存）" : ""}</dd></div>
-      <div><dt>GitHub 仓库</dt><dd>${repoLink}</dd></div>
-    </dl>
-    ${autoCheckUpdates === undefined ? "" : `<label>
-      <input id="cfg-auto-check-updates" type="checkbox"${autoCheckUpdates ? " checked" : ""} /> 自动检查在线更新
-    </label>`}
-    <div class="section-actions update-actions">
-      <button type="button" class="btn btn-sm" id="check-updates-btn"${busy || checking ? " disabled" : ""}>${checking ? "检查中…" : "检查更新"}</button>
-      <button type="button" class="btn btn-sm" id="check-main-updates-btn"${busy || checking ? " disabled" : ""}>检查 main 最新提交</button>
-      <button type="button" class="btn btn-primary btn-sm" id="start-update-btn"${busy || checking || blocked ? " disabled" : ""}>一键在线更新同步</button>
-      ${releaseUrl ? `<a id="plugin-update-release-link" href="${escapeHtml(releaseUrl)}" target="_blank" rel="noopener noreferrer">在 GitHub 查看完整日志</a>` : ""}
+  const busy = starting || isUpdateRunning(status);
+  const available = Boolean(check?.update_available && status?.status !== "completed");
+  const checked = check?.ok && check.comparable !== false;
+  const blocked = available ? updateBlockReason(st) : null;
+  const version = versionLabel(status?.current_version || check?.current_version || st.pluginVersion);
+  const commit = (status?.current_commit || check?.current_commit || st.pluginCommit)?.slice(0, 8);
+  const repo = (check?.repo || "Chino0w0/agy-codex").replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "");
+  const releaseUrl = githubReleaseUrl(check?.channel === "release" ? check.release_url : null)
+    ?? ( /^[\w.-]+\/[\w.-]+$/.test(repo) ? `https://github.com/${repo}/releases` : "https://github.com/Chino0w0/agy-codex/releases");
+  const badge = available && check ? `发现新版 ${remoteUpdateLabel(check)}` : checked ? "已是最新" : check?.comparable === false ? "版本不可比较" : "未检查更新";
+  const problem = st.error || check?.error || (status?.status === "failed" ? status.error || status.phase_label : null) || updateComparisonWarning(check);
+  const feedback = busy ? (starting ? "正在启动更新…" : status?.phase_label) : status?.restart_required ? MCP_REFRESH_GUIDANCE : problem;
+  return `<section id="plugin-update-card" class="section-card s-card about-strip" aria-label="关于与更新">
+    <div class="about-line">
+      <div class="about-identity"><strong>Agy Codex ${escapeHtml(version)}</strong>${commit ? ` <code>${escapeHtml(commit)}</code>` : ""}
+        <span class="badge ${available ? "badge-accent" : checked ? "badge-ok" : ""}">${escapeHtml(badge)}</span></div>
+      <div class="section-actions">
+        <button type="button" class="btn btn-sm" id="check-updates-btn"${busy || checking ? " disabled" : ""}>${checking ? "检查中…" : "检查更新"}</button>
+        ${available ? `<button type="button" class="btn btn-primary btn-sm" id="start-update-btn"${busy || checking || blocked ? " disabled" : ""}${blocked ? ` title="${escapeHtml(blocked)}"` : ""}>一键更新</button>` : ""}
+        <a class="btn btn-ghost btn-sm" id="plugin-update-release-link" href="${escapeHtml(releaseUrl)}" target="_blank" rel="noopener noreferrer">更新日志 ↗</a>
+      </div>
     </div>
-    <div class="plugin-update-feedback" role="status"${busy || completion || failure || blocked || error || comparisonWarning ? "" : " hidden"}>
-      ${busy ? `<div class="update-progress"><span class="status-dot is-running" aria-hidden="true"></span>${escapeHtml(starting ? "正在启动更新…" : (status?.phase_label || "正在更新…"))}</div>` : ""}
-      ${completion}${failure}
-      ${blocked ? `<div class="banner-warn">${escapeHtml(blocked)}</div>` : ""}
-      ${error ? `<div class="banner-warn">${escapeHtml(error)}</div>` : ""}
-      ${comparisonWarning ? `<div class="banner-warn">${escapeHtml(comparisonWarning)}</div>` : ""}
+    <details id="plugin-update-options"><summary class="trace-muted">${escapeHtml(repo)} | 上次检查 ${escapeHtml(formatTimestamp(check?.checked_at))}</summary>
+      <div class="section-actions">
+        <button type="button" class="btn btn-sm" id="check-main-updates-btn"${busy || checking ? " disabled" : ""}>检查 main 最新提交</button>
+        ${autoCheckUpdates === undefined ? "" : `<label class="checkbox-inline"><input id="cfg-auto-check-updates" type="checkbox" switch${autoCheckUpdates ? " checked" : ""} /> 自动检查更新</label>`}
+      </div>
+    </details>
+    ${feedback ? `<div class="${problem ? "banner-warn" : "trace-muted"}" role="status">${escapeHtml(feedback)}</div>` : ""}
+  </section>`;
+}
+
+function renderCliCard(doctor: DoctorReport | undefined, install: CliInstallStatus | null, installing: boolean, confirming: boolean, doctorBusy: boolean, mode: string): string {
+  const onboarding = doctor?.onboarding;
+  const running = installing || install?.status === "running";
+  const ready = onboarding?.status === "ready";
+  const needsNpm = onboarding?.status === "missing_cli" || onboarding?.status === "outdated_cli";
+  const version = doctor?.checks.codex_bin?.version?.replace(/^codex(?:-cli)?\s+/i, "");
+  const command = onboarding?.status === "missing_cli" ? onboarding.install_command : onboarding?.status === "outdated_cli" ? onboarding.upgrade_command : onboarding?.status === "missing_auth" ? "codex login" : null;
+  const isolation = mode === "inherit" ? "沿用个人配置" : mode === "profile" ? "Worker 配置" : "隔离模式";
+  const title = ready ? `Codex CLI${version ? ` ${version}` : ""} 已就绪` : onboarding?.title ?? "Codex CLI 就绪状态未知";
+  return `<section class="section-card s-card cli-card ${ready ? "is-ready" : "is-attention"}" aria-label="Codex CLI 就绪状态">
+    <div class="cli-head">
+      <div class="cli-title"><span class="status-dot ${ready ? "is-done" : "is-blocked"}" aria-hidden="true"></span><strong>${escapeHtml(title)}</strong>${ready ? `<span class="badge badge-accent">${isolation}</span>` : ""}</div>
+      <button type="button" id="run-doctor-btn" class="btn btn-sm btn-ghost"${doctorBusy || running ? " disabled" : ""}>${doctorBusy ? "检测中…" : ready ? "体检" : "重新检测"}</button>
     </div>
-    ${check?.notes?.trim() ? `<details id="plugin-update-notes" class="update-notes"><summary>查看更新说明</summary><div class="release-notes-body">${renderSafeReleaseNotesHtml(check.notes)}</div></details>` : ""}
+    ${!ready ? `<div class="cli-guide">
+      <div class="trace-muted">${escapeHtml(onboarding?.detail || "运行环境体检以确认 Codex CLI 是否可用。")}</div>
+      ${command ? `<div class="cli-command"><code>${escapeHtml(command)}</code><button type="button" class="btn btn-sm" data-copy="${escapeHtml(command)}">复制命令</button></div>` : ""}
+      ${needsNpm && !onboarding?.npm_available ? `<div class="trace-muted">未找到 npm。请先安装带 npm 的 Node.js，再运行上述命令。</div>` : ""}
+      <div class="section-actions">
+        ${needsNpm && onboarding?.npm_available && !confirming ? `<button type="button" id="start-cli-install-btn" class="btn btn-primary btn-sm"${running || doctorBusy ? " disabled" : ""}>${running ? "正在安装…" : "尝试自动安装 Codex CLI"}</button>` : ""}
+        ${onboarding?.docs_url ? `<button type="button" class="btn btn-sm btn-ghost" data-cli-docs-url="${escapeHtml(onboarding.docs_url)}">官方文档 ↗</button>` : ""}
+      </div>
+    </div>` : ""}
+    ${confirming && needsNpm && onboarding?.npm_available && !running ? `<div class="cli-guide banner-warn" role="group" aria-label="确认 CLI 安装">
+      <div>将使用本机 npm 全局安装或升级 Codex CLI（@openai/codex）。</div>
+      <div class="section-actions"><button type="button" id="confirm-cli-install-btn" class="btn btn-primary btn-sm">确认安装</button><button type="button" id="cancel-cli-install-btn" class="btn btn-ghost btn-sm">取消</button></div>
+    </div>` : ""}
+    ${running || (!ready && install && install.status !== "idle") ? `<div class="cli-log" role="status">
+      <div>${running ? "正在安装 Codex CLI…" : install?.status === "completed" ? "CLI 安装完成" : "CLI 安装失败"}${install?.error || install?.doctor_error ? `：${escapeHtml(install.error || install.doctor_error || "")}` : ""}</div>
+      ${install?.logs?.length ? `<pre class="code-box custom-scroll" tabindex="0" aria-label="脱敏安装日志">${escapeHtml(install.logs.join("\n"))}</pre>` : ""}
+    </div>` : ""}
   </section>`;
 }
 
@@ -127,6 +145,12 @@ export interface ModelsViewState {
   statusMsg: string | null;
   errorMsg: string | null;
   update: PluginUpdateViewState;
+  cliInstall: CliInstallStatus | null;
+  cliStarting: boolean;
+  cliConfirmOpen: boolean;
+  doctorBusy: boolean;
+  probingModel: string | null;
+  batchProgress: { done: number; total: number; stopping: boolean } | null;
 }
 
 type SelectChoice = { value: string; label: string };
@@ -138,18 +162,33 @@ function selectOptions(current: string | null | undefined, inherit: string, choi
     (current && !choices.some(({ value }) => current === value) ? option(current, `${current}（当前配置）`) : "");
 }
 
+export function visibleCatalogModels(models: CatalogModel[], query: string): CatalogModel[] {
+  const q = query.trim().toLowerCase();
+  return q ? models.filter((model) => [model.slug, model.display_name, model.provider].some((field) => field?.toLowerCase().includes(q))) : models;
+}
+
+function probeBadge(model: CatalogModel): string {
+  const probe = model.probe;
+  if (probe?.status === "verified") {
+    const latency = probe.latency_ms == null ? "" : ` ${(probe.latency_ms / 1000).toFixed(1)}s`;
+    const tip = `实测模型：${probe.observed_model || "未知"} | 检测时间：${formatTimestamp(probe.checked_at)}`;
+    return `<span class="badge badge-ok" title="${escapeHtml(tip)}">已验证${latency}</span>`;
+  }
+  return probe?.status === "failed" ? `<span class="badge badge-err">不可用</span>` : `<span class="badge">未检测</span>`;
+}
+
 export function renderModelsView(st: ModelsViewState): string {
   const updateCard = renderUpdateCard(st.update, st.draft ? st.draft.mapping.auto_check_updates !== false : undefined);
   if (!st.data || !st.draft) {
     return `<div class="scroll-y custom-scroll config-view-root">
       <div class="page-stack">
-        ${updateCard}
         ${st.loadError ? `<div class="load-error-card">
           <div>加载模型目录与配置中心失败: ${escapeHtml(st.loadError)}</div>
           <div class="load-error-actions">
             <button type="button" id="retry-models-btn" class="btn btn-primary btn-sm">重试加载</button>
           </div>
         </div>` : `<div class="empty-hint">正在加载模型目录与配置中心...</div>`}
+        ${updateCard}
       </div>
     </div>`;
   }
@@ -157,6 +196,7 @@ export function renderModelsView(st: ModelsViewState): string {
   const d = st.data;
   const cfg = st.draft;
   const doc = d.doctor;
+  const cliCard = renderCliCard(doc, st.cliInstall, st.cliStarting, st.cliConfirmOpen, st.doctorBusy, d.workbench_config.defaults.config_mode);
   const effDef = d.effective_defaults || {};
   const retentionHours =
     cfg.mapping.retention_hours ?? cfg.retention_hours ?? st.retentionHours ?? 24;
@@ -168,15 +208,12 @@ export function renderModelsView(st: ModelsViewState): string {
       : "";
 
   // Card 1: Instant Switch & Orchestrator Guard
-  const switchCardHtml = `<div class="section-card">
-    <div class="section-title">
-      <span>运行开关与保护</span>
-      <div class="section-actions">
-        <button type="button" class="btn btn-primary btn-sm" id="save-workbench-btn" ${st.saving ? "disabled" : ""}>${st.saving ? "保存中..." : "保存配置"}</button>
-      </div>
+  const switchCardHtml = `<div class="section-card s-card">
+    <div class="section-title section-card-head">
+      <span>核心联动与路由</span>
     </div>
     <div class="switch-grid">
-      <div class="switch-row-card ${st.enabled ? "is-on" : "is-off"}">
+      <div class="s-row switch-row">
         <div class="switch-row-info">
           <div class="label-with-tip">
             <span class="switch-row-label">启用 Codex 子代理联动</span>
@@ -191,7 +228,7 @@ export function renderModelsView(st: ModelsViewState): string {
         ${renderCodexToggleButton(st.enabled, "card")}
       </div>
 
-      <div class="switch-row-card">
+      <div class="s-row switch-row">
         <div class="switch-row-info">
           <div class="label-with-tip">
             <label for="cfg-intercept-switch" class="switch-row-label">默认接管原生子代理路由</label>
@@ -206,7 +243,7 @@ export function renderModelsView(st: ModelsViewState): string {
         <input id="cfg-intercept-switch" type="checkbox" switch ${st.interceptNativeSubagents ? "checked" : ""} aria-label="默认接管原生子代理路由" />
       </div>
 
-      <div class="switch-row-card">
+      <div class="s-row switch-row">
         <div class="switch-row-info">
           <div class="label-with-tip">
             <label for="cfg-orch-switch" class="switch-row-label">排除 Orchestrator 模型派发</label>
@@ -223,27 +260,26 @@ export function renderModelsView(st: ModelsViewState): string {
     </div>
   </div>`;
 
-  // Card 2 & 3 Grid: Defaults/Retention + Forwarded MCP
+  // Defaults and retention
   const modelChoices = d.models
     .filter((m) => !(m.orchestrator_excluded && st.excludeOrchestratorModels))
     .map((m) => ({ value: m.slug, label: `${m.slug}${m.display_name && m.display_name !== m.slug ? ` (${m.display_name})` : ""}` }));
   const providerChoices = d.providers.map((p) => ({ value: p.id, label: p.name && p.name !== p.id ? `${p.id} (${p.name})` : p.id }));
 
-  const activeEffModel = cfg.defaults.model || String(effDef.model || "");
-  const matchedModelObj = d.models.find((m) => m.slug === activeEffModel);
+  const activeEffModel = String(effDef.model || d.workbench_config.defaults.model || "");
+  const matchedModelObj = d.models.find((m) => m.slug === (cfg.defaults.model || activeEffModel));
   const effortChoices = Array.from(
     new Set([...(matchedModelObj?.supported_reasoning_levels || []), ...d.standard_efforts, ...(cfg.defaults.effort ? [cfg.defaults.effort] : [])]),
   );
 
-  const defaultsCardHtml = `<div class="section-card">
-    <div class="section-title"><span>默认配置</span></div>
-    <div class="form-stack">
+  const defaultsCardHtml = `<div class="section-card s-card">
+    <div class="section-title section-card-head"><span>默认参数与会话留存</span></div>
+    <div class="form-stack defaults-grid">
       <div class="field">
         <label for="cfg-def-model">默认派发模型</label>
-        <select id="cfg-def-model">${selectOptions(cfg.defaults.model, "继承 config.toml 默认模型", modelChoices)}</select>
+        <select id="cfg-def-model">${selectOptions(cfg.defaults.model, "继承 config.toml", modelChoices)}</select>
       </div>
 
-      <div class="form-row-2">
         <div class="field">
           <div class="label-with-tip">
             <label for="cfg-def-effort">推理档位 (effort)</label>
@@ -268,30 +304,26 @@ export function renderModelsView(st: ModelsViewState): string {
           <label for="cfg-map-max-conc">最大并发槽位</label>
           <input type="number" id="cfg-map-max-conc" min="1" max="20" value="${cfg.mapping.max_concurrent_runs}" />
         </div>
-      </div>
 
-      <div class="form-row-2">
         <div class="field">
           <label for="cfg-def-provider">默认 Provider</label>
           <select id="cfg-def-provider">${selectOptions(cfg.defaults.provider, "继承默认", providerChoices)}</select>
         </div>
 
         <div class="field">
-          <label for="cfg-map-retention-hours">归档日志留存 (小时)</label>
+          <label for="cfg-map-retention-hours">临时会话自动销毁 (小时)</label>
           <input type="number" id="cfg-map-retention-hours" min="1" max="168" value="${retentionHours}" />
+          <small class="trace-muted">未归档会话到期自动销毁，统计数据永久保留。</small>
         </div>
-      </div>
 
-      <div class="form-row-2">
         <div class="field">
-          <label for="cfg-map-worker-timeout">单任务执行超时上限 (秒, 0=不限制)</label>
+          <label for="cfg-map-worker-timeout">任务超时 (秒, 0=不限)</label>
           <input type="number" id="cfg-map-worker-timeout" min="0" max="86400" value="${cfg.mapping.worker_timeout_sec ?? 0}" />
         </div>
         <div class="field">
-          <label for="cfg-map-idle-timeout">无输出卡死自动中止 (秒, 0=仅预警不中止)</label>
+          <label for="cfg-map-idle-timeout">卡死中止 (秒, 0=仅预警)</label>
           <input type="number" id="cfg-map-idle-timeout" min="0" max="86400" value="${cfg.mapping.idle_timeout_sec ?? 0}" />
         </div>
-      </div>
 
       <div class="field">
         <div class="label-with-tip">
@@ -368,8 +400,8 @@ export function renderModelsView(st: ModelsViewState): string {
 
   const fwdSet = new Set(cfg.mapping.forwarded_mcp_servers || []);
   const mcpList = d.mcp_servers || [];
-  const mcpCardHtml = `<div class="section-card">
-    <div class="section-title">
+  const mcpCardHtml = `<div class="section-card s-card">
+    <div class="section-title section-card-head">
       <div class="label-with-tip">
         <span>按需透传 MCP 工具</span>
         ${renderHelpTip(
@@ -388,7 +420,7 @@ export function renderModelsView(st: ModelsViewState): string {
               .map((m) => {
                 const isChecked = fwdSet.has(m.id);
                 const hint = m.command || m.url || m.type;
-                return `<label class="mcp-item" title="${escapeHtml(String(hint))}">
+                return `<label class="mcp-item s-row" title="${escapeHtml(String(hint))}">
                   <input type="checkbox" data-forward-mcp="${escapeHtml(m.id)}" ${isChecked ? "checked" : ""} />
                   <div class="mcp-item-body">
                     <div class="mcp-item-head">
@@ -405,28 +437,23 @@ export function renderModelsView(st: ModelsViewState): string {
   </div>`;
 
   // Models Catalog Card
-  const q = st.searchQuery.trim().toLowerCase();
-  const visibleModels = d.models.filter((m) => {
-    if (!q) return true;
-    return (
-      m.slug.toLowerCase().includes(q) ||
-      (m.display_name || "").toLowerCase().includes(q) ||
-      (m.provider || "").toLowerCase().includes(q)
-    );
-  });
+  const visibleModels = visibleCatalogModels(d.models, st.searchQuery);
   const excludedSet = new Set(cfg.excluded_models || []);
 
-  const catalogCardHtml = `<div class="section-card">
-    <div class="section-title">
+  const catalogCardHtml = `<div class="section-card s-card">
+    <div class="section-title section-card-head">
       <div class="label-with-tip">
-        <span>可用模型 (${visibleModels.length})</span>
+        <span>可用模型与连通性探测 (${visibleModels.length})</span>
         ${renderHelpTip(
           "direct-mode",
           "模型与工具兼容性",
           "目录不会显示隐藏模型。标记为「工具受限」的模型不使用共享的 MCP 服务或内置搜索。",
         )}
       </div>
-      <input type="search" id="model-search-input" class="compact-search" value="${escapeHtml(st.searchQuery)}" placeholder="搜索模型 slug / 名称..." />
+      <div class="catalog-tools">
+        <input type="search" id="model-search-input" value="${escapeHtml(st.searchQuery)}" placeholder="搜索模型名称…" aria-label="搜索模型" />
+        <button type="button" id="batch-probe-btn" class="btn btn-sm"${st.batchProgress?.stopping || (!st.batchProgress && (st.probingModel || !visibleModels.some((m) => !excludedSet.has(m.slug) && !(m.orchestrator_excluded && st.excludeOrchestratorModels)))) ? " disabled" : ""}>${st.batchProgress ? `${st.batchProgress.stopping ? "正在停止" : "停止测试"} (${st.batchProgress.done}/${st.batchProgress.total})` : "批量测试"}</button>
+      </div>
     </div>
     <div class="catalog-list">
       ${
@@ -434,6 +461,8 @@ export function renderModelsView(st: ModelsViewState): string {
           ? `<div class="empty-hint">没有匹配的可见模型。</div>`
           : visibleModels
               .map((m) => {
+                const testing = st.probingModel === m.slug;
+                const isDefault = activeEffModel === m.slug;
                 const isExcl = excludedSet.has(m.slug);
                 const isOrchGuarded = Boolean(m.orchestrator_excluded) && st.excludeOrchestratorModels;
                 const isDirectRestricted =
@@ -457,20 +486,24 @@ export function renderModelsView(st: ModelsViewState): string {
                   `来源: ${m.source}`,
                 ].filter(Boolean);
 
-                return `<div class="catalog-row">
+                return `<div class="catalog-row s-row">
                   <div class="catalog-row-main">
                     <div class="catalog-row-head">
                       <code class="catalog-slug">${escapeHtml(m.slug)}</code>
+                      ${isDefault ? `<span class="badge badge-accent">默认</span>` : ""}
+                      ${probeBadge(m)}
                       ${compatBadge}
                       ${isExcl && !isOrchGuarded ? `<span class="badge badge-warn">已排除</span>` : ""}
                     </div>
                     <div class="catalog-row-meta">${escapeHtml(metaParts.join(" | "))}</div>
+                    ${m.probe?.status === "failed" && m.probe.error_summary ? `<div class="probe-error">${escapeHtml(m.probe.error_summary)}</div>` : ""}
                   </div>
                   <div class="catalog-row-actions">
+                    <button type="button" class="btn btn-sm" data-probe-model="${escapeHtml(m.slug)}"${st.batchProgress || st.probingModel || st.saving ? " disabled" : ""}${testing ? ' aria-busy="true"' : ""}>${testing ? '<span class="probe-spinner" aria-hidden="true"></span>测试中' : "测试"}</button>
                     ${
                       isOrchGuarded
                         ? `<span class="badge">保护开关已锁定</span>`
-                        : `<button type="button" class="btn btn-sm" data-pick-default-model="${escapeHtml(m.slug)}">设为默认</button>
+                        : `<button type="button" class="btn btn-sm" data-pick-default-model="${escapeHtml(m.slug)}"${isDefault ? " disabled" : ""}>${isDefault ? "当前默认" : "设为默认"}</button>
                            <button type="button" class="btn btn-sm" data-toggle-exclude="${escapeHtml(m.slug)}">${isExcl ? "取消排除" : "排除"}</button>`
                     }
                   </div>
@@ -490,50 +523,42 @@ export function renderModelsView(st: ModelsViewState): string {
     const disabled = disabledPresets.has(pname);
     const fieldDisabled = disabled || !p || st.saving ? " disabled" : "";
     const label = p?.label || (builtin ? BUILTIN_PRESET_LABELS[pname] : pname);
-    const efforts = new Set(d.standard_efforts);
-    if (p?.effort) efforts.add(p.effort);
-    return `<tr${disabled ? ' class="is-disabled-preset"' : ""}>
-        <td><code>${escapeHtml(pname)}</code> <span class="trace-muted">${escapeHtml(label)}</span>${!p ? `<div class="trace-muted">保存后恢复内置默认</div>` : ""}</td>
-        <td><select aria-label="${escapeHtml(pname)} 模型" data-preset-field="model" data-preset-name="${escapeHtml(pname)}"${fieldDisabled}>${selectOptions(p?.model, "继承默认", modelChoices)}</select></td>
-        <td><select aria-label="${escapeHtml(pname)} Provider" data-preset-field="provider" data-preset-name="${escapeHtml(pname)}"${fieldDisabled}>${selectOptions(p?.provider, "继承默认", providerChoices)}</select></td>
-        <td>
-          <select data-preset-field="effort" data-preset-name="${escapeHtml(pname)}"${fieldDisabled}>
-            <option value="">默认</option>
-            ${Array.from(efforts)
-              .map(
-                (lv) =>
-                  `<option value="${escapeHtml(lv)}"${p?.effort === lv ? " selected" : ""}>${escapeHtml(lv)}</option>`,
-              )
-              .join("")}
-          </select>
-        </td>
-        <td>
-          <select data-preset-field="mode" data-preset-name="${escapeHtml(pname)}"${fieldDisabled}>
-            ${!p ? `<option value="">内置默认</option>` : ""}
-            <option value="write"${p?.mode === "write" ? " selected" : ""}>write</option>
-            <option value="read-only"${p?.mode === "read-only" ? " selected" : ""}>read-only</option>
-          </select>
-        </td>
-        <td><label class="preset-enable"><input type="checkbox" data-preset-enabled="${escapeHtml(pname)}"${disabled ? "" : " checked"}${st.saving ? " disabled" : ""} /> 启用</label>${builtin ? "" : ` <button type="button" class="btn btn-sm" data-del-preset="${escapeHtml(pname)}"${st.saving ? " disabled" : ""}>删除</button>`}</td>
-      </tr>`;
+    const name = escapeHtml(pname);
+    const mode = pname === "adversarial-review" ? "read-only" : p?.mode;
+    const sandbox = mode === "read-only" ? "只读沙箱" : mode === "write" ? "可写沙箱" : "内置沙箱";
+    const select = (field: string, title: string, options: string, locked = false) => `<label class="field"><span>${title}</span>
+      <select data-preset-field="${field}" data-preset-name="${name}"${locked ? " disabled" : fieldDisabled}>${options}</select></label>`;
+    return `<div class="preset-row s-row${disabled ? " is-disabled-preset" : ""}">
+      <div class="preset-row-head">
+        <div class="preset-identity"><code>${name}</code><span>${escapeHtml(label)}</span><span class="badge ${mode === "read-only" ? "badge-accent" : ""}">${sandbox}</span></div>
+        <label class="preset-enable"><input type="checkbox" switch data-preset-enabled="${name}"${disabled ? "" : " checked"}${st.saving ? " disabled" : ""} /> 启用</label>
+      </div>
+      <div class="trace-muted">${escapeHtml(p?.model || "继承默认模型")} | ${escapeHtml(p?.effort || "默认档位")}${p?.provider ? ` | ${escapeHtml(p.provider)}` : ""}</div>
+      <details data-preset-editor="${name}">
+        <summary class="preset-edit">编辑</summary>
+        <div class="preset-form form-row-2">
+          ${select("model", "模型", selectOptions(p?.model, "继承默认", modelChoices))}
+          ${select("provider", "Provider", selectOptions(p?.provider, "继承默认", providerChoices))}
+          ${select("effort", "推理档位", selectOptions(p?.effort, "默认", d.standard_efforts.map((level) => ({ value: level, label: level }))))}
+          ${select("mode", "沙箱", `<option value="write"${mode === "write" ? " selected" : ""}>可写</option><option value="read-only"${mode === "read-only" ? " selected" : ""}>只读</option>`, pname === "adversarial-review")}
+        </div>
+        ${!p ? `<div class="trace-muted">保存后恢复内置默认。</div>` : ""}
+        ${builtin ? "" : `<button type="button" class="btn btn-danger btn-sm" data-del-preset="${name}"${st.saving ? " disabled" : ""}>删除预设</button>`}
+      </details>
+    </div>`;
   }).join("");
 
-  const presetsCardHtml = `<div class="section-card">
-    <div class="section-title">
+  const presetsCardHtml = `<div class="section-card s-card">
+    <div class="section-title section-card-head">
       <span>角色预设路由 (Presets)</span>
       <button type="button" class="btn btn-sm" id="add-preset-btn">+ 新增预设</button>
     </div>
-    <div class="table-scroll">
-      <table class="data-table">
-        <thead><tr><th>Preset</th><th>模型</th><th>Provider</th><th>Effort</th><th>沙箱</th><th>操作</th></tr></thead>
-        <tbody>${presetsRows}</tbody>
-      </table>
-    </div>
+    <div>${presetsRows}</div>
   </div>`;
 
   // Custom Models + Doctor & Preview
-  const customModelsHtml = `<div class="section-card">
-    <div class="section-title">
+  const customModelsHtml = `<div class="section-card s-card">
+    <div class="section-title section-card-head">
       <span>自定义模型映射 (${(cfg.custom_models || []).length})</span>
       <span class="trace-muted">适用于自定义网关模型</span>
     </div>
@@ -567,14 +592,12 @@ export function renderModelsView(st: ModelsViewState): string {
         .join("")
     : "";
 
-  const doctorPreviewCardHtml = `<div class="section-card">
-    <div class="section-title">
-      <span>环境自检与命令行预览</span>
+  const doctorPreviewCardHtml = `<details id="diagnostics-card" class="section-card s-card">
+    <summary class="section-title section-card-head">高级诊断与命令预览</summary>
+    <div class="form-stack">
       <div class="section-actions">
-        <button type="button" class="btn btn-sm" id="run-doctor-btn">重新体检</button>
         <button type="button" class="btn btn-sm" id="preview-cmd-btn"${st.previewLoading ? ' disabled aria-busy="true"' : ""}>${st.previewLoading ? "生成中..." : "预览命令行参数"}</button>
       </div>
-    </div>
     <div class="chip-row" style="margin-bottom:6px">${docBadges || `<span class="trace-muted">点击重新体检查看环境检查结果</span>`}</div>
     <div class="trace-muted">
       生效默认: <code>${escapeHtml(String(effDef.model || "未指定"))}</code> |
@@ -599,21 +622,21 @@ export function renderModelsView(st: ModelsViewState): string {
           </div>`
         : ""
     }
-  </div>`;
+    </div>
+  </details>`;
 
   return `<div class="scroll-y custom-scroll config-view-root"${st.saving ? " inert" : ""}>
     <div class="page-stack">
-      ${updateCard}
+      ${cliCard}
       ${feedbackHtml}
       ${switchCardHtml}
-      <div class="config-grid">
-        ${defaultsCardHtml}
-        ${mcpCardHtml}
-      </div>
+      ${defaultsCardHtml}
       ${catalogCardHtml}
       ${presetsCardHtml}
+      ${mcpCardHtml}
       ${customModelsHtml}
       ${doctorPreviewCardHtml}
+      ${updateCard}
     </div>
   </div>
   <div class="dirty-save-bar"${st.dirty ? "" : " hidden"}>
