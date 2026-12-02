@@ -38,20 +38,9 @@ BUILTIN_PASSTHROUGH_SUBAGENTS: frozenset[str] = frozenset(
 # 未知类型可能是用户安装的原生子代理，只有确认的通用类型才接管。
 _GENERAL_SUBAGENTS = frozenset({"general", "implementer", "research"})
 _ACCOUNT_DEFAULT_MODEL = "Codex 账号默认模型（实际身份以运行观测为准）"
-_SINGLE_PASS_PRECHECK = (
-    "[SINGLE-PASS PRECHECK] 首次编辑前通读白名单锚点；发现疑点立即停写，继续安全只读核查，"
-    "一次交全编号裁决单（文件位置、冲突双方、所需裁决）。无交付报 `blocked`，"
-    "有独立可验收成果报 `partial`，结束本轮待父级统一裁决。"
-)
-
-_WORKFLOW_GUIDANCE = (
-    "单个任务或一批任务派发后，只调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)` "
-    "显示单张紧凑内联进度卡；用 `wait_codex_task(..., timeout=120)` 等待验收，不刷新进度卡。"
-    "当且仅当 `start_codex_task` 或 `show_codex_progress` 明确回报 `sidecar_ready=true` 时，必须在本次派发进度消息与最终回复末尾独立一行输出 `[Open Agy Codex]` 侧边栏胶囊链接（未就绪时不输出）。"
-    "收到 `blocked` 或 `partial` 的编号裁决单时，用 `reply_codex_task(run_id, prompt, request_id, images?)` "
-    "在原线程一次回应全部编号；同一问题无新证据或无进展则由主 Agent 接管，禁止盲目 R3 或销毁重起。"
-    "启动和续聊的 `images` 可传本地 PNG/JPEG 路径；`write` 模式默认使用私有 CODEX_HOME 自动持久化，"
-    "认证不支持时回退临时模式，不复制或链接个人 auth.json。反方审查预设可用时选用只读 `preset=\"adversarial-review\"`。"
+_SKILL_POINTER = (
+    "调用任何 `agy-codex` 工具前，若当前上下文未加载对应 Skill，先读取 "
+    "`codex-dispatch`（单任务）/ `codex-parallel-worktree`（并行）/ `codex-second-opinion`（只读审查与会诊）。"
 )
 
 _NATIVE_TARGET = r"(?:(?:(?:the\s+)?Antigravity\s+)?native\s+subagents?|invoke_subagent)\b"
@@ -188,9 +177,9 @@ def handle_session_start(
                 {
                     "systemMessage": {
                         "systemMessage": (
-                            "[Agy Codex 路由状态] Codex 联动已启用，默认接管开关为按需模式 "
-                            "(intercept_native_subagents=false)。仅在需要 Codex 特定模型或显式指定时调用 `agy-codex` MCP。"
-                            + _WORKFLOW_GUIDANCE
+                            "[Agy Codex 路由状态] enabled=true, intercept_native_subagents=false（按需模式）："
+                            "仅在用户显式指定 Codex 时走 `agy-codex` MCP，否则直接走原生 `invoke_subagent`。"
+                            + _SKILL_POINTER
                         )
                     }
                 }
@@ -201,19 +190,16 @@ def handle_session_start(
     default_model = resolved["effective"]["model"]
     if default_model:
         model_hint = (
-            f"当前合规默认模型为 `{default_model}`（并发槽位上限 {max_conc}），"
-            "常规委派可直接调用 `start_codex_task(prompt=..., cwd=..., preset=...)`，"
-            "无需先调 `list_codex_models` 或打断询问用户；`start_codex_task` 可省略 `timeout`，未配置时不限总时长，"
-            "轮询等待用 `wait_codex_task(..., timeout=120)`（超时返回 `wait_timed_out=true` 时继续等待，勿重复派发）。"
+            f"default_model=`{default_model}`，max_concurrent_runs={max_conc}"
+            "（常规派发直接用，无需先调 `list_codex_models`）。"
         )
     elif not resolved["models"]:
         model_hint = (
-            f"本地模型目录为空，可省略 `model` 直接调用 `start_codex_task`，使用{_ACCOUNT_DEFAULT_MODEL}，"
-            f"并发槽位上限 {max_conc}。"
+            f"本地模型目录为空，max_concurrent_runs={max_conc}，省略 `model` 直接派发，使用{_ACCOUNT_DEFAULT_MODEL}。"
         )
     else:
         model_hint = (
-            "当前尚未绑定合规默认模型，首次委派前请先调用 `list_codex_models` 列出候选模型与档位让用户选定。"
+            f"尚未绑定合规默认模型，max_concurrent_runs={max_conc}，首次委派前先调 `list_codex_models` 供用户选定。"
         )
 
     return {
@@ -221,11 +207,8 @@ def handle_session_start(
             {
                 "systemMessage": {
                     "systemMessage": (
-                        "[Agy Codex 默认路由已激活] 联动开关已开启 (enabled=true, intercept_native_subagents=true)："
-                        "凡通用子任务（编码实现、重构、排障、代码审查、代码调研、并行拆分）默认一律通过 `agy-codex` MCP "
-                        "派发，验收归档时调用 `close_codex_task`。"
-                        "`browser`、`image-generator` 等原生专有子代理、未知类型或用户明确要求使用原生时继续走 `invoke_subagent`。"
-                        + model_hint + " " + _WORKFLOW_GUIDANCE + " " + _SINGLE_PASS_PRECHECK
+                        "[Agy Codex 默认路由已激活] enabled=true, intercept_native_subagents=true；"
+                        + model_hint + _SKILL_POINTER
                     )
                 }
             }
@@ -308,21 +291,19 @@ def handle_pre_tool_use(
 
     default_model = resolved["effective"]["model"]
     if default_model:
-        model_guidance = f"（当前合规默认模型: {default_model}，可直接派发无需再问）"
+        model_guidance = f"当前合规默认模型: `{default_model}`，可直接派发无需再问"
     elif not resolved["models"]:
-        model_guidance = f"（省略 `model` 直接派发，使用{_ACCOUNT_DEFAULT_MODEL}）"
+        model_guidance = f"省略 `model` 直接派发，使用{_ACCOUNT_DEFAULT_MODEL}"
     else:
-        model_guidance = "（若未选定模型，请先调用 `list_codex_models` 列给用户选定）"
+        model_guidance = "若未选定模型，请先调用 `list_codex_models` 供用户选定"
 
     sub_label = "、".join(f"`{name}`" for name in dict.fromkeys(types))
     return {
         "decision": "deny",
         "reason": (
-            f"当前「Codex 联动」处于开启状态，通用子代理 {sub_label} 已由 Agy Codex 默认接管。"
-            f"请改用 `agy-codex` MCP 的 `start_codex_task` 派发（可省略 `timeout`，未配置时不限总时长）{model_guidance}。"
-            + _WORKFLOW_GUIDANCE
-            + "验收归档时调用 `close_codex_task`。若用户需要改回原生子代理，可在插件顶部随时关闭「Codex 联动」开关。 "
-            + _SINGLE_PASS_PRECHECK
+            f"当前「Codex 联动」已开启，通用子代理 {sub_label} 已由 Agy Codex 默认接管（{model_guidance}）。"
+            f"{_SKILL_POINTER}随后改用 `agy-codex` MCP 的 `start_codex_task` 派发，验收归档时调用 `close_codex_task`。"
+            "若用户需要改回原生子代理，可在工作台顶部随时关闭「Codex 联动」开关。"
         ),
     }
 

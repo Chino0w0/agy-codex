@@ -3076,6 +3076,10 @@ finally:
             self.assertLess(summary["note"].index("show_codex_progress"), summary["note"].index("open_codex_panel"))
             self.assertIn(summary["note"], brief)
             self.assertEqual("sidecar://agy-codex/workbench/" in brief, ready)
+            self.assertEqual("[Open Agy Codex](sidecar://agy-codex/workbench/)" in brief, ready)
+            self.assertEqual("dispatch progress update and your final user reply" in brief, ready)
+            if "reply_token" in summary:
+                self.assertIn("never put in prompts, files, or user replies", brief)
             self.manager.wait_runs([summary["run_id"]], timeout=10)
 
     def test_astra_rereview_unprobed_cli_cancel_flag_reap_and_unclaimed_updater_guard(self) -> None:

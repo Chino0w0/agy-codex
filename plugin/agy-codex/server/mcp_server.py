@@ -280,12 +280,18 @@ def _image_path_variants(paths):
     return None
 
 
+_SIDECAR_CAPSULE_HINT = (
+    "\nSidecar ready: put [Open Agy Codex](sidecar://agy-codex/workbench/) "
+    "on its own line at the end of both your dispatch progress update and your final user reply."
+)
+
+
 def _start_progress_note(run_id: str, sidecar_ready: bool = False) -> str:
     note = (f'Next: call show_codex_progress(run_ids=["{run_id}"]) once (batch run IDs if applicable), '
             f'then wait_codex_task(run_id="{run_id}", timeout=120). '
             f'For the full workbench, call open_codex_panel(tab="subagents", run_id="{run_id}").')
 
-    return note + ("\n[打开 Agy Codex](sidecar://agy-codex/workbench/)" if sidecar_ready else "")
+    return note + (_SIDECAR_CAPSULE_HINT if sidecar_ready else "")
 
 
 def format_start_brief(summary: dict[str, Any]) -> str:
@@ -316,7 +322,10 @@ def format_start_brief(summary: dict[str, Any]) -> str:
     if warnings:
         lines.append("Warnings: " + "; ".join(warnings))
     if token := summary.get("reply_token"):
-        lines.append(f"Reply token: {token} (pass as reply_token when replying to this thread)")
+        lines.append(
+            f"Reply token: {token} (secret: pass only as reply_token on this thread; "
+            "never put in prompts, files, or user replies)"
+        )
     lines.append(summary.get("note") or _start_progress_note(run_id, bool(summary.get("sidecar_ready"))))
     return "\n".join(lines)
 
@@ -4179,7 +4188,7 @@ class McpServer:
                 self.manager.record_active_scope(payload.get("conversation_id"))
             brief = f"Codex progress: {payload['running_count']} running, {payload['done_count']} done, {payload['attention_count']} need attention."
             if payload["sidecar_ready"]:
-                brief += "\n[打开 Agy Codex](sidecar://agy-codex/workbench/)"
+                brief += _SIDECAR_CAPSULE_HINT
             return self._tool_ok(payload, text=brief)
         if name == "start_codex_task":
             if "session_id" in arguments:

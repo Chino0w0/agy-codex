@@ -1,11 +1,8 @@
 ---
 name: codex-dispatch
 description: >-
-  Delegate bounded coding, debugging, exploration, or refactoring tasks to any specified
-  model in local OpenAI Codex CLI via Agy Codex MCP tools (`list_codex_models`,
-  `start_codex_task`, `show_codex_progress`, `get_codex_task_status`, `wait_codex_task`,
-  `reply_codex_task`, `stop_codex_task`, `close_codex_task`).
-  Trigger whenever delegating single or sequential bounded tasks to Codex / GPT / custom models.
+  Delegate single or sequential bounded coding, debugging, refactoring, or exploration tasks to local
+  OpenAI Codex CLI via `agy-codex` MCP tools. Trigger before calling `agy-codex` for single-task delegation.
 ---
 
 # Codex Dispatch（单任务精准委派与模型路由）
@@ -16,16 +13,16 @@ description: >-
 
 - **默认一律派给 Codex**（开关 `enabled=true` 且就绪时）：边界清晰的模块实现、样板/脚本生成、有明确复现步骤的 Bug 修复、独立只读代码调研（含原本走 `research` 的任务）、以及跨模型验证/审查任务。
 - **Antigravity 亲自/原生处理**：1–2 行的极小修改、需要 `browser` / `image-generator` 等 Antigravity 专有子代理的交互任务、全局架构决策与最终 `git diff` 审查验收。
-- **可随时开关尊重用户**：当用户或工具返回 Codex 子代理已暂停（`enabled=false`）时，立刻改用 Antigravity 原生子 Agent 完成任务，不得强行绕过开关。
+- **可随时开关尊重用户**：当用户或工具返回 Codex 子代理已暂停（`enabled=false`）或 `intercept_native_subagents=false` 且用户未指定 Codex 时，立刻改用 Antigravity 原生子 Agent 完成任务，不得强行绕过开关。禁止在终端直接裸跑 `codex exec`。
 
 ## 标准派发流程
 
 ### 1. 模型与预设发现（合规默认优先沿用）
 若 `SessionStart` 钩子或前序对话已告知合规默认模型，可直接派发 `start_codex_task`，无需重复调用 `list_codex_models`；如需筛选可用模型/档位，或有本地候选但未解析出合规默认模型时才调用 `list_codex_models(query=..., provider=...)`（其返回精简的文本调度简报与完整结构化信息）：
 - 可见模型（`visibility != "hide"`，含 `custom_models`、`model_catalog_json`、`models_cache.json` 与 `config.toml`）、支持的 `supported_reasoning_levels` 与 `context_window`；
-- 已脱敏的 `providers`、`presets`（默认包含 `explore` / `coding` / `frontend` / `review` / `adversarial-review` / `debug` / `fast`，含各自 `when_to_use`）与 `excluded_models`（不要主动把已排除模型当默认值或回退候选）。
-- **Orchestrator 防嵌套排除**：遵循 `exclude_orchestrator_models=true`，绝不选择 Orchestrator 编排类模型作为 Codex 子代理目标。
-- **合规默认模型优先**：解析顺序为「用户当轮指定模型 -> `preset.model` -> 工作台 `defaults.model` -> 用户 `~/.codex/config.toml` 合规默认模型（`effective_defaults.model` 且未被排除/非 Orchestrator）」。能解析出合规模型时直接派发；若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。
+- 已脱敏的 `providers`、`presets`（默认包含 `explore` / `coding` / `frontend` / `review` / `adversarial-review` / `debug` / `fast`，含各自 `when_to_use`）与 `excluded_models`。
+- **Orchestrator 与已排除模型禁选**：遵循 `exclude_orchestrator_models=true` 与 `excluded_models`，绝不选择 Orchestrator 编排类模型或已排除模型作为 Codex 子代理目标。
+- **合规默认模型优先与身份如实汇报**：解析顺序为「用户当轮指定模型 -> `preset.model` -> 工作台 `defaults.model` -> 用户 `~/.codex/config.toml` 合规默认模型（`effective_defaults.model` 且未被排除/非 Orchestrator）」。能解析出合规模型时直接派发；若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。汇报模型时必须如实区分 `requested` / `effective` / `observed` 身份，缺失即报未知，禁止猜值。
 
 ### 2. 单任务粒度、档位纪律与六段式自包含业务上下文
 
@@ -41,15 +38,15 @@ description: >-
 3. 精确规格与接口契约：<接口路径、字段类型、状态流转、文案/阈值常量>
 4. 改动范围与明确不做：<白名单文件/目录；与 non_goals 一致的禁止边界>
 5. 反脑补熔断：[SINGLE-PASS PRECHECK] 首次编辑前通读白名单锚点；业务规则不明、缺少前置条件或源码与契约冲突时立即停写，继续安全只读核查。一次交全编号裁决单，逐项列出文件位置、冲突双方和所需裁决。无交付报 `blocked`，有独立可验收成果报 `partial`，结束本轮待父级统一裁决。
-6. 可机检验收标准：<与 acceptance_criteria 一致的检查项及必跑测试/构建/静态检查命令；Windows 沙箱任务勿要求 Codex 拉起无头 msedge.exe/chrome.exe 截图，真实浏览器渲染验证留给父级 browser 子代理>
+6. 可机检验收标准：<与 acceptance_criteria 一致的检查项及必跑测试/构建/静态检查命令；Windows 沙箱任务禁止要求 Codex 启动无头 msedge.exe/chrome.exe 做截图或渲染验证，真机渲染验收交由父级 browser 子代理完成>
 ```
 
 ### 3. 启动、单卡监控与关闭归档
 1. 调用 `start_codex_task(prompt=..., cwd=..., preset=..., model=..., provider=..., effort=..., mode=..., title=..., role=..., conversation_id=..., conversation_title=..., context_files=[...], acceptance_criteria=[...], non_goals=[...], images=[...])`（保持默认 `timeout=0` 不限总时长，避免截断认真执行的长任务）立即拿到 `run_id`、`requested`、`effective` 与可能的 `warnings`（如档位自动降级或缺少业务上下文提醒）。`images` 接受本地 PNG/JPEG 路径列表，建议使用绝对路径；无视觉材料时省略。
 2. 派发后调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，用一张紧凑内联卡展示当前会话的任务，后续等待无需刷新。只要 `start_codex_task` 或 `show_codex_progress` 的返回结果包含 `sidecar://agy-codex/workbench/` 链接（或 `sidecar_ready=true`），必须在本次派发进度消息及最终回复的末尾独立一行输出 `[Open Agy Codex](sidecar://agy-codex/workbench/)` 胶囊按钮；未就绪时不输出该链接。
 3. 主 Agent 可先推进自己的只读分析或其他不冲突工作；在真正依赖结果时调用 `wait_codex_task(run_id=..., timeout=120)`（单次等待上限 120 秒以避开 MCP 传输超时，也可先用 `get_codex_task_status` 查看实时 `health` / `recent_errors` 探活）。
-4. **等待超时 ≠ 失败**：如果 `wait_codex_task` 返回 `wait_timed_out=true`，任务仍在运行中，请继续用 `get_codex_task_status` / `wait_codex_task` 跟踪，或确认跑偏时调用 `stop_codex_task(run_id)`，**禁止重复启动同一任务造成写冲突**。
-5. 待验收完成后，调用 `close_codex_task(run_id)` 退出活跃列表；日志默认保留 24 小时，可在「历史对话」按 Antigravity 会话追溯。
+4. **等待超时 ≠ 失败**：如果 `wait_codex_task` 返回 `wait_timed_out=true`，任务仍在运行中；若返回 `health="stalled"` 或 `"loop_warning"`，结合 `health_reason` / `recent_errors` 决定继续用 `get_codex_task_status` / `wait_codex_task` 跟踪或调用 `stop_codex_task(run_id)`，**禁止重复启动同一任务造成写冲突**。
+5. 待验收完成后，调用 `close_codex_task(run_id)` 退出活跃列表；批量清理时附带 `conversation_id`，避免影响其他会话。日志默认保留 24 小时，可在「历史对话」按 Antigravity 会话追溯。
 
 `write` 模式默认以插件数据目录下的私有 `CODEX_HOME` 自动持久化，支持原线程续聊，不复制或链接个人 `auth.json`。若活动 Provider 只依赖个人 `auth.json` 或无法验证的 keyring，自动持久化会回退临时模式；需要共享个人 Codex 环境时，可在设置中显式切换 `mapping.subagent_storage_mode="shared"`。
 

@@ -96,8 +96,10 @@ class TestRoutingHook(unittest.TestCase):
         msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("默认路由已激活", msg)
         self.assertIn("gpt-5.4", msg)
-        self.assertIn("未配置时不限总时长", msg)
-        self.assertIn("timeout=120", msg)
+        self.assertIn("max_concurrent_runs=5", msg)
+        self.assertIn("codex-dispatch", msg)
+        self.assertIn("codex-parallel-worktree", msg)
+        self.assertIn("codex-second-opinion", msg)
 
     def test_2_switch_off_allows_native_subagent_immediately(self) -> None:
         codex_catalog.save_workbench_config({"enabled": False}, self.data_dir)
@@ -189,22 +191,64 @@ class TestRoutingHook(unittest.TestCase):
         result = routing_hook.handle_session_start({}, self.codex_home, data_dir or self.data_dir)
         return result["injectSteps"][0]["systemMessage"]["systemMessage"]
 
-    def test_v160_workflow_prompts_one_progress_card_and_same_thread_reply(self) -> None:
+    def test_slim_always_on_routing_stub_and_skill_sync_invariants(self) -> None:
+        agents_md = (PLUGIN_ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertLess(len(agents_md), 560)
+        for token in (
+            "enabled=true",
+            "intercept_native_subagents=true",
+            "enabled=false",
+            "`intercept_native_subagents=false` 且用户未指定 Codex",
+            "codex exec",
+            "invoke_subagent",
+            "codex-dispatch",
+            "codex-parallel-worktree",
+            "codex-second-opinion",
+            "reply_token",
+            "绝不写入 prompt、文件或用户回复",
+        ):
+            self.assertIn(token, agents_md)
+        self.assertNotIn("[SINGLE-PASS PRECHECK]", agents_md)
+
         denied = self._decision_for_args({"TypeName": "implementer"})
         self.assertEqual(denied["decision"], "deny")
-        for message in (self._session_message(), denied["reason"]):
-            self.assertIn("show_codex_progress(run_ids=[...], conversation_id=...)", message)
-            self.assertIn("单张紧凑内联进度卡", message)
-            self.assertIn("wait_codex_task(..., timeout=120)", message)
-            self.assertIn("reply_codex_task(run_id, prompt, request_id, images?)", message)
-            self.assertIn("原线程一次回应全部编号", message)
-            self.assertIn("禁止盲目 R3", message)
-            self.assertIn("adversarial-review", message)
-            self.assertIn("PNG/JPEG", message)
-            self.assertIn("私有 CODEX_HOME", message)
-            self.assertIn("明确回报 `sidecar_ready=true`", message)
+        active_msg = self._session_message()
+        self.assertLess(len(active_msg), 300)
+        codex_catalog.save_workbench_config({"enabled": True, "intercept_native_subagents": False}, self.data_dir)
+        ondemand_msg = self._session_message()
+        self.assertLess(len(ondemand_msg), 300)
+        for message in (active_msg, ondemand_msg, denied["reason"]):
+            self.assertIn("codex-dispatch", message)
+            self.assertIn("codex-parallel-worktree", message)
+            self.assertIn("codex-second-opinion", message)
+            self.assertNotIn("[SINGLE-PASS PRECHECK]", message)
             self.assertNotIn("sidecar://", message)
             self.assertNotIn("open_codex_panel", message)
+            self.assertNotIn("私有 CODEX_HOME", message)
+
+        required_skill_invariants = (
+            "绝不选择 Orchestrator 编排类模型或已排除模型",
+            "如实区分 `requested` / `effective` / `observed` 身份，缺失即报未知，禁止猜值",
+            "reply_codex_task(run_id, prompt, request_id, reply_token=..., images?)",
+            "start_codex_task(session_id=...)",
+            "Treat it as a secret: do not put it in prompts, files, or user-facing replies.",
+            "批量清理时附带 `conversation_id`",
+            "[Open Agy Codex](sidecar://agy-codex/workbench/)",
+            "本次派发进度消息及最终回复的末尾独立一行",
+            "show_codex_progress(run_ids=[...], conversation_id=...)",
+            "timeout=120",
+            "Windows 沙箱任务禁止要求 Codex 启动无头",
+            "`health=\"stalled\"` 或 `\"loop_warning\"`",
+            "结合 `health_reason` / `recent_errors` 决定继续",
+            "stop_codex_task",
+            "禁止重复",
+            "[SINGLE-PASS PRECHECK]",
+            "close_codex_task",
+        )
+        for skill_name in ("codex-dispatch", "codex-parallel-worktree", "codex-second-opinion"):
+            skill_text = (PLUGIN_ROOT / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
+            for invariant in required_skill_invariants:
+                self.assertIn(invariant, skill_text, msg=f"{skill_name} missing {invariant}")
 
     def test_unselected_provider_auth_fails_open(self) -> None:
         (self.codex_home / "auth.json").unlink()
@@ -236,11 +280,13 @@ class TestRoutingHook(unittest.TestCase):
         self.assertEqual(result["decision"], "deny")
         self.assertIn(default_hint, result["reason"])
         self.assertNotIn("list_codex_models", result["reason"])
-        self.assertIn("[SINGLE-PASS PRECHECK]", result["reason"])
+        self.assertNotIn("[SINGLE-PASS PRECHECK]", result["reason"])
+        self.assertIn("codex-dispatch", result["reason"])
         message = self._session_message()
         self.assertIn(default_hint, message)
         self.assertNotIn("list_codex_models", message)
-        self.assertIn("[SINGLE-PASS PRECHECK]", message)
+        self.assertNotIn("[SINGLE-PASS PRECHECK]", message)
+        self.assertIn("codex-dispatch", message)
 
     def test_nonempty_catalog_without_default_still_offers_model_selection(self) -> None:
         (self.codex_home / "config.toml").write_text('', encoding="utf-8")
