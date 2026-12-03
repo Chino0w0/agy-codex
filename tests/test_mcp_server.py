@@ -188,7 +188,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
     def test_protocol_and_visibility_separation(self) -> None:
         init = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-codex")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.3")
 
         tools_resp = self.server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
@@ -2898,7 +2898,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
             for name in ("open_codex_panel", "list_runs", "get_workbench_config", "get_update_status"):
                 with self.subTest(name=name):
                     payload = self._runtime_tool(name)
-                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.0", "a" * 40))
+                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.3", "a" * 40))
                     self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("2.0.0", "b" * 40))
 
     def test_actual_mcp_access_override_changes_frozen_policy_without_plaintext(self) -> None:

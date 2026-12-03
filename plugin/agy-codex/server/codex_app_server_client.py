@@ -329,7 +329,7 @@ class AppServerClient:
             raise pending.error
         return pending.result or {}
 
-    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.7.2") -> dict[str, Any]:
+    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.7.3") -> dict[str, Any]:
         return self.request("initialize", {"clientInfo": {"name": client_name, "version": client_version}, "capabilities": {"experimentalApi": False}})
 
     @staticmethod

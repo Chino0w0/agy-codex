@@ -103,7 +103,7 @@ def _pending_question(value: Any) -> dict[str, Any] | None:
 
 
 _LOG = logging.getLogger(__name__)
-SERVER_VERSION = "1.7.0"
+SERVER_VERSION = "1.7.3"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 
