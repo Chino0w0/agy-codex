@@ -44,6 +44,8 @@ _TERMINAL = codex_recovery.TERMINAL_RUN_STATUSES
 _FILE_FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _MAX_IPC_BODY = 2 * 1024 * 1024
 _MAX_WAIT = 300.0
+_MAX_FINAL_BYTES = 64 * 1024
+_MAX_HANDOFF_BYTES = 20 * 1024 * 1024
 _ACTIVE_REMOTE = {"inProgress", "running"}
 _END_REMOTE = {"completed": "done", "failed": "error", "interrupted": "cancelled", "cancelled": "cancelled"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
@@ -421,6 +423,8 @@ class _Run:
     questions: dict[str, _QuestionRPC] = field(default_factory=dict)
     leased: bool = False
     structured: bool = False
+    worktree: Mapping[str, str] | None = None
+    timeout_timer: threading.Timer | None = None
 
 
 class RuntimeBroker:
@@ -488,6 +492,9 @@ class RuntimeBroker:
         self._notify()
 
     def _release(self, run: _Run) -> None:
+        if run.timeout_timer:
+            run.timeout_timer.cancel()
+            run.timeout_timer = None
         if run.leased:
             self.pool.release_lease(run.pool_key)
             run.leased = False
@@ -501,7 +508,9 @@ class RuntimeBroker:
             needs_reconcile=run.transport != "attached",
         )
         fields = ("run_id", "group_id", "thread_id", "turn_id", "status", "started_at", "finished_at", "reason_code")
-        return {**{key: record.get(key) for key in fields}, "transport": run.transport,
+        fields += ("result", "reverse_handoff", "handoff_failure_reason", "last_agent_message",
+                   "batch_seq", "staged_bytes")
+        return {**{key: copy.deepcopy(record.get(key)) for key in fields}, "transport": run.transport,
                 "control_seq": group.control_seq, "recovery": recovery, "pending_questions": self._pending(run)}
 
     def get_run(self, run_id: str) -> dict[str, Any]:
@@ -519,8 +528,22 @@ class RuntimeBroker:
                            input_items: list[dict[str, Any]] | None = None,
                            thread_options: Mapping[str, Any] | None = None, turn_options: Mapping[str, Any] | None = None,
                            run_dir: Path | str | None = None,
+                           fork_from_thread_id: str | None = None, fork_last_turn_id: str | None = None,
+                           initial_handoff_batch_seq: int = 0, initial_handoff_bytes: int = 0,
+                           worktree: Mapping[str, str] | None = None, timeout_sec: int = 0,
                            artifact_registry: Mapping[str, Path] | None = None) -> dict[str, Any]:
         """Start a turn once. Launch options are trusted host inputs, not MCP tool arguments."""
+        if (type(initial_handoff_batch_seq) is not int or initial_handoff_batch_seq < 0
+                or type(initial_handoff_bytes) is not int or not 0 <= initial_handoff_bytes <= _MAX_HANDOFF_BYTES
+                or (initial_handoff_bytes and not initial_handoff_batch_seq)):
+            raise ValueError("invalid initial handoff counters")
+        if (fork_from_thread_id is not None and (thread_id is not None or not isinstance(fork_from_thread_id, str)
+                                                or not fork_from_thread_id.strip())
+                or fork_last_turn_id is not None and (fork_from_thread_id is None or not isinstance(fork_last_turn_id, str)
+                                                     or not fork_last_turn_id.strip())):
+            raise ValueError("invalid fork source")
+        if type(timeout_sec) is not int or timeout_sec < 0:
+            raise ValueError("invalid turn timeout")
         run_key = _identifier(run_id).casefold()
         group = self._group(group_id)
         workdir = _directory(Path(cwd))
@@ -563,8 +586,9 @@ class RuntimeBroker:
                 if not cmd or isinstance(cmd, (str, bytes)):
                     return {"run_id": run_id, "reason_code": "invalid_launch"}
             run = _Run({"group_id": group_id, "run_id": run_id, "status": "starting", "thread_id": None,
-                        "turn_id": None, "started_at": time.time(), "batch_seq": 0, "staged_bytes": 0},
-                       pool_key=key, cwd=workdir, run_dir=staged,
+                        "turn_id": None, "started_at": time.time(), "batch_seq": initial_handoff_batch_seq,
+                        "staged_bytes": initial_handoff_bytes},
+                       pool_key=key, cwd=workdir, run_dir=staged, worktree=dict(worktree) if worktree else None,
                        artifact_registry=dict(artifact_registry or {}), structured=turn_params.get("output_schema") is not None)
             with self._table_lock:
                 if run_key in self._runs:
@@ -588,10 +612,18 @@ class RuntimeBroker:
                 if not getattr(run.client, "_broker_initialized", False):
                     run.client.initialize()
                     run.client._broker_initialized = True
-                reply = (run.client.thread_start(cwd=str(workdir), **thread_params) if thread_id is None
-                         else run.client.thread_resume(thread_id, cwd=str(workdir), **thread_params))
+                if fork_from_thread_id:
+                    if thread_params.get("sandbox") != "read-only":
+                        raise ValueError("a fork requires the read-only sandbox")
+                    reply = run.client.thread_fork(fork_from_thread_id, last_turn_id=fork_last_turn_id,
+                                                   cwd=str(workdir), sandbox="read-only")
+                elif thread_id:
+                    reply = run.client.thread_resume(thread_id, cwd=str(workdir), **thread_params)
+                else:
+                    reply = run.client.thread_start(cwd=str(workdir), **thread_params)
                 actual_thread = reply.get("thread", {}).get("id")
-                if not isinstance(actual_thread, str) or not actual_thread or (thread_id and thread_id != actual_thread):
+                if (not isinstance(actual_thread, str) or not actual_thread or (thread_id and thread_id != actual_thread)
+                        or actual_thread == fork_from_thread_id):
                     raise AppServerError("thread identity unavailable", reason_code="thread_mismatch")
                 self._save_run(group, run, thread_id=actual_thread)
                 sent_start = True
@@ -604,6 +636,11 @@ class RuntimeBroker:
                 self._save_run(group, run, turn_id=actual_turn, status="running")
                 if turn.get("status") in _END_REMOTE:
                     self._complete(group, run, turn)
+                elif timeout_sec:
+                    capped = min(timeout_sec, int(threading.TIMEOUT_MAX))
+                    run.timeout_timer = threading.Timer(capped, self.interrupt_turn, args=(run_id,))
+                    run.timeout_timer.daemon = True
+                    run.timeout_timer.start()
             except (AppServerError, OSError, ValueError, TypeError) as exc:
                 reason = self._app_reason(exc)
                 if sent_start and reason in ("delivery_unknown", "transport_lost", "timeout"):
@@ -628,22 +665,49 @@ class RuntimeBroker:
         run = self._run(group.head_run_id) if group.head_run_id else None
         return run if run and run.client is not None and run.client is binding.get("client") else None
 
+    @staticmethod
+    def _final_text(value: Any) -> str:
+        return value[:_MAX_FINAL_BYTES + 1] if isinstance(value, str) else ""
+
     def _complete(self, group: GroupControlLedger, run: _Run, turn: dict[str, Any]) -> None:
         status = _END_REMOTE.get(turn.get("status"), "error")
         reason = None
+        final = None
+        last = run.telemetry.get("_agent_message", "")
+        snapshot = getattr(run.client, "notification_snapshots", {}).get("item/completed", {})
+        if (snapshot.get("threadId") == run.record["thread_id"] and snapshot.get("turnId") == run.record["turn_id"]
+                and snapshot.get("item", {}).get("type") == "agentMessage"):
+            last = self._final_text(snapshot["item"].get("text"))
+        for item in turn.get("items") or ():
+            if isinstance(item, dict) and item.get("type") == "agentMessage":
+                last = self._final_text(item.get("text"))
+        encoded = last.encode("utf-8", errors="replace")
         if status == "done" and run.structured:
-            items = turn.get("items") or []
-            messages = [item.get("text", "") for item in items if isinstance(item, dict) and item.get("type") == "agentMessage"]
-            fallback = run.telemetry.get("_agent_message", "")
-            snapshot = getattr(run.client, "notification_snapshots", {}).get("item/completed", {})
-            if (snapshot.get("threadId") == run.record["thread_id"] and snapshot.get("turnId") == run.record["turn_id"]
-                    and snapshot.get("item", {}).get("type") == "agentMessage"):
-                fallback = snapshot["item"].get("text", fallback)
-            final, _, reason = codex_handoff.decode_structured_handoff("", messages[-1] if messages else fallback,
-                                                                        exit_code=0, timed_out=False, cancelled=False)
-            status = final["status"] if final else "error"
+            if len(encoded) > _MAX_FINAL_BYTES:
+                status, reason = "error", "handoff_too_large"
+            else:
+                try:
+                    final, _, reason = codex_handoff.decode_structured_handoff(
+                        "", last, exit_code=0, timed_out=False, cancelled=False,
+                    )
+                except (ValueError, TypeError, RecursionError):
+                    reason = "invalid_structured_handoff"
+                status = final["status"] if final else "error"
+        elif status == "done":
+            final = encoded[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore") or None
+        reverse = None
+        if run.run_dir is not None and run.cwd is not None:
+            try:
+                reverse = codex_handoff.collect_reverse_handoff(
+                    run.run_dir, run.cwd, worktree=run.worktree, base_oid=(run.worktree or {}).get("base_oid"),
+                    model_changed_files=final.get("changed_files", ()) if isinstance(final, dict) else (),
+                )
+            except (OSError, RuntimeError, ValueError):
+                reverse = {"source": "unknown", "artifact_ref": None, "observed_files": [], "model_reported_files": []}
         self._close_questions(group, run, "question_expired", respond=run.transport == "attached")
-        self._save_run(group, run, status=status, reason_code=reason, finished_at=time.time())
+        self._save_run(group, run, status=status, reason_code=reason, finished_at=time.time(), result=final,
+                       last_agent_message=encoded[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore"),
+                       handoff_failure_reason=reason, reverse_handoff=reverse)
         self._release(run)
 
     def _on_notification(self, group: GroupControlLedger, binding: Mapping[str, AppServerClient],
@@ -674,7 +738,7 @@ class RuntimeBroker:
             elif method == "error.willRetry":
                 run.telemetry[method] = {"willRetry": True}
             elif method == "item/completed" and params.get("item", {}).get("type") == "agentMessage":
-                run.telemetry["_agent_message"] = params["item"].get("text", "")
+                run.telemetry["_agent_message"] = self._final_text(params["item"].get("text"))
 
     def _on_disconnect(self, group: GroupControlLedger, binding: Mapping[str, AppServerClient]) -> None:
         with group.lock:
@@ -1072,6 +1136,8 @@ class RuntimeBroker:
         try:
             self.pool.shutdown_all()
             for run in self._runs.values():
+                if run.timeout_timer:
+                    run.timeout_timer.cancel()
                 for batch in run.questions.values():
                     if batch.timer:
                         batch.timer.cancel()

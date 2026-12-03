@@ -21,14 +21,15 @@ if str(SERVER) not in sys.path:
 
 from codex_app_server_client import AppServerError
 from codex_catalog import ensure_private_codex_home_with_receipt
+from codex_handoff import stage_handoff_batch
 from runtime_broker import BrokerSingletonLock, GroupControlLedger, RuntimeBroker, RuntimeBrokerClient, RuntimeBrokerServer
 
 
 FAKE = r'''
-import json, os, sys
+import json, os, sys, uuid
 from pathlib import Path
 journal = Path(sys.argv[1]) / ("wire-%s.jsonl" % os.getpid())
-thread_id = "thread-%s" % os.getpid()
+thread_id = str(uuid.uuid4())
 turn_id = None
 status = None
 count = 0
@@ -47,7 +48,7 @@ for line in sys.stdin:
     method, rpc = message.get("method"), message.get("id")
     params = message.get("params", {})
     result = {}
-    if method in ("thread/start", "thread/resume"):
+    if method in ("thread/start", "thread/resume", "thread/fork"):
         result = {"thread": {"id":thread_id}}
     elif method == "thread/read":
         entries = [{"id":turn_id, "status":status}] if params.get("includeTurns") is True and turn_id else []
@@ -67,7 +68,8 @@ for line in sys.stdin:
             continue
     elif method == "test/complete":
         status = params.get("status", "completed")
-        note("turn/completed", turn={"id": turn_id, "status": status})
+        items = [{"type": "agentMessage", "text": params["final"]}] if "final" in params else []
+        note("turn/completed", turn={"id": turn_id, "status": status, "items": items})
     elif method == "test/question":
         emit(id=params.get("rpc", "server-rpc-1"), method="item/tool/requestUserInput", params={
             "threadId":thread_id, "turnId":turn_id, "itemId":"item-1",
@@ -151,6 +153,46 @@ class BrokerTests(unittest.TestCase):
         if proc.poll() is None:
             proc.kill()
         proc.communicate(timeout=10)
+
+    def test_ipc_fork_pins_source_turn_and_uses_new_thread(self):
+        server = self.server()
+        with RuntimeBrokerClient(self.data) as client:
+            source = self.start(client)
+            self.peer(server.broker, source).request("test/complete", {})
+            self.assertEqual(client.wait_for_events(["run1"], timeout=3)["wake_reason"], "terminal")
+            result = client.start_managed_turn("fork-group", run_id="fork-run", **self.launch,
+                                               fork_from_thread_id=source["thread_id"], fork_last_turn_id=source["turn_id"],
+                                               thread_options={"sandbox": "read-only"})
+            self.assertNotEqual(result["thread_id"], source["thread_id"])
+            self.assertEqual(wire(self.root, "thread/fork")[0]["params"],
+                             {"threadId": source["thread_id"], "lastTurnId": source["turn_id"],
+                              "cwd": str(self.cwd), "sandbox": "read-only"})
+
+    def test_initial_handoff_counters_and_terminal_projections(self):
+        broker = self.broker()
+        image = self.cwd / "ref.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\ninitial")
+        target = self.data / "runs" / "init-batch"
+        initial = stage_handoff_batch(target, 1, cwd=self.cwd, images=["ref.png"])
+        run = broker.start_managed_turn("batch-group", run_id="init-batch", **self.launch,
+                                       initial_handoff_batch_seq=1, initial_handoff_bytes=initial["total_run_bytes"],
+                                       turn_options={"output_schema": {}})
+        updated = self.steer(broker, run, images=["ref.png"])
+        self.assertEqual(updated["disposition"], "accepted")
+        self.assertTrue((target / "handoff" / "002" / "img_01.png").exists())
+        self.assertEqual(broker.get_run(run["run_id"])["staged_bytes"], initial["total_run_bytes"] * 2)
+        final = {"status": "partial", "summary": "First observation", "changed_files": ["src/example.py"],
+                 "verification": [], "risks": [], "next_steps": []}
+        self.peer(broker, run).request("test/complete", {"final": json.dumps(final)})
+        view = broker.wait_for_events([run["run_id"]], timeout=3)["runs"][0]
+        self.assertEqual(view["status"], "partial")
+        self.assertEqual(view["result"], final)
+        self.assertEqual(view["reverse_handoff"]["source"], "model_reported")
+        self.assertEqual(json.loads(view["last_agent_message"]), final)
+        run = broker.start_managed_turn("quota-group", run_id="quota-run", **self.launch,
+                                       initial_handoff_batch_seq=1, initial_handoff_bytes=20 * 1024 * 1024)
+        self.assertEqual(self.steer(broker, run, images=["ref.png"])["reason_code"], "invalid_handoff")
+        self.assertEqual(broker.get_run("quota-run")["staged_bytes"], 20 * 1024 * 1024)
 
     def test_concurrent_os_election_and_owner_epoch(self):
         code = '''

@@ -1596,11 +1596,19 @@ def build_codex_command(
     staging_dir: Path | None = None,
     resume_last: bool = False,
     resume_session_id: str | None = None,
+    fork_session_id: str | None = None,
     probe_minimal: bool = False,
     review_target: Mapping[str, Any] | None = None,
     handoff_images: Sequence[Mapping[str, Any]] = (),
 ) -> LaunchPlan:
     """Build full Codex CLI command and resolution metadata consistently for CLI, MCP, and preview."""
+    if fork_session_id is not None:
+        if (subcommand != "exec" or resume_session_id is not None or resume_last or review_target is not None
+                or probe_minimal or cli_mode != "read-only" or not persist):
+            raise ValueError("A fork requires a fresh persistent read-only exec session.")
+        fork_session_id = normalize_session_uuid(fork_session_id)
+        subcommand = "fork"
+        allow_ephemeral = allow_thread_source = False
     if review_target is not None:
         if probe_minimal or resume_session_id is not None or resume_last or images or handoff_images:
             raise ValueError("review_target cannot be combined with probe, resume, or images.")
@@ -1776,7 +1784,7 @@ def build_codex_command(
     if structured:
         cmd.extend(["--output-schema", str(DEFAULT_SCHEMA)])
     image_flags = [f"--image={path}" for path in image_args]
-    if not (resume_session_id or resume_last):
+    if not (resume_session_id or resume_last or fork_session_id):
         cmd.extend(image_flags)
     if allow_json:
         cmd.append("--json")
@@ -1798,6 +1806,8 @@ def build_codex_command(
         cmd.append("-")
     elif resume_session_id:
         cmd.extend([resume_session_id, "-"])
+    elif fork_session_id:
+        cmd.extend(["fork", *image_flags, fork_session_id, "-"])
     elif subcommand == "exec":
         cmd.append("-")
 

@@ -49,6 +49,7 @@ SIDECAR_ALLOWED_TOOLS = frozenset({
     "run_doctor", "probe_model_connectivity", "start_cli_install", "get_cli_install_status",
     "start_user_task", "send_followup", "retry_run", "get_clone_draft", "close_run",
     "reopen_run", "pin_run", "destroy_run", "cancel_run", "check_for_updates", "start_plugin_update", "get_update_status",
+    "steer_run", "start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth",
 })
 MAX_TOOL_BODY_BYTES = 256 * 1024
 
@@ -61,6 +62,8 @@ TEXT_FIELDS = {
     "run_id": MAX_ID, "thread_group_id": MAX_ID, "parent_session_id": MAX_ID,
     "title": 140, "role": 140, "status": 32, "health": 32, "health_reason": 140,
     "model": 128, "effort": 32, "mode": 32, "parent_session_title": 140, "work_digest": 140,
+    "active_turn_id": MAX_ID, "transport_state": 32, "forked_from_run_id": MAX_ID,
+    "next_action": 32, "codex_home_mode": 32, "persist_fallback_reason": 256,
 }
 
 
@@ -225,16 +228,48 @@ def _project(state: dict[str, Any], directory_name: str) -> dict[str, Any]:
     run["parent_session_id"] = run["parent_session_id"] or "default"
     run["status"] = run["status"] or "unknown"
     run["closed"] = state.get("closed") is True
-    for key in ("turn_index", "completed_commands"):
+    for key in ("turn_index", "completed_commands", "control_seq"):
         value = state.get(key)
         run[key] = value if type(value) is int and value >= 0 else None
     for key in ("started_at", "finished_at", "elapsed_sec", "duration_sec"):
         value = state.get(key)
         run[key] = value if type(value) is int or (type(value) is float and math.isfinite(value)) else None
+    for key in ("can_steer_live", "can_resume_next_turn", "persist_effective"):
+        run[key] = state.get(key) is True
+    run["persist_fallback_reason"] = mcp_server._control_text(state.get("persist_fallback_reason"), 256)
+    pending = state.get("pending_question")
+    run["pending_question"] = mcp_server._pending_question(pending)
+    events = state.get("control_events")
+    run["control_events"] = [item for raw in events[:32] if (item := mcp_server._control_event(raw))] if isinstance(events, list) else []
+    run["live_diff_preview"] = mcp_server._control_text(state.get("live_diff_preview"), 8192)
+    plan = state.get("live_plan_preview")
+    run["live_plan_preview"] = [{key: mcp_server._control_text(step.get(key), 256) for key in ("step", "status")}
+                               for step in (plan[:20] if isinstance(plan, list) else []) if isinstance(step, dict)]
+    reverse = state.get("reverse_handoff")
+    run["reverse_handoff"] = None
+    if isinstance(reverse, dict) and reverse.get("source") in ("observed_git", "model_reported", "unknown"):
+        ref = reverse.get("artifact_ref")
+        safe_ref = ref if isinstance(ref, str) and re.fullmatch(r"(?:artifact:)?(?:[A-Za-z0-9_-]+/)?artifacts/diff[.]patch", ref) else None
+        run["reverse_handoff"] = {"source": reverse["source"], "artifact_ref": safe_ref,
+                                  "truncated": reverse.get("truncated") is True,
+                                  "stats": mcp_server._control_text(reverse.get("stats"), 512)}
+        for key in ("observed_files", "model_reported_files"):
+            files = reverse.get(key)
+            run["reverse_handoff"][key] = [mcp_server._control_text(name, 256) for name in files[:32]
+                                            if isinstance(name, str)] if isinstance(files, list) else []
+    review = state.get("review_result")
+    if isinstance(review, dict) and review.get("verdict") in ("findings", "no_findings", "inconclusive"):
+        findings = review.get("findings")
+        run["review_result"] = {"verdict": review["verdict"], "target_changed": review.get("target_changed") is True,
+                                "summary": mcp_server._control_text(review.get("summary"), 512),
+                                "findings": [{**{key: mcp_server._control_text(item.get(key), 384)
+                                                 for key in ("title", "message", "path", "severity")},
+                                              "line": item["line"] if type(item.get("line")) is int and item["line"] >= 1 else None}
+                                             for item in (findings[:24] if isinstance(findings, list) else []) if isinstance(item, dict)]}
     return run
 
 
-def _iter_runs(data_dir: Path) -> Iterator[dict[str, Any]]:
+def _iter_runs(data_dir: Path, manager: mcp_server.RunManager | None = None) -> Iterator[dict[str, Any]]:
     runs_dir = data_dir / "runs"
     if _regular_stat(data_dir, stat.S_ISDIR) is None or _regular_stat(runs_dir, stat.S_ISDIR) is None:
         return
@@ -243,15 +278,26 @@ def _iter_runs(data_dir: Path) -> Iterator[dict[str, Any]]:
             if _regular_stat(run_dir, stat.S_ISDIR) is not None:
                 state = _read_object(run_dir / "state.json")
                 if state:
+                    if manager is not None and state.get("backend") == "broker":
+                        try:
+                            state = manager._get_summary(run_dir.name)
+                            seq = state.get("control_seq")
+                            if type(seq) is int and seq > 0:
+                                cursor = {run_dir.name: max(0, seq - 32)}
+                                page = manager._control_page([state], cursor)
+                                state["control_events"] = (page.get("control_events") or {}).get(run_dir.name, [])
+                        except (OSError, ValueError):
+                            pass
                     yield _project(state, run_dir.name)
     except OSError:
         return
 
 
-def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool) -> dict[str, Any]:
+def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool, *,
+             manager: mcp_server.RunManager | None = None) -> dict[str, Any]:
     sessions: dict[str, str] = {}
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for run in _iter_runs(data_dir):
+    for run in _iter_runs(data_dir, manager):
         session = run["parent_session_id"]
         if parent_session_id is not None and session != parent_session_id:
             continue
@@ -345,14 +391,23 @@ def _configured_allowed_origins() -> frozenset[tuple[str, str, int]]:
 
 
 class SidecarHTTPServer(ThreadingHTTPServer):
-    def __init__(self, port: int, token: str, data_dir: Path) -> None:
+    def __init__(self, port: int, token: str, data_dir: Path, *, broker: Any = None) -> None:
         self.data_dir = data_dir
         self.token = token.encode("utf-8", errors="surrogateescape")
         self.session = hmac.new(secrets.token_bytes(32), self.token, hashlib.sha256).hexdigest()
         self.extra_allowed_origins = _configured_allowed_origins()
         super().__init__(("127.0.0.1", port), Handler)
-        self.manager = mcp_server.RunManager(data_dir, claim_storage=_ownership_receipt(data_dir) is not None)
+        self.manager = mcp_server.RunManager(data_dir, claim_storage=_ownership_receipt(data_dir) is not None,
+                                             broker=broker, enable_broker=os.environ.get("AGY_CODEX_ENABLE_BROKER") == "1")
         self.mcp_server = mcp_server.McpServer(self.manager)
+        self.manager.attach_ui()
+
+    def server_close(self) -> None:
+        try:
+            if getattr(self, "manager", None) is not None:
+                self.manager.detach_ui()
+        finally:
+            super().server_close()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         # 基类会输出异常栈；请求异常不应进入日志。
@@ -443,7 +498,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self.send_error(400)
                 return
-            data = json.dumps(snapshot(self.server.data_dir, *filters), ensure_ascii=False, allow_nan=False)
+            data = json.dumps(snapshot(self.server.data_dir, *filters, manager=self.server.manager), ensure_ascii=False, allow_nan=False)
             self._respond(200, data.encode("utf-8"), "application/json; charset=utf-8")
         else:
             self.send_error(404)

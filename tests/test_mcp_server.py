@@ -200,6 +200,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
             "stop_codex_task",
             "close_codex_task",
             "open_codex_panel",
+            "steer_codex_task",
         ):
             self.assertIn(model_tool, tools)
             self.assertNotEqual(
@@ -228,14 +229,19 @@ class TestMcpServerAndRunner(unittest.TestCase):
             "preview_resolved_command",
             "run_doctor",
             "cancel_run",
+            "steer_run",
+            "start_private_oauth_login",
+            "get_private_oauth_status",
+            "cancel_private_oauth_login",
+            "logout_private_oauth",
         ):
             self.assertIn(app_tool, tools)
             self.assertEqual(tools[app_tool]["_meta"]["ui"]["visibility"], ["app"])
 
         visible = [tool for tool in tools.values() if ((tool.get("_meta") or {}).get("ui") or {}).get("visibility") != ["app"]]
-        self.assertEqual(len(visible), 9)
+        self.assertEqual(len(visible), 10)
         self.assertLessEqual(len(json.dumps(visible, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
-                             8099 * 1.1)
+                             8908)
         start_schema = tools["start_codex_task"]["inputSchema"]
         self.assertEqual(start_schema["oneOf"], [{"required": ["prompt"]}, {"required": ["review_target"]}])
         start_props = start_schema["properties"]
@@ -3110,6 +3116,109 @@ finally:
         git("update-ref", "HEAD", oid)
         git("update-ref", "refs/heads/review-base", oid)
         return oid
+
+    def test_exec_fork_uses_owned_read_only_recorded_clean_head(self):
+        oid = self._init_review_repo()
+        request = {"cwd": str(self.workdir), "mode": "read-only", "prompt": "Inspect the fixed Git baseline."}
+        source = self.server._call_tool("start_codex_task", request)["structuredContent"]
+        run_id = source["run_id"]
+        completed = self.manager.wait_runs([run_id], timeout=5)
+        self.assertEqual(completed["status"], "done")
+        self.assertEqual(self.manager._read_launch_spec(run_id)["git_head_oid"], oid)
+        fork = {**request, "fork_from_run_id": run_id, "reply_token": source["reply_token"]}
+        with self.assertRaisesRegex(ValueError, "fork_scope_mismatch"):
+            self.server._call_tool("start_codex_task", {**fork, "reply_token": "wrong"})
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            self.server._call_tool("start_codex_task", {**fork, "mode": "write"})
+        with self.assertRaisesRegex(ValueError, "cannot be combined with session_id"):
+            self.server._call_tool("start_codex_task", {**fork, "session_id": completed["session_id"]})
+        dirt = self.workdir / "untracked.txt"
+        dirt.write_text("dirty", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "fork_dirty_baseline"):
+            self.server._call_tool("start_codex_task", fork)
+        dirt.unlink()
+        result = self.server._call_tool("start_codex_task", fork)["structuredContent"]
+        self.assertEqual(result["forked_from_run_id"], run_id)
+        finished = self.manager.wait_runs([result["run_id"]], timeout=5)
+        self.assertEqual(finished["status"], "done")
+        self.assertNotEqual(finished["session_id"], completed["session_id"])
+        argv = json.loads(self.manager._run_file(result["run_id"], "worker-argv.json").read_text(encoding="utf-8"))["args"]
+        self.assertEqual(argv[-3:], ["fork", completed["session_id"], "-"])
+        self.assertEqual(argv[argv.index("-s") + 1], "read-only")
+        unavailable = self.server._call_tool("steer_codex_task", {"run_id": run_id, "expected_turn_id": "t",
+            "expected_control_seq": 0, "request_id": "exec-is-not-live", "prompt": "more", "reply_token": source["reply_token"]})
+        self.assertEqual(unavailable["structuredContent"]["reason_code"], "steer_unavailable")
+
+    def test_managed_start_steer_wait_answer_fork_and_interrupt(self):
+        from tests.test_runtime_broker import FAKE, eventually, wire
+        from runtime_broker import RuntimeBroker, RuntimeBrokerClient, RuntimeBrokerServer
+        from sidecar_server import SidecarHTTPServer
+
+        self._init_review_repo()
+        broker = RuntimeBroker(self.data_dir)
+        with RuntimeBrokerServer(self.data_dir, broker=broker):
+            self.manager.broker = RuntimeBrokerClient(self.data_dir)
+            actual_launch = broker.start_managed_turn
+
+            def fake_launch(group_id, **kwargs):
+                return actual_launch(group_id, **{**kwargs, "cmd": [sys.executable, "-u", "-c", FAKE, str(self.root)]})
+
+            fake_patch = mock.patch.object(broker, "start_managed_turn", side_effect=fake_launch)
+            fake_patch.start()
+            self.addCleanup(fake_patch.stop)
+            def call(name, **args):
+                return self.server._call_tool(name, args)["structuredContent"]
+
+            new = {"cwd": str(self.workdir), "mode": "read-only", "prompt": "Inspect this baseline.", "context_files": ["working.txt"]}
+            started = call("start_codex_task", **new)
+            self.assertTrue(started["can_steer_live"])
+            self.assertEqual(started["transport_state"], "attached")
+            with SidecarHTTPServer(0, "test-token", self.data_dir, broker=self.manager.broker):
+                self.assertTrue(broker.ui_attached)
+            self.assertFalse(broker.ui_attached)
+            self.assertEqual(broker.get_run(started["run_id"])["status"], "running")
+            run, turn, token = started["run_id"], started["active_turn_id"], started["reply_token"]
+            base = {"run_id": run, "expected_turn_id": turn, "expected_control_seq": 0, "request_id": "steer-1"}
+            denied = call("steer_codex_task", **base, prompt="wrong conversation")
+            self.assertEqual(denied["reason_code"], "session_scope_mismatch")
+            with self.assertRaisesRegex(ValueError, "either prompt"):
+                call("steer_codex_task", **base, answer={"question_id": "q", "answer_text": "x"}, context_files=[])
+            response = self.server.handle_request({"jsonrpc": "2.0", "id": 88, "method": "tools/call",
+                                                   "params": {"name": "steer_run", "arguments": {**base, "prompt": "spoof"}}})
+            self.assertIn("error", response)
+            accepted = call("steer_run", **base, prompt="from the human", context_files=["working.txt"])
+            self.assertEqual((accepted["actor"], accepted["disposition"]), ("user", "accepted"))
+            control = call("get_codex_task_status", run_id=run, after_control_seq={run: 0}, reply_token=token)
+            self.assertEqual(control["wake_reason"], "control_changed")
+            self.assertEqual(control["control_events"][run][0]["actor"], "user")
+            self.assertNotIn("from the human", repr(control["control_events"]))
+            hidden = call("get_codex_task_status", run_id=run, after_control_seq={run: 0})
+            self.assertEqual(hidden["control_events"], {})
+            self.assertNotIn("active_turn_id", hidden["runs"][0])
+
+            peer = broker._run(run).client
+            peer.request("test/question", {})
+            wait = call("wait_codex_task", run_id=run, after_control_seq={run: accepted["control_seq"]}, timeout=2, reply_token=token)
+            self.assertEqual(wait["wake_reason"], "question_pending")
+            self.assertEqual(wait["pending_question"]["question_id"], "q1")
+            answer = {"question_id": "q1", "answer_text": "Use the first option."}
+            delivered = call("steer_codex_task", **{**base, "expected_control_seq": wait["control_seq"], "request_id": "answer-1"},
+                             answer=answer, reply_token=token)
+            self.assertEqual(delivered["disposition"], "accepted")
+            final = {"status": "done", "summary": "Managed summary", "changed_files": [], "verification": [], "risks": [], "next_steps": []}
+            peer.request("test/complete", {"final": json.dumps(final)})
+            terminal = call("wait_codex_task", run_id=run, timeout=2, reply_token=token)
+            self.assertEqual(terminal["result"], final)
+            self.assertNotIn("wake_reason", terminal)
+            self.assertEqual(terminal["reverse_handoff"]["source"], "unknown")
+            fork = call("start_codex_task", **new, fork_from_run_id=run, reply_token=token)
+            self.assertEqual(fork["forked_from_run_id"], run)
+            self.assertEqual(wire(self.root, "thread/fork")[0]["params"]["lastTurnId"], turn)
+            stopped = call("stop_codex_task", run_id=fork["run_id"], reply_token=fork["reply_token"])
+            self.assertEqual(stopped["status"], "interrupting")
+            self.assertEqual(len(wire(self.root, "turn/interrupt")), 1)
+            broker._run(fork["run_id"]).client.request("test/complete", {"status": "interrupted"})
+            eventually(lambda: broker.get_run(fork["run_id"])["status"] == "cancelled")
 
     def test_native_review_target_validation_and_mutual_exclusion(self) -> None:
         cwd = str(self.workdir)

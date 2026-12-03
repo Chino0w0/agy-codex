@@ -21,6 +21,7 @@ import concurrent.futures
 import copy
 import hashlib
 import hmac
+import http.client
 import logging
 import json
 import math
@@ -50,11 +51,56 @@ if str(SERVER_DIR) not in sys.path:
 
 import codex_catalog  # noqa: E402
 import codex_handoff  # noqa: E402
+import codex_oauth  # noqa: E402
 import codex_probe  # noqa: E402
 import codex_recovery  # noqa: E402
 import codex_run  # noqa: E402
 import codex_telemetry  # noqa: E402
 import codex_updater  # noqa: E402
+import runtime_broker  # noqa: E402
+from codex_app_server_client import (  # noqa: E402
+    AppServerClient, AppServerError, build_secret_free_app_server_config, write_private_app_server_config,
+)
+
+_BROKER_ERRORS = (AppServerError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException)
+_SIDECAR_PRIVATE_TOOLS = frozenset({"steer_run", "start_private_oauth_login", "get_private_oauth_status",
+                                    "cancel_private_oauth_login", "logout_private_oauth"})
+_CONTROL_KINDS = {"steer", "interrupt", "question_pending", "question_answer", "question_expired", "question_disconnected"}
+_CONTROL_REASONS = {"delivery_unknown", "question_expired", "question_disconnected", "timeout", "transport_lost",
+                    "rpc_error", "app_server_error", "turn_already_completed"}
+_SECRET_HINT = re.compile(
+    r"(?i)(?:\b(?:sk|ghp|github_pat|xox[baprs]|AIza)[-_][A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_.-]{12,}"
+    r"|\bbearer\s+\S+|\b(?:[A-Za-z_]*(?:token|secret|password|api[_-]?key)|authorization)\s*[:=]\s*[^\s,;]+"
+    r"|https?://[^\s<>]+)")
+
+
+def _control_text(value: Any, limit: int = 512) -> str:
+    if not isinstance(value, str):
+        return ""
+    return _SECRET_HINT.sub("[redacted]", "".join(c for c in value if c.isprintable() or c == "\n"))[:limit]
+
+
+def _control_event(value: Any) -> dict[str, Any] | None:
+    if (not isinstance(value, dict) or type(value.get("seq")) is not int or value["seq"] < 0
+            or value.get("kind") not in tuple(_CONTROL_KINDS) or value.get("actor") not in ("broker", "agent", "user")
+            or value.get("disposition") not in ("accepted", "rejected", "unknown")):
+        return None
+    kind, reason = value["kind"], value.get("reason_code")
+    return {"seq": value["seq"], "kind": kind, "actor": value["actor"], "disposition": value["disposition"],
+            "reason_code": reason if isinstance(reason, str) and reason in _CONTROL_REASONS else None,
+            "summary": kind.replace("_", " ")}
+
+
+def _pending_question(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or not isinstance(value.get("question_id"), str):
+        return None
+    options = value.get("options")
+    return {"question_id": value["question_id"][:128], "turn_id": _control_text(value.get("turn_id"), 128),
+            "header": _control_text(value.get("header"), 128), "question": _control_text(value.get("question"), 1024),
+            "options": [{key: _control_text(item.get(key), 256) for key in ("label", "description")}
+                        for item in (options[:8] if isinstance(options, list) else []) if isinstance(item, dict)],
+            "is_other": value.get("is_other") is True}
+
 
 _LOG = logging.getLogger(__name__)
 SERVER_VERSION = "1.7.0"
@@ -485,7 +531,11 @@ def format_wait_or_status_brief(payload: dict[str, Any], *, is_wait: bool = Fals
     for r in runs:
         if isinstance(r, dict):
             lines.extend(_format_single_run_digest(r))
-
+    if payload.get("wake_reason") == "question_pending" or any(r.get("pending_question") for r in runs):
+        lines.append("A worker question is pending; use the steer answer branch.")
+    elif any(e.get("actor") == "user" and e.get("kind") == "steer" and e.get("disposition") == "accepted"
+             for events in (payload.get("control_events") or {}).values() for e in events):
+        lines.append("A human supplemented the active turn.")
     return "\n".join(lines)
 
 
@@ -558,6 +608,8 @@ class RunState:
     codex_home_mode: str = "temporary"
     runtime_codex_home: Path | None = field(default=None, repr=False)
     launch_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    backend: str = "exec"
+    forked_from_run_id: str | None = None
     launch_confirmed: bool = False
     launch_failed: bool = False
     launch_rolled_back: bool = False
@@ -784,6 +836,8 @@ class RunState:
             "scope_unknown": self.scope_unknown,
             "persist_fallback_reason": self.persist_fallback_reason,
             "codex_home_mode": self.codex_home_mode,
+            **({"backend": "broker"} if self.backend == "broker" else {}),
+            **({"forked_from_run_id": self.forked_from_run_id} if self.forked_from_run_id else {}),
             "launch_confirmed": self.launch_confirmed,
             "launch_rolled_back": self.launch_rolled_back,
             "origin": self.origin,
@@ -869,8 +923,14 @@ class RunManager:
 
     def __init__(
         self, data_dir: Path, codex_home: Path | None = None, *, claim_storage: bool = True,
-        artifact_registry: Mapping[str, Path] | None = None,
+        artifact_registry: Mapping[str, Path] | None = None, broker: Any = None,
+        enable_broker: bool = False,
     ) -> None:
+        self.broker = broker
+        self.enable_broker = enable_broker
+        self._broker_guard = threading.RLock()
+        self._ui_attached = False
+        self._broker_stop = threading.Event()
         self.artifact_registry = dict(artifact_registry or {})  # Trusted host input, never MCP arguments.
         self.data_dir = data_dir
         self.codex_home = codex_home
@@ -898,6 +958,88 @@ class RunManager:
         self._prune_lock = threading.Lock()
         self._any_done_cond = threading.Condition(self._lock)
         self._shutting_down = False
+
+    def _broker_client(self, *, start: bool = False) -> Any:
+        with self._broker_guard:
+            if self.broker is None and self.storage_error is None:
+                try:
+                    if start:
+                        self.broker = runtime_broker.start_or_connect_broker(self.data_dir, enable_ui=self._ui_attached)
+                    elif (self.data_dir / "runtime-broker.json").is_file():
+                        self.broker = runtime_broker.RuntimeBrokerClient(self.data_dir)
+                        if self._ui_attached:
+                            self.broker.attach_ui()
+                except _BROKER_ERRORS:
+                    self.broker = None
+            return self.broker
+
+    def _broker_call(self, method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        client = self._broker_client()
+        if client is not None:
+            try:
+                return getattr(client, method)(*args, **kwargs)
+            except _BROKER_ERRORS:
+                # Never replay an ambiguous mutation; rediscover on the next call.
+                if isinstance(client, runtime_broker.RuntimeBrokerClient):
+                    with self._broker_guard:
+                        if self.broker is client:
+                            self.broker = None
+        return {"reason_code": "transport_lost"}
+
+    def attach_ui(self) -> None:
+        self._ui_attached = True
+        if self.broker is not None:
+            self._broker_call("attach_ui")
+        else:
+            self._broker_client()
+
+    def detach_ui(self) -> None:
+        self._ui_attached = False
+        if self.broker is not None:
+            self._broker_call("detach_ui")
+
+    def _broker_merge(self, data, *, view=None):
+        if data.get("backend") != "broker":
+            return data
+        if view is None:
+            view = self._broker_call("get_run", data["run_id"])
+        status = view.get("status")
+        if status is None:
+            data.update(can_steer_live=False, active_turn_id=None, transport_state="lost", pending_question=None)
+            if data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
+                data["next_action"] = "reconcile"
+            return data
+        active = status not in codex_recovery.TERMINAL_RUN_STATUSES
+        telemetry = view.get("telemetry") or {}
+        recovery = view.get("recovery") or {}
+        pending = view.get("pending_questions") or []
+        plan = (telemetry.get("turn/plan/updated") or {}).get("plan")
+        data.update(status=status, ok=status == "done", session_id=view.get("thread_id"),
+                    active_turn_id=view.get("turn_id") if active else None, transport_state=view.get("transport"),
+                    control_seq=view.get("control_seq", 0), pending_question=_pending_question(pending[0]) if pending else None,
+                    can_steer_live=recovery.get("can_steer_live", False),
+                    live_diff_preview=_control_text((telemetry.get("turn/diff/updated") or {}).get("diff"), 8192),
+                    live_plan_preview=[{"step": _control_text(x.get("step"), 256), "status": _control_text(x.get("status"), 32)}
+                                       for x in (plan[:20] if isinstance(plan, list) else []) if isinstance(x, dict)])
+        if active:
+            data["next_action"] = recovery.get("next_action", "wait")
+        else:
+            result = view.get("result")
+            data.update(finished_at=view.get("finished_at"), result=result, reverse_handoff=view.get("reverse_handoff"),
+                        exit_code=0 if status in ("done", "partial", "blocked") else None,
+                        error=(view.get("reason_code") or "Codex turn failed.") if status == "error" else None,
+                        handoff_failure_reason=view.get("handoff_failure_reason"))
+            if isinstance(result, dict) and result.get("summary"):
+                data["work_digest"] = codex_run.truncate_text(result["summary"], 120)
+        return data
+
+    def _summary_recovery(self, data, **kwargs):
+        self._broker_merge(data)
+        restore = {key: data[key] for key in ("can_steer_live", "next_action") if key in data}
+        self._with_recovery(data, **kwargs)
+        if data.get("backend") == "broker" and data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
+            data.update(restore)
+        return data
 
     def _storage_write_error(self, detail: str) -> ValueError:
         return ValueError(
@@ -1030,7 +1172,7 @@ class RunManager:
         self._apply_cancellation(data, state.run_id)
         if persisted := self._load_persisted_state(state.run_id):
             data.update(_pin_fields(persisted))
-        return self._with_recovery(data, retention_hours=state.retention_hours) if include_recovery else data
+        return self._summary_recovery(data, retention_hours=state.retention_hours) if include_recovery else self._broker_merge(data)
 
     def _retention_hours(self) -> int:
         wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
@@ -1086,7 +1228,7 @@ class RunManager:
         if not codex_telemetry._regular_path(path, stat.S_ISREG):
             return None
         data = self._load_persisted_state(rid)
-        if not data or data.get("status") != "running":
+        if not data or data.get("status") != "running" or data.get("backend") == "broker":
             return data
         with self._lock:
             local = self._runs.get(rid)
@@ -1122,7 +1264,7 @@ class RunManager:
     def _has_running_worker(self, rid: str) -> bool:
         # Takes no RunState lock; the worker may hold that lock while waiting on lifecycle storage.
         state = self._runs.get(rid)
-        return bool(state and state.status == "running" and state.worker and state.worker.is_alive())
+        return bool(state and state.backend != "broker" and state.status == "running" and state.worker and state.worker.is_alive())
 
     def _maybe_prune_expired(self, *, force: bool = False) -> None:
         now = time.time()
@@ -1536,8 +1678,21 @@ class RunManager:
         path = self._run_file(run_id, "launch-spec.json")
         return codex_catalog._read_json_object(path, reject_symlink=True) or None
 
-    def _persistence(self, params, resolved, source_home, origin, *, home_id="default"):
+    def _persistence(self, params, resolved, source_home, origin, *, home_id="default", allow_oauth=False):
         config_mode = codex_run.resolve_config_mode(resolved["effective"]["config_mode"], False, True)
+        oauth_id = codex_oauth.OAUTH_PRIVATE_HOME_ID
+        requested = params.get("persist")
+        requested = "auto" if requested is None else requested
+        shared = requested is True and (resolved["wb_cfg"].get("mapping") or {}).get("subagent_storage_mode") == "shared"
+        if ((allow_oauth or home_id == oauth_id) and home_id in ("default", oauth_id) and config_mode == "isolated"
+                and (requested == "auto" or requested is True) and not shared
+                and resolved["effective"].get("provider") == "openai"
+                and codex_oauth.get_private_oauth_status(self.data_dir, source_home).get("ready")):
+            eligible, _ = codex_catalog.can_use_private_codex_home(source_home, self.data_dir, cfg=resolved)
+            if home_id == oauth_id or not eligible:
+                return {"persist_requested": requested, "persist_effective": True, "codex_home_mode": "private",
+                        "runtime_home": codex_catalog.get_private_codex_home_by_id(self.data_dir, oauth_id),
+                        "home_id": oauth_id, "persist_fallback_reason": None}
         return codex_recovery.resolve_persistence_policy(
             params.get("persist"), {**resolved, "config_mode": config_mode}, source_home, self.data_dir,
             origin, home_id=home_id, env=os.environ,
@@ -1590,6 +1745,48 @@ class RunManager:
         if any(params.get(key) for key in ("images", "context_files", "acceptance_criteria", "non_goals")):
             raise ValueError("Native review does not accept attachments or custom instructions.")
 
+    @staticmethod
+    def _git_head(cwd: Path) -> str | None:
+        try:
+            result = codex_run.run_git(cwd, ["rev-parse", "--verify", "HEAD"])
+        except (OSError, subprocess.SubprocessError):
+            return None
+        oid = result.stdout.strip()
+        return oid if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) else None
+
+    def _fork_source(self, groups, run_id, *, reply_token, cwd, home_mode, runtime_home):
+        _, group = self._group_for_run(groups, run_id)
+        if not self._reply_authorized(group, reply_token):
+            raise ValueError("fork_scope_mismatch: Cannot verify ownership of the source run.")
+        source = self._get_summary(run_id)
+        spec = self._read_launch_spec(run_id) or {}
+        broker = spec.get("backend") == "broker"
+        if (source.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES or source.get("expired")
+                or source.get("status") == "expired" or source.get("mode") != "read-only"
+                or not source.get("persist_effective") or self._has_running_worker(run_id)):
+            raise ValueError("fork_invalid_source: Requires a completed persistent read-only source.")
+        if not broker and group.get("head_run_id") != run_id:
+            raise ValueError("fork_stale_head: exec can only fork the current thread head.")
+        if home_mode != spec.get("codex_home_mode") or str(runtime_home.resolve()) != spec.get("codex_home_path"):
+            raise ValueError("fork_trust_mismatch: Source and target must use the same Codex home.")
+        if not isinstance(spec.get("cwd"), str) or Path(spec["cwd"]).resolve() != cwd.resolve():
+            raise ValueError("fork_workspace_mismatch: Source and target must use the same working directory.")
+        expected = spec.get("git_head_oid") or (spec.get("worktree") or {}).get("base_oid")
+        try:
+            clean = codex_run.run_git(cwd, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("fork_dirty_baseline: Cannot verify a clean Git baseline.") from None
+        if not expected or self._git_head(cwd) != expected or clean.returncode or clean.stdout.strip():
+            raise ValueError("fork_dirty_baseline: Requires a clean worktree at the recorded source HEAD.")
+        sid = codex_run.normalize_session_uuid(source.get("session_id"))
+        turn_id = None
+        if broker:
+            view = self._broker_call("get_run", run_id)
+            turn_id = view.get("turn_id")
+            if not turn_id or view.get("thread_id") != sid or view.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
+                raise ValueError("fork_unavailable: Cannot verify the completed broker turn.")
+        return sid, turn_id, broker
+
     def start_run(
         self, params: dict[str, Any], *, bypass_enabled_check: bool = False,
         transition: dict[str, Any] | None = None,
@@ -1610,6 +1807,10 @@ class RunManager:
 
         review_target = params.get("review_target")
         native_review = "review_target" in params
+        fork_from = self._validate_run_id(params["fork_from_run_id"]) if "fork_from_run_id" in params else None
+        if fork_from and (transition or params.get("origin") == "user" or params.get("mode") == "write"
+                          or any(key in params for key in ("review_target", "session_id", "worktree"))):
+            raise ValueError("fork_from_run_id requires a new read-only agent task in the source worktree.")
         raw_prompt = params.get("prompt")
         if native_review:
             self._validate_review_arguments(params)
@@ -1621,6 +1822,8 @@ class RunManager:
         mode_str = str(mode_arg).strip() if isinstance(mode_arg, str) and mode_arg.strip() else None
         if mode_str and mode_str not in ("write", "read-only"):
             raise ValueError("'mode' must be 'write' or 'read-only'.")
+        if fork_from:
+            mode_str = "read-only"
         if native_review:
             if mode_str == "write":
                 raise ValueError("review_target requires read-only mode.")
@@ -1705,11 +1908,32 @@ class RunManager:
             raise ValueError(f"Working directory does not exist: {initial_cwd}")
 
         policy = transition.get("policy", frozen) if transition else None
+        broker_compatible = (not native_review and not search and not add_dir
+                             and resolved["effective"].get("config_mode") == "isolated")
         persistence = self._persistence(params, resolved, codex_home, origin,
-                                        home_id=(policy or {}).get("home_id") or "default")
+                                        home_id=(policy or {}).get("home_id") or "default", allow_oauth=broker_compatible)
         persist = persistence["persist_effective"]
         home_mode, runtime_home = persistence["codex_home_mode"], persistence["runtime_home"]
         home_id, persist_reason = persistence["home_id"], persistence["persist_fallback_reason"]
+        fork_session, fork_turn, broker_fork = None, None, False
+        if fork_from:
+            fork_session, fork_turn, broker_fork = self._fork_source(
+                self._read_groups(), fork_from, reply_token=params.get("reply_token"), cwd=initial_cwd,
+                home_mode=home_mode, runtime_home=runtime_home,
+            )
+            if not persist:
+                raise ValueError("fork_from_run_id requires persistence.")
+        require_broker = broker_fork or bool(transition and transition.get("backend") == "broker")
+        oauth = home_id == codex_oauth.OAUTH_PRIVATE_HOME_ID
+        managed = (broker_compatible and home_mode == "private" and (not fork_from or broker_fork)
+                   and (require_broker or self.broker is not None or self.enable_broker or oauth)
+                   and self._broker_client(start=True) is not None)
+        if require_broker and not managed:
+            raise ValueError("broker_unavailable: Cannot resume or fork the managed thread safely.")
+        if oauth and not managed:
+            persistence = self._persistence(params, resolved, codex_home, origin)
+            persist, home_mode, runtime_home = (persistence[k] for k in ("persist_effective", "codex_home_mode", "runtime_home"))
+            home_id, persist_reason = persistence["home_id"], persistence["persist_fallback_reason"]
         codex_bin = codex_run.find_codex_bin()
         run_id = transition["run_id"] if transition else f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         run_dir = self.runs_dir / self._validate_run_id(run_id)
@@ -1733,6 +1957,7 @@ class RunManager:
                 cli_mode=mode_str, cli_config_mode=cfg_mode_str, persist=persist, raw=raw, search=search,
                 add_dir=add_dir, check_git=check_git, resolved_config=resolved,
                 resume_session_id=resume_sid_str, review_target=review_target,
+                **({"fork_session_id": fork_session} if fork_session and not broker_fork else {}),
                 handoff_images=batch["images"] if batch else (),
             )
 
@@ -1761,8 +1986,9 @@ class RunManager:
                         self.data_dir, codex_home, home_id=home_id,
                     )
                 except (OSError, ValueError) as exc:
-                    if persistence["persist_requested"] is True or resume_sid_str:
+                    if persistence["persist_requested"] is True or resume_sid_str or fork_from:
                         raise ValueError("Cannot initialize the required private CODEX_HOME.") from exc
+                    managed = False
                     persist_reason = "Could not initialize the private CODEX_HOME."
                     persist, home_mode, runtime_home, home_id = False, "temporary", codex_home, None
                     cmd, meta = build(cwd, check_git=not wants_worktree)
@@ -1886,17 +2112,24 @@ class RunManager:
                 warnings=warnings,
                 timeout_sec=timeout,
                 idle_timeout_sec=idle_timeout,
+                backend="broker" if managed else "exec", forked_from_run_id=fork_from,
                 owner_instance_id=self.owner_instance_id,
                 owner_pid=self.owner_pid,
                 owner_process_create_time=self.owner_process_create_time,
                 log_file=str(log_file),
                 output_file=str(output_file),
             )
-            state.worker = threading.Thread(
-                target=self._execute_worker,
-                args=(state, cmd, log_file, output_file, timeout, None if native_review else effective_prompt),
-                daemon=True,
-            )
+            if managed:
+                state.worker = threading.Thread(
+                    target=self._execute_broker, args=(state, codex_bin, resolved, runtime_home, batch, fork_session,
+                                                       fork_turn, profile_env_set), daemon=True,
+                )
+            else:
+                state.worker = threading.Thread(
+                    target=self._execute_worker,
+                    args=(state, cmd, log_file, output_file, timeout, None if native_review else effective_prompt),
+                    daemon=True,
+                )
             contract = {key: params[key] for key in (
                 "model", "provider", "effort", "preset", "mode", "config_mode", "persist", "search", "raw",
                 "timeout", "title", "role", "images", "worktree", "cloned_from_run_id",
@@ -1917,12 +2150,19 @@ class RunManager:
                 "images": state.images, "persist": persist, "codex_home_path": str(runtime_home), **persist_fields,
                 "handoff_batch_seq": batch_seq, "handoff_bytes_added": state.handoff_bytes_added,
                 "handoff_run_bytes": run_bytes, "review_target": state.review_target,
+                "backend": state.backend, "forked_from_run_id": fork_from,
+                "git_head_oid": self._git_head(cwd) if state.mode == "read-only" else None,
                 "policy_fingerprint": self._policy_fingerprint(
                     resolved, meta, cwd=cwd, search=search, add_dir=add_dir, home_mode=home_mode, home=runtime_home,
                 ),
             }
 
             def register_and_launch(groups):
+                if fork_from and self._fork_source(
+                    groups, fork_from, reply_token=params.get("reply_token"), cwd=cwd,
+                    home_mode=home_mode, runtime_home=runtime_home,
+                ) != (fork_session, fork_turn, broker_fork):
+                    raise ValueError("fork_source_changed: Source identity changed during launch.")
                 old_group = copy.deepcopy(groups.get(group_id))
                 group = groups.setdefault(group_id, {
                     "parent_session_id": parent_session_id, "parent_session_title": parent_session_title,
@@ -2046,6 +2286,107 @@ class RunManager:
         state.done_event.set()
         with self._any_done_cond:
             self._any_done_cond.notify_all()
+
+    def _execute_broker(self, state, codex_bin, resolved, home, batch, fork_session, fork_turn, profile_env):
+        """Mirror durable broker state for legacy history; never own the transport."""
+        run_dir = self._state_path(state.run_id).parent
+        try:
+            cwd = Path(state.cwd)
+            oauth = state.home_id == codex_oauth.OAUTH_PRIVATE_HOME_ID
+            config = copy.deepcopy(resolved)
+            if oauth:
+                # Never pass official OAuth credentials to a configured relay.
+                for key in ("base_cfg", "worker_cfg"):
+                    config[key].pop("model_providers", None)
+            instructions = codex_catalog.build_worker_developer_instructions(
+                resolved.get("worker_cfg") or {}, allow_nested=False, extra_instructions=resolved.get("preset_instructions"),
+            )
+            sandbox = "read-only" if state.mode == "read-only" else "workspace-write"
+            toml, credential_env, policy_hash = build_secret_free_app_server_config(
+                config, sandbox_mode=sandbox, extra_instructions=instructions,
+            )
+            if oauth:
+                toml = 'cli_auth_credentials_store = "file"\n' + toml
+                env = codex_oauth.private_oauth_env(home)
+            else:
+                env = codex_run.build_worker_env(codex_run.get_codex_home(self.codex_home), self.data_dir, cwd,
+                                                 runtime_codex_home=home, worktree=state.worktree)
+                env.update(profile_env or {})
+                env.update(credential_env)
+            env.pop("ANTIGRAVITY_SIDECAR_UI_TOKEN", None)
+            env["CODEX_HOME"] = str(home)
+            launcher = codex_run._codex_launcher(codex_bin)
+            cli = codex_run.probe_cli_capabilities(codex_bin, env=env)
+            generation = self._hash_payload(env)
+            if oauth:
+                info = (home / "auth.json").stat()
+                generation = self._hash_payload([generation, info.st_mtime_ns, info.st_ino])
+            images = [{**item, "path": item["staged_path"]} for item in (batch or {}).get("images", ())]
+            with codex_catalog._workbench_config_lock(self.data_dir):
+                codex_catalog._read_private_home_receipt(home, state.home_id)
+                if oauth and not codex_oauth.get_private_oauth_status(
+                    self.data_dir, codex_run.get_codex_home(self.codex_home)
+                ).get("ready"):
+                    raise ValueError("Private OAuth authorization is no longer ready.")
+                write_private_app_server_config(home, toml)
+                view = self._broker_call(
+                    "start_managed_turn", state.thread_group_id, run_id=state.run_id, cwd=cwd, run_dir=run_dir,
+                    cmd=[*launcher, "app-server", "--stdio"], env=env,
+                    pool_key=(state.home_id, generation, policy_hash, cli.get("version", ""), state.thread_group_id),
+                    thread_id=state.resume_session_id, fork_from_thread_id=fork_session, fork_last_turn_id=fork_turn,
+                    input_items=AppServerClient.build_user_inputs(state.prompt, staged_images=images),
+                    thread_options={"sandbox": sandbox, "model": state.model, "approval_policy": "never"},
+                    turn_options={"output_schema": None if state.raw else json.loads(codex_run.DEFAULT_SCHEMA.read_text(encoding="utf-8")),
+                                  "effort": state.effort, "model": state.model},
+                    artifact_registry=self.artifact_registry, initial_handoff_batch_seq=state.handoff_batch_seq,
+                    initial_handoff_bytes=state.handoff_run_bytes, worktree=state.worktree, timeout_sec=state.timeout_sec,
+                )
+            with state.lock:
+                state.launch_confirmed = bool(view.get("status") or view.get("reason_code") == "transport_lost")
+                state.launch_failed = not state.launch_confirmed
+                if state.launch_failed:
+                    state.status, state.error = "error", "The runtime broker rejected the managed launch."
+                    state.finished_at = time.time()
+                self._persist_state(state, force=True)
+        except (OSError, ValueError, RuntimeError, TypeError):
+            with state.lock:
+                state.launch_failed = not state.launch_confirmed
+                if state.launch_failed:
+                    state.status, state.error = "error", "Could not prepare the managed launch."
+                    state.finished_at = time.time()
+            view = {}
+        finally:
+            state.launch_event.set()
+        if state.launch_failed:
+            try:
+                self._persist_state(state, force=True)
+            except (OSError, ValueError):
+                pass
+            self._notify_done(state)
+            return
+        while not self._broker_stop.is_set():
+            with state.lock:
+                restored = self._broker_merge(state.to_summary_dict(), view=view)
+                for field in ("status", "session_id", "result", "exit_code", "error", "finished_at", "reverse_handoff", "handoff_failure_reason"):
+                    setattr(state, field, restored.get(field))
+                if state.finished_at is not None:
+                    state.duration_sec = round(max(0, state.finished_at - state.started_at), 2)
+                state.updated_at = time.time()
+                try:
+                    self._persist_state(state, force=True)
+                except (OSError, ValueError):
+                    pass
+                if state.status in codex_recovery.TERMINAL_RUN_STATUSES:
+                    break
+            if not self._broker_stop.wait(0.5):
+                view = self._broker_call("get_run", state.run_id)
+        if state.status in codex_recovery.TERMINAL_RUN_STATUSES:
+            self._notify_done(state)
+            self._record_group_session(state)
+            try:
+                self._append_ledger(state.to_summary_dict(), state.raw_image_paths)
+            except (OSError, ValueError):
+                pass
 
     def _execute_worker(
         self,
@@ -2610,14 +2951,88 @@ class RunManager:
             raise ValueError(f"Unknown run_id: {run_id}")
         persisted.pop("events", None)
         persisted.pop("seq", None)
-        return self._with_recovery(self._normalize_persisted_state(persisted, run_id))
+        return self._summary_recovery(self._normalize_persisted_state(persisted, run_id))
+
+    @staticmethod
+    def _control_cursors(value):
+        if not isinstance(value, dict) or any(not isinstance(key, str) or type(seq) is not int or seq < 0
+                                              for key, seq in value.items()):
+            raise ValueError("after_control_seq must map run identifiers to non-negative integers.")
+        return value
+
+    def _control_page(self, summaries, cursors, *, timeout=0, wait_mode="all"):
+        ids = list(dict.fromkeys(s["run_id"] for s in summaries if s.get("backend") == "broker"))[:128]
+        if not ids:
+            return {}
+        view = self._broker_call("wait_for_events", ids, timeout=timeout, wait_mode=wait_mode,
+                                 after_control_seq=cursors)
+        pages = view.get("control_events") or {}
+        return {"wake_reason": view.get("wake_reason"),
+                "control_events": {rid: [item for raw in events[:32] if (item := _control_event(raw))]
+                                   for rid, events in pages.items() if rid in cursors and isinstance(events, list)},
+                "has_more": view.get("has_more") is True, "cursor_expired": view.get("cursor_expired") is True}
+
+    def _scoped_cursors(self, summaries, cursors, reply_token, model_visible):
+        groups = self._read_groups() if model_visible and cursors else {}
+        return {r["run_id"]: cursors[r["run_id"]] for r in summaries if r["run_id"] in cursors
+                and (not model_visible or self._reply_authorized(groups.get(r.get("thread_group_id")), reply_token))}
+
+    def _control_run(self, run_id, expected_turn_id, request_id, expected_control_seq, *, actor, reply_token, **payload):
+        run_id = self._validate_run_id(run_id)
+        self._request_id(request_id)
+        if (not isinstance(expected_turn_id, str) or not expected_turn_id.strip()
+                or type(expected_control_seq) is not int or expected_control_seq < 0):
+            raise ValueError("Provide expected_turn_id and a non-negative expected_control_seq.")
+        gid, group = self._group_for_run(self._read_groups(), run_id)
+        def reject(reason):
+            return {"run_id": run_id, "disposition": "rejected", "reason_code": reason}
+        if actor == "agent" and not self._reply_authorized(group, reply_token):
+            if group and group.get("origin") != "agent":
+                return reject("user_thread_forbidden")
+            return reject("session_scope_mismatch")
+        if not group or (self._read_launch_spec(run_id) or {}).get("backend") != "broker":
+            return reject("steer_unavailable")
+        if group.get("closed"):
+            return reject("closed")
+        if actor == "agent" and not codex_catalog.load_workbench_config(self.data_dir).get("enabled", True):
+            return reject("disabled")
+        method = "answer_pending_question" if "question_id" in payload else "steer_turn"
+        turn_key = "turn_id" if method == "answer_pending_question" else "expected_turn_id"
+        reply = self._broker_call(method, gid, run_id=run_id, request_id=request_id,
+                                  expected_control_seq=expected_control_seq, actor=actor,
+                                  **{turn_key: expected_turn_id}, **payload)
+        if "disposition" not in reply:
+            return {"run_id": run_id, "disposition": "unknown", "reason_code": "delivery_unknown"}
+        if "control_events" in reply:
+            reply["control_events"] = [item for raw in reply["control_events"][:32] if (item := _control_event(raw))]
+        return reply
+
+    def steer_run(self, run_id, expected_turn_id, request_id, expected_control_seq, *, prompt, images=(),
+                  context_files=(), actor="agent", reply_token=None):
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4096:
+            raise ValueError("prompt must be a non-empty string up to 4096 characters.")
+        if any(not isinstance(refs, (list, tuple)) or any(not isinstance(x, str) for x in refs)
+               for refs in (images, context_files)):
+            raise ValueError("images and context_files must be arrays of strings.")
+        return self._control_run(run_id, expected_turn_id, request_id, expected_control_seq, actor=actor,
+                                 reply_token=reply_token, prompt=prompt, images=images, context_files=context_files)
+
+    def answer_question(self, run_id, expected_turn_id, request_id, expected_control_seq, *, answer, actor="agent",
+                        reply_token=None):
+        if (not isinstance(answer, dict) or set(answer) != {"question_id", "answer_text"}
+                or not isinstance(answer["question_id"], str) or not 0 < len(answer["question_id"]) <= 128
+                or not isinstance(answer["answer_text"], str) or len(answer["answer_text"]) > 4096):
+            raise ValueError("answer requires question_id and answer_text.")
+        return self._control_run(run_id, expected_turn_id, request_id, expected_control_seq,
+                                 actor=actor, reply_token=reply_token, **answer)
 
     def wait_runs(
         self,
         run_ids: list[str],
         *,
         wait_mode: str = "all",
-        timeout: int = 120,
+        timeout: int = 120, after_control_seq: dict[str, int] | None = None,
+        reply_token: str | None = None, model_visible: bool = False,
     ) -> dict[str, Any]:
         """Wait for one or multiple runs (`all` or `any`), treating wait timeout as non-fatal."""
         if not run_ids:
@@ -2626,12 +3041,20 @@ class RunManager:
             raise ValueError("'wait_mode' must be 'all' or 'any'.")
 
         deadline = None if timeout <= 0 else (time.monotonic() + timeout)
+        cursors = self._control_cursors(after_control_seq) if after_control_seq is not None else {}
+        page = {}
+        terminal = codex_recovery.TERMINAL_RUN_STATUSES
         while True:
             summaries = [self._get_summary(rid) for rid in run_ids]
-            terminal = codex_recovery.TERMINAL_RUN_STATUSES
+            scoped = self._scoped_cursors(summaries, cursors, reply_token, model_visible)
+            if scoped and page.get("wake_reason") not in ("control_changed", "question_pending"):
+                page = self._control_page(summaries, scoped)
             finished_ids = [s["run_id"] for s in summaries if s.get("status") in terminal]
             still_running_ids = [s["run_id"] for s in summaries if s.get("status") not in terminal]
 
+            if page.get("wake_reason") in ("control_changed", "question_pending"):
+                timed_out = False
+                break
             if not still_running_ids:
                 timed_out = False
                 break
@@ -2647,6 +3070,17 @@ class RunManager:
             else:
                 wait_slice = 0.5
 
+            active = [r for r in summaries if r["run_id"] in still_running_ids]
+            if any(r.get("backend") == "broker" for r in active):
+                if all(r.get("backend") == "broker" for r in active) and len(active) <= 128:
+                    wait_slice = min(120, rem) if deadline is not None else 120
+                next_page = self._control_page(active, scoped, timeout=wait_slice,
+                                               wait_mode=wait_mode if after_control_seq is None else "any")
+                if next_page.get("wake_reason") in ("control_changed", "question_pending"):
+                    page = next_page
+                    continue
+                if next_page.get("wake_reason") not in (None, "broker_closing"):
+                    continue
             with self._any_done_cond:
                 in_mem_done = False
                 for rid in still_running_ids:
@@ -2657,8 +3091,14 @@ class RunManager:
                 if not in_mem_done:
                     self._any_done_cond.wait(timeout=wait_slice)
 
+        control = {} if after_control_seq is None else {
+            "control_events": page.get("control_events", {}), "has_more": page.get("has_more", False),
+            "cursor_expired": page.get("cursor_expired", False),
+            "wake_reason": page.get("wake_reason") if page.get("wake_reason") in ("control_changed", "question_pending")
+            else ("timeout" if timed_out else "terminal"),
+        }
         if len(run_ids) == 1:
-            single = dict(summaries[0])
+            single = {**summaries[0], **control}
             if timed_out:
                 single["wait_timed_out"] = True
                 single["still_running_ids"] = still_running_ids
@@ -2674,6 +3114,7 @@ class RunManager:
             "finished_ids": finished_ids,
             "still_running_ids": still_running_ids,
             "runs": summaries,
+            **control,
             **(
                 {
                     "note": (
@@ -2686,7 +3127,7 @@ class RunManager:
             ),
         }
 
-    def get_status(self, run_ids: list[str]) -> dict[str, Any]:
+    def get_status(self, run_ids: list[str], *, after_control_seq=None, reply_token=None, model_visible=False) -> dict[str, Any]:
         """Non-blocking status check for one or more runs."""
         items: list[dict[str, Any]] = []
         for rid in run_ids:
@@ -2700,11 +3141,16 @@ class RunManager:
 
         wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
         max_conc = int((wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5))
-        return {
-            "active_runs": self.active_count(),
-            "max_concurrent_runs": max_conc,
-            "runs": items,
-        }
+        extra = {}
+        if after_control_seq is not None:
+            scoped = self._scoped_cursors(items, self._control_cursors(after_control_seq), reply_token, model_visible)
+            page = self._control_page(items, scoped) if scoped else {}
+            reason = page.get("wake_reason")
+            extra = {"control_events": page.get("control_events", {}), "has_more": page.get("has_more", False),
+                     "cursor_expired": page.get("cursor_expired", False),
+                     "wake_reason": reason if reason in ("control_changed", "question_pending") else
+                     ("terminal" if items and all(r["status"] in codex_recovery.TERMINAL_RUN_STATUSES for r in items) else "timeout")}
+        return {"active_runs": self.active_count(), "max_concurrent_runs": max_conc, "runs": items, **extra}
 
     def _read_persisted_events(self, run_id: str) -> list[dict[str, Any]]:
         events_path = self._events_path(run_id)
@@ -2754,7 +3200,7 @@ class RunManager:
         persisted = self._load_persisted_state(run_id)
         if persisted is None:
             raise ValueError(f"Unknown run_id: {run_id}")
-        persisted = self._with_recovery(self._normalize_persisted_state(persisted, run_id))
+        persisted = self._summary_recovery(self._normalize_persisted_state(persisted, run_id))
         prompt_path = self._prompt_path(run_id)
         full_prompt: str | None = None
         if prompt_path.is_file():
@@ -2858,6 +3304,10 @@ class RunManager:
         run_id = self._validate_run_id(run_id)
         with self._lock:
             state = self._runs.get(run_id)
+        persisted = self._load_persisted_state(run_id) if state is None else None
+        if (state is not None and state.backend == "broker") or (persisted or {}).get("backend") == "broker":
+            view = self._broker_call("interrupt_turn", run_id)
+            return self._broker_merge(self._get_summary(run_id), view=view)
         if state is not None:
             return self._cancel_live_run(state)
 
@@ -2963,7 +3413,9 @@ class RunManager:
         """Stop new launches and terminate and reap active workers within a shared deadline."""
         with self._lock:
             self._shutting_down = True
-            states = list(self._runs.values())
+            states = [s for s in self._runs.values() if s.backend != "broker"]
+            mirrors = [s.worker for s in self._runs.values() if s.backend == "broker" and s.worker and s.worker.is_alive()]
+        self._broker_stop.set()
 
         def stop(state: RunState) -> None:
             try:
@@ -2976,7 +3428,7 @@ class RunManager:
         stoppers = [threading.Thread(target=stop, args=(s,), daemon=True) for s in states if s.status == "running"]
         for thread in stoppers:
             thread.start()
-        for thread in [*stoppers, *workers]:
+        for thread in [*stoppers, *workers, *mirrors]:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def close_runs(
@@ -3034,6 +3486,11 @@ class RunManager:
             result["closed_group_ids"] = list(closing)
             return result
 
+    @staticmethod
+    def _run_is_active(data):
+        status = data.get("status")
+        return status == "running" or (data.get("backend") == "broker" and status not in codex_recovery.TERMINAL_RUN_STATUSES)
+
     def _close_run_states(self, targets: list[str], closed_by: str, now: float) -> dict[str, Any]:
         retention_hours = self._retention_hours()
         skipped_running_ids: list[str] = []
@@ -3043,7 +3500,7 @@ class RunManager:
                 state = self._runs.get(rid)
             if state is not None:
                 with state.lock:
-                    if state.status == "running":
+                    if self._run_is_active(self._broker_merge(state.to_summary_dict())):
                         skipped_running_ids.append(rid)
                         continue
                     state.closed = True
@@ -3057,7 +3514,7 @@ class RunManager:
                 if persisted is None:
                     continue
                 persisted = self._normalize_persisted_state(persisted, rid)
-                if persisted.get("status") == "running":
+                if self._run_is_active(self._broker_merge(persisted)):
                     skipped_running_ids.append(rid)
                     continue
                 persisted["closed"] = True
@@ -3168,6 +3625,9 @@ class RunManager:
             group = groups.get(summary.get("thread_group_id"))
             if not self._reply_authorized(group, reply_token):
                 summary = _apply_recovery(dict(summary), authorized=False)
+                if summary.get("backend") == "broker":
+                    for key in ("active_turn_id", "control_seq", "pending_question", "live_diff_preview", "live_plan_preview"):
+                        summary.pop(key, None)
                 if isinstance(summary.get("latest_event"), dict) and summary["latest_event"].get("kind") == "session":
                     summary["latest_event"] = None
             result.append(summary)
@@ -3342,7 +3802,8 @@ class RunManager:
         params.update(prompt=prompt, images=images, persist=spec.get("persist_requested", True),
                       context_files=context_files or [], acceptance_criteria=[], non_goals=[])
         transition = self._transition_data(groups, group_id, group, run_id, request_id, payload_hash)
-        transition.update(frozen=spec, session_id=codex_run.normalize_session_uuid(summary["session_id"]))
+        transition.update(frozen=spec, session_id=codex_run.normalize_session_uuid(summary["session_id"]),
+                          backend=spec.get("backend", "exec"))
         try:
             state = self.start_run(params, bypass_enabled_check=not model_visible and spec["origin"] == "user",
                                    transition=transition)
@@ -3517,7 +3978,7 @@ class RunManager:
                 data = self._reconcile_dead_persisted_run(turn_id)
                 if not data:
                     raise ValueError(f"Cannot verify run state: {turn_id!r}")
-                if data.get("status") == "running":
+                if self._run_is_active(self._broker_merge(data)):
                     raise ValueError("Cannot destroy a running task; stop it first.")
                 summaries[turn_id] = data
             if not summaries:
@@ -3545,7 +4006,7 @@ class RunManager:
     def _apply_group_closure(self, runs, retention_hours):
         groups = self._read_groups()
         for run in runs:
-            self._with_recovery(run, groups=groups, retention_hours=retention_hours)
+            self._summary_recovery(run, groups=groups, retention_hours=retention_hours)
 
     def group_summaries(self, runs, *, model_visible=False, reply_token=None):
         groups = self._read_groups()
@@ -3756,7 +4217,39 @@ _REPLY_SCHEMA = {
                    "context_files": {"type": "array", "items": {"type": "string"}}},
 }
 
+_CURSOR_SCHEMA = {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+_STEER_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["run_id", "expected_turn_id", "request_id", "expected_control_seq"],
+    "oneOf": [{"required": ["prompt"], "not": {"required": ["answer"]}}, {"required": ["answer"],
+               "not": {"anyOf": [{"required": [key]} for key in ("images", "context_files")]}}],
+    "properties": {
+        "run_id": {"type": "string", "minLength": 1}, "expected_turn_id": {"type": "string", "minLength": 1},
+        "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "expected_control_seq": {"type": "integer", "minimum": 0},
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "images": {"type": "array", "items": {"type": "string"}},
+        "context_files": {"type": "array", "items": {"type": "string"}},
+        "answer": {"type": "object", "additionalProperties": False, "required": ["question_id", "answer_text"],
+                   "properties": {"question_id": {"type": "string"}, "answer_text": {"type": "string"}}},
+        "reply_token": {"type": "string"},
+    },
+}
+_OAUTH_DEVICE_SCHEMA = {"type": "object", "additionalProperties": False, "properties": {"device_auth": {"type": "boolean"}}}
+
 TOOLS_DEF: list[dict[str, Any]] = [
+    {"name": "steer_codex_task", "description": "Steer the active turn or answer its pending question.", "inputSchema": _STEER_SCHEMA},
+    {"name": "steer_run", "description": "Supplement a live turn as the user.", "inputSchema": _STEER_SCHEMA,
+     "_meta": {"ui": {"visibility": ["app"]}}},
+    *[{"name": name, "description": description,
+       "inputSchema": _OAUTH_DEVICE_SCHEMA if name == "start_private_oauth_login" else
+       {"type": "object", "additionalProperties": False, "properties": {}}, "_meta": {"ui": {"visibility": ["app"]}}}
+      for name, description in (
+          ("start_private_oauth_login", "Start official Codex login in isolated plugin storage."),
+          ("get_private_oauth_status", "Get isolated login progress and verification status."),
+          ("cancel_private_oauth_login", "Cancel the isolated login attempt."),
+          ("logout_private_oauth", "Remove only plugin-owned OAuth credentials."),
+      )],
     {
         "name": "reply_codex_task", "title": "Reply to Codex Worker",
         "description": "Resume the current turn of a plugin-owned agent thread without changing its launch policy.",
@@ -3791,12 +4284,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "list_codex_models",
         "title": "List Codex Models & Presets",
-        "description": (
-            "Discover visible (visibility != 'hide') Codex models (from custom_models, "
-            "model_catalog_json, models_cache.json, and config.toml), redacted providers, "
-            "effective defaults, role presets, and excluded_models. Always call before guessing "
-            "unfamiliar model slugs or efforts."
-        ),
+        "description": "List visible models, redacted providers, presets, and defaults before selecting a model.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -3810,18 +4298,14 @@ TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "start_codex_task",
         "title": "Start Codex Worker",
-        "description": (
-            "Start a bounded OpenAI Codex CLI worker asynchronously with whitelist config isolation "
-            "(no inline chat card; call open_codex_panel to open/update live progress in the right side pane). "
-            "Pass context_files, acceptance_criteria, and non_goals for self-contained business context. "
-            "Supports model, provider, extended effort, role preset, and git worktree isolation. Returns run_id immediately."
-        ),
+        "description": "Start an isolated Codex task asynchronously. Supply references, acceptance criteria, and boundaries; open the panel separately.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "oneOf": [{"required": ["prompt"]}, {"required": ["review_target"]}],
             "properties": {
                 "reply_token": _REPLY_TOKEN_SCHEMA,
+                "fork_from_run_id": {"type": "string", "description": "Fork an owned completed read-only run at a clean Git baseline."},
                 "review_target": {"type": "object", "additionalProperties": False, "required": ["kind"],
                                   "properties": {"kind": {"enum": ["uncommitted", "base", "commit"]},
                                                  "ref": {"type": "string"}, "sha": {"type": "string"}},
@@ -3836,19 +4320,19 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "acceptance_criteria": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional concrete acceptance criteria the worker must satisfy and verify.",
+                    "description": "Concrete verifiable acceptance criteria.",
                 },
                 "non_goals": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional explicit boundaries and out-of-scope items not to alter.",
+                    "description": "Explicit scope boundaries.",
                 },
                 "mode": {"type": "string", "enum": ["write", "read-only"], "description": "Sandbox policy."},
                 "config_mode": {"type": "string", "enum": ["isolated", "profile", "inherit"], "description": "Config isolation mode."},
                 "model": {"type": "string", "description": "Optional Codex model slug override."},
                 "provider": {"type": "string", "description": "Optional model_provider override."},
                 "effort": {"type": "string", "description": "Reasoning effort (none/minimal/low/medium/high/xhigh/max/ultra or catalog level)."},
-                "preset": {"type": "string", "description": "Optional role preset (explore/coding/frontend/review/debug/fast or custom)."},
+                "preset": {"type": "string", "description": "Built-in or custom role preset."},
                 "worktree": {"type": "string", "description": "Optional Git worktree name for isolated branch execution."},
                 "persist": {"anyOf": [{"type": "boolean"}, {"const": "auto"}], "default": "auto",
                             "description": "Auto uses eligible private storage or a temporary session, never shared."},
@@ -3861,27 +4345,25 @@ TOOLS_DEF: list[dict[str, Any]] = [
                     "type": "integer",
                     "default": 0,
                     "minimum": 0,
-                    "description": "Worker wall-clock timeout in seconds. 0 means unlimited; live health, stall and loop detection plus manual stop remain available. If omitted, uses the workbench setting.",
+                    "description": "Wall-clock seconds; 0 is unlimited. Omitted uses workbench setting.",
                 },
                 "title": {"type": "string", "description": "Optional short task title for panel/history display."},
-                "role": {"type": "string", "description": "Optional subagent role label (e.g. '只读探索', '代码实现', '独立审查')."},
+                "role": {"type": "string", "description": "Worker role label."},
                 "conversation_id": {"type": "string", "description": "Optional parent Antigravity conversation ID for history grouping."},
-                "conversation_title": {"type": "string", "description": "Optional parent Antigravity conversation title."},
+                "conversation_title": {"type": "string", "description": "Parent conversation title."},
             },
         },
     },
     {
         "name": "wait_codex_task",
         "title": "Wait for Codex Worker(s)",
-        "description": (
-            "Wait for one run_id or multiple run_ids to finish (wait_mode='all' or 'any' for rolling verification). "
-            "Returns wait_timed_out=true while still running instead of treating wait timeout as failure."
-        ),
+        "description": "Wait for all or any run, or a control change with a cursor. Timeout is not failure.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
                 "reply_token": _REPLY_TOKEN_SCHEMA,
+                "after_control_seq": _CURSOR_SCHEMA,
                 "run_id": {"type": "string", "description": "Single run_id to wait on."},
                 "run_ids": {"type": "array", "items": {"type": "string"}, "description": "Multiple run_ids for parallel rolling wait."},
                 "wait_mode": {"type": "string", "enum": ["all", "any"], "default": "all"},
@@ -3890,7 +4372,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
                     "default": 120,
                     "minimum": 1,
                     "maximum": 120,
-                    "description": "Max wait seconds per poll call (default 120, capped at 120s to avoid MCP transport timeout; if wait_timed_out=true, call wait_codex_task again instead of re-spawning).",
+                    "description": "Wait seconds; on timeout keep tracking, do not re-spawn.",
                 },
             },
         },
@@ -3898,12 +4380,13 @@ TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "get_codex_task_status",
         "title": "Get Codex Task Status",
-        "description": "Non-blocking status check for one or more Codex runs (returns status, requested/effective/observed model, latest step, tokens, active slot count).",
+        "description": "Read run status, model, progress, usage, and slots without blocking.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
                 "reply_token": _REPLY_TOKEN_SCHEMA,
+                "after_control_seq": _CURSOR_SCHEMA,
                 "run_id": {"type": "string"},
                 "run_ids": {"type": "array", "items": {"type": "string"}},
             },
@@ -3912,7 +4395,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "stop_codex_task",
         "title": "Stop Codex Task",
-        "description": "Terminate a running Codex worker and its full child process tree.",
+        "description": "Interrupt a live turn or terminate an exec worker tree.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -3923,10 +4406,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "close_codex_task",
         "title": "Close Codex Task(s)",
-        "description": (
-            "Archive finished Codex task(s) from the active workbench monitor "
-            "(cannot close running tasks; call stop_codex_task first)."
-        ),
+        "description": "Archive finished tasks. Stop active tasks first.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -3941,11 +4421,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "open_codex_panel",
         "title": "Agy Codex",
-        "description": (
-            "Open or update the Agy Codex 4-tab workbench (Subagents Monitor, History, Usage Stats, Models & Config) "
-            "in the right side pane (aux_pane) instead of inline in chat. Call right after start_codex_task "
-            "with tab='subagents' and run_id (and optional conversation_id) to focus live execution scoped to the current conversation."
-        ),
+        "description": "Open the scoped workbench in the right pane; pass the run_id to focus it.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -3953,7 +4429,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "reply_token": _REPLY_TOKEN_SCHEMA,
                 "tab": {"type": "string", "enum": ["subagents", "history", "stats", "models"], "default": "subagents"},
                 "run_id": {"type": "string", "description": "Optional run_id to focus initially."},
-                "conversation_id": {"type": "string", "description": "Optional parent Antigravity conversation ID to isolate the Active Monitor to this conversation."},
+                "conversation_id": {"type": "string", "description": "Scope Active Monitor to this conversation."},
             },
         },
         "_meta": {
@@ -4367,6 +4843,8 @@ class McpServer:
             elif method == "tools/call":
                 name = str(params.get("name") or "")
                 arguments = params.get("arguments") or {}
+                if name in _SIDECAR_PRIVATE_TOOLS:
+                    raise ValueError("This tool requires the authenticated Sidecar UI.")
                 result = self._call_tool(name, arguments)
             elif method == "resources/list":
                 result = {
@@ -4435,6 +4913,33 @@ class McpServer:
             schema = next(tool["inputSchema"] for tool in TOOLS_DEF if tool["name"] == name)
             if unexpected := arguments.keys() - schema["properties"].keys():
                 raise ValueError(f"Unexpected argument(s): {', '.join(sorted(unexpected))}")
+        if name in ("steer_codex_task", "steer_run"):
+            if arguments.keys() - _STEER_SCHEMA["properties"].keys():
+                raise ValueError("Unexpected steer argument.")
+            has_answer, has_prompt = "answer" in arguments, "prompt" in arguments
+            if has_answer == has_prompt or has_answer and any(key in arguments for key in ("images", "context_files")):
+                raise ValueError("Provide either prompt with optional attachments or answer alone.")
+            base = {key: arguments.get(key) for key in _STEER_SCHEMA["required"]}
+            auth = {"actor": "agent" if name == "steer_codex_task" else "user", "reply_token": arguments.get("reply_token")}
+            if has_answer:
+                return self._tool_ok(self.manager.answer_question(**base, **auth, answer=arguments["answer"]))
+            return self._tool_ok(self.manager.steer_run(**base, **auth, prompt=arguments["prompt"],
+                                                        images=arguments.get("images", ()), context_files=arguments.get("context_files", ())))
+        if name in _SIDECAR_PRIVATE_TOOLS:
+            self.manager._require_writable_storage()
+            if name == "start_private_oauth_login":
+                if arguments.keys() - {"device_auth"}:
+                    raise ValueError("Unexpected private login argument.")
+                return self._tool_ok(codex_oauth.start_private_oauth_login(ddir, chome, **arguments), text="Private Codex login status updated.")
+            if arguments:
+                raise ValueError("This private OAuth route takes no arguments.")
+            if name == "get_private_oauth_status":
+                payload = codex_oauth.get_private_oauth_status(ddir, chome)
+            elif name == "cancel_private_oauth_login":
+                payload = codex_oauth.cancel_private_oauth_login(ddir)
+            else:
+                payload = codex_oauth.logout_private_oauth(ddir)
+            return self._tool_ok(payload, text="Private Codex OAuth status updated.")
         if name == "reply_codex_task":
             return self._tool_ok(self.manager.reply_run(arguments.get("run_id"), arguments.get("prompt"),
                                                         arguments.get("request_id"), arguments.get("images"),
@@ -4457,6 +4962,8 @@ class McpServer:
                 brief += _SIDECAR_CAPSULE_HINT
             return self._tool_ok(payload, text=brief)
         if name == "start_codex_task":
+            if "fork_from_run_id" in arguments and "session_id" in arguments:
+                raise ValueError("fork_from_run_id cannot be combined with session_id.")
             if "review_target" in arguments:
                 self.manager._validate_review_arguments(arguments)
             if "session_id" in arguments:
@@ -4488,8 +4995,11 @@ class McpServer:
             raw_timeout = arguments.get("timeout")
             req_timeout = 120 if raw_timeout is None else int(raw_timeout)
             clamped = max(1, min(120, req_timeout))
-            payload = self.manager.wait_runs(run_ids, wait_mode=wait_mode, timeout=clamped)
             token = arguments.get("reply_token")
+            cursor = self.manager._control_cursors(arguments["after_control_seq"]) if "after_control_seq" in arguments else None
+            payload = self.manager.wait_runs(run_ids, wait_mode=wait_mode, timeout=clamped,
+                                             **({"after_control_seq": cursor, "reply_token": token, "model_visible": True}
+                                                if cursor is not None else {}))
             if "runs" in payload:
                 payload["runs"] = self.manager.redact_model_recovery(payload["runs"], reply_token=token)
             else:
@@ -4503,7 +5013,9 @@ class McpServer:
             if not run_ids:
                 all_runs = self.manager.list_runs(limit=10)
                 run_ids = [r["run_id"] for r in all_runs if r.get("status") == "running"]
-            payload = self.manager.get_status(run_ids)
+            cursor = self.manager._control_cursors(arguments["after_control_seq"]) if "after_control_seq" in arguments else None
+            payload = self.manager.get_status(run_ids, **({"after_control_seq": cursor,
+                "reply_token": arguments.get("reply_token"), "model_visible": True} if cursor is not None else {}))
             payload["runs"] = self.manager.redact_model_recovery(payload["runs"], reply_token=arguments.get("reply_token"))
             return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=False))
 
@@ -4511,6 +5023,11 @@ class McpServer:
             run_id = str(arguments.get("run_id") or "").strip()
             if not run_id:
                 raise ValueError("'run_id' is required.")
+            current = self.manager._get_summary(run_id)
+            if current.get("backend") == "broker":
+                _, group = self.manager._group_for_run(self.manager._read_groups(), run_id)
+                if not self.manager._reply_authorized(group, arguments.get("reply_token")):
+                    return self._tool_ok({"run_id": run_id, "ok": False, "reason_code": "session_scope_mismatch"})
             self.manager.cancel_run(run_id)
             res, = self.manager.redact_model_recovery([self.manager._get_summary(run_id)], reply_token=arguments.get("reply_token"))
             return self._tool_ok(res, text=format_stop_or_close_brief(res, action="stop"))
@@ -4965,6 +5482,7 @@ class McpServer:
                 chome, ddir, read_only=bool(self.manager.storage_error),
             ),
             **self.manager.persistence_meta(chome, disc["workbench_config"]),
+            "private_oauth": codex_oauth.get_private_oauth_status(ddir, chome).get("private_oauth"),
             **version_meta, "plugin_version": version_meta["disk_version"],
             "default_cwd": self.manager.infer_default_cwd(parent_session_id) if parent_session_id else "",
         }
@@ -5088,7 +5606,7 @@ def main() -> int:
                 pass
     args = parse_args()
     data_dir = codex_run.get_plugin_data_dir(args.data_dir)
-    manager = RunManager(data_dir=data_dir)
+    manager = RunManager(data_dir=data_dir, enable_broker=os.environ.get("AGY_CODEX_ENABLE_BROKER") == "1")
     manager._maybe_prune_expired()
     server = McpServer(manager=manager)
     serve_stdio(server, sys.stdin, sys.stdout)
