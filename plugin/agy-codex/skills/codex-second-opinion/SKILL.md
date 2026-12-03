@@ -13,15 +13,18 @@ description: >-
 
 - **开箱即用与开关尊重**：在 `enabled=true` 且 `intercept_native_subagents=true` 且本地 Codex CLI 已就绪时，独立只读审查与根因会诊子任务默认优先走 `agy-codex` MCP（`preset="review"` / `"adversarial-review"` / `"debug"`）；当用户或工具返回 Codex 子代理已暂停（`enabled=false`，或 `intercept_native_subagents=false` 且用户未指定 Codex）时，立刻改用 Antigravity 原生子 Agent 完成审查，不得强行绕过开关。
 - **合规默认模型优先沿用、Orchestrator 排除与身份如实汇报**：模型选择依次遵循「用户当轮指定 -> `preset.model` -> 工作台 `defaults.model` -> `~/.codex/config.toml` 合规默认模型」（符合 `exclude_orchestrator_models=true` 与 `excluded_models`，绝不选择 Orchestrator 编排类模型或已排除模型），有本地候选但未解析出合规默认模型时，先调用 `list_codex_models` 列给用户选定。若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。汇报模型时必须如实区分 `requested` / `effective` / `observed` 身份，缺失即报未知，禁止猜值。
-- **结构化传参、双超时分离与单卡监控**：调用 `start_codex_task`（保持默认 `timeout=0` 不限总时长）时传入可选参数 `title`、`role`、`conversation_id`、`conversation_title`、`context_files`、`acceptance_criteria`、`non_goals`；需要视觉证据时用 `images` 传本地 PNG/JPEG 路径列表。派发后调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)` 展示单张紧凑内联卡，随后用 `wait_codex_task(..., timeout=120)` 等待（不刷卡；`wait_timed_out=true` 不等于失败，若返回 `health="stalled"` 或 `"loop_warning"` 则结合 `health_reason` / `recent_errors` 决定继续等待或 `stop_codex_task`，禁止重复派发）。只要 `start_codex_task` 或 `show_codex_progress` 的返回结果包含 `sidecar://agy-codex/workbench/` 链接（或 `sidecar_ready=true`），必须在本次派发进度消息及最终回复的末尾独立一行输出 `[Open Agy Codex](sidecar://agy-codex/workbench/)` 胶囊按钮；未就绪时不输出该链接。
+- **结构化传参、发车不干等与单卡监控**：调用 `start_codex_task`（保持默认 `timeout=0` 不限总时长、`persist="auto"` 保障长审查断网可续）时传入可选参数 `title`、`role`、`conversation_id`、`conversation_title`、`context_files`、`acceptance_criteria`、`non_goals`；需要视觉证据时用 `images` 传本地 PNG/JPEG 路径列表。派发后调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)` 展示单张紧凑内联卡，主 Agent 可先推进不冲突的只读核查，需要结论时再用 `wait_codex_task(..., timeout=120)` 等待（不刷卡；`wait_timed_out=true` 不等于失败，若返回 `health="stalled"` 或 `"loop_warning"` 则结合 `health_reason` / `recent_errors` 决定继续等待或 `stop_codex_task`，禁止重复派发；若因断网报 `error` 且 `next_action="reply"`，优先用 `reply_codex_task` 原线程续跑）。只要 `start_codex_task` 或 `show_codex_progress` 的返回结果包含 `sidecar://agy-codex/workbench/` 链接（或 `sidecar_ready=true`），必须在本次派发进度消息及最终回复的末尾独立一行输出 `[Open Agy Codex](sidecar://agy-codex/workbench/)` 胶囊按钮；未就绪时不输出该链接。
 - **档位纪律与粒度**：常规合并前代码审查（`review`）使用 `medium` 或 `high`，仅将 `xhigh` 留给复杂疑难根因会诊（`debug`）；单次会诊聚焦 1 个有界问题域（2–5 分钟）。
 
-## 按审查目标选择预设
+## 按审查目标选择方式（原生 Git 速审 vs 反方深度审查）
 
-1. **合并前代码审查（`preset="review"`，默认 `read-only` + `medium`）**：
+1. **原生 Git 速审（`start_codex_task(..., review_target={kind:"uncommitted"|"base"|"commit", ...})`）**：
+   - 适合快速判断 **“这批 Git 差异引入了什么回归”**。直接传互斥参数 `review_target`（不混传自定义 `prompt`/`preset`/`mode="write"`/`session_id`），返回 `{kind:"review", target, verdict:"findings"|"no_findings"|"inconclusive", findings, summary, target_changed}`。
+2. **合并前代码审查（`preset="review"`，默认 `read-only` + `medium`）**：
    - 通过 `context_files` 传入 2–5 个待审核心文件/设计契约，`non_goals` 明确只读与不修改代码，`acceptance_criteria` 列出重点核查项（正确性、边界条件、安全与并发、测试覆盖），禁止只传 `"大厂级升级"` 或 `"全链路优化"` 这类空洞口号而不给具体验收规格。
-2. **反方对抗式审查（`preset="adversarial-review"`，严格 `read-only`，默认 `high`）**：独立寻找反证、隐藏缺陷、竞争条件和契约不符。要求区分已核实事实与假设，并给出每项发现的影响与具体核验方法。没有发现时列明所查范围与覆盖缺口；有发现但审查已完成时仍返回 `status="done"`。此预设不能与 `mode="write"` 同用。
-3. **疑难根因会诊（`preset="debug"`，默认 `read-only` + `xhigh`）**：
+3. **反方对抗式审查（`preset="adversarial-review"`，严格 `read-only`，默认 `high`）**：
+   - 适合判断 **“即使 diff 没碰，跨文件调用链、系统约束与并发边界是否仍成立”**。独立寻找反证、隐藏缺陷、竞争条件和契约不符。要求区分已核实事实与假设，并给出每项发现的影响与具体核验方法。没有发现时列明所查范围与覆盖缺口；有发现但审查已完成时仍返回 `status="done"`。此预设不能与 `mode="write"` 同用，也不与原生 `review_target` 自动串跑。
+4. **疑难根因会诊（`preset="debug"`，默认 `read-only` + `xhigh`）**：
    - 当主线排查陷入僵局或存在多个竞争假设时，把完整现象、复现命令、已排除假设、接口契约与 2–5 个关键锚点文件（`context_files`）交给推理强度更高的 Codex 模型做独立根因推演；若线索不足，应用编号裁决流程，不臆测结论。
 
 ## 分级、上下文交接与输出要求

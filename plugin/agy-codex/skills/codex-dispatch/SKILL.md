@@ -41,12 +41,12 @@ description: >-
 6. 可机检验收标准：<与 acceptance_criteria 一致的检查项及必跑测试/构建/静态检查命令；Windows 沙箱任务禁止要求 Codex 启动无头 msedge.exe/chrome.exe 做截图或渲染验证，真机渲染验收交由父级 browser 子代理完成>
 ```
 
-### 3. 启动、单卡监控与关闭归档
-1. 调用 `start_codex_task(prompt=..., cwd=..., preset=..., model=..., provider=..., effort=..., mode=..., title=..., role=..., conversation_id=..., conversation_title=..., context_files=[...], acceptance_criteria=[...], non_goals=[...], images=[...])`（保持默认 `timeout=0` 不限总时长，避免截断认真执行的长任务）立即拿到 `run_id`、`requested`、`effective` 与可能的 `warnings`（如档位自动降级或缺少业务上下文提醒）。`images` 接受本地 PNG/JPEG 路径列表，建议使用绝对路径；无视觉材料时省略。
+### 3. 启动、发车不干等、单卡监控与关闭归档
+1. 调用 `start_codex_task(prompt=..., cwd=..., preset=..., model=..., provider=..., effort=..., mode=..., persist="auto", title=..., role=..., conversation_id=..., conversation_title=..., context_files=[...], acceptance_criteria=[...], non_goals=[...], images=[...])`（保持默认 `timeout=0` 不限总时长、`persist="auto"` 为读写长任务自动启用 24h 私有存档以防断网丢进度）立即拿到 `run_id`、`requested`、`effective`、恢复能力位与可能的 `warnings`。`images` 支持本地 PNG/JPEG（不可变分批暂存）；外部产物通过可信登记 ID 安全只读交接，绝不用 `--add-dir` 放大写权。
 2. 派发后调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，用一张紧凑内联卡展示当前会话的任务，后续等待无需刷新。只要 `start_codex_task` 或 `show_codex_progress` 的返回结果包含 `sidecar://agy-codex/workbench/` 链接（或 `sidecar_ready=true`），必须在本次派发进度消息及最终回复的末尾独立一行输出 `[Open Agy Codex](sidecar://agy-codex/workbench/)` 胶囊按钮；未就绪时不输出该链接。
-3. 主 Agent 可先推进自己的只读分析或其他不冲突工作；在真正依赖结果时调用 `wait_codex_task(run_id=..., timeout=120)`（单次等待上限 120 秒以避开 MCP 传输超时，也可先用 `get_codex_task_status` 查看实时 `health` / `recent_errors` 探活）。
-4. **等待超时 ≠ 失败**：如果 `wait_codex_task` 返回 `wait_timed_out=true`，任务仍在运行中；若返回 `health="stalled"` 或 `"loop_warning"`，结合 `health_reason` / `recent_errors` 决定继续用 `get_codex_task_status` / `wait_codex_task` 跟踪或调用 `stop_codex_task(run_id)`，**禁止重复启动同一任务造成写冲突**。
-5. 待验收完成后，调用 `close_codex_task(run_id)` 退出活跃列表；批量清理时附带 `conversation_id`，避免影响其他会话。日志默认保留 24 小时，可在「历史对话」按 Antigravity 会话追溯。
+3. **发车不干等（非阻塞调度）**：拿到 `run_id` 后，只要主 Agent 自己还有不冲突的只读分析、文档查阅、浏览器核查或独立并行分支需要推进，就立刻继续推进，不要立刻进入 `wait_codex_task` 干等；直到真正依赖 Codex 产出时再调用 `wait_codex_task(run_id=..., timeout=120)`（单次等待上限 120 秒以避开 MCP 传输超时，期间也可用 `get_codex_task_status` 非阻塞查看 `latest_step` / `health` / `recent_errors`）。
+4. **等待超时 ≠ 失败，断网/报错先看 `next_action`**：如果 `wait_codex_task` 返回 `wait_timed_out=true`，任务仍在运行中；若返回 `health="stalled"` 或 `"loop_warning"`，结合 `health_reason` / `recent_errors` 决定继续用 `get_codex_task_status` / `wait_codex_task` 跟踪或调用 `stop_codex_task(run_id)`，**禁止重复启动同一任务造成写冲突**。若终态为 `error` / `cancelled` 且 `can_resume_next_turn=true`（`next_action="reply"`），先核对上轮已发生副作用，再用 `reply_codex_task` 在原线程续跑，避免重头再做。
+5. 待验收完成后，先查看反向交接的 `artifact_ref` 与真实观测变更清单，再调用 `close_codex_task(run_id)` 退出活跃列表；批量清理时附带 `conversation_id`，避免影响其他会话。日志默认保留 24 小时，可在「历史对话」按 Antigravity 会话追溯。
 
 `write` 模式默认以插件数据目录下的私有 `CODEX_HOME` 自动持久化，支持原线程续聊，不复制或链接个人 `auth.json`。若活动 Provider 只依赖个人 `auth.json` 或无法验证的 keyring，自动持久化会回退临时模式；需要共享个人 Codex 环境时，可在设置中显式切换 `mapping.subagent_storage_mode="shared"`。
 

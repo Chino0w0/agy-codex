@@ -242,6 +242,8 @@ class TestRoutingHook(unittest.TestCase):
             "结合 `health_reason` / `recent_errors` 决定继续",
             "stop_codex_task",
             "禁止重复",
+            "发车不干等",
+            "next_action=\"reply\"",
             "[SINGLE-PASS PRECHECK]",
             "close_codex_task",
         )
