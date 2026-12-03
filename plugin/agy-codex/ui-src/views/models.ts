@@ -149,6 +149,7 @@ export interface ModelsViewState {
   cliStarting: boolean;
   cliConfirmOpen: boolean;
   doctorBusy: boolean;
+  privateOAuthBusy: boolean;
   probingModel: string | null;
   batchProgress: { done: number; total: number; stopping: boolean } | null;
 }
@@ -175,6 +176,39 @@ function probeBadge(model: CatalogModel): string {
     return `<span class="badge badge-ok" title="${escapeHtml(tip)}">已验证${latency}</span>`;
   }
   return probe?.status === "failed" ? `<span class="badge badge-err">不可用</span>` : `<span class="badge">未检测</span>`;
+}
+
+function privateOAuthLoginUrl(value?: string | null): string | null {
+  if (!value || !/^https:\/\//i.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function renderPrivateOAuthCard(data: WorkbenchPayload, busy: boolean): string {
+  const oauth = data.private_oauth !== undefined ? data.private_oauth : data.workbench_config.private_oauth;
+  const state = oauth?.state;
+  const eligible = data.private_eligible ?? data.private_persist_eligible;
+  const reason = data.private_persist_reason;
+  const personalOnly = eligible === false && (reason ? /oauth|auth\.json/i.test(reason) : data.private_eligible === false);
+  if (!personalOnly && state !== "running" && state !== "ready" && state !== "error") return "";
+  const disabled = busy ? " disabled" : "";
+  const action = (tool: string, label: string, primary = false) =>
+    `<button type="button" class="btn btn-sm${primary ? " btn-primary" : ""}" data-private-oauth-action="${tool}"${disabled}>${label}</button>`;
+  const link = state === "running" ? privateOAuthLoginUrl(oauth?.login_url) : null;
+  const message = state === "error" ? oauth?.last_error || oauth?.message : state === "running" ? oauth?.message : null;
+  return `<section class="section-card s-card private-oauth-card" aria-label="私有独立登录" aria-busy="${busy}">
+    <div class="section-title section-card-head"><span>${state === "ready" ? "私有独立登录已就绪" : "私有独立登录（解锁实时插话与断线重连）"}</span>
+      ${state === "running" ? '<span class="badge badge-warn">登录中</span>' : ""}</div>
+    ${message ? `<div class="trace-muted" role="status">${escapeHtml(message)}</div>` : ""}
+    ${state === "ready" || state === "running" ? "" : '<div class="trace-muted">不会复制个人 auth.json；取消登录不影响默认执行。</div>'}
+    <div class="section-actions">${state === "ready" ? action("logout_private_oauth", "退出私有登录")
+      : state === "running" ? `${link ? `<a class="btn btn-sm" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">打开登录链接</a>` : ""}${action("get_private_oauth_status", "刷新状态")}${action("cancel_private_oauth_login", "取消登录")}`
+      : action("start_private_oauth_login", "为插件独立登录", true)}</div>
+  </section>`;
 }
 
 export function renderModelsView(st: ModelsViewState): string {
@@ -628,6 +662,7 @@ export function renderModelsView(st: ModelsViewState): string {
   return `<div class="scroll-y custom-scroll config-view-root"${st.saving ? " inert" : ""}>
     <div class="page-stack">
       ${cliCard}
+      ${renderPrivateOAuthCard(d, st.privateOAuthBusy)}
       ${feedbackHtml}
       ${switchCardHtml}
       ${defaultsCardHtml}

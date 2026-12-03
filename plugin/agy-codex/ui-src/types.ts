@@ -121,12 +121,39 @@ interface RunMetrics {
   total_duration_sec?: number | null;
 }
 
+export interface ControlEvent {
+  seq: number;
+  actor: "agent" | "user" | string;
+  kind: string;
+  disposition: "accepted" | "rejected" | "unknown" | string;
+  reason_code?: string | null;
+  summary?: string;
+  ts?: number;
+}
+
+export interface PrivateOAuthState {
+  ready?: boolean;
+  state?: "idle" | "running" | "ready" | "error" | "cancelled";
+  last_error?: string | null;
+  login_url?: string | null;
+  message?: string | null;
+  home_id?: string | null;
+}
+
 export interface RunSnapshot extends RunLifecycle, RunMetrics {
   run_id: string;
   source?: "mcp" | "cli";
   origin?: "agent" | "user";
   raw?: boolean;
   status: "running" | "done" | "partial" | "error" | "cancelled" | "blocked";
+  active_turn_id?: string | null;
+  control_seq?: number;
+  control_events?: ControlEvent[];
+  transport_state?: "attached" | "reconciling" | "lost" | null;
+  pending_question?: { question_id: string; prompt: string; options?: string[] } | null;
+  live_diff_preview?: string | null;
+  live_plan_preview?: string | null;
+  forked_from_run_id?: string | null;
   cwd: string;
   mode: string;
   config_mode: string;
@@ -224,6 +251,10 @@ export interface RunTransitionError {
   error: string;
 }
 
+export type SteerRunReceipt =
+  | { ok: true; disposition: "accepted"; run_id: string; turn_id: string; request_id: string; control_seq: number; actor: "user"; reason_code: null }
+  | { ok: false; disposition: "rejected" | "unknown"; reason_code: "turn_already_completed" | "stale_head" | "control_conflict" | "delivery_unknown" | "steer_unavailable"; control_seq?: number; control_events?: ControlEvent[]; error?: string };
+
 export type RetryRunPayload = (RunSnapshot & { ok: true; reason_code?: null; error?: null }) | RunTransitionError;
 export type SendFollowupPayload =
   | (RunSnapshot & { ok: true; resumable?: boolean; reason_code?: null; error?: null; active_runs?: number; max_concurrent_runs?: number })
@@ -262,6 +293,7 @@ export interface RuntimeVersion {
 export interface PrivatePersistence {
   subagent_storage_mode?: "private" | "shared";
   private_persist_eligible?: boolean;
+  private_eligible?: boolean;
   private_persist_reason?: string | null;
 }
 
@@ -465,6 +497,7 @@ export interface PresetEntry {
 }
 
 export interface WorkbenchConfig {
+  private_oauth?: PrivateOAuthState | null;
   enabled?: boolean;
   intercept_native_subagents?: boolean;
   exclude_orchestrator_models?: boolean;
@@ -547,6 +580,7 @@ export interface DoctorReport {
 }
 
 export interface WorkbenchPayload extends RuntimeVersion, PrivatePersistence {
+  private_oauth?: PrivateOAuthState | null;
   default_cwd?: string;
   plugin_version?: string;
   models: CatalogModel[];
@@ -658,6 +692,11 @@ export type ServerToolName =
   | "reopen_run"
   | "cancel_run"
   | "send_followup"
+  | "steer_run"
+  | "start_private_oauth_login"
+  | "get_private_oauth_status"
+  | "cancel_private_oauth_login"
+  | "logout_private_oauth"
   | "retry_run"
   | "get_stats"
   | "get_workbench_config"

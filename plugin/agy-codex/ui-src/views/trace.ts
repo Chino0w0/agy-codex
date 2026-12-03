@@ -30,6 +30,8 @@ export interface FollowupDraft {
 export interface TransitionFeedback {
   runId: string;
   error: string;
+  disposition?: "accepted" | "rejected" | "unknown";
+  reasonCode?: "turn_already_completed";
 }
 
 export interface TraceViewState {
@@ -48,6 +50,7 @@ export interface TraceViewState {
   pendingWriteRetryRunId: string | null;
   transitionFeedback: TransitionFeedback | null;
   followupSending: boolean;
+  steerSending: boolean;
   userPinnedToBottom: boolean;
   canSendMessage: boolean;
   retentionHours: number;
@@ -259,7 +262,7 @@ export function canRetry(run: RunSnapshot, group?: ThreadGroupSummary | null): b
 export function canFollowup(run: RunSnapshot, group?: ThreadGroupSummary | null): boolean {
   const canResume = typeof run.can_resume_next_turn === "boolean" ? run.can_resume_next_turn
     : run.can_resume_next_turn === undefined && Boolean(run.resumable && run.persist && run.session_id);
-  return Boolean(!run.expired && !run.closed && !group?.closed && run.status !== "running" &&
+  return Boolean(!run.expired && !run.closed && !group?.closed && ["done", "partial", "blocked", "error", "cancelled"].includes(run.status) &&
     canResume && (!group || (
       group.head_run_id === run.run_id && !groupRunning(group) &&
       (run.turn_index == null || run.turn_index >= group.turn_count)
@@ -338,6 +341,20 @@ export function renderMetricStrip(run: RunSnapshot, group?: ThreadGroupSummary |
   </div>`;
 }
 
+function renderControlEvents(run: RunSnapshot): string {
+  const events = run.control_events ?? [];
+  if (!events.length) return "";
+  const actor = (value: string) => value === "user" ? "用户" : value === "agent" ? "主 Agent" : value;
+  const disposition = (value: string) => value === "accepted" ? "已送达" : value === "rejected" ? "已拒绝" : "状态未知";
+  const cls = (value: string) => value === "accepted" ? "badge-ok" : value === "rejected" ? "badge-err" : "badge-warn";
+  return `<section class="control-events" aria-label="控制事件"><div class="handoff-section-label">控制事件</div>${events.slice(-8).map((event) => `<div class="control-event"><span class="badge badge-info">${escapeHtml(actor(event.actor))}</span><span>${escapeHtml(event.summary || event.kind)}</span><span class="badge ${cls(event.disposition)}">${disposition(event.disposition)}</span>${event.reason_code ? `<code>${escapeHtml(event.reason_code)}</code>` : ""}</div>`).join("")}</section>`;
+}
+
+function renderLivePreviews(run: RunSnapshot): string {
+  if (!run.live_diff_preview && !run.live_plan_preview) return "";
+  return `<section class="live-preview-stack" aria-label="实时预览">${run.live_diff_preview ? `<details data-live-preview="diff"><summary>实时 diff 预览</summary><pre>${escapeHtml(run.live_diff_preview)}</pre></details>` : ""}${run.live_plan_preview ? `<details data-live-preview="plan"><summary>实时计划预览</summary><pre>${escapeHtml(run.live_plan_preview)}</pre></details>` : ""}</section>`;
+}
+
 export function renderTraceView(
   run: RunSnapshot,
   st: TraceViewState,
@@ -395,6 +412,7 @@ export function renderTraceView(
         ${homeMode ? `<div>Codex 存储: <span class="prov-val">${escapeHtml(homeMode)}</span></div>` : ""}
         ${run.persist_fallback_reason ? `<div class="prov-full banner-warn">持久化降级: ${escapeHtml(run.persist_fallback_reason)}</div>` : ""}
         ${run.retry_of_run_id ? `<div>重试自: <code>${escapeHtml(run.retry_of_run_id)}</code></div>` : ""}
+        ${run.forked_from_run_id ? `<div>分叉自: <code>${escapeHtml(run.forked_from_run_id)}</code></div>` : ""}
         ${run.cloned_from_run_id ? `<div>新建自: <code>${escapeHtml(run.cloned_from_run_id)}</code></div>` : ""}
         ${run.images?.length ? `<div class="prov-full">图片附件<ul>${run.images.map((image) => `<li>${escapeHtml(image.name)}: <code>${escapeHtml(image.path)}</code></li>`).join("")}</ul></div>` : ""}
         <div>请求参数: <span class="prov-val">${escapeHtml(reqText)}</span></div>
@@ -421,6 +439,7 @@ export function renderTraceView(
       <div class="trace-ctx-left">
         <span class="${statusDotClass(run.status)}" aria-hidden="true"></span>
         ${run.status !== "running" ? `<span class="badge ${statusMeta.badgeClass}">${escapeHtml(statusMeta.label)}</span>` : ""}
+        ${run.transport_state === "reconciling" ? `<span class="badge badge-warn">正在重连核对</span>` : run.transport_state === "lost" ? `<span class="badge badge-err">连接已断开</span>` : ""}
         <span class="badge badge-info">${escapeHtml(roleText)}</span>
         <span class="trace-model-name">${escapeHtml(modelLabel)}</span>
         ${effortLabel ? `<span class="trace-muted">${escapeHtml(effortLabel)}</span>` : ""}
@@ -565,7 +584,10 @@ export function renderTraceView(
     <button type="button" class="btn btn-sm" data-cancel-retry-run="${runId}">取消</button>
   </div>` : "";
   const failure = st.transitionFeedback?.runId === run.run_id ? st.transitionFeedback : null;
-  const failureHtml = failure ? `<div class="trace-action-note banner-warn" role="alert"><span>${escapeHtml(failure.error)}</span></div>` : "";
+  const lateTurn = !readOnly && !opts.inline && failure?.reasonCode === "turn_already_completed";
+  const receiptStyle = failure?.disposition === "accepted" ? 'class="trace-action-note banner-ok" role="status"'
+    : 'class="trace-action-note banner-warn" role="alert"';
+  const failureHtml = failure ? `<div ${receiptStyle}><span>${escapeHtml(failure.error)}</span>${lateTurn ? `<button type="button" class="btn btn-primary btn-sm" data-send-next-turn="${runId}"${st.followupSending ? " disabled" : ""}>作为下一轮发送</button>` : ""}</div>` : "";
 
   let footerHtml = "";
   if (readOnly) {
@@ -575,23 +597,27 @@ export function renderTraceView(
     footerHtml = `<div class="trace-footer">
       <div class="trace-footer-actions">${actionBtn}${retryButton}${lifecycleActions}</div>${confirmationHtml}${failureHtml}</div>`;
   } else if (run.status === "running") {
+    const draft = st.followupDrafts.get(runThreadId(run));
+    const canSteer = run.can_steer_live === true && Boolean(run.active_turn_id);
+    const steerForm = !opts.inline && canSteer ? `<form class="trace-footer-form steer-form" data-steer-form="${runId}">
+      <input id="steer-prompt" type="text" maxlength="4096" data-steer-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="补充本轮" placeholder="补充本轮：输入消息"${st.steerSending ? " disabled" : ""} />
+      <button type="submit" class="btn btn-primary btn-sm"${st.steerSending || st.followupSending || lateTurn ? " disabled" : ""}>${st.steerSending ? "发送中..." : "补充本轮"}</button>
+    </form>` : !opts.inline && run.can_steer_live !== true ? `<div class="trace-muted live-steer-unavailable">当前可执行（临时模式），暂不可实时插话</div>` : "";
     footerHtml = `<div class="trace-footer">
-      <div class="trace-footer-status">
-        <span class="status-dot is-running" aria-hidden="true"></span>
-        <span id="running-footer-elapsed">已运行 ${escapeHtml(formatDuration(elapsedSec))}</span>
-      </div>
+      ${steerForm}
+      <div class="trace-footer-status"><span class="status-dot is-running" aria-hidden="true"></span><span id="running-footer-elapsed">已运行 ${escapeHtml(formatDuration(elapsedSec))}</span></div>
       <div class="trace-footer-actions">${lifecycleActions}<button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}">停止</button></div>
       ${failureHtml}
     </div>`;
   } else {
     const draft = st.followupDrafts.get(runThreadId(run));
     const images = draft?.images ?? [];
-    const sending = st.followupSending ? " disabled" : "";
-    const attachDisabled = st.followupSending || images.length >= MAX_RUN_IMAGES ? " disabled" : "";
+    const sending = st.followupSending || st.steerSending ? " disabled" : "";
+    const attachDisabled = st.followupSending || st.steerSending || images.length >= MAX_RUN_IMAGES ? " disabled" : "";
     const followupForm = !opts.inline && canFollowup(run, group) ? `<form class="trace-footer-form followup-form" data-followup-form="${runId}">
       <input id="followup-prompt" type="text" data-followup-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="同线程继续" placeholder="同线程继续：输入消息"${sending} />
       <button type="button" id="followup-toggle-images" class="btn btn-sm" aria-expanded="${Boolean(draft?.imagesOpen)}"${sending}>+ 图片${images.length ? ` (${images.length})` : ""}</button>
-      <button type="submit" class="btn btn-primary btn-sm"${sending}>${st.followupSending ? "发送中…" : "同线程继续"}</button>
+      <button type="submit" class="btn btn-primary btn-sm"${sending}>${st.followupSending ? "发送中…" : "开下一轮 (同线程继续)"}</button>
       ${draft?.imagesOpen ? `<div class="attachment-field">
         <div class="image-path-row"><input id="followup-image-input" type="text" spellcheck="false" aria-label="本地图片路径" aria-describedby="followup-image-note" value="${escapeHtml(draft.imageInput ?? "")}"${attachDisabled} />
         <button type="button" id="followup-add-image" class="btn btn-sm"${attachDisabled}>添加</button></div>
@@ -615,11 +641,14 @@ export function renderTraceView(
     ${ctxBarHtml}
     ${renderMetricStrip(run, group)}
     ${renderTurnStrip(group, run.run_id, readOnly)}
+    ${run.pending_question ? `<div class="pending-question-strip" role="alert"><strong>等待主 Agent 回答盘中提问</strong><span>${escapeHtml(run.pending_question.prompt)}</span></div>` : ""}
     <div class="trace-scroll-wrap">
       <div class="trace-scroll custom-scroll" id="timeline-box">
         ${healthBannerHtml || recentErrorsHtml ? `<div class="trace-alerts">${healthBannerHtml}${recentErrorsHtml}</div>` : ""}
         ${warnHtml}
         ${feedbackHtml}
+        ${renderControlEvents(run)}
+        ${renderLivePreviews(run)}
         ${promptCardHtml}
         ${execRailHtml}
         ${errorBannerHtml}

@@ -50,6 +50,10 @@ class TestWorkbenchUiContract(unittest.TestCase):
         cls.plugin = SERVER.parent.parent
         asset = (cls.plugin / "assets" / "app.html").read_text(encoding="utf-8")
         # esbuild may escape Unicode in bundled JS strings while leaving the template literal HTML intact.
+        cls.source = cls.plugin / "ui-src"
+        cls.trace = (cls.source / "views" / "trace.ts").read_text(encoding="utf-8")
+        cls.main = (cls.source / "main.ts").read_text(encoding="utf-8")
+        cls.models = (cls.source / "views" / "models.ts").read_text(encoding="utf-8")
         cls.app = re.sub(r"\\u([0-9A-Fa-f]{4})", lambda match: chr(int(match[1], 16)), asset)
 
     def test_persistence_badges_and_wrapping(self) -> None:
@@ -86,6 +90,59 @@ class TestWorkbenchUiContract(unittest.TestCase):
             with self.subTest(marker=marker):
                 self.assertIn(marker, self.app)
         self.assertRegex(self.app, r'\.result\??\.kind={2,3}"review"')
+
+    def test_broker_turn_and_terminal_reply_use_mutually_exclusive_forms(self) -> None:
+        footer = self.trace.split('let footerHtml = "";', 1)[1]
+        running, terminal = footer.split('} else if (run.status === "running") {', 1)[1].split(
+            '} else {', 1,
+        )
+        self.assertIn('run.can_steer_live === true && Boolean(run.active_turn_id)', running)
+        self.assertIn('data-steer-form=', running)
+        self.assertNotIn('data-followup-form=', running)
+        self.assertIn('当前可执行（临时模式），暂不可实时插话', running)
+        self.assertIn('canFollowup(run, group)', terminal)
+        self.assertIn('data-followup-form=', terminal)
+        self.assertNotIn('data-steer-form=', terminal)
+        for marker in ('data-steer-form=', 'data-followup-form=', '开下一轮 (同线程继续)'):
+            self.assertIn(marker, self.app)
+
+    def test_steer_late_rejection_keeps_draft_and_requires_explicit_next_turn(self) -> None:
+        steer = self.main.split('async function submitSteer(', 1)[1].split('async function submitFollowup(', 1)[0]
+        for marker in ('callTool("steer_run"', 'expected_turn_id: run.active_turn_id',
+                       'expected_control_seq: run.control_seq ?? 0', 'control_seq: seq', '投递状态未知'):
+            self.assertIn(marker, steer)
+        self.assertNotIn('"send_followup"', steer)
+        before_ack, acknowledged = steer.split('result.disposition === "accepted"', 1)
+        self.assertIn('已拒绝 (本轮已结束)', before_ack)
+        self.assertIn('reasonCode: reason', before_ack)
+        self.assertNotIn('followupDrafts.delete', before_ack)
+        self.assertIn('followupDrafts.delete', acknowledged)
+        self.assertIn('turn_already_completed', self.trace)
+        self.assertIn('value="${escapeHtml(draft?.prompt ?? "")}"', self.trace)
+        self.assertIn('data-send-next-turn=', self.trace)
+        self.assertIn('作为下一轮发送', self.app)
+        self.assertIn('void submitFollowup(run, draft, true)', self.main)
+        self.assertIn('fromLateSteer ? !lateReceipt : !canFollowup(run, group)', self.main)
+        self.assertIn('const images = fromLateSteer ? [] : draft.images;', self.main)
+
+    def test_broker_attention_and_control_receipts_are_visible(self) -> None:
+        for marker in ('pending-question-strip', '等待主 Agent 回答盘中提问', '正在重连核对', '连接已断开',
+                       '主 Agent', '用户', '已送达', '已拒绝', '状态未知', '实时 diff 预览', '实时计划预览'):
+            self.assertIn(marker, self.app)
+        self.assertIn('escapeHtml(run.pending_question.prompt)', self.trace)
+        self.assertIn('renderControlEvents(run)', self.trace)
+        self.assertIn('if (run.pending_question)', (self.source / 'views' / 'monitor.ts').read_text(encoding='utf-8'))
+
+    def test_private_oauth_card_is_gated_and_uses_https(self) -> None:
+        for marker in ('为插件独立登录', '私有独立登录已就绪', '刷新状态', '取消登录', '退出私有登录',
+                       'start_private_oauth_login', 'get_private_oauth_status', 'cancel_private_oauth_login', 'logout_private_oauth'):
+            self.assertIn(marker, self.app)
+        self.assertIn('data.private_eligible ?? data.private_persist_eligible', self.models)
+        self.assertIn('eligible === false', self.models)
+        self.assertIn('!personalOnly && state !== "running" && state !== "ready" && state !== "error"', self.models)
+        self.assertIn('url.protocol === "https:" && !url.username && !url.password', self.models)
+        self.assertIn('rel="noopener noreferrer"', self.models)
+        self.assertIn('payload?.private_oauth ?? payload', self.main)
 
     def test_no_unicode_middle_dot_in_workbench(self) -> None:
         source = self.plugin / "ui-src"

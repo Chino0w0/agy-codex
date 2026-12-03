@@ -96,6 +96,9 @@ export function renderMonitorTablist(
 
 function getRunAlert(run: RunSnapshot): { label: string; badgeClass: string } | null {
   if (run.status === "error" || run.health === "error") return getRunStatusMeta("error");
+  if (run.transport_state === "lost") return { label: "连接已断开", badgeClass: "badge-err" };
+  if (run.pending_question) return { label: "等待主 Agent 回答", badgeClass: "badge-warn" };
+  if (run.transport_state === "reconciling") return { label: "正在重连核对", badgeClass: "badge-warn" };
   if (run.health === "stalled") return { label: "输出停滞", badgeClass: "badge-warn" };
   if (run.health === "loop_warning") return { label: "疑似循环", badgeClass: "badge-warn" };
   if (run.status === "partial" || run.status === "blocked") return getRunStatusMeta(run.status);
@@ -126,7 +129,7 @@ export function renderNarrowAgentSwitcher(
   const otherAlerts = groups.filter((group) => group !== activeGroup).flatMap((group) => group.runs.map(getRunAlert));
   const hasError = otherAlerts.some((alert) => alert?.badgeClass === "badge-err");
   const alertDot = otherAlerts.some(Boolean)
-    ? `<span class="switcher-alert-dot${hasError ? " is-error" : ""}" role="img" aria-label="其他任务有异常" title="其他任务有异常"></span>`
+    ? `<span class="switcher-alert-dot${hasError ? " is-error" : ""}" role="img" aria-label="其他任务需要关注" title="其他任务需要关注"></span>`
     : "";
   const scopeLabel = scope?.mode === "session" && scope?.sessionId
     ? `对话: ${shortScopeTitle(scope.sessionTitle || scope.sessionId, 16)}`

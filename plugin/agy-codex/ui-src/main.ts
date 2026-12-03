@@ -9,7 +9,9 @@ import type {
   CommandPreviewPayload,
   HistoryPayload,
   ListRunsPayload,
+  PrivateOAuthState,
   RetryRunPayload,
+  SteerRunReceipt,
   RunSnapshot,
   RuntimeVersion,
   ServerToolName,
@@ -157,6 +159,7 @@ let retrySending = false;
 let pendingWriteRetryRunId: string | null = null;
 let transitionFeedback: TransitionFeedback | null = null;
 let followupSending = false;
+let steerSending = false;
 let monitorUserPinnedToBottom = true;
 let monitorSavedScrollTop = 0;
 let latestSeq = 0;
@@ -216,6 +219,8 @@ let historyLoadError: string | null = null;
 
 // Models & Config tab state
 let workbenchData: WorkbenchPayload | null = null;
+let privateOAuthBusy = false;
+let privateOAuthRevision = 0;
 let workbenchDraft: WorkbenchConfig | null = null;
 let previewPayload: CommandPreviewPayload | null = null;
 let previewLoading = false;
@@ -582,6 +587,8 @@ function runMetricSignature(run: RunSnapshot | null): string {
 
 function runRecoverySignature(run: RunSnapshot | null): string {
   return JSON.stringify([run?.can_resume_next_turn, run?.resumable, run?.persist, run?.session_id,
+    run?.active_turn_id, run?.can_steer_live, run?.control_seq, run?.control_events, run?.transport_state,
+    run?.pending_question, run?.live_diff_preview, run?.live_plan_preview, run?.forked_from_run_id,
     run?.closed, run?.expired, run?.codex_home_mode, run?.persist_effective, run?.persist_fallback_reason, run?.expires_at]);
 }
 
@@ -626,6 +633,11 @@ function computeMonitorSnapshotSig(): string {
   return `${runsSig}|g=${groupSig}|sess=${sessSig}|ls=${latestSessionId ?? ""}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
 }
 
+function preserveControlCursor(data: RunSnapshot, previous: RunSnapshot | null): RunSnapshot {
+  if (!previous || previous.run_id !== data.run_id || previous.control_seq == null || (data.control_seq ?? 0) >= previous.control_seq) return data;
+  return { ...data, control_seq: previous.control_seq, control_events: previous.control_events };
+}
+
 async function fetchIncrementalEvents(): Promise<void> {
   if (!activeRunId || pollInFlight || !canPollActiveRun()) return;
   const targetRunId = activeRunId;
@@ -633,8 +645,9 @@ async function fetchIncrementalEvents(): Promise<void> {
   pollInFlight = true;
   try {
     const res = await callTool("get_run_events", { run_id: targetRunId, since_seq: latestSeq });
-    const data = res?.structuredContent as RunSnapshot | undefined;
-    if (pollToken !== selectRunSeq || activeRunId !== targetRunId || data?.run_id !== targetRunId) return;
+    const incoming = res?.structuredContent as RunSnapshot | undefined;
+    if (pollToken !== selectRunSeq || activeRunId !== targetRunId || incoming?.run_id !== targetRunId) return;
+    const data = preserveControlCursor(incoming, currentRun);
 
     const idx = panelRuns.findIndex((r) => r.run_id === targetRunId);
     if (idx >= 0) {
@@ -890,9 +903,11 @@ async function selectRun(runId: string, force = false): Promise<void> {
     if (token !== selectRunSeq || activeRunId !== runId) return;
     const data = res?.structuredContent as RunSnapshot | undefined;
     if (!res?.isError && data?.run_id === runId) {
-      resetRunTimeline({ ...(keepVisibleTrace ? currentRun : listRun), ...data });
+      const previous = keepVisibleTrace ? currentRun : listRun;
+      const snapshot = preserveControlCursor(data, previous);
+      resetRunTimeline({ ...previous, ...snapshot });
       const idx = panelRuns.findIndex((r) => r.run_id === runId);
-      if (idx >= 0) panelRuns[idx] = { ...panelRuns[idx], ...data };
+      if (idx >= 0) panelRuns[idx] = { ...panelRuns[idx], ...snapshot };
     }
   } catch (err) {
     if (force) throw err;
@@ -1249,6 +1264,7 @@ async function loadWorkbenchConfig(): Promise<void> {
   if (!resourcesActive) return;
   const configReadSeq = configMutationSeq;
   const installReadRevision = cliInstallRevision;
+  const oauthReadRevision = privateOAuthRevision;
   const previousOnboarding = workbenchData?.doctor?.onboarding;
   modelsLoading = true;
   modelsLoadError = null;
@@ -1274,6 +1290,7 @@ async function loadWorkbenchConfig(): Promise<void> {
           return cached && cached.fingerprint === model.probe?.fingerprint && (cached.checked_at ?? 0) > (model.probe.checked_at ?? 0)
             ? { ...model, probe: cached } : model;
         });
+        if (oauthReadRevision !== privateOAuthRevision && workbenchData) data.private_oauth = workbenchData.private_oauth;
         workbenchData = data;
         if (!keepDraft) workbenchDraft = cloneConfig(data.workbench_config);
       }
@@ -1615,23 +1632,74 @@ function findActionRun(runId: string): RunSnapshot | undefined {
   return currentRun?.run_id === runId ? currentRun : panelRuns.find((run) => run.run_id === runId);
 }
 
-async function submitFollowup(run: RunSnapshot, draft: FollowupDraft): Promise<void> {
+async function submitSteer(run: RunSnapshot, draft: FollowupDraft): Promise<void> {
+  const prompt = draft.prompt.trim();
+  if (steerSending || followupSending || !prompt || activeRunId !== run.run_id || run.status !== "running" || run.can_steer_live !== true || !run.active_turn_id ||
+      (transitionFeedback?.runId === run.run_id && transitionFeedback.reasonCode === "turn_already_completed")) return;
+  const requestId = createClientRequestId();
+  steerSending = true;
+  transitionFeedback = null;
+  render();
+  try {
+    const res = await callTool("steer_run", {
+      run_id: run.run_id, expected_turn_id: run.active_turn_id, prompt,
+      request_id: requestId, expected_control_seq: run.control_seq ?? 0,
+    });
+    const result = res?.structuredContent as SteerRunReceipt | undefined;
+    const reason = result?.reason_code;
+    const updateControl = (snapshot: RunSnapshot): RunSnapshot => {
+      const seq = result?.control_seq;
+      if (typeof seq !== "number" || seq < (snapshot.control_seq ?? 0)) return snapshot;
+      return { ...snapshot, control_seq: seq, ...(result?.ok === false && result.control_events ? { control_events: result.control_events } : {}) };
+    };
+    if (result) {
+      panelRuns = panelRuns.map((snapshot) => snapshot.run_id === run.run_id ? updateControl(snapshot) : snapshot);
+      if (currentRun?.run_id === run.run_id) currentRun = updateControl(currentRun);
+    }
+    if (result?.disposition === "unknown" || reason === "delivery_unknown") {
+      transitionFeedback = { runId: run.run_id, error: "投递状态未知", disposition: "unknown" };
+    } else if (reason === "turn_already_completed") {
+      transitionFeedback = { runId: run.run_id, error: "已拒绝 (本轮已结束)", disposition: "rejected", reasonCode: reason };
+    } else if (result?.disposition === "rejected") {
+      transitionFeedback = { runId: run.run_id, error: result.error ? `已拒绝：${result.error}` : "已拒绝", disposition: "rejected" };
+    } else if (!res?.isError && result?.ok === true && result.disposition === "accepted") {
+      const key = runThreadId(run);
+      const stored = followupDrafts.get(key);
+      if (stored?.images.length || stored?.imageInput) followupDrafts.set(key, { ...stored, prompt: "" });
+      else followupDrafts.delete(key);
+      transitionFeedback = { runId: run.run_id, error: "已送达", disposition: "accepted" };
+    } else {
+      transitionFeedback = { runId: run.run_id, error: "投递状态未知", disposition: "unknown" };
+    }
+  } catch {
+    transitionFeedback = { runId: run.run_id, error: "投递状态未知", disposition: "unknown" };
+  } finally {
+    steerSending = false;
+    render();
+    if (activeRunId === run.run_id) void selectRun(run.run_id, true).catch(() => { /* 保留本地回执，等待轮询核对。 */ });
+  }
+}
+
+async function submitFollowup(run: RunSnapshot, draft: FollowupDraft, fromLateSteer = false): Promise<void> {
   const group = getMonitorGroups().find((item) => item.runs.some((turn) => turn.run_id === run.run_id));
   const prompt = draft.prompt.trim();
-  if (followupSending || !prompt || activeRunId !== run.run_id || !canFollowup(run, group)) return;
-  const images = draft.images;
+  const lateReceipt = transitionFeedback?.runId === run.run_id && transitionFeedback.reasonCode === "turn_already_completed";
+  if (followupSending || steerSending || !prompt || activeRunId !== run.run_id ||
+      (fromLateSteer ? !lateReceipt : !canFollowup(run, group))) return;
+  const images = fromLateSteer ? [] : draft.images;
   const sig = JSON.stringify([prompt, images]);
   const pending = pendingFollowupRequestIds.get(run.run_id);
   const requestId = pending?.sig === sig ? pending.requestId : createClientRequestId();
   pendingFollowupRequestIds.set(run.run_id, { sig, requestId });
   followupSending = true;
-  transitionFeedback = null;
+  if (!fromLateSteer) transitionFeedback = null;
   render();
   try {
     const res = await callTool("send_followup", {
       run_id: run.run_id, prompt, request_id: requestId,
       ...(images.length ? { images } : {}),
     });
+    if (fromLateSteer && activeRunId === run.run_id) await selectRun(run.run_id, true).catch(() => { /* The follow-up receipt is authoritative. */ });
     const result = res?.structuredContent as SendFollowupPayload | undefined;
     if (typeof result?.ok === "boolean") pendingFollowupRequestIds.delete(run.run_id);
     if (result?.ok === false && result.reason_code === "idempotency_conflict") {
@@ -1645,10 +1713,11 @@ async function submitFollowup(run: RunSnapshot, draft: FollowupDraft): Promise<v
     if (typeof active_runs === "number") globalActiveRuns = active_runs;
     if (typeof max_concurrent_runs === "number") maxConcurrentRuns = max_concurrent_runs;
     followupDrafts.delete(runThreadId(run));
+    transitionFeedback = null;
     focusTransitionRun({ origin: run.origin, raw: run.raw, ...snapshot });
     showToast("已在原 Codex 线程发起新轮次");
   } catch (err) {
-    transitionFeedback = { runId: run.run_id, error: `同线程继续失败: ${errorText(err)}` };
+    transitionFeedback = { runId: run.run_id, error: `同线程继续失败: ${errorText(err)}`, reasonCode: fromLateSteer ? "turn_already_completed" : undefined };
   } finally {
     followupSending = false;
     render();
@@ -1692,6 +1761,27 @@ async function submitRetry(runId: string, confirmed: boolean): Promise<void> {
     retrySending = false;
     render();
   }
+}
+
+function bindSteer(): void {
+  const form = document.querySelector<HTMLFormElement>("[data-steer-form]");
+  const runId = form?.dataset.steerForm;
+  const run = runId ? findActionRun(runId) : undefined;
+  if (!form || !run) return;
+  const key = runThreadId(run);
+  const prompt = form.querySelector<HTMLInputElement>("[data-steer-input]");
+  if (!prompt) return;
+  prompt.addEventListener("input", () => {
+    const draft = followupDrafts.get(key) ?? { prompt: "", images: [] };
+    followupDrafts.set(key, { ...draft, prompt: prompt.value });
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const draft = followupDrafts.get(key) ?? { prompt: prompt.value, images: [] };
+    const next = { ...draft, prompt: prompt.value };
+    followupDrafts.set(key, next);
+    void submitSteer(run, next);
+  });
 }
 
 function bindFollowup(): void {
@@ -2135,6 +2225,7 @@ function getMonitorTraceViewState(): TraceViewState {
     lifecycleBusy,
     transitionFeedback,
     followupSending,
+    steerSending,
     userPinnedToBottom: monitorUserPinnedToBottom,
     canSendMessage: canSendMessage(),
     retentionHours,
@@ -2159,6 +2250,7 @@ function getHistoryTraceViewState(): TraceViewState {
     lifecycleBusy,
     transitionFeedback,
     followupSending: false,
+    steerSending: false,
     userPinnedToBottom: false,
     canSendMessage: false,
     retentionHours,
@@ -2388,7 +2480,7 @@ function render(): void {
   const configSelection = configFocus && wasFocused instanceof HTMLInputElement
     ? [wasFocused.selectionStart, wasFocused.selectionEnd] : null;
   const turnStripFocus = wasFocused?.closest(".turn-strip") instanceof HTMLElement;
-  const followupFocus = wasFocused?.closest("[data-followup-form]") ? wasFocused.id : "";
+  const followupFocus = wasFocused?.closest("[data-followup-form], [data-steer-form]") ? wasFocused.id : "";
   const followupSelection = followupFocus && wasFocused instanceof HTMLInputElement
     ? [wasFocused.selectionStart, wasFocused.selectionEnd] : null;
   const switcherFocusId = wasFocused?.closest(".narrow-agent-switcher-bar") ? wasFocused.id : "";
@@ -2396,6 +2488,12 @@ function render(): void {
   const pickerScroll = document.getElementById("narrow-agent-popover")?.scrollTop ?? 0;
   const existingBox = document.getElementById("timeline-box");
   const trace = existingBox?.closest<HTMLElement>(".trace-shell");
+  const openPreviews = new Set(Array.from(trace?.querySelectorAll<HTMLDetailsElement>("[data-live-preview][open]") ?? [], (detail) => detail.dataset.livePreview));
+  const restorePreviews = () => {
+    const next = root.querySelector<HTMLElement>(".trace-shell");
+    if (!next || next.dataset.traceRun !== trace?.dataset.traceRun || next.dataset.traceMode !== trace?.dataset.traceMode) return;
+    next.querySelectorAll<HTMLDetailsElement>("[data-live-preview]").forEach((detail) => { detail.open = openPreviews.has(detail.dataset.livePreview); });
+  };
   if (existingBox && trace) {
     if (trace.dataset.traceMode === "history" && trace.dataset.traceRun === historySelectedRunId) {
       historySavedScrollTop = existingBox.scrollTop;
@@ -2417,6 +2515,7 @@ function render(): void {
       return;
     }
     root.innerHTML = renderTraceView(currentRun, getMonitorTraceViewState(), { inline: true });
+    restorePreviews();
     bindInteractions();
     restoreTimelineScroll();
     return;
@@ -2594,6 +2693,7 @@ function render(): void {
       cliStarting,
       cliConfirmOpen,
       doctorBusy,
+      privateOAuthBusy,
       probingModel,
       batchProgress: batchProbeProgress,
     });
@@ -2602,6 +2702,7 @@ function render(): void {
   const narrowSwitcherHtml = isMonitor ? renderNarrowAgentSwitcher(groups, activeRunId, narrowPickerOpen, scopeInfo, retentionHours) : "";
   root.innerHTML = `${topbarHtml}<div id="version-mismatch-banner" class="version-mismatch-banner" role="status" hidden></div><div id="panel-update-region">${renderUpdateBanner()}</div>${narrowScopeBarHtml}${narrowSwitcherHtml}${pausedBannerHtml}${wideStripHtml}<div class="panel-body">${bodyHtml}</div>`;
   updateVersionBanner();
+  restorePreviews();
   bindInteractions();
   const newConfigRoot = root.querySelector<HTMLElement>(".config-view-root");
   if (newConfigRoot) {
@@ -2673,7 +2774,33 @@ function updateJumpButtonVisibility(box: HTMLElement): void {
   jumpBtnEl.style.display = canScroll && !pinned ? "inline-flex" : "none";
 }
 
+async function handlePrivateOAuthAction(action: string): Promise<void> {
+  if (!canUseSettings() || privateOAuthBusy || !workbenchData || !["start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth"].includes(action)) return;
+  privateOAuthBusy = true;
+  render();
+  try {
+    const res = await callTool(action as ServerToolName, {});
+    const payload = res?.structuredContent as (PrivateOAuthState & { ok?: boolean; private_oauth?: PrivateOAuthState }) | undefined;
+    const state = payload?.private_oauth ?? payload;
+    if (!resourcesActive || !workbenchData) return;
+    if (state?.state && ["idle", "running", "ready", "error", "cancelled"].includes(state.state)) {
+      privateOAuthRevision++;
+      workbenchData = { ...workbenchData, private_oauth: state };
+    } else {
+      throw new Error("服务未返回私有登录状态");
+    }
+    if (res?.isError || payload?.ok === false) showToast("私有登录操作未完成，请查看登录状态。");
+    if (state.state === "ready" || action === "logout_private_oauth") void refreshWorkbenchConfig(true);
+  } catch {
+    showToast("私有登录操作失败，请重试。");
+  } finally {
+    privateOAuthBusy = false;
+    if (canUseSettings()) render();
+  }
+}
+
 function bindInteractions(): void {
+  document.querySelectorAll<HTMLElement>("[data-private-oauth-action]").forEach((button) => button.addEventListener("click", () => void handlePrivateOAuthAction(button.dataset.privateOauthAction || "")));
   setupPopoverAndInterestSupport();
 
   // Topbar navigation
@@ -3001,7 +3128,17 @@ function bindInteractions(): void {
     }
   });
 
+  bindSteer();
   bindFollowup();
+  document.querySelectorAll<HTMLButtonElement>("[data-send-next-turn]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const id = button.dataset.sendNextTurn;
+      const run = id ? findActionRun(id) : undefined;
+      if (!run) return;
+      const draft = followupDrafts.get(runThreadId(run)) ?? { prompt: "", images: [] };
+      void submitFollowup(run, draft, true);
+    });
+  });
   bindRunLifecycle();
   document.querySelectorAll<HTMLElement>("[data-select-turn]").forEach((button) => {
     button.addEventListener("click", () => {
