@@ -260,12 +260,14 @@ class AppServerClient:
     def __init__(self, cmd: Sequence[str], *, cwd: Path, env: Mapping[str, str],
                  on_notification: Callable[[str, dict[str, Any]], None] | None = None,
                  on_question_request: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
-                 on_disconnect: Callable[[str], None] | None = None) -> None:
+                 on_disconnect: Callable[[str], None] | None = None,
+                 on_question_pending: Callable[[Any, dict[str, Any]], None] | None = None) -> None:
         self.cmd = tuple(str(x) for x in cmd)
         self.cwd = Path(cwd)
         self.env = dict(env)
         self.on_notification = on_notification
         self.on_question_request = on_question_request
+        self.on_question_pending = on_question_pending
         self.on_disconnect = on_disconnect
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
@@ -295,7 +297,7 @@ class AppServerClient:
 
     def _send(self, message: dict[str, Any]) -> None:
         with self._write_lock:
-            if self._closed or self.process.stdin is None:
+            if self._closed or self._disconnected or self.process.stdin is None:
                 raise AppServerError("app-server is closed", reason_code="transport_lost")
             try:
                 self.process.stdin.write(json.dumps(message, ensure_ascii=True, separators=(",", ":")) + "\n")
@@ -350,8 +352,11 @@ class AppServerClient:
         p["threadId"] = thread_id
         return self.request("thread/resume", p)
 
-    def thread_read(self, thread_id: str) -> dict[str, Any]:
-        return self.request("thread/read", {"threadId": thread_id})
+    def thread_read(self, thread_id: str, *, include_turns: bool = False) -> dict[str, Any]:
+        params: dict[str, Any] = {"threadId": thread_id}
+        if include_turns:
+            params["includeTurns"] = True
+        return self.request("thread/read", params)
 
     def thread_fork(self, thread_id: str, *, last_turn_id: str | None = None, cwd: str | None = None,
                     sandbox: str | None = None) -> dict[str, Any]:
@@ -422,6 +427,11 @@ class AppServerClient:
         rpc_id = message.get("id")
         method = message.get("method")
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        if method == "item/tool/requestUserInput" and self.on_question_pending:
+            # The handler owns the response, including expiry. Never send a second reply.
+            threading.Thread(target=self.on_question_pending, args=(rpc_id, dict(params)),
+                             name="agy-codex-pending-question", daemon=True).start()
+            return
         if method == "item/tool/requestUserInput" and self.on_question_request:
             def answer() -> None:
                 try:
@@ -533,6 +543,7 @@ class AppServerPool:
         self.idle_timeout_sec = idle_timeout_sec
         self.client_factory = client_factory
         self._clients: dict[tuple[Any, ...], AppServerClient] = {}
+        self._leases: dict[tuple[Any, ...], int] = {}
         self._lock = threading.RLock()
 
     @staticmethod
@@ -541,28 +552,52 @@ class AppServerPool:
             raise ValueError("pool key must be (home_id, credential_gen, policy_hash, cli_version, thread_key)")
         return tuple(key)
 
-    def get_or_create(self, key: Sequence[Any], *, cmd: Sequence[str], cwd: Path, env: Mapping[str, str], **kwargs: Any) -> AppServerClient:
+    def get_or_create(self, key: Sequence[Any], *, cmd: Sequence[str], cwd: Path, env: Mapping[str, str],
+                      lease: bool = False, **kwargs: Any) -> AppServerClient:
         normalized = self._key(key)
         with self._lock:
             client = self._clients.get(normalized)
-            if client is not None:
+            if client is None:
+                self.evict_idle(now=time.monotonic())
+                if len(self._clients) >= self.max_clients:
+                    candidates = [k for k in self._clients if not self._leases.get(k)]
+                    if not candidates:
+                        raise AppServerError("AppServerPool at capacity with active turns", reason_code="pool_exhausted")
+                    oldest = min(candidates, key=lambda k: self._clients[k].last_used)
+                    self._clients.pop(oldest).close()
+                client = self.client_factory(cmd, cwd=cwd, env=env, **kwargs)
+                self._clients[normalized] = client
+            else:
                 client._last_used = time.monotonic()
-                return client
-            self.evict_idle(now=time.monotonic())
-            if len(self._clients) >= self.max_clients:
-                raise AppServerError("app-server pool is full", reason_code="pool_capacity")
-            client = self.client_factory(cmd, cwd=cwd, env=env, **kwargs)
-            self._clients[normalized] = client
+            if lease:
+                self.acquire_lease(normalized)
             return client
 
     acquire = get_or_create
+
+    def acquire_lease(self, key: Sequence[Any]) -> None:
+        normalized = self._key(key)
+        with self._lock:
+            if normalized not in self._clients:
+                raise KeyError(normalized)
+            self._leases[normalized] = self._leases.get(normalized, 0) + 1
+
+    def release_lease(self, key: Sequence[Any]) -> None:
+        normalized = self._key(key)
+        with self._lock:
+            count = self._leases.get(normalized, 0)
+            if count == 1:
+                del self._leases[normalized]
+                self._clients[normalized]._last_used = time.monotonic()
+            elif count > 1:
+                self._leases[normalized] = count - 1
 
     def evict_idle(self, now: float | None = None) -> list[tuple[Any, ...]]:
         now = time.monotonic() if now is None else now
         removed: list[tuple[Any, ...]] = []
         with self._lock:
             for key, client in list(self._clients.items()):
-                if now - client.last_used >= self.idle_timeout_sec:
+                if not self._leases.get(key) and now - client.last_used >= self.idle_timeout_sec:
                     removed.append(key)
                     self._clients.pop(key, None)
                     client.close()
@@ -572,6 +607,7 @@ class AppServerPool:
         with self._lock:
             clients = list(self._clients.values())
             self._clients.clear()
+            self._leases.clear()
         for client in clients:
             client.close()
 

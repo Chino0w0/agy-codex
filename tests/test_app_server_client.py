@@ -45,7 +45,7 @@ for line in sys.stdin:
     elif method == "thread/resume":
         send({"jsonrpc":"2.0", "id":rid, "result":{"thread":{"id":params.get("threadId")}, "resumed":True}})
     elif method == "thread/read":
-        send({"jsonrpc":"2.0", "id":rid, "result":{"thread":{"id":params.get("threadId")}, "turns":[]}})
+        send({"jsonrpc":"2.0", "id":rid, "result":{"thread":{"id":params.get("threadId"), "turns":[{"id":"turn-1", "status":"inProgress"}] if params.get("includeTurns") is True else []}}})
     elif method == "thread/fork":
         send({"jsonrpc":"2.0", "id":rid, "result":{"thread":{"id":"fork-1"}, "source":params.get("threadId")}})
     elif method == "turn/start":
@@ -76,7 +76,7 @@ for line in sys.stdin:
 
 class AppServerClientTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(prefix=".test-app-server-", dir=SERVER_DIR.parents[2])
         self.root = Path(self.tmp.name)
         self.script = self.root / "fake_app_server.py"
         self.script.write_text(FAKE_SERVER, encoding="utf-8")
@@ -231,13 +231,62 @@ class AppServerClientTests(unittest.TestCase):
         pool.shutdown_all()
         self.assertEqual(len(pool), 0)
 
+    def test_pending_question_callback_owns_reply_and_exact_rpc_id(self):
+        seen = []
+        pending = threading.Event()
+
+        def receive(rpc_id, params):
+            seen.append((rpc_id, params))
+            pending.set()
+
+        client = self.client(on_question_pending=receive, on_question_request=lambda _: {"unexpected": True})
+        try:
+            responses = []
+            original = client.respond_server_request
+            client.respond_server_request = lambda rpc_id, **message: responses.append((rpc_id, message))
+            client.turn_start("thread-1", [{"type": "text", "text": "ask"}])
+            self.assertTrue(pending.wait(2))
+            self.assertEqual(seen[0][0], "question-1")
+            self.assertEqual(seen[0][1]["id"], "q1")
+            self.assertEqual(responses, [])
+            client.respond_server_request = original
+            client.respond_server_request(seen[0][0], result={"answers": {}})
+            client.close()
+            with self.assertRaises(AppServerError) as ctx:
+                client.respond_server_request(seen[0][0], result={})
+            self.assertEqual(ctx.exception.reason_code, "transport_lost")
+        finally:
+            client.close()
+
+    def test_pool_exhaustion_never_evicts_active_lease(self):
+        pool = AppServerPool(max_clients=1, idle_timeout_sec=0.01)
+        key = ("home-a", 1, "policy", "0.172.0", "thread-a")
+        other = (*key[:4], "thread-b")
+        opts = {"cmd": self.cmd, "cwd": self.root, "env": self.env}
+        try:
+            first = pool.acquire(key, lease=True, **opts)
+            pool.acquire_lease(key)
+            pool.release_lease(key)
+            self.assertEqual(pool.evict_idle(now=first.last_used + 100), [])
+            with self.assertRaises(AppServerError) as ctx:
+                pool.acquire(other, **opts)
+            self.assertEqual(ctx.exception.reason_code, "pool_exhausted")
+            self.assertIsNone(first.process.poll())
+            pool.release_lease(key)
+            self.assertIsNot(pool.acquire(other, **opts), first)
+            self.assertIsNotNone(first.process.poll())
+        finally:
+            pool.shutdown_all()
+
     def test_reconnect_and_thread_read(self):
         first = self.client()
         self.assertEqual(first.thread_read("thread-1")["thread"]["id"], "thread-1")
         first.close()
         second = self.client()
         try:
-            self.assertEqual(second.thread_read("thread-1")["thread"]["id"], "thread-1")
+            self.assertEqual(second.thread_read("thread-1")["thread"]["turns"], [])
+            self.assertEqual(second.thread_read("thread-1", include_turns=True)["thread"]["turns"],
+                             [{"id": "turn-1", "status": "inProgress"}])
         finally:
             second.close()
 
