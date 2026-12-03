@@ -1,0 +1,365 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import uuid
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "plugin" / "agy-codex" / "server"))
+
+import codex_catalog
+import codex_handoff as handoff
+import codex_run
+
+
+PNG = b"\x89PNG\r\n\x1a\n"
+MIB = 1024 * 1024
+OK = {"exit_code": 0, "timed_out": False, "cancelled": False}
+TARGET = {"kind": "base", "ref": "main"}
+
+
+def final(status="done", **changes):
+    return {"status": status, "summary": "Finished.", "changed_files": [], "verification": [],
+            "risks": [], "next_steps": [], **changes}
+
+
+class TestDecoders(unittest.TestCase):
+    def test_plain_commentary_never_normalizes_to_done(self):
+        payload, warnings, reason = handoff.decode_structured_handoff("", "Still investigating.", **OK)
+        self.assertIsNone(payload)
+        self.assertTrue(warnings)
+        self.assertEqual(reason, "missing_structured_handoff")
+
+    def test_missing_status_and_other_required_fields_rejected(self):
+        for key in final():
+            with self.subTest(key=key):
+                obj = final()
+                del obj[key]
+                payload, warnings, reason = handoff.decode_structured_handoff(json.dumps(obj), "", **OK)
+                self.assertIsNone(payload)
+                self.assertTrue(warnings)
+                self.assertEqual(reason, "incomplete_structured_handoff")
+        self.assertEqual(handoff.decode_structured_handoff('{"status":"done","summary":"yes"}', "", **OK)[2],
+                         "incomplete_structured_handoff")
+
+    def test_truncated_json_and_trailing_junk_rejected(self):
+        complete = json.dumps(final())
+        for text in ('{"status":"done","sum', '{"nested":' + complete, complete + ' junk',
+                     '[{}]', '```json\n' + complete + '\n```\nmore',
+                     complete[:-1] + ',"status":"done"}', complete[:-1] + ',"next_steps":NaN}'):
+            with self.subTest(text=text):
+                self.assertIsNone(handoff.decode_structured_handoff(text, "", **OK)[0])
+
+    def test_invalid_status_summary_and_fields_rejected(self):
+        for obj in (final("success"), final("error"), final("failed"), final("DONE"), final(None),
+                    final(""), final(" done "), final(summary="  "), final(summary=42),
+                    final(verification={}), final(changed_files="one.py"), final(extra=True)):
+            with self.subTest(obj=obj):
+                payload, warnings, reason = handoff.decode_structured_handoff(json.dumps(obj), "", **OK)
+                self.assertIsNone(payload)
+                self.assertTrue(warnings)
+                self.assertEqual(reason, "invalid_structured_handoff")
+
+    def test_cancelled_with_late_final_ignored(self):
+        text = json.dumps(final())
+        for raw, last in ((text, ""), ("Still investigating.", text)):
+            self.assertEqual(handoff.decode_structured_handoff(raw, last, **(OK | {"cancelled": True})),
+                             (None, [], "cancelled"))
+
+    def test_timeout_and_exit_code_require_valid_terminal_evidence(self):
+        for flags, reason in (({"timed_out": True}, "timed_out"), ({"exit_code": 17}, "exit_code_17")):
+            with self.subTest(flags=flags):
+                self.assertEqual(handoff.decode_structured_handoff("", "Still investigating.", **(OK | flags)),
+                                 (None, [], reason))
+                self.assertEqual(handoff.decode_structured_handoff("", json.dumps(final("partial")), **(OK | flags)),
+                                 (final("partial"), [], None))
+
+    def test_valid_six_field_handoff_and_verification_filter(self):
+        for status in ("done", "partial", "blocked"):
+            with self.subTest(status=status):
+                obj = final(status)
+                self.assertEqual(handoff.decode_structured_handoff(json.dumps(obj), "", **OK), (obj, [], None))
+                fenced = "```json\n" + json.dumps(obj) + "\n```"
+                self.assertEqual(handoff.decode_structured_handoff("Commentary", fenced, **OK), (obj, [], None))
+        obj = final(verification=["not run", {"command": "uncertain"}, {"cmd": "unit", "status": "passed"},
+                                  {"name": "lint", "exit_code": 2}, {"command": "pack", "passed": "false"}],
+                    changed_files=[{"path": "test.py", "summary": "updated"}])
+        payload, warnings, reason = handoff.decode_structured_handoff(json.dumps(obj), "", **OK)
+        self.assertIsNone(reason)
+        self.assertEqual(len(warnings), 2)
+        self.assertEqual(payload["changed_files"], ["[test.py] updated"])
+        self.assertEqual(payload["verification"], [{"command": "unit", "passed": True, "notes": ""},
+                                                    {"command": "lint", "passed": False, "notes": "exit_code=2"},
+                                                    {"command": "pack", "passed": False, "notes": ""}])
+
+    def review(self, raw="", last="", *, target_changed=False, **overrides):
+        result = handoff.decode_native_review(raw, last, target=TARGET, target_changed=target_changed, **(OK | overrides))
+        self.assertEqual(result["kind"], "review")
+        self.assertEqual(result["target"], TARGET)
+        self.assertIsNot(result["target"], TARGET)
+        self.assertIs(result["target_changed"], target_changed)
+        return result
+
+    def test_native_review_findings_keep_only_explicit_location(self):
+        data = {"findings": [
+            {"message": "Problem", "path": "alpha.py", "line": 17},
+            {"message": "No line evidence", "path": "beta.py"},
+            {"title": "Native finding", "code_location": {
+                "absolute_file_path": "gamma.py", "line_range": {"start": 9, "end": 12}}},
+            {"message": "No location", "line": True},
+        ]}
+        findings = self.review(json.dumps(data), target_changed=True)
+        self.assertEqual(findings["verdict"], "findings")
+        self.assertEqual(findings["findings"], [{"message": "Problem", "path": "alpha.py", "line": 17},
+                                                {"message": "No line evidence", "path": "beta.py"},
+                                                {"message": "Native finding", "path": "gamma.py", "line": 9},
+                                                {"message": "No location"}])
+        text = "Review output:\n- [P1] Fix it \u2014 src/file.py:20-22\n- [P2] Another finding"
+        self.assertEqual(self.review(text)["findings"], [{"message": "Fix it", "path": "src/file.py", "line": 20},
+                                                         {"message": "Another finding"}])
+
+    def test_native_review_no_findings_needs_explicit_evidence(self):
+        for text in ("No issues found.", "no findings", "\u672a\u53d1\u73b0\u95ee\u9898", '{"findings":[]}'):
+            with self.subTest(text=text):
+                self.assertEqual(self.review("", text)["verdict"], "no_findings")
+
+    def test_native_review_inconclusive_for_partial_or_failed_output(self):
+        for text in ("", "reviewing", "No issues found so far", "No issues were checked",
+                     '{"findings":[]', '{"findings":[{}]}',
+                     '{"findings":[],"status":"failed"}', '{"findings":[]} trailing'):
+            with self.subTest(text=text):
+                self.assertEqual(self.review(text)["verdict"], "inconclusive")
+        self.assertEqual(self.review('{"verdict":"inconclusive"}', "No issues found")["verdict"], "inconclusive")
+        for flags in ({"cancelled": True}, {"timed_out": True}, {"exit_code": 4}):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.review("No issues found", **flags)["verdict"], "inconclusive")
+
+
+class HandoffFilesystemCase(unittest.TestCase):
+    def setUp(self):
+        self.root = REPO_ROOT / (".handoff-test-" + uuid.uuid4().hex)
+        self.root.mkdir(mode=0o777 if os.name == "nt" else 0o700)
+        self.addCleanup(self.clean_fixture)
+        self.root = self.root.resolve()
+        self.cwd, self.run, self.brain = (self.root / name for name in ("workspace", "run", "Brain"))
+        self.cwd.mkdir()
+        self.run.mkdir()
+        self.brain.mkdir()
+
+    def clean_fixture(self):
+        self.assertEqual(self.root.resolve().parent, REPO_ROOT)
+
+        def remove_readonly(func, path, _exc):
+            os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+            func(path)
+
+        shutil.rmtree(self.root, onerror=remove_readonly)
+
+    def stage(self, seq=1, **kwargs):
+        return handoff.stage_handoff_batch(self.run, seq, cwd=self.cwd, **kwargs)
+
+
+class TestForwardHandoff(HandoffFilesystemCase):
+    def test_two_batches_never_overwrite_staged_images_and_run_quota(self):
+        image = self.cwd / "input.png"
+        image.write_bytes(PNG + b"A" * (10 * MIB - len(PNG)))
+        first = self.stage(images=[image.name])
+        image.write_bytes(PNG + b"B" * (10 * MIB - len(PNG)))
+        second = self.stage(2, images=[image.name], existing_run_bytes=first["total_run_bytes"])
+        expected_dir = self.run / "handoff"
+        first_path = Path(first["images"][0]["staged_path"])
+        second_path = Path(second["images"][0]["staged_path"])
+        self.assertEqual(first_path, expected_dir / "001" / "img_01.png")
+        self.assertEqual(second_path, expected_dir / "002" / "img_01.png")
+        self.assertEqual(first_path.read_bytes()[len(PNG)], ord("A"))
+        self.assertEqual(second_path.read_bytes()[len(PNG)], ord("B"))
+        self.assertEqual(first["bytes_added"], 10 * MIB)
+        self.assertEqual(second["total_run_bytes"], 20 * MIB)
+        with self.assertRaisesRegex(ValueError, "20 MiB"):
+            self.stage(3, images=[image.name], existing_run_bytes=second["total_run_bytes"])
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.stage(images=[image.name])
+        self.assertFalse((expected_dir / "003").exists())
+
+    def test_images_enforce_signature_count_size_and_registered_sources(self):
+        image = self.brain / "one.jpg"
+        image.write_bytes(b"\xff\xd8\xfftest")
+        invalid = self.cwd / "invalid.png"
+        invalid.write_bytes(b"not an image")
+        with self.assertRaises(ValueError):
+            self.stage(images=[str(image)])
+        with self.assertRaisesRegex(ValueError, "PNG or JPEG"):
+            self.stage(images=[invalid.name])
+        with self.assertRaisesRegex(ValueError, "at most 4"):
+            self.stage(images=[invalid.name] * 5)
+        with invalid.open("wb") as stream:
+            stream.write(PNG)
+            stream.truncate(10 * MIB + 1)
+        with self.assertRaisesRegex(ValueError, "10 MiB"):
+            self.stage(images=[invalid.name])
+        batch = self.stage(images=["artifact:photo", str(image)], artifact_registry={"photo": image},
+                           add_dir=[str(self.brain)])
+        self.assertEqual(batch["images"][0]["mime"], "image/jpeg")
+        self.assertEqual(Path(batch["images"][1]["staged_path"]).read_bytes(), image.read_bytes())
+
+    def test_external_artifact_requires_trusted_registry_and_no_add_dir(self):
+        reference = self.brain / "reference.md"
+        marker = "registered marker 0f98bee1"
+        reference.write_text(marker, encoding="utf-8")
+        batch = self.stage(context_files=["artifact:spec1"], artifact_registry={"spec1": reference})
+        self.assertEqual(batch["excerpts"], [{"label": "reference.md", "source": "artifact:spec1",
+                                             "content": marker, "truncated": False}])
+        for bad in (str(reference), "../Brain/reference.md", "artifact:missing", "artifact:", "//server/share/report",
+                    "reference.md:alternate"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.stage(2, context_files=[bad], add_dir=[str(self.brain)], artifact_registry={"spec1": reference})
+        for name in (".env", ".env.test", "AUTH.JSON", "suite.pem", "id_rsa.pub", "client.key", "credentials.json"):
+            path = self.brain / name
+            path.write_bytes(b"secret")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "sensitive"):
+                self.stage(2, context_files=["artifact:secret"], artifact_registry={"secret": path})
+        local = self.cwd / "local.md"
+        local.write_bytes(b"local")
+        self.assertEqual(self.stage(2, context_files=[local.name])["excerpts"][0]["source"], local.name)
+
+    def test_reparse_rejection_for_registry_and_batch_path(self):
+        linked = self.brain / "junction"
+        linked.mkdir()
+        fake_target = (linked / "report.txt")
+        fake_target.write_bytes(b"reference")
+        original = codex_catalog._is_link_or_reparse_point
+        with mock.patch.object(codex_catalog, "_is_link_or_reparse_point", side_effect=lambda p: p == linked or original(p)):
+            with self.assertRaisesRegex(ValueError, "reparse"):
+                self.stage(context_files=["artifact:r"], artifact_registry={"r": fake_target})
+        batch = self.run / "handoff" / "001"
+        batch.parent.mkdir()
+        with mock.patch.object(codex_catalog, "_is_link_or_reparse_point", side_effect=lambda p: p == batch or original(p)):
+            with self.assertRaisesRegex(ValueError, "reparse"):
+                self.stage()
+
+    def test_real_junction_or_symlink_rejected(self):
+        reference = self.brain / "reference.md"
+        reference.write_bytes(b"external")
+        link = self.cwd / "linked"
+        if os.name == "nt":
+            # Exercise real FILE_ATTRIBUTE_REPARSE_POINT, not just Python's symlink detection.
+            proc = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(self.brain)],
+                                  capture_output=True, **codex_run._silent_subprocess_kwargs())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.addCleanup(link.rmdir)
+        else:
+            link.symlink_to(self.brain, target_is_directory=True)
+        for kwargs in ({"context_files": ["linked/reference.md"]},
+                       {"context_files": ["artifact:r"], "artifact_registry": {"r": link / reference.name}}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "reparse"):
+                self.stage(**kwargs)
+
+    def test_mapped_drive_rejected_before_open(self):
+        with mock.patch.object(codex_run, "_windows_drive_is_remote", side_effect=lambda drive: drive.upper() == "Z:"):
+            with self.assertRaisesRegex(ValueError, "mapped network drive"):
+                self.stage(context_files=["Z:/network/file.txt"])
+
+    def test_context_excerpt_byte_limit_and_read_only_large_snapshot(self):
+        small = "\u00e9".encode("utf-8") * 8192
+        for i in range(4):
+            (self.cwd / f"small_{i}.md").write_bytes(small)
+        large_path = self.brain / "large.md"
+        large = b"X" * (16 * 1024 + 1)
+        large_path.write_bytes(large)
+        names = [f"small_{i}.md" for i in range(4)] + ["artifact:large"]
+        batch = self.stage(context_files=names, artifact_registry={"large": large_path})
+        self.assertEqual(sum(len(item["content"].encode("utf-8")) for item in batch["excerpts"]), 48 * 1024)
+        self.assertTrue(batch["excerpts"][-1]["truncated"])
+        dest = Path(batch["context_items"][-1]["staged_path"])
+        self.assertEqual(dest.parent, self.run / "handoff" / "001")
+        self.assertFalse(dest.stat().st_mode & stat.S_IWRITE)
+        large_path.write_bytes(b"new contents")
+        self.assertEqual(dest.read_bytes(), large)
+        self.assertEqual(batch["bytes_added"], len(large))
+        large_path.write_bytes(large)
+        with self.assertRaisesRegex(ValueError, "20 MiB"):
+            self.stage(2, context_files=["artifact:large"], artifact_registry={"large": large_path},
+                       existing_run_bytes=20 * MIB - len(large) + 1)
+        large_path.write_bytes(b"no\0text")
+        with self.assertRaisesRegex(ValueError, "UTF-8 text"):
+            self.stage(2, context_files=["artifact:large"], artifact_registry={"large": large_path})
+
+
+class TestReverseHandoff(HandoffFilesystemCase):
+    def git(self, cwd, *args):
+        proc = codex_run.run_git(cwd, list(args))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.strip()
+
+    def setUp(self):
+        super().setUp()
+        self.git(self.cwd, "init", "-q")
+        self.git(self.cwd, "config", "user.email", "test@example.invalid")
+        self.git(self.cwd, "config", "user.name", "Handoff Test")
+        self.git(self.cwd, "config", "core.autocrlf", "false")
+        self.git(self.cwd, "config", "commit.gpgsign", "false")
+        (self.cwd / "tracked.txt").write_bytes(b"before\n")
+        (self.cwd / "tracked.bin").write_bytes(b"\x00before")
+        self.git(self.cwd, "add", "--", "tracked.txt", "tracked.bin")
+        tree_oid = self.git(self.cwd, "write-tree")
+        self.base = self.git(self.cwd, "commit-tree", tree_oid, "-m", "baseline")
+        self.git(self.cwd, "update-ref", "HEAD", self.base)
+        self.work = self.root / "isolated"
+        self.git(self.cwd, "worktree", "add", "--detach", "-q", str(self.work), self.base)
+
+    def collect(self, cwd, worktree, changed=(), *, base=None):
+        return handoff.collect_reverse_handoff(self.run, cwd, worktree=worktree, base_oid=base or self.base,
+                                               model_changed_files=changed)
+
+    def test_reverse_handoff_distinguishes_worktree_git_vs_shared_workspace(self):
+        (self.cwd / "other-person.txt").write_bytes(b"someone else's work")
+        (self.work / "tracked.txt").write_bytes(b"shell-written\n")
+        (self.work / "tracked.bin").write_bytes(b"\x00after")
+        (self.work / "untracked.bin").write_bytes(b"\x00not serialized")
+        (self.work / "untracked.txt").write_bytes(b"list only")
+        with mock.patch.object(codex_run, "run_git", side_effect=AssertionError("shared workspace must not query Git")):
+            reported = self.collect(self.cwd, None, ["claimed.txt"])
+            unknown = self.collect(self.cwd, None)
+        self.assertEqual(reported["source"], "model_reported")
+        self.assertIsNone(reported["artifact_ref"])
+        self.assertEqual(reported["observed_files"], [])
+        self.assertEqual(reported["model_reported_files"], ["claimed.txt"])
+        self.assertEqual(unknown["source"], "unknown")
+        self.assertEqual(self.collect(self.cwd, {"path": str(self.cwd)})["source"], "unknown")
+        self.assertEqual(self.collect(self.work, {"path": str(self.work)}, base="f" * 40)["source"], "unknown")
+        result = self.collect(self.work, {"path": str(self.work)}, ["claimed.txt"])
+        self.assertEqual(result["source"], "observed_git")
+        self.assertEqual(result["artifact_ref"], "artifacts/diff.patch")
+        self.assertEqual(result["observed_files"], ["tracked.bin", "tracked.txt", "untracked.bin", "untracked.txt"])
+        self.assertEqual(result["model_reported_files"], ["claimed.txt"])
+        self.assertFalse(result["truncated"])
+        self.assertIn("tracked.bin", result["stats"])
+        patch = (self.run / result["artifact_ref"]).read_text(encoding="utf-8")
+        self.assertIn("+shell-written", patch)
+        self.assertIn("Binary files a/tracked.bin and b/tracked.bin differ", patch)
+        self.assertIn('"untracked.bin": bytes=15, binary=yes', patch)
+        self.assertIn('"untracked.txt": bytes=9, binary=no', patch)
+        self.assertNotIn("not serialized", patch)
+        self.assertNotIn("other-person.txt", patch)
+
+    def test_worktree_patch_is_byte_bounded_and_keeps_full_path_list(self):
+        (self.work / "tracked.txt").write_bytes("\u00e9".encode("utf-8") * (160 * 1024) + b"\n")
+        (self.work / "other.txt").write_bytes(b"another path")
+        result = self.collect(self.work, {"path": str(self.work)})
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["observed_files"], ["other.txt", "tracked.txt"])
+        patch = (self.run / "artifacts" / "diff.patch").read_bytes()
+        self.assertLessEqual(len(patch), 256 * 1024)
+        self.assertGreaterEqual(len(patch), 256 * 1024 - 3)
+        self.assertTrue(patch.decode("utf-8").startswith("diff --git"))
+
+
+if __name__ == "__main__":
+    unittest.main()

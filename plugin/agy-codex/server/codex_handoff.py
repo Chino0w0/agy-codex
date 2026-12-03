@@ -1,0 +1,478 @@
+"""Strict terminal decoders and bounded file handoff for Codex runs."""
+
+from __future__ import annotations
+
+import json
+import ntpath
+import os
+import re
+import stat
+import subprocess
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from typing import Any, BinaryIO
+
+import codex_catalog
+import codex_run
+
+__all__ = [
+    "decode_structured_handoff", "decode_native_review", "stage_handoff_batch", "collect_reverse_handoff",
+]
+
+_MIB = 1024 * 1024
+_RUN_LIMIT = 20 * _MIB
+_EXCERPT_LIMIT = 16 * 1024
+_BATCH_EXCERPT_LIMIT = 48 * 1024
+_PATCH_LIMIT = 256 * 1024
+_HANDOFF_KEYS = ("status", "summary", "changed_files", "verification", "risks", "next_steps")
+_TERMINAL = {"done", "partial", "blocked"}
+_JSON_FENCE = re.compile(r"```json[ \t]*\r?\n(.*?)\r?\n```", re.IGNORECASE | re.DOTALL)
+
+
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("Duplicate JSON key")
+        obj[key] = value
+    return obj
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    if fenced := _JSON_FENCE.fullmatch(text):
+        text = fenced[1]
+    try:
+        obj = json.loads(text, object_pairs_hook=_unique_object, parse_constant=codex_catalog._reject_json_constant)
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _texts(raw_output: str, last_agent_message: str) -> Iterator[str]:
+    yield from dict.fromkeys(text for raw in (raw_output, last_agent_message) if (text := raw.strip()))
+
+
+def _verification(items: list[Any], warnings: list[str]) -> list[dict[str, Any]]:
+    checks = []
+    for item in items:
+        if command := _text(item):
+            warnings.append(f"Omitted unverified command string from verification: {codex_run.truncate_text(command, 80)}")
+        if not isinstance(item, dict):
+            continue
+        command = next((s for key in ("command", "cmd", "name") if (s := _text(item.get(key)))), "")
+        if not command:
+            continue
+        passed, code = item.get("passed"), item.get("exit_code")
+        status = _text(item.get("status")).lower()
+        if isinstance(passed, bool):
+            pass
+        elif _text(passed).lower() in ("true", "false"):
+            passed = _text(passed).lower() == "true"
+        elif type(code) is int:
+            passed = code == 0
+        elif status in ("pass", "passed", "ok", "success", "succeeded"):
+            passed = True
+        elif status in ("fail", "failed", "error"):
+            passed = False
+        else:
+            warnings.append(f"Omitted verification entry without explicit pass/fail: {codex_run.truncate_text(command, 80)}")
+            continue
+        notes = _text(item.get("notes")) or (f"exit_code={code}" if type(code) is int and code != 0 else "")
+        checks.append({"command": command, "passed": passed, "notes": notes})
+    return checks
+
+
+def decode_structured_handoff(
+    raw_output: str, last_agent_message: str, *, exit_code: int, timed_out: bool, cancelled: bool,
+) -> tuple[dict[str, Any] | None, list[str], str | None]:
+    """Prefer a complete output-file object over the final event; never promote commentary."""
+    if cancelled:
+        return None, [], "cancelled"
+    texts = list(_texts(raw_output, last_agent_message))
+    payload = next((obj for text in texts if (obj := _json_object(text)) is not None), None)
+    if payload is None:
+        reason = "missing_structured_handoff"
+        warning = "Model did not return a complete structured handoff object."
+        if any(text.startswith(("{", "[", "```")) for text in texts):
+            reason = "malformed_structured_handoff"
+    elif any(key not in payload for key in _HANDOFF_KEYS):
+        reason, warning = "incomplete_structured_handoff", "Structured handoff is missing required fields."
+    elif (
+        len(payload) != len(_HANDOFF_KEYS)
+        or _text(payload["status"]) not in _TERMINAL
+        or payload["status"] != _text(payload["status"])
+        or not _text(payload["summary"])
+        or any(not isinstance(payload[key], list) for key in _HANDOFF_KEYS[2:])
+    ):
+        reason, warning = "invalid_structured_handoff", "Structured handoff has invalid status, summary, or fields."
+    else:
+        warnings: list[str] = []
+        result = {"status": payload["status"], "summary": _text(payload["summary"])}
+        for key in _HANDOFF_KEYS[2:]:
+            result[key] = (
+                _verification(payload[key], warnings) if key == "verification" else
+                [s for item in payload[key] if (s := codex_run.format_handoff_list_item(item))]
+            )
+        if result != payload and not warnings:
+            warnings.append("Normalized model handoff fields.")
+        return result, warnings, None
+    if timed_out:
+        return None, [], "timed_out"
+    if exit_code != 0:
+        return None, [], f"exit_code_{exit_code}"
+    return None, [warning], reason
+
+
+_NO_FINDINGS = re.compile(
+    r"^(?:no (?:actionable )?(?:issues?|findings|problems?)(?: (?:were )?(?:found|identified|detected))?(?=[.!:,\s]*$|\s+(?:in|with|to report)\b)|"
+    r"(?:i (?:did not|didn't|could not|couldn't) (?:find|identify) (?:any )?"
+    r"(?:actionable )?(?:issues?|findings|problems?))\b|(?:未发现|没有发现)(?:任何)?问题)",
+    re.IGNORECASE,
+)
+_NO_FINDINGS_CAVEAT = re.compile(r"\b(?:yet|so far|but|however|unless|inconclusive)\b|但|暂未", re.IGNORECASE)
+_REVIEW_HEADING = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?\[P[0-9]+\]\s+(.+)$", re.IGNORECASE)
+_REVIEW_LOCATION = re.compile(r"^(.*?)\s+(?:\u2014|\u2013|-)\s+(.+?):([1-9][0-9]*)(?:[-:][0-9]+)?$")
+
+
+def _finding(item: Any) -> dict[str, Any] | None:
+    if isinstance(item, str):
+        return {"message": item.strip()} if item.strip() else None
+    if not isinstance(item, dict):
+        return None
+    message = _text(item.get("message")) or _text(item.get("title")) or _text(item.get("body"))
+    if not message:
+        return None
+    location = item.get("code_location")
+    location = location if isinstance(location, dict) else {}
+    path = _text(item.get("path")) or _text(location.get("absolute_file_path"))
+    line_range = location.get("line_range")
+    line = item.get("line", line_range.get("start") if isinstance(line_range, dict) else None)
+    result: dict[str, Any] = {"message": message}
+    if path:
+        result["path"] = path
+    if type(line) is int and line > 0:
+        result["line"] = line
+    return result
+
+
+def _review_content(text: str) -> tuple[str, list[dict[str, Any]], str] | None:
+    obj = _json_object(text)
+    if obj is not None:
+        summary = _text(obj.get("summary")) or _text(obj.get("overall_explanation"))
+        if _text(obj.get("verdict")) == "inconclusive" or _text(obj.get("status")) in {"error", "failed"}:
+            return "inconclusive", [], summary or "Review did not complete conclusively."
+        entries = obj.get("findings")
+        if isinstance(entries, list):
+            if not entries:
+                return "no_findings", [], summary or "No issues found."
+            findings = [entry for item in entries if (entry := _finding(item)) is not None]
+            if findings:
+                return "findings", findings, summary or "Review reported findings."
+        elif "findings" not in obj and _text(obj.get("verdict")) == "no_findings":
+            return "no_findings", [], summary or "No issues found."
+        return None
+    if text.startswith(("{", "[", "```")) and not _REVIEW_HEADING.fullmatch(text.splitlines()[0]):
+        return None
+    findings = []
+    lines = text.splitlines()
+    for line in lines:
+        if heading := _REVIEW_HEADING.fullmatch(line):
+            message = heading[1].strip()
+            if loc := _REVIEW_LOCATION.fullmatch(message):
+                # Only a positive, explicitly reported line is evidence of a location.
+                line_number = int(loc[3]) if len(loc[3]) <= 18 else None
+                entry = _finding({"message": loc[1], "path": loc[2].strip("`"), "line": line_number})
+                if entry is not None:
+                    findings.append(entry)
+            elif message:
+                findings.append({"message": message})
+    if findings:
+        return "findings", findings, "Review reported findings."
+    conclusion = re.sub(r"^review (?:output|summary):\s*", "", text, flags=re.IGNORECASE)
+    if _NO_FINDINGS.match(conclusion) and not _NO_FINDINGS_CAVEAT.search(conclusion):
+        return "no_findings", [], codex_run.truncate_text(conclusion, 1000)
+    return None
+
+
+def decode_native_review(
+    raw_output: str, last_agent_message: str, *, target: Mapping[str, Any], exit_code: int,
+    timed_out: bool, cancelled: bool, target_changed: bool = False,
+) -> dict[str, Any]:
+    """Decode explicit review evidence without mistaking a failed review for a clean one."""
+    verdict, findings, summary = "inconclusive", [], "No recognizable review result."
+    if cancelled:
+        summary = "Review was cancelled."
+    elif timed_out:
+        summary = "Review timed out."
+    elif exit_code != 0:
+        summary = f"Review exited with code {exit_code}."
+    else:
+        for text in _texts(raw_output, last_agent_message):
+            if (result := _review_content(text)) is not None:
+                verdict, findings, summary = result
+                break
+    return {"kind": "review", "target": dict(target), "verdict": verdict, "findings": findings,
+            "summary": summary, "target_changed": target_changed}
+
+
+def _check_path_syntax(raw: str, label: str) -> None:
+    codex_run._check_image_path_syntax(raw, label)
+    drive, tail = ntpath.splitdrive(raw)
+    if drive and codex_run._windows_drive_is_remote(drive):
+        raise ValueError(f"{label} must not use a mapped network drive.")
+    if os.name == "nt" and any(part.endswith((" ", ".")) and part not in (".", "..")
+                              for part in re.split(r"[\\/]", tail)):
+        raise ValueError(f"{label} must not use aliased Windows path components.")
+
+
+def _check_unlinked(path: Path, label: str) -> None:
+    if any(codex_catalog._is_link_or_reparse_point(part) for part in (*reversed(path.parents), path)):
+        raise ValueError(f"{label} must not traverse a symlink, junction, or reparse point.")
+    codex_run._check_no_remote_reparse_ancestors(path, label)
+
+
+def _local_path(path: Path, label: str, *, strict: bool = False) -> Path:
+    _check_path_syntax(str(path), label)
+    absolute = path.absolute()
+    _check_path_syntax(str(absolute), label)
+    try:
+        _check_unlinked(absolute, label)
+        resolved = absolute.resolve(strict=strict)
+        _check_path_syntax(str(resolved), label)
+        if resolved != absolute:
+            _check_unlinked(resolved, label)
+        return resolved
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"{label} is not a usable local path.") from exc
+
+
+def _sensitive(path: Path) -> bool:
+    name = path.name.casefold().rstrip(" .")
+    return (name in {".env", "auth.json", "credentials.json"} or name.startswith((".env.", "id_rsa"))
+            or name.endswith((".pem", ".key")))
+
+
+def _source_path(
+    item: str, label: str, *, cwd: Path, artifact_registry: Mapping[str, Path] | None,
+    image_roots: Sequence[Path] | None = None,
+) -> tuple[Path, str]:
+    if isinstance(item, str) and item.startswith("artifact:"):
+        key = item.removeprefix("artifact:")
+        registered = artifact_registry.get(key) if key and artifact_registry is not None else None
+        if registered is None or not Path(registered).is_absolute():
+            raise ValueError(f"{label} is not a registered local artifact.")
+        candidate, source = Path(registered), item
+    else:
+        _check_path_syntax(item, label)
+        if image_roots is None and (ntpath.isabs(item) or Path(item).is_absolute() or ntpath.splitdrive(item)[0]):
+            raise ValueError(f"{label} must be workspace-relative or a registered artifact.")
+        candidate, source = cwd / item, ""
+    path = _local_path(candidate, label, strict=True)
+    if not source:
+        roots = image_roots if image_roots is not None else (cwd,)
+        if not any(path.is_relative_to(root) for root in roots):
+            raise ValueError(f"{label} is outside the authorized working directories.")
+        source = path.relative_to(cwd).as_posix() if path.is_relative_to(cwd) else str(path)
+    if _sensitive(candidate) or _sensitive(path):
+        raise ValueError(f"{label} names a sensitive file.")
+    return path, source
+
+
+@contextmanager
+def _checked_reader(path: Path, label: str) -> Iterator[tuple[BinaryIO, int]]:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{label} is not a regular file.")
+        with os.fdopen(codex_run._open_local_image(path, flags), "rb") as stream:
+            fd = stream.fileno()
+            info, opened_at = os.fstat(fd), path.lstat()
+            _check_unlinked(path, label)
+            if (not stat.S_ISREG(info.st_mode) or not stat.S_ISREG(opened_at.st_mode)
+                    or not os.path.samestat(before, opened_at)
+                    or not codex_run._image_fd_matches_path(fd, path, info, opened_at)
+                    or path.resolve(strict=True) != path):
+                raise ValueError(f"{label} must be a readable regular file at the authorized path.")
+            yield stream, info.st_size
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"{label} could not be read as a regular local file.") from exc
+
+
+def _read_limited(stream: BinaryIO, size: int, budget: int, message: str) -> bytes:
+    if budget < 0 or size > budget:
+        raise ValueError(message)
+    data = stream.read(budget + 1)
+    if len(data) > budget:
+        raise ValueError(message)
+    return data
+
+
+def stage_handoff_batch(
+    run_dir: Path, batch_seq: int, *, cwd: Path, images: Sequence[str] = (), context_files: Sequence[str] = (),
+    artifact_registry: Mapping[str, Path] | None = None, existing_run_bytes: int = 0, add_dir: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Allocate a new batch. Inline excerpts have a separate cap and use no staging quota."""
+    if type(batch_seq) is not int or batch_seq < 0:
+        raise ValueError("Batch sequence must be a nonnegative integer.")
+    if type(existing_run_bytes) is not int or not 0 <= existing_run_bytes <= _RUN_LIMIT:
+        raise ValueError("Invalid existing handoff bytes; run quota is 20 MiB.")
+    if isinstance(images, (str, bytes)) or len(images) > 4:
+        raise ValueError("A handoff batch accepts at most 4 images.")
+    if isinstance(context_files, (str, bytes)):
+        raise ValueError("Context files must be a sequence of paths or artifact references.")
+    batch = _local_path(run_dir / "handoff" / f"{batch_seq:03d}", "Handoff batch")
+    if batch.exists():
+        raise ValueError("Handoff batch already exists.")
+    if images and "," in str(batch):
+        raise ValueError("Image staging directory must not contain commas.")
+    cwd = _local_path(cwd, "Workspace", strict=True)
+    image_roots = (cwd,)
+    if images:
+        image_roots += tuple(_local_path(cwd / root, "Image authorization root", strict=True) for root in add_dir)
+    staged_images, context_items, excerpts = [], [], []
+    copies: list[tuple[Path, bytes]] = []
+    bytes_added = excerpt_bytes = 0
+    quota_error = "Handoff attachments exceed the 20 MiB run quota."
+    for index, image in enumerate(images, 1):
+        label = f"Image {index}"
+        path, source = _source_path(image, label, cwd=cwd, artifact_registry=artifact_registry, image_roots=image_roots)
+        with _checked_reader(path, label) as (stream, size):
+            remaining = _RUN_LIMIT - existing_run_bytes - bytes_added
+            limit = min(10 * _MIB, remaining)
+            data = _read_limited(stream, size, limit, f"{label} exceeds 10 MiB." if limit == 10 * _MIB else quota_error)
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            ext, mime = "png", "image/png"
+        elif data.startswith(b"\xff\xd8\xff"):
+            ext, mime = "jpg", "image/jpeg"
+        else:
+            raise ValueError(f"{label} is not a PNG or JPEG file.")
+        dest = batch / f"img_{index:02d}.{ext}"
+        copies.append((dest, data))
+        bytes_added += len(data)
+        staged_images.append({"path": str(path), "source": source, "name": path.name, "size": len(data),
+                              "mime": mime, "staged_path": str(dest)})
+    for index, item in enumerate(context_files, 1):
+        label = f"Context file {index}"
+        path, source = _source_path(item, label, cwd=cwd, artifact_registry=artifact_registry)
+        with _checked_reader(path, label) as (stream, size):
+            remaining = _RUN_LIMIT - existing_run_bytes - bytes_added
+            data = _read_limited(stream, size, max(_EXCERPT_LIMIT, remaining), quota_error)
+        try:
+            content = data.decode("utf-8") if b"\0" not in data else None
+        except UnicodeDecodeError:
+            content = None
+        if content is None:
+            raise ValueError(f"{label} is not UTF-8 text.")
+        dest = None
+        if len(data) <= _EXCERPT_LIMIT:
+            prefix = data[:_BATCH_EXCERPT_LIMIT - excerpt_bytes].decode("utf-8", errors="ignore")
+            excerpt_bytes += len(prefix.encode("utf-8"))
+            excerpts.append({"label": path.name, "source": source, "content": prefix, "truncated": prefix != content})
+        else:
+            dest = batch / f"context_{index:02d}.txt"
+            copies.append((dest, data))
+            bytes_added += len(data)
+        context_items.append({"label": path.name, "source": source, "size": len(data),
+                              "staged_path": str(dest) if dest is not None else None})
+
+    # On Windows inherit the host run directory ACL, including any sandbox read grant.
+    mode = 0o777 if os.name == "nt" else 0o700
+    batch.parent.mkdir(mode=mode, parents=True, exist_ok=True)
+    _check_unlinked(batch.parent, "Handoff directory")
+    try:
+        batch.mkdir(mode=mode)
+    except FileExistsError as exc:
+        raise ValueError("Handoff batch already exists.") from exc
+    written: list[Path] = []
+    try:
+        _check_unlinked(batch, "Handoff batch")
+        for dest, data in copies:
+            with dest.open("xb") as stream:
+                written.append(dest)
+                stream.write(data)
+            dest.chmod(stat.S_IREAD)
+    except (OSError, ValueError):
+        for dest in reversed(written):
+            with suppress(OSError):
+                dest.chmod(stat.S_IREAD | stat.S_IWRITE)
+                dest.unlink()
+        with suppress(OSError):
+            batch.rmdir()
+        raise
+    return {"batch_seq": batch_seq, "batch_dir": str(batch), "images": staged_images, "context_items": context_items,
+            "excerpts": excerpts, "bytes_added": bytes_added, "total_run_bytes": existing_run_bytes + bytes_added}
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = codex_run.run_git(cwd, ["-c", "core.fsmonitor=false", *args])
+    if result.returncode != 0:
+        raise ValueError("Git handoff collection could not validate the worktree or baseline.")
+    return result.stdout
+
+
+def _untracked_note(root: Path, name: str) -> str:
+    size: int | str = "unknown"
+    binary = "unknown"
+    try:
+        path = _local_path(root / name, "Untracked file", strict=True)
+        if not path.is_relative_to(root):
+            raise ValueError("Untracked file must be in the worktree.")
+        with _checked_reader(path, "Untracked file") as (stream, size):
+            # Match Git's default binary heuristic without following links or dumping contents.
+            binary = "yes" if b"\0" in stream.read(8000) else "no"
+    except ValueError:
+        pass
+    return f"# {json.dumps(name, ensure_ascii=True)}: bytes={size}, binary={binary}\n"
+
+
+def collect_reverse_handoff(
+    run_dir: Path, cwd: Path, *, worktree: Mapping[str, str] | None, base_oid: str | None,
+    model_changed_files: Sequence[str],
+) -> dict[str, Any]:
+    """Observe Git only on a verified linked worktree with a fixed commit baseline."""
+    reported = list(model_changed_files)
+    result: dict[str, Any] = {"source": "model_reported" if reported else "unknown", "artifact_ref": None,
+                              "stats": "", "truncated": False, "observed_files": [], "model_reported_files": reported}
+    if not worktree or not base_oid or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", base_oid):
+        return result
+    try:
+        path = worktree.get("path")
+        if not path or not Path(path).is_absolute():
+            return result
+        root = _local_path(Path(path), "Worktree", strict=True)
+        if not _local_path(cwd, "Worktree cwd", strict=True).is_relative_to(root):
+            return result
+        metadata = _git(root, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir").splitlines()
+        if len(metadata) != 3 or Path(metadata[0]).resolve() != root:
+            return result
+        if (root / metadata[1]).resolve() == (root / metadata[2]).resolve():
+            return result  # Do not attribute edits from the main/shared checkout.
+        if _git(root, "cat-file", "-t", base_oid).strip() != "commit":
+            return result
+        diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--ignore-submodules=none")
+        stats = _git(root, *diff, "--stat", base_oid, "--").strip()
+        tracked = _git(root, *diff, "--name-only", "-z", base_oid, "--").split("\0")
+        untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--").split("\0")
+        patch = _git(root, *diff, "--patch", base_oid, "--")
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return result
+    tracked, untracked = [name for name in tracked if name], [name for name in untracked if name]
+    patch_bytes = bytearray(patch[:_PATCH_LIMIT + 1].encode("utf-8")[:_PATCH_LIMIT + 1])
+    if untracked and len(patch_bytes) <= _PATCH_LIMIT:
+        patch_bytes.extend(b"\n# Untracked files (not included in the diff)\n")
+        for name in untracked:
+            if len(patch_bytes) > _PATCH_LIMIT:
+                break
+            patch_bytes.extend(_untracked_note(root, name).encode("utf-8"))
+    artifact_ref = "artifacts/diff.patch"
+    artifact = _local_path(run_dir / artifact_ref, "Reverse handoff patch")
+    codex_catalog.atomic_write_text(artifact, patch_bytes[:_PATCH_LIMIT].decode("utf-8", errors="ignore"))
+    result.update(source="observed_git", artifact_ref=artifact_ref, stats=stats[:4096],
+                  truncated=len(patch_bytes) > _PATCH_LIMIT, observed_files=sorted(set(tracked + untracked)))
+    return result
