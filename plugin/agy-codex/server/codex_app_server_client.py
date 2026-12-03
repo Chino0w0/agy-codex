@@ -1,0 +1,587 @@
+"""Private stdio JSON-RPC client for a plugin-owned Codex app-server.
+
+This module deliberately keeps credentials out of configuration files, command
+arguments, callbacks, and diagnostics. It uses only the Python standard library.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+
+_SECRET_WORDS = re.compile(r"(?:api[-_]?key|bearer|secret|password|authorization|cookie|credential|access[-_]?token|refresh[-_]?token|id[-_]?token|private[-_]?key|jwt)", re.I)
+_SECRET_VALUE_WORDS = re.compile(r"(?:^|[-_])(?:token|key|secret|password|credential|authorization|cookie)$", re.I)
+
+
+def _is_reparse_or_link(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        if os.name == "nt":
+            import stat
+            return bool(getattr(path.stat(), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def _toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else json.dumps(key, ensure_ascii=True)
+
+def _toml_scalar(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if value is None:
+        return '""'
+    if isinstance(value, Mapping):
+        pairs = []
+        for key in sorted(value):
+            pairs.append(f"{_toml_key(str(key))} = {_toml_scalar(value[key])}")
+        return "{ " + ", ".join(pairs) + " }"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_scalar(item) for item in value) + "]"
+    return json.dumps(str(value), ensure_ascii=True)
+
+
+
+def _clean_text(value: Any) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _provider_config(resolved: Mapping[str, Any], provider: str | None) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for source in (resolved.get("base_cfg"), resolved.get("worker_cfg"), resolved):
+        if not isinstance(source, Mapping):
+            continue
+        providers = source.get("model_providers")
+        if isinstance(providers, Mapping) and provider and isinstance(providers.get(provider), Mapping):
+            result.update(providers[provider])
+        direct = source.get("provider_config")
+        if isinstance(direct, Mapping):
+            result.update(direct)
+    return result
+
+
+def _environment_sources(resolved: Mapping[str, Any]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for key in ("environment", "env", "child_env", "secrets"):
+        value = resolved.get(key)
+        if isinstance(value, Mapping):
+            result.update({str(k): str(v) for k, v in value.items() if isinstance(k, str) and isinstance(v, (str, int, float, bool))})
+    return result
+
+
+def build_secret_free_app_server_config(
+    resolved_config: Mapping[str, Any], *, sandbox_mode: str, extra_instructions: str = ""
+) -> tuple[str, dict[str, str], str]:
+    """Build a small allowlisted TOML and return secrets for child-process env injection."""
+    effective = resolved_config.get("effective") if isinstance(resolved_config.get("effective"), Mapping) else resolved_config
+    provider = _clean_text(effective.get("provider") or effective.get("model_provider") or resolved_config.get("model_provider"))
+    provider_cfg = _provider_config(resolved_config, provider)
+    env_sources = _environment_sources(resolved_config)
+    child_env: dict[str, str] = {}
+
+    model = _clean_text(effective.get("model") or resolved_config.get("model"))
+    effort = _clean_text(effective.get("effort") or effective.get("model_reasoning_effort") or resolved_config.get("model_reasoning_effort"))
+    base_url = _clean_text(provider_cfg.get("base_url") or resolved_config.get("base_url"))
+    wire_api = _clean_text(provider_cfg.get("wire_api") or resolved_config.get("wire_api"))
+    env_key = _clean_text(provider_cfg.get("env_key") or resolved_config.get("env_key"))
+
+    def inject(name: str, value: Any) -> str:
+        safe = re.sub(r"[^A-Za-z0-9_]", "_", name).upper().strip("_") or "VALUE"
+        env_name = "AGY_CODEX_" + safe
+        suffix = 2
+        while env_name in child_env:
+            env_name = f"AGY_CODEX_{safe}_{suffix}"
+            suffix += 1
+        child_env[env_name] = str(value)
+        return env_name
+
+    static_secret = None
+    for key in ("api_key", "experimental_bearer_token", "token", "access_token"):
+        if provider_cfg.get(key) not in (None, ""):
+            static_secret = provider_cfg[key]
+            break
+    if static_secret is None:
+        for key in ("api_key", "experimental_bearer_token", "token", "access_token"):
+            if resolved_config.get(key) not in (None, ""):
+                static_secret = resolved_config[key]
+                break
+    if static_secret is not None:
+        env_key = env_key or inject("API_KEY", static_secret)
+        if env_key not in child_env:
+            child_env[env_key] = env_sources.get(env_key, str(static_secret))
+    elif env_key and env_key in env_sources:
+        child_env[env_key] = env_sources[env_key]
+
+    lines: list[str] = []
+    if model:
+        lines.append(f"model = {_toml_scalar(model)}")
+    if provider:
+        lines.append(f"model_provider = {_toml_scalar(provider)}")
+    if effort:
+        lines.append(f"model_reasoning_effort = {_toml_scalar(effort)}")
+    lines.extend([
+        'approval_policy = "never"',
+        f"sandbox_mode = {_toml_scalar(sandbox_mode)}",
+    ])
+    if extra_instructions:
+        lines.append(f"developer_instructions = {_toml_scalar(extra_instructions)}")
+    if base_url or wire_api or env_key:
+        lines.append("")
+        lines.append(f"[model_providers.{_toml_key(provider or 'default')}]")
+        if base_url:
+            lines.append(f"base_url = {_toml_scalar(base_url)}")
+        if wire_api:
+            lines.append(f"wire_api = {_toml_scalar(wire_api)}")
+        if env_key:
+            lines.append(f"env_key = {_toml_scalar(env_key)}")
+
+    headers = provider_cfg.get("http_headers")
+    env_headers = provider_cfg.get("env_http_headers")
+    header_refs: dict[str, str] = {}
+    if isinstance(headers, Mapping):
+        for header, value in headers.items():
+            if isinstance(header, str) and value is not None:
+                header_refs[header] = inject("HEADER_" + header, value)
+    if isinstance(env_headers, Mapping):
+        for header, value in env_headers.items():
+            if not isinstance(header, str) or value is None:
+                continue
+            if isinstance(value, str) and value in env_sources:
+                child_env[value] = env_sources[value]
+                header_refs[header] = value
+            elif isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
+                header_refs[header] = value
+            else:
+                header_refs[header] = inject("HEADER_" + header, value)
+    if header_refs:
+        lines.append("env_http_headers = " + _toml_scalar({k: header_refs[k] for k in sorted(header_refs)}))
+
+    # Copy only non-secret names from shell policy. Values are injected into env.
+    for source in (resolved_config.get("base_cfg"), resolved_config.get("worker_cfg"), resolved_config):
+        policy = source.get("shell_environment_policy") if isinstance(source, Mapping) else None
+        if not isinstance(policy, Mapping):
+            continue
+        set_values = policy.get("set")
+        if isinstance(set_values, Mapping):
+            for key, value in set_values.items():
+                if isinstance(key, str) and isinstance(value, (str, int, float, bool)):
+                    child_env[key] = str(value)
+
+    for key, value in child_env.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError("invalid child environment")
+    lines.extend([
+        "",
+        "[features]",
+        "browser_use = false",
+        "computer_use = false",
+        "multi_agent = false",
+        "multi_agent_v2 = false",
+        "",
+        "[agents]",
+        "enabled = false",
+    ])
+    toml_text = "\n".join(lines).rstrip() + "\n"
+
+    # Hash only the serialized policy and public names, never child_env values.
+    policy_material = {
+        "toml": toml_text,
+        "secret_names": sorted(child_env),
+        "sandbox_mode": sandbox_mode,
+    }
+    policy_hash = hashlib.sha256(json.dumps(policy_material, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+    return toml_text, child_env, policy_hash
+
+
+def write_private_app_server_config(private_home: Path, toml_text: str) -> Path:
+    """Atomically write config.toml below a verified private home."""
+    private_home = Path(private_home)
+    if _is_reparse_or_link(private_home):
+        raise ValueError("private home must not be a symlink or reparse point")
+    private_home.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_or_link(private_home) or not private_home.is_dir():
+        raise ValueError("private home is not a safe directory")
+    target = private_home / "config.toml"
+    if _is_reparse_or_link(target):
+        raise ValueError("config.toml must not be a symlink or reparse point")
+    fd, temp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(private_home))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(toml_text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, target)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+    return target
+
+
+class AppServerError(RuntimeError):
+    def __init__(self, message: str, *, code: str | int | None = None, reason_code: str = "app_server_error") -> None:
+        super().__init__(message)
+        self.code = code
+        self.reason_code = reason_code
+
+
+@dataclass
+class _Pending:
+    event: threading.Event
+    result: dict[str, Any] | None = None
+    error: AppServerError | None = None
+
+
+class AppServerClient:
+    SERVER_REQUESTS = frozenset({
+        "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+        "item/tool/requestUserInput", "mcpServer/elicitation/request",
+        "item/permissions/requestApproval", "item/tool/call",
+        "account/chatgptAuthTokens/refresh", "attestation/generate",
+        "applyPatchApproval", "execCommandApproval",
+    })
+
+    def __init__(self, cmd: Sequence[str], *, cwd: Path, env: Mapping[str, str],
+                 on_notification: Callable[[str, dict[str, Any]], None] | None = None,
+                 on_question_request: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+                 on_disconnect: Callable[[str], None] | None = None) -> None:
+        self.cmd = tuple(str(x) for x in cmd)
+        self.cwd = Path(cwd)
+        self.env = dict(env)
+        self.on_notification = on_notification
+        self.on_question_request = on_question_request
+        self.on_disconnect = on_disconnect
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._pending: dict[int | str, _Pending] = {}
+        self._next_id = 1
+        self._closed = False
+        self._disconnected = False
+        self._last_used = time.monotonic()
+        self.notification_snapshots: dict[str, dict[str, Any]] = {}
+        self.turn_diff_snapshots: dict[tuple[str, str], str] = {}
+        try:
+            self.process = subprocess.Popen(
+                list(self.cmd), cwd=str(self.cwd), env=self.env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+            )
+        except OSError as exc:
+            raise AppServerError("could not start app-server", reason_code="spawn_failed") from exc
+        self._reader = threading.Thread(target=self._read_stdout, name="agy-codex-app-server-reader", daemon=True)
+        self._stderr_reader = threading.Thread(target=self._drain_stderr, name="agy-codex-app-server-stderr", daemon=True)
+        self._reader.start()
+        self._stderr_reader.start()
+
+    @property
+    def last_used(self) -> float:
+        return self._last_used
+
+    def _send(self, message: dict[str, Any]) -> None:
+        with self._write_lock:
+            if self._closed or self.process.stdin is None:
+                raise AppServerError("app-server is closed", reason_code="transport_lost")
+            try:
+                self.process.stdin.write(json.dumps(message, ensure_ascii=True, separators=(",", ":")) + "\n")
+                self.process.stdin.flush()
+            except (OSError, ValueError) as exc:
+                self._mark_disconnected("write_failed")
+                raise AppServerError("app-server write failed", reason_code="transport_lost") from exc
+
+    def request(self, method: str, params: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+        with self._lock:
+            if self._closed or self._disconnected:
+                raise AppServerError("app-server transport is unavailable", reason_code="transport_lost")
+            request_id: int = self._next_id
+            self._next_id += 1
+            pending = _Pending(threading.Event())
+            self._pending[request_id] = pending
+            self._last_used = time.monotonic()
+        try:
+            self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        except Exception:
+            with self._lock:
+                self._pending.pop(request_id, None)
+            raise
+        if not pending.event.wait(timeout):
+            with self._lock:
+                self._pending.pop(request_id, None)
+            raise AppServerError(f"RPC timed out: {method}", reason_code="timeout")
+        if pending.error:
+            raise pending.error
+        return pending.result or {}
+
+    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.7.2") -> dict[str, Any]:
+        return self.request("initialize", {"clientInfo": {"name": client_name, "version": client_version}, "capabilities": {"experimentalApi": False}})
+
+    @staticmethod
+    def _optional(params: dict[str, Any], key: str, value: Any) -> None:
+        if value is not None:
+            params[key] = value
+
+    def thread_start(self, *, cwd: str, model: str | None = None, sandbox: str = "workspace-write",
+                     approval_policy: str = "never", developer_instructions: str | None = None,
+                     ephemeral: bool = False) -> dict[str, Any]:
+        p: dict[str, Any] = {"cwd": cwd, "sandbox": sandbox, "approvalPolicy": approval_policy, "ephemeral": ephemeral}
+        self._optional(p, "model", model)
+        self._optional(p, "developerInstructions", developer_instructions)
+        return self.request("thread/start", p)
+
+    def thread_resume(self, thread_id: str, **kwargs: Any) -> dict[str, Any]:
+        names = {"approval_policy": "approvalPolicy", "developer_instructions": "developerInstructions",
+                 "model_provider": "modelProvider", "base_instructions": "baseInstructions"}
+        p = {names.get(k, k): v for k, v in kwargs.items() if v is not None}
+        p["threadId"] = thread_id
+        return self.request("thread/resume", p)
+
+    def thread_read(self, thread_id: str) -> dict[str, Any]:
+        return self.request("thread/read", {"threadId": thread_id})
+
+    def thread_fork(self, thread_id: str, *, last_turn_id: str | None = None, cwd: str | None = None,
+                    sandbox: str | None = None) -> dict[str, Any]:
+        p: dict[str, Any] = {"threadId": thread_id}
+        self._optional(p, "lastTurnId", last_turn_id)
+        self._optional(p, "cwd", cwd)
+        self._optional(p, "sandbox", sandbox)
+        return self.request("thread/fork", p)
+
+    def turn_start(self, thread_id: str, input_items: list[dict[str, Any]], *, output_schema: dict[str, Any] | None = None,
+                   effort: str | None = None, model: str | None = None, service_tier_for_turn: str | None = None) -> dict[str, Any]:
+        p: dict[str, Any] = {"threadId": thread_id, "input": input_items}
+        self._optional(p, "outputSchema", output_schema)
+        self._optional(p, "effort", effort)
+        self._optional(p, "model", model)
+        self._optional(p, "serviceTierForTurn", service_tier_for_turn)
+        return self.request("turn/start", p)
+
+    def turn_steer(self, thread_id: str, expected_turn_id: str, input_items: list[dict[str, Any]], *,
+                   client_user_message_id: str | None = None) -> dict[str, Any]:
+        p: dict[str, Any] = {"threadId": thread_id, "expectedTurnId": expected_turn_id, "input": input_items}
+        self._optional(p, "clientUserMessageId", client_user_message_id)
+        return self.request("turn/steer", p)
+
+    def turn_interrupt(self, thread_id: str, turn_id: str | None = None) -> dict[str, Any]:
+        return self.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id or ""})
+
+    @staticmethod
+    def build_user_inputs(prompt: str, *, staged_images: Sequence[Mapping[str, Any]] = (),
+                          excerpts: Sequence[Mapping[str, Any]] = ()) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        for excerpt in excerpts:
+            text = excerpt.get("text") or excerpt.get("content")
+            if text is not None:
+                item: dict[str, Any] = {"type": "text", "text": str(text)}
+                if excerpt.get("path") is not None:
+                    item["name"] = str(excerpt["path"])
+                items.append(item)
+        for image in staged_images:
+            path = image.get("path") or image.get("localImage")
+            if path is not None:
+                items.append({"type": "localImage", "path": str(path), "detail": str(image.get("detail", "auto"))})
+        return items
+
+    def respond_server_request(self, rpc_id: int | str, *, result: dict[str, Any] | None = None,
+                               error: dict[str, Any] | None = None) -> None:
+        message: dict[str, Any] = {"jsonrpc": "2.0", "id": rpc_id}
+        if error is not None:
+            message["error"] = error
+        else:
+            message["result"] = result if result is not None else {}
+        self._send(message)
+
+    def _dispatch_notification(self, method: str, params: dict[str, Any]) -> None:
+        actual_method = method
+        if method == "error" and params.get("willRetry") is True:
+            actual_method = "error.willRetry"
+        if method == "turn/diff/updated":
+            key = (str(params.get("threadId", "")), str(params.get("turnId", "")))
+            self.turn_diff_snapshots[key] = str(params.get("diff", ""))
+            params = dict(params)
+            params["diff"] = self.turn_diff_snapshots[key]
+        self.notification_snapshots[actual_method] = dict(params)
+        if self.on_notification:
+            threading.Thread(target=self.on_notification, args=(actual_method, dict(params)), name="agy-codex-notification", daemon=True).start()
+
+    def _dispatch_server_request(self, message: dict[str, Any]) -> None:
+        rpc_id = message.get("id")
+        method = message.get("method")
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        if method == "item/tool/requestUserInput" and self.on_question_request:
+            def answer() -> None:
+                try:
+                    result = self.on_question_request(dict(params))
+                except Exception:
+                    result = None
+                if isinstance(result, dict):
+                    try:
+                        self.respond_server_request(rpc_id, result=result)
+                        return
+                    except AppServerError:
+                        return
+                self._deny(rpc_id, "question_handler_unavailable")
+            threading.Thread(target=answer, name="agy-codex-question", daemon=True).start()
+            return
+        self._deny(rpc_id, "question_handler_unavailable" if method == "item/tool/requestUserInput" else "request_denied")
+
+    def _deny(self, rpc_id: int | str, reason: str) -> None:
+        try:
+            self.respond_server_request(rpc_id, error={"code": -32001 if reason == "question_handler_unavailable" else -32002, "message": reason, "data": {"reasonCode": reason}})
+        except AppServerError:
+            pass
+
+    def _read_stdout(self) -> None:
+        assert self.process.stdout is not None
+        try:
+            for line in self.process.stdout:
+                try:
+                    message = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                if "id" in message and ("result" in message or "error" in message):
+                    request_id = message.get("id")
+                    with self._lock:
+                        pending = self._pending.pop(request_id, None)
+                    if pending is None:
+                        continue
+                    if isinstance(message.get("error"), dict):
+                        err = message["error"]
+                        pending.error = AppServerError(str(err.get("message", "RPC error")), code=err.get("code"), reason_code=str(err.get("data", {}).get("reasonCode", "rpc_error")) if isinstance(err.get("data"), dict) else "rpc_error")
+                    else:
+                        pending.result = message.get("result") if isinstance(message.get("result"), dict) else {"value": message.get("result")}
+                    pending.event.set()
+                elif "method" in message and "id" in message:
+                    self._dispatch_server_request(message)
+                elif "method" in message:
+                    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+                    self._dispatch_notification(str(message["method"]), params)
+        finally:
+            self._mark_disconnected("eof")
+
+    def _drain_stderr(self) -> None:
+        if self.process.stderr is not None:
+            for _ in self.process.stderr:
+                pass
+
+    def _mark_disconnected(self, reason: str) -> None:
+        with self._lock:
+            if self._disconnected:
+                return
+            self._disconnected = True
+            pending = list(self._pending.values())
+            self._pending.clear()
+        error = AppServerError("app-server transport lost", reason_code="transport_lost")
+        for item in pending:
+            item.error = error
+            item.event.set()
+        if self.on_disconnect:
+            threading.Thread(target=self.on_disconnect, args=(reason,), name="agy-codex-disconnect", daemon=True).start()
+
+    def close(self, timeout: float = 3.0) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            if self.process.stdin:
+                self.process.stdin.close()
+        except OSError:
+            pass
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=max(0.0, timeout))
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=max(0.1, timeout))
+        self._mark_disconnected("closed")
+        if self._reader.is_alive():
+            self._reader.join(timeout=max(0.0, timeout))
+        if self._stderr_reader.is_alive():
+            self._stderr_reader.join(timeout=max(0.0, timeout))
+        for stream in (self.process.stdout, self.process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+
+
+class AppServerPool:
+    def __init__(self, *, max_clients: int = 4, idle_timeout_sec: float = 300.0,
+                 client_factory: Callable[..., AppServerClient] = AppServerClient) -> None:
+        if max_clients < 1:
+            raise ValueError("max_clients must be positive")
+        self.max_clients = max_clients
+        self.idle_timeout_sec = idle_timeout_sec
+        self.client_factory = client_factory
+        self._clients: dict[tuple[Any, ...], AppServerClient] = {}
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _key(key: Sequence[Any]) -> tuple[Any, ...]:
+        if len(tuple(key)) != 5:
+            raise ValueError("pool key must be (home_id, credential_gen, policy_hash, cli_version, thread_key)")
+        return tuple(key)
+
+    def get_or_create(self, key: Sequence[Any], *, cmd: Sequence[str], cwd: Path, env: Mapping[str, str], **kwargs: Any) -> AppServerClient:
+        normalized = self._key(key)
+        with self._lock:
+            client = self._clients.get(normalized)
+            if client is not None:
+                client._last_used = time.monotonic()
+                return client
+            self.evict_idle(now=time.monotonic())
+            if len(self._clients) >= self.max_clients:
+                raise AppServerError("app-server pool is full", reason_code="pool_capacity")
+            client = self.client_factory(cmd, cwd=cwd, env=env, **kwargs)
+            self._clients[normalized] = client
+            return client
+
+    acquire = get_or_create
+
+    def evict_idle(self, now: float | None = None) -> list[tuple[Any, ...]]:
+        now = time.monotonic() if now is None else now
+        removed: list[tuple[Any, ...]] = []
+        with self._lock:
+            for key, client in list(self._clients.items()):
+                if now - client.last_used >= self.idle_timeout_sec:
+                    removed.append(key)
+                    self._clients.pop(key, None)
+                    client.close()
+        return removed
+
+    def shutdown_all(self) -> None:
+        with self._lock:
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for client in clients:
+            client.close()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._clients)
+
+
+__all__ = [
+    "AppServerError", "AppServerClient", "AppServerPool", "build_secret_free_app_server_config",
+    "write_private_app_server_config",
+]
+

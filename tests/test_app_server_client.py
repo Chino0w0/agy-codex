@@ -1,0 +1,247 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from pathlib import Path
+
+SERVER_DIR = Path(__file__).resolve().parent.parent / "plugin" / "agy-codex" / "server"
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from codex_app_server_client import (  # noqa: E402
+    AppServerClient,
+    AppServerError,
+    AppServerPool,
+    build_secret_free_app_server_config,
+    write_private_app_server_config,
+)
+
+
+FAKE_SERVER = r'''
+import json, os, sys, time
+
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if "method" not in msg or "id" not in msg:
+        continue
+    rid = msg["id"]
+    method = msg["method"]
+    params = msg.get("params") or {}
+    def send(value):
+        sys.stdout.write(json.dumps(value, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+    if method == "initialize":
+        send({"jsonrpc":"2.0", "id":rid, "result":{"server":"fake", "ok":True}})
+    elif method == "thread/start":
+        send({"jsonrpc":"2.0", "id":rid, "result":{"thread":{"id":"thread-1"}}})
+    elif method == "thread/resume":
+        send({"jsonrpc":"2.0", "id":rid, "result":{"thread":{"id":params.get("threadId")}, "resumed":True}})
+    elif method == "thread/read":
+        send({"jsonrpc":"2.0", "id":rid, "result":{"thread":{"id":params.get("threadId")}, "turns":[]}})
+    elif method == "thread/fork":
+        send({"jsonrpc":"2.0", "id":rid, "result":{"thread":{"id":"fork-1"}, "source":params.get("threadId")}})
+    elif method == "turn/start":
+        send({"jsonrpc":"2.0", "id":rid, "result":{"turn":{"id":"turn-1", "status":"inProgress"}}})
+        send({"jsonrpc":"2.0", "method":"thread/status/changed", "params":{"threadId":params["threadId"], "status":{"type":"active"}}})
+        send({"jsonrpc":"2.0", "method":"turn/diff/updated", "params":{"threadId":params["threadId"], "turnId":"turn-1", "diff":"diff-one"}})
+        send({"jsonrpc":"2.0", "method":"turn/plan/updated", "params":{"threadId":params["threadId"], "turnId":"turn-1", "plan":[]}})
+        send({"jsonrpc":"2.0", "method":"thread/tokenUsage/updated", "params":{"threadId":params["threadId"], "turnId":"turn-1", "tokenUsage":{"total":{"inputTokens":1,"outputTokens":2}}}})
+        send({"jsonrpc":"2.0", "method":"error", "params":{"threadId":params["threadId"], "turnId":"turn-1", "willRetry":True, "error":{"message":"retry"}}})
+        send({"jsonrpc":"2.0", "method":"turn/completed", "params":{"threadId":params["threadId"], "turn":{"id":"turn-1", "status":"completed"}}})
+        if params.get("input") and params["input"][0].get("text") == "ask":
+            send({"jsonrpc":"2.0", "id":"question-1", "method":"item/tool/requestUserInput", "params":{"header":"h", "id":"q1", "question":"Choose"}})
+        if params.get("input") and params["input"][0].get("text") == "all-requests":
+            methods = ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/tool/requestUserInput", "mcpServer/elicitation/request", "item/permissions/requestApproval", "item/tool/call", "account/chatgptAuthTokens/refresh", "attestation/generate", "applyPatchApproval", "execCommandApproval"]
+            for index, request_method in enumerate(methods, 100):
+                send({"jsonrpc":"2.0", "id":index, "method":request_method, "params":{}})
+    elif method == "turn/steer":
+        send({"jsonrpc":"2.0", "id":rid, "result":{"accepted":True, "params":params}})
+    elif method == "turn/interrupt":
+        send({"jsonrpc":"2.0", "id":rid, "result":{"interrupted":True, "params":params}})
+    elif method == "emit_unknown":
+        send({"jsonrpc":"2.0", "id":rid, "method":"unknown/request", "params":{}})
+        send({"jsonrpc":"2.0", "id":rid, "result":{"ok":True}})
+    else:
+        send({"jsonrpc":"2.0", "id":rid, "result":{"method":method, "params":params}})
+'''
+
+
+class AppServerClientTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.script = self.root / "fake_app_server.py"
+        self.script.write_text(FAKE_SERVER, encoding="utf-8")
+        self.cmd = [sys.executable, str(self.script), "--safe-mode"]
+        self.env = dict(os.environ)
+        self.env["FAKE_MARKER"] = "safe"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def client(self, **kwargs):
+        return AppServerClient(self.cmd, cwd=self.root, env=self.env, **kwargs)
+
+    def test_handshake_and_core_methods(self):
+        client = self.client()
+        try:
+            self.assertEqual(client.initialize()["server"], "fake")
+            thread = client.thread_start(cwd=str(self.root))
+            self.assertEqual(thread["thread"]["id"], "thread-1")
+            self.assertTrue(client.thread_resume("thread-1")["resumed"])
+            self.assertEqual(client.thread_read("thread-1")["thread"]["id"], "thread-1")
+            self.assertEqual(client.thread_fork("thread-1", last_turn_id="turn-0")["thread"]["id"], "fork-1")
+            turn = client.turn_start("thread-1", [{"type": "text", "text": "hello"}], effort="high")
+            self.assertEqual(turn["turn"]["id"], "turn-1")
+            steered = client.turn_steer("thread-1", "turn-1", [{"type": "text", "text": "more"}])
+            self.assertTrue(steered["accepted"])
+            self.assertEqual(steered["params"], {"threadId":"thread-1", "expectedTurnId":"turn-1", "input":[{"type":"text","text":"more"}]})
+            self.assertTrue(client.turn_interrupt("thread-1", "turn-1")["interrupted"])
+        finally:
+            client.close()
+
+    def test_notification_dispatch_and_replacement_snapshot(self):
+        events = []
+        done = threading.Event()
+        def on_notification(method, params):
+            events.append((method, params))
+            if method == "turn/completed":
+                done.set()
+        client = self.client(on_notification=on_notification)
+        try:
+            client.turn_start("thread-1", [{"type":"text", "text":"hello"}])
+            self.assertTrue(done.wait(2))
+            methods = {method for method, _ in events}
+            self.assertIn("thread/status/changed", methods)
+            self.assertIn("turn/diff/updated", methods)
+            self.assertIn("turn/plan/updated", methods)
+            self.assertIn("thread/tokenUsage/updated", methods)
+            self.assertIn("error.willRetry", methods)
+            self.assertIn("turn/completed", methods)
+            self.assertEqual(client.turn_diff_snapshots[("thread-1", "turn-1")], "diff-one")
+        finally:
+            client.close()
+
+    def test_fail_closed_server_requests_and_question_callback(self):
+        responses = []
+        lock = threading.Lock()
+        original = AppServerClient.respond_server_request
+        def capture(self, rpc_id, *, result=None, error=None):
+            with lock:
+                responses.append((rpc_id, result, error))
+            return original(self, rpc_id, result=result, error=error)
+        AppServerClient.respond_server_request = capture
+        try:
+            client = self.client(on_question_request=lambda params: {"answers": {"q1": "yes"}})
+            try:
+                client.turn_start("thread-1", [{"type":"text", "text":"all-requests"}])
+                deadline = time.time() + 2
+                while len(responses) < 10 and time.time() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(responses), 10)
+                by_id = {rid: (result, error) for rid, result, error in responses}
+                self.assertEqual(by_id[102][0], {"answers": {"q1": "yes"}})
+                for rid in (100,101,103,104,105,106,107,108,109):
+                    self.assertIsNone(by_id[rid][0])
+                    self.assertEqual(by_id[rid][1]["code"], -32002)
+            finally:
+                client.close()
+        finally:
+            AppServerClient.respond_server_request = original
+
+    def test_question_without_handler_is_denied(self):
+        responses = []
+        original = AppServerClient.respond_server_request
+        def capture(self, rpc_id, *, result=None, error=None):
+            responses.append((rpc_id, result, error))
+            return original(self, rpc_id, result=result, error=error)
+        AppServerClient.respond_server_request = capture
+        try:
+            client = self.client()
+            try:
+                client.turn_start("thread-1", [{"type":"text", "text":"ask"}])
+                deadline = time.time() + 2
+                while not responses and time.time() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(responses[0][2]["code"], -32001)
+                self.assertEqual(responses[0][2]["message"], "question_handler_unavailable")
+            finally:
+                client.close()
+        finally:
+            AppServerClient.respond_server_request = original
+
+    def test_transport_loss_wakes_pending_request(self):
+        client = self.client()
+        try:
+            client.process.terminate()
+            with self.assertRaises(AppServerError) as ctx:
+                client.request("slow", {}, timeout=2)
+            self.assertEqual(ctx.exception.reason_code, "transport_lost")
+        finally:
+            client.close()
+
+    def test_secret_free_config_and_private_write(self):
+        secret = "SYNTHETIC_SECRET_42"
+        resolved = {
+            "effective": {"model": "gpt-test", "provider": "relay", "effort": "medium"},
+            "model_providers": {"relay": {
+                "base_url": "https://relay.example/v1", "wire_api": "responses",
+                "api_key": secret, "http_headers": {"X-Relay": "HEADER_SECRET_42"},
+            }},
+            "shell_environment_policy": {"set": {"RELAY_SECRET": secret}},
+        }
+        toml, child_env, policy_hash = build_secret_free_app_server_config(resolved, sandbox_mode="workspace-write", extra_instructions="work safely")
+        self.assertNotIn(secret, toml)
+        self.assertNotIn("HEADER_SECRET_42", toml)
+        self.assertEqual(len(policy_hash), 16)
+        self.assertIn(secret, child_env.values())
+        self.assertIn("HEADER_SECRET_42", child_env.values())
+        self.assertIn("RELAY_SECRET", child_env)
+        path = write_private_app_server_config(self.root / "private-home", toml)
+        self.assertEqual(path.read_text(encoding="utf-8"), toml)
+        self.assertNotIn(secret, path.read_text(encoding="utf-8"))
+        self.assertNotIn(secret, " ".join(self.cmd))
+
+    def test_build_user_inputs(self):
+        items = AppServerClient.build_user_inputs("prompt", staged_images=[{"path":"/tmp/a.png"}], excerpts=[{"path":"x.py", "text":"print(1)"}])
+        self.assertEqual(items[0], {"type":"text", "text":"prompt"})
+        self.assertEqual(items[1]["type"], "text")
+        self.assertEqual(items[2], {"type":"localImage", "path":"/tmp/a.png", "detail":"auto"})
+
+    def test_pool_isolation_and_idle_eviction(self):
+        pool = AppServerPool(max_clients=2, idle_timeout_sec=0.1)
+        key1 = ("home-a", 1, "policy-a", "0.172.0", "thread-a")
+        key2 = ("home-b", 1, "policy-a", "0.172.0", "thread-a")
+        c1 = pool.acquire(key1, cmd=self.cmd, cwd=self.root, env=self.env)
+        c2 = pool.acquire(key2, cmd=self.cmd, cwd=self.root, env=self.env)
+        self.assertIsNot(c1, c2)
+        self.assertIs(c1, pool.acquire(key1, cmd=self.cmd, cwd=self.root, env=self.env))
+        c1._last_used = 1.0
+        c2._last_used = 100.15
+        self.assertEqual(pool.evict_idle(now=100.2), [key1])
+        self.assertEqual(len(pool), 1)
+        pool.shutdown_all()
+        self.assertEqual(len(pool), 0)
+
+    def test_reconnect_and_thread_read(self):
+        first = self.client()
+        self.assertEqual(first.thread_read("thread-1")["thread"]["id"], "thread-1")
+        first.close()
+        second = self.client()
+        try:
+            self.assertEqual(second.thread_read("thread-1")["thread"]["id"], "thread-1")
+        finally:
+            second.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
