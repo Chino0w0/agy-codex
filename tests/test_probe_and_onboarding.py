@@ -205,25 +205,40 @@ base_url = "https://b.invalid/v1"
 
     def test_route_query_survives_catalog_redaction_only_as_a_digest(self) -> None:
         slug = "remote/model"
-        url = "https://alice:plain-password@relay.invalid/v1?api_key=opaque-blue&deployment=blue"
-        self.configure_gateway(url)
-        # If the CLI echoes an opaque URL credential as an identifier, do not retain it either.
-        done = (json.dumps({"type": "thread.started", "model": "opaque-blue"}) + '\n'
+        cred_url = "https://alice:plain-password@relay.invalid/v1?api_key=opaque-blue&deployment=blue"
+        clean_url = "https://relay.invalid/v1?deployment=blue"
+        # Credential-bearing base_url is redacted in discovery/logs and refused before entering CLI argv.
+        self.configure_gateway(cred_url)
+        self.assertEqual(codex_probe._redact_log(cred_url), "https://relay.invalid/v1")
+        self.assertEqual(
+            codex_catalog._probe_base_url_digest(cred_url),
+            codex_catalog._probe_base_url_digest(cred_url.replace("opaque-blue", "rotated-key")),
+        )
+        self.assertNotEqual(
+            codex_catalog._probe_base_url_digest(cred_url),
+            codex_catalog._probe_base_url_digest(cred_url.replace("deployment=blue", "deployment=green")),
+        )
+        with (mock.patch.object(codex_run, "find_codex_bin", return_value="codex"),
+              mock.patch.object(codex_run, "probe_cli_capabilities", return_value=self.capabilities()),
+              mock.patch.object(codex_probe, "_run_probe") as run_probe):
+            blocked = codex_probe.probe_model_connectivity(self.home, self.data, model=slug)
+        self.assertFalse(blocked["ok"])
+        run_probe.assert_not_called()
+
+        # Secret-free URL with routing query param probes cleanly, keeps cache secret-free, and invalidates on route change.
+        self.configure_gateway(clean_url)
+        done = (json.dumps({"type": "thread.started", "model": slug}) + '\n'
                 + json.dumps({"type": "turn.completed"}), "", 0, False)
         with (mock.patch.object(codex_run, "find_codex_bin", return_value="codex"),
               mock.patch.object(codex_run, "probe_cli_capabilities", return_value=self.capabilities()),
               mock.patch.object(codex_probe, "_run_probe", return_value=done)):
             result = codex_probe.probe_model_connectivity(self.home, self.data, model=slug)
         self.assertTrue(result["ok"], result)
-        self.assertIsNone(result["observed_model"])
         self.assertEqual(self.discovered_state(slug)["fingerprint"], result["fingerprint"])
-        self.assertEqual(codex_probe._redact_log(url), "https://relay.invalid/v1")
         cache = (self.data / codex_probe.PROBE_CACHE_FILENAME).read_text(encoding="utf-8")
-        for secret in ("opaque-blue", "plain-password", "alice", "deployment", "https://"):
-            self.assertNotIn(secret, cache)
-        self.configure_gateway(url.replace("opaque-blue", "rotated-key"))
-        self.assertEqual(self.discovered_state(slug)["status"], "verified")
-        self.configure_gateway(url.replace("deployment=blue", "deployment=green"))
+        for sensitive in ("opaque-blue", "plain-password", "alice", "deployment", "https://"):
+            self.assertNotIn(sensitive, cache)
+        self.configure_gateway(clean_url.replace("deployment=blue", "deployment=green"))
         self.assertEqual(self.discovered_state(slug)["status"], "untested")
 
     def test_bad_model_fails_before_launch_or_cache_write(self) -> None:
@@ -779,13 +794,14 @@ print(json.dumps([installer.get_status(*sys.argv[2:]), installer.start_install(*
                          "https://relay.invalid/v1")
         self.assertEqual(codex_catalog._probe_base_url_digest(url_a), codex_catalog._probe_base_url_digest(url_b))
 
-        def write_cfg(deployment: str, code_val: str) -> None:
+        def write_cfg(deployment: str, code_val: str | None = None) -> None:
+            code_line = f'code = "{code_val}"\n' if code_val is not None else ""
             (self.home / "config.toml").write_text(
                 'model = "default-model"\nmodel_provider = "openai"\n'
                 '[model_providers.relay]\nname = "Relay"\n'
                 'base_url = "https://relay.invalid/v1"\nwire_api = "responses"\n'
                 '[model_providers.relay.query_params]\n'
-                f'deployment = "{deployment}"\ncode = "{code_val}"\n',
+                f'deployment = "{deployment}"\n{code_line}',
                 encoding="utf-8",
             )
             codex_catalog.save_workbench_config({
@@ -793,8 +809,17 @@ print(json.dumps([installer.get_status(*sys.argv[2:]), installer.start_install(*
                 "defaults": {"provider": None},
             }, self.data)
 
+        # Sensitive query_params.code is refused from entering CLI argv, while non-secret routing query_params works.
         write_cfg("blue", "secret-code-1")
         done = (json.dumps({"type": "turn.completed"}), "", 0, False)
+        with (mock.patch.object(codex_run, "find_codex_bin", return_value="codex"),
+              mock.patch.object(codex_run, "probe_cli_capabilities", return_value=self.capabilities()),
+              mock.patch.object(codex_probe, "_run_probe", return_value=done) as run_probe):
+            blocked = codex_probe.probe_model_connectivity(self.home, self.data, model=slug)
+        self.assertFalse(blocked["ok"])
+        run_probe.assert_not_called()
+
+        write_cfg("blue", None)
         with (mock.patch.object(codex_run, "find_codex_bin", return_value="codex"),
               mock.patch.object(codex_run, "probe_cli_capabilities", return_value=self.capabilities()),
               mock.patch.object(codex_probe, "_run_probe", return_value=done)):
@@ -804,10 +829,10 @@ print(json.dumps([installer.get_status(*sys.argv[2:]), installer.start_install(*
         cache_text = (self.data / codex_probe.PROBE_CACHE_FILENAME).read_text(encoding="utf-8")
         self.assertNotIn("secret-code-1", cache_text)
         self.assertNotIn("deployment", cache_text)
-        # Rotating sensitive query_params.code keeps verified badge; changing routing query_params invalidates it.
+        # Digest ignores sensitive code param when comparing configs; changing routing query_params invalidates badge.
         write_cfg("blue", "secret-code-2")
         self.assertEqual(self.discovered_state(slug)["status"], "verified")
-        write_cfg("green", "secret-code-2")
+        write_cfg("green", None)
         self.assertEqual(self.discovered_state(slug)["status"], "untested")
 
 

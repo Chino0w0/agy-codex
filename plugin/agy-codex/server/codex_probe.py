@@ -324,13 +324,15 @@ def probe_model_connectivity(
         with tempfile.TemporaryDirectory(prefix="agy-codex-probe-") as temp_dir:
             cwd = Path(temp_dir)
             output_file = cwd / "output.txt"
+            secret_env: dict[str, str] = {}
             command, _ = codex_run.build_codex_command(
                 codex_run.find_codex_bin(), cwd, output_file, codex_home=chome, data_dir=ddir,
                 cli_model=model, cli_provider=provider, cli_mode="read-only", cli_config_mode="isolated",
                 persist=False, raw=True, search=False, check_git=False, allow_search=False, allow_schema=False,
-                probe_minimal=True, resolved_config=resolved,
+                probe_minimal=True, resolved_config=resolved, out_secret_env=secret_env,
             )
             env = codex_run.build_worker_env(chome, ddir)
+            env.update(secret_env)
             stdout, stderr, exit_code, timed_out = _run_probe(command, cwd=cwd, env=env, timeout=timeout)
             observed_model, errors, completed, terminal_failure = _parse_probe_events(stdout)
             if observed_model:

@@ -924,10 +924,10 @@ class RunManager:
     def __init__(
         self, data_dir: Path, codex_home: Path | None = None, *, claim_storage: bool = True,
         artifact_registry: Mapping[str, Path] | None = None, broker: Any = None,
-        enable_broker: bool = False,
+        enable_broker: bool | None = None,
     ) -> None:
         self.broker = broker
-        self.enable_broker = enable_broker
+        self.enable_broker = (os.environ.get("AGY_CODEX_DISABLE_BROKER") != "1") if enable_broker is None else bool(enable_broker)
         self._broker_guard = threading.RLock()
         self._ui_attached = False
         self._broker_stop = threading.Event()
@@ -1355,27 +1355,45 @@ class RunManager:
                             active_run_ids=active_ids, protected_run_ids=protected_ids,
                         )
                         gone = set(res["pruned_run_ids"])
-                        removed_groups = False
+                        removed_group_ids: list[str] = []
                         for group_id, group in list(groups.items()):
                             if not active_ids.intersection(group["turns"]) and not any(
                                 os.path.lexists(self.runs_dir / rid) for rid in group["turns"]
                             ):
                                 gone.update(group["turns"])
                                 del groups[group_id]
-                                removed_groups = True
+                                removed_group_ids.append(group_id)
                         self._evict_runs(gone)
-                        if removed_groups:
+                        if removed_group_ids:
                             self._write_groups(groups)
+                            for group_id in removed_group_ids:
+                                self._delete_broker_group_journal(group_id)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
                 self.last_private_home_prune = {"pruned_sessions": [], "skipped_active": [], "errors": [{"error": str(exc)}]}
                 _LOG.warning("Codex retention cleanup failed", exc_info=True)
 
+    def _delete_broker_group_journal(self, group_id: str | None) -> None:
+        if not isinstance(group_id, str) or not group_id:
+            return
+        if self._broker_client() is not None:
+            self._broker_call("forget_group", group_id)
+        try:
+            gid = runtime_broker._identifier(group_id)
+            path = self.data_dir / "broker-control" / f"{gid}.json"
+            if path.exists():
+                runtime_broker._regular(path)
+                path.unlink()
+        except (OSError, ValueError):
+            pass
+
     @staticmethod
-    def _collect_private_session(run_or_group: dict[str, Any], ids: set[str]) -> None:
+    def _collect_private_session(run_or_group: dict[str, Any], ids: set[tuple[str, str]]) -> None:
         sid = run_or_group.get("session_id")
         if (not run_or_group.get("launch_rolled_back") and run_or_group.get("codex_home_mode") == "private"
-                and run_or_group.get("home_id", "default") == "default" and isinstance(sid, str)):
-            ids.add(sid.lower())
+                and isinstance(sid, str)):
+            home_id = run_or_group.get("home_id")
+            hid = home_id if isinstance(home_id, str) and home_id.strip() else "default"
+            ids.add((hid, sid.lower()))
 
     def _active_session_ids(self, groups: dict[str, dict[str, Any]]) -> set[str]:
         """Collect all surviving references with groups and lifecycle locks held."""
@@ -1397,17 +1415,34 @@ class RunManager:
                 refs.add(sid.lower())
         return refs
 
-    def _delete_private_sessions(self, ids: set[str], groups: dict[str, dict[str, Any]]) -> int:
+    def _delete_private_sessions(self, ids: set[Any], groups: dict[str, dict[str, Any]]) -> int:
         if not ids:
             return 0
-        private_home = codex_catalog.get_private_codex_home(self.data_dir)
+        by_home: dict[str, set[str]] = {}
+        for item in ids:
+            if isinstance(item, tuple) and len(item) == 2:
+                hid, sid = item
+                by_home.setdefault(str(hid), set()).add(str(sid).lower())
+            elif isinstance(item, str):
+                by_home.setdefault("default", set()).add(item.lower())
         try:
-            if codex_catalog._private_home_overlaps(private_home, codex_run.get_codex_home(self.codex_home)):
-                return 0
-            ids = {sid.lower() for sid in ids} - self._active_session_ids(groups)
+            active = self._active_session_ids(groups)
         except (OSError, ValueError, RuntimeError):
             return 0
-        return codex_telemetry.delete_private_codex_sessions(self.data_dir, ids) if ids else 0
+        source_home = codex_run.get_codex_home(self.codex_home)
+        total = 0
+        for hid, sids in by_home.items():
+            remaining = sids - active
+            if not remaining:
+                continue
+            try:
+                private_home = codex_catalog.get_private_codex_home_by_id(self.data_dir, hid)
+                if codex_catalog._private_home_overlaps(private_home, source_home):
+                    continue
+                total += codex_telemetry.delete_private_codex_sessions(self.data_dir, remaining, home_id=hid)
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return total
 
     def _evict_runs(self, run_ids) -> None:
         with self._lock, self._cache_lock:
@@ -1925,8 +1960,14 @@ class RunManager:
                 raise ValueError("fork_from_run_id requires persistence.")
         require_broker = broker_fork or bool(transition and transition.get("backend") == "broker")
         oauth = home_id == codex_oauth.OAUTH_PRIVATE_HOME_ID
+        codex_bin = codex_run.find_codex_bin()
+        broker_capable = bool(self.broker is not None)
+        if not broker_capable and broker_compatible and home_mode == "private" and (require_broker or self.enable_broker or oauth):
+            broker_capable = codex_run.supports_app_server(
+                codex_bin, env=codex_run.build_worker_env(codex_home, self.data_dir),
+            )
         managed = (broker_compatible and home_mode == "private" and (not fork_from or broker_fork)
-                   and (require_broker or self.broker is not None or self.enable_broker or oauth)
+                   and (require_broker or self.broker is not None or ((self.enable_broker or oauth) and broker_capable))
                    and self._broker_client(start=True) is not None)
         if require_broker and not managed:
             raise ValueError("broker_unavailable: Cannot resume or fork the managed thread safely.")
@@ -1934,7 +1975,6 @@ class RunManager:
             persistence = self._persistence(params, resolved, codex_home, origin)
             persist, home_mode, runtime_home = (persistence[k] for k in ("persist_effective", "codex_home_mode", "runtime_home"))
             home_id, persist_reason = persistence["home_id"], persistence["persist_fallback_reason"]
-        codex_bin = codex_run.find_codex_bin()
         run_id = transition["run_id"] if transition else f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         run_dir = self.runs_dir / self._validate_run_id(run_id)
         log_file = self._run_file(run_id, "codex.log")
@@ -1950,7 +1990,10 @@ class RunManager:
         batch_seq = int(group.get("handoff_batch_seq") or 0)
         run_bytes = int(group.get("handoff_run_bytes") or 0)
 
+        secret_env: dict[str, str] = {}
+
         def build(cwd, *, check_git):
+            secret_env.clear()
             return codex_run.build_codex_command(
                 codex_bin, cwd, output_file, codex_home=codex_home, data_dir=self.data_dir,
                 cli_model=model_str, cli_provider=provider_str, cli_effort=effort_str, preset=preset_str,
@@ -1959,6 +2002,7 @@ class RunManager:
                 resume_session_id=resume_sid_str, review_target=review_target,
                 **({"fork_session_id": fork_session} if fork_session and not broker_fork else {}),
                 handoff_images=batch["images"] if batch else (),
+                out_secret_env=secret_env,
             )
 
         run_dir_created = False
@@ -2127,7 +2171,8 @@ class RunManager:
             else:
                 state.worker = threading.Thread(
                     target=self._execute_worker,
-                    args=(state, cmd, log_file, output_file, timeout, None if native_review else effective_prompt),
+                    args=(state, cmd, log_file, output_file, timeout, None if native_review else effective_prompt,
+                          dict(secret_env)),
                     daemon=True,
                 )
             contract = {key: params[key] for key in (
@@ -2396,6 +2441,7 @@ class RunManager:
         output_file: Path,
         timeout: int,
         stdin_prompt: str | None = None,
+        secret_env: Mapping[str, str] | None = None,
     ) -> None:
         proc: subprocess.Popen[str] | None = None
         timer: threading.Timer | None = None
@@ -2452,6 +2498,13 @@ class RunManager:
             with state.lock:
                 if state.status == "cancelled":
                     return
+            worker_env = codex_run.build_worker_env(
+                codex_run.get_codex_home(self.codex_home), self.data_dir, Path(state.cwd),
+                runtime_codex_home=state.runtime_codex_home,
+                worktree=state.worktree,
+            )
+            if secret_env:
+                worker_env.update(secret_env)
             popen_kwargs: dict[str, Any] = {
                 "stdin": subprocess.PIPE if stdin_prompt is not None else subprocess.DEVNULL,
                 "stdout": subprocess.PIPE,
@@ -2460,11 +2513,7 @@ class RunManager:
                 "encoding": "utf-8",
                 "errors": "replace",
                 "bufsize": 1,
-                "env": codex_run.build_worker_env(
-                    codex_run.get_codex_home(self.codex_home), self.data_dir, Path(state.cwd),
-                    runtime_codex_home=state.runtime_codex_home,
-                    worktree=state.worktree,
-                ),
+                "env": worker_env,
             }
             if os.name == "nt":
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -2985,7 +3034,7 @@ class RunManager:
             raise ValueError("Provide expected_turn_id and a non-negative expected_control_seq.")
         gid, group = self._group_for_run(self._read_groups(), run_id)
         def reject(reason):
-            return {"run_id": run_id, "disposition": "rejected", "reason_code": reason}
+            return {"ok": False, "run_id": run_id, "disposition": "rejected", "reason_code": reason}
         if actor == "agent" and not self._reply_authorized(group, reply_token):
             if group and group.get("origin") != "agent":
                 return reject("user_thread_forbidden")
@@ -3002,9 +3051,10 @@ class RunManager:
                                   expected_control_seq=expected_control_seq, actor=actor,
                                   **{turn_key: expected_turn_id}, **payload)
         if "disposition" not in reply:
-            return {"run_id": run_id, "disposition": "unknown", "reason_code": "delivery_unknown"}
+            return {"ok": False, "run_id": run_id, "disposition": "unknown", "reason_code": "delivery_unknown"}
         if "control_events" in reply:
             reply["control_events"] = [item for raw in reply["control_events"][:32] if (item := _control_event(raw))]
+        reply["ok"] = reply.get("disposition") == "accepted"
         return reply
 
     def steer_run(self, run_id, expected_turn_id, request_id, expected_control_seq, *, prompt, images=(),
@@ -3046,9 +3096,17 @@ class RunManager:
         terminal = codex_recovery.TERMINAL_RUN_STATUSES
         while True:
             summaries = [self._get_summary(rid) for rid in run_ids]
+            groups = self._read_groups() if model_visible else {}
             scoped = self._scoped_cursors(summaries, cursors, reply_token, model_visible)
             if scoped and page.get("wake_reason") not in ("control_changed", "question_pending"):
                 page = self._control_page(summaries, scoped)
+            elif after_control_seq is None and page.get("wake_reason") != "question_pending":
+                if any(
+                    s.get("backend") == "broker" and s.get("pending_question")
+                    and (not model_visible or self._reply_authorized(groups.get(s.get("thread_group_id")), reply_token))
+                    for s in summaries
+                ):
+                    page = {"wake_reason": "question_pending"}
             finished_ids = [s["run_id"] for s in summaries if s.get("status") in terminal]
             still_running_ids = [s["run_id"] for s in summaries if s.get("status") not in terminal]
 
@@ -3071,10 +3129,15 @@ class RunManager:
                 wait_slice = 0.5
 
             active = [r for r in summaries if r["run_id"] in still_running_ids]
-            if any(r.get("backend") == "broker" for r in active):
-                if all(r.get("backend") == "broker" for r in active) and len(active) <= 128:
+            active_broker = [
+                r for r in active
+                if r.get("backend") == "broker"
+                and (not model_visible or self._reply_authorized(groups.get(r.get("thread_group_id")), reply_token))
+            ]
+            if active_broker:
+                if len(active_broker) == len(active) and len(active) <= 128:
                     wait_slice = min(120, rem) if deadline is not None else 120
-                next_page = self._control_page(active, scoped, timeout=wait_slice,
+                next_page = self._control_page(active_broker, scoped, timeout=wait_slice,
                                                wait_mode=wait_mode if after_control_seq is None else "any")
                 if next_page.get("wake_reason") in ("control_changed", "question_pending"):
                     page = next_page
@@ -3091,12 +3154,17 @@ class RunManager:
                 if not in_mem_done:
                     self._any_done_cond.wait(timeout=wait_slice)
 
-        control = {} if after_control_seq is None else {
-            "control_events": page.get("control_events", {}), "has_more": page.get("has_more", False),
-            "cursor_expired": page.get("cursor_expired", False),
-            "wake_reason": page.get("wake_reason") if page.get("wake_reason") in ("control_changed", "question_pending")
-            else ("timeout" if timed_out else "terminal"),
-        }
+        if after_control_seq is not None:
+            control = {
+                "control_events": page.get("control_events", {}), "has_more": page.get("has_more", False),
+                "cursor_expired": page.get("cursor_expired", False),
+                "wake_reason": page.get("wake_reason") if page.get("wake_reason") in ("control_changed", "question_pending")
+                else ("timeout" if timed_out else "terminal"),
+            }
+        elif page.get("wake_reason") == "question_pending":
+            control = {"wake_reason": "question_pending"}
+        else:
+            control = {}
         if len(run_ids) == 1:
             single = {**summaries[0], **control}
             if timed_out:
@@ -3129,12 +3197,22 @@ class RunManager:
 
     def get_status(self, run_ids: list[str], *, after_control_seq=None, reply_token=None, model_visible=False) -> dict[str, Any]:
         """Non-blocking status check for one or more runs."""
+        groups = self._read_groups() if model_visible else {}
         items: list[dict[str, Any]] = []
         for rid in run_ids:
+            if model_visible:
+                summary = self._get_summary(rid)
+                group = groups.get(summary.get("thread_group_id"))
+                if not self._reply_authorized(group, reply_token):
+                    items.append(self._unauthorized_model_projection(summary))
+                    continue
             ev_data = self.get_run_events(rid, since_seq=0)
             events = ev_data.get("events") or []
             latest_event = events[-1] if events else None
             ev_data.pop("events", None)
+            if model_visible:
+                # Never re-echo full prompt (which can embed staged reference excerpts) in status responses.
+                ev_data.pop("prompt", None)
             ev_data["latest_event"] = latest_event
             ev_data["event_count"] = len(events)
             items.append(ev_data)
@@ -3618,18 +3696,51 @@ class RunManager:
             return False
         return hmac.compare_digest(digest, expected)
 
-    def redact_model_recovery(self, summaries, *, reply_token=None):
+    @staticmethod
+    def _unauthorized_model_projection(summary: dict[str, Any]) -> dict[str, Any]:
+        """Minimal cross-session projection: never expose prompts, excerpts, outputs, paths, or control details."""
+        minimal: dict[str, Any] = {
+            "run_id": summary.get("run_id"),
+            "status": summary.get("status"),
+            "ok": summary.get("ok"),
+            "elapsed_sec": summary.get("elapsed_sec"),
+            "duration_sec": summary.get("duration_sec"),
+            "authorized": False,
+            "reason_code": "session_scope_mismatch",
+        }
+        for wait_key in ("wait_timed_out", "still_running_ids", "note"):
+            if wait_key in summary:
+                minimal[wait_key] = summary[wait_key]
+        return _apply_recovery(minimal, authorized=False)
+
+    def _is_foreign_session(self, summary: dict[str, Any], group: dict[str, Any] | None) -> bool:
+        scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+        owner = codex_catalog._clean_optional_str((group or {}).get("trusted_owner_session_id"))
+        if scope or owner:
+            return not (scope and owner and scope == owner)
+        if group and group.get("origin") != "agent":
+            return True
+        run_owner = summary.get("owner_instance_id")
+        return bool(run_owner and run_owner != self.owner_instance_id)
+
+    def redact_model_recovery(self, summaries, *, reply_token=None, strict_projection: bool = False):
         groups = self._read_groups()
         result = []
         for summary in summaries:
             group = groups.get(summary.get("thread_group_id"))
             if not self._reply_authorized(group, reply_token):
-                summary = _apply_recovery(dict(summary), authorized=False)
-                if summary.get("backend") == "broker":
-                    for key in ("active_turn_id", "control_seq", "pending_question", "live_diff_preview", "live_plan_preview"):
+                if strict_projection or self._is_foreign_session(summary, group):
+                    summary = self._unauthorized_model_projection(summary)
+                else:
+                    summary = _apply_recovery(dict(summary), authorized=False)
+                    for key in ("prompt", "prompt_preview", "active_turn_id", "control_seq",
+                                "pending_question", "live_diff_preview", "live_plan_preview"):
                         summary.pop(key, None)
-                if isinstance(summary.get("latest_event"), dict) and summary["latest_event"].get("kind") == "session":
-                    summary["latest_event"] = None
+                    if isinstance(summary.get("latest_event"), dict) and summary["latest_event"].get("kind") == "session":
+                        summary["latest_event"] = None
+            else:
+                summary = dict(summary)
+                summary.pop("prompt", None)
             result.append(summary)
         return result
 
@@ -3984,7 +4095,7 @@ class RunManager:
             if not summaries:
                 raise ValueError(f"Unknown run_id: {rid}")
 
-            private_sessions: set[str] = set()
+            private_sessions: set[tuple[str, str]] = set()
             for summary in summaries.values():
                 self._append_ledger(summary)
                 self._collect_private_session(summary, private_sessions)
@@ -3999,6 +4110,7 @@ class RunManager:
             if group_id is not None:
                 del groups[group_id]
                 self._write_groups(groups)
+                self._delete_broker_group_journal(group_id)
             deleted = self._delete_private_sessions(private_sessions, groups)
             return {"ok": True, "destroyed_ids": list(summaries), "thread_group_id": group_id,
                     "deleted_private_sessions": deleted}
@@ -4997,9 +5109,11 @@ class McpServer:
             clamped = max(1, min(120, req_timeout))
             token = arguments.get("reply_token")
             cursor = self.manager._control_cursors(arguments["after_control_seq"]) if "after_control_seq" in arguments else None
-            payload = self.manager.wait_runs(run_ids, wait_mode=wait_mode, timeout=clamped,
-                                             **({"after_control_seq": cursor, "reply_token": token, "model_visible": True}
-                                                if cursor is not None else {}))
+            is_real_wait = getattr(self.manager.wait_runs, "__func__", None) is RunManager.wait_runs
+            wait_kwargs: dict[str, Any] = {"wait_mode": wait_mode, "timeout": clamped}
+            if cursor is not None or is_real_wait:
+                wait_kwargs.update(after_control_seq=cursor, reply_token=token, model_visible=True)
+            payload = self.manager.wait_runs(run_ids, **wait_kwargs)
             if "runs" in payload:
                 payload["runs"] = self.manager.redact_model_recovery(payload["runs"], reply_token=token)
             else:
@@ -5009,14 +5123,23 @@ class McpServer:
             return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=True))
 
         if name == "get_codex_task_status":
+            token = arguments.get("reply_token")
             run_ids = self._collect_run_ids(arguments)
             if not run_ids:
-                all_runs = self.manager.list_runs(limit=10)
-                run_ids = [r["run_id"] for r in all_runs if r.get("status") == "running"]
+                groups = self.manager._read_groups()
+                all_runs = self.manager.list_runs(limit=40)
+                run_ids = [
+                    r["run_id"] for r in all_runs
+                    if r.get("status") == "running"
+                    and self.manager._reply_authorized(groups.get(r.get("thread_group_id")), token)
+                ][:10]
             cursor = self.manager._control_cursors(arguments["after_control_seq"]) if "after_control_seq" in arguments else None
-            payload = self.manager.get_status(run_ids, **({"after_control_seq": cursor,
-                "reply_token": arguments.get("reply_token"), "model_visible": True} if cursor is not None else {}))
-            payload["runs"] = self.manager.redact_model_recovery(payload["runs"], reply_token=arguments.get("reply_token"))
+            payload = self.manager.get_status(
+                run_ids, after_control_seq=cursor, reply_token=token, model_visible=True,
+            )
+            payload["runs"] = self.manager.redact_model_recovery(
+                payload["runs"], reply_token=token, strict_projection=True,
+            )
             return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=False))
 
         if name == "stop_codex_task":
@@ -5606,7 +5729,7 @@ def main() -> int:
                 pass
     args = parse_args()
     data_dir = codex_run.get_plugin_data_dir(args.data_dir)
-    manager = RunManager(data_dir=data_dir, enable_broker=os.environ.get("AGY_CODEX_ENABLE_BROKER") == "1")
+    manager = RunManager(data_dir=data_dir)
     manager._maybe_prune_expired()
     server = McpServer(manager=manager)
     serve_stdio(server, sys.stdin, sys.stdout)

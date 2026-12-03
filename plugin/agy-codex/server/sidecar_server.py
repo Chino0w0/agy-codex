@@ -398,7 +398,7 @@ class SidecarHTTPServer(ThreadingHTTPServer):
         self.extra_allowed_origins = _configured_allowed_origins()
         super().__init__(("127.0.0.1", port), Handler)
         self.manager = mcp_server.RunManager(data_dir, claim_storage=_ownership_receipt(data_dir) is not None,
-                                             broker=broker, enable_broker=os.environ.get("AGY_CODEX_ENABLE_BROKER") == "1")
+                                             broker=broker)
         self.mcp_server = mcp_server.McpServer(self.manager)
         self.manager.attach_ui()
 

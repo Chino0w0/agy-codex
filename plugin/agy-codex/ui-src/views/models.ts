@@ -190,24 +190,38 @@ function privateOAuthLoginUrl(value?: string | null): string | null {
 
 function renderPrivateOAuthCard(data: WorkbenchPayload, busy: boolean): string {
   const oauth = data.private_oauth !== undefined ? data.private_oauth : data.workbench_config.private_oauth;
-  const state = oauth?.state;
+  const state = oauth?.state === "ready" && oauth?.ready === false ? "verification_required" : oauth?.state;
   const eligible = data.private_eligible ?? data.private_persist_eligible;
   const reason = data.private_persist_reason;
   const personalOnly = eligible === false && (reason ? /oauth|auth\.json/i.test(reason) : data.private_eligible === false);
-  if (!personalOnly && state !== "running" && state !== "ready" && state !== "error") return "";
+  if (!personalOnly && state !== "running" && state !== "ready" && state !== "error" && state !== "verification_required") return "";
   const disabled = busy ? " disabled" : "";
   const action = (tool: string, label: string, primary = false) =>
     `<button type="button" class="btn btn-sm${primary ? " btn-primary" : ""}" data-private-oauth-action="${tool}"${disabled}>${label}</button>`;
   const link = state === "running" ? privateOAuthLoginUrl(oauth?.login_url) : null;
-  const message = state === "error" ? oauth?.last_error || oauth?.message : state === "running" ? oauth?.message : null;
+  const message = state === "error"
+    ? oauth?.last_error || oauth?.message
+    : state === "running" || state === "verification_required"
+      ? oauth?.message || (state === "verification_required" ? "私有登录校验已过期，请重新验证或重新登录" : null)
+      : null;
+  const title = state === "ready"
+    ? "私有独立登录已就绪"
+    : state === "verification_required"
+      ? "私有独立登录需要重新验证"
+      : "私有独立登录（解锁实时插话与断线重连）";
+  const actionsHtml = state === "ready"
+    ? action("logout_private_oauth", "退出私有登录")
+    : state === "verification_required"
+      ? `${action("start_private_oauth_login", "重新验证/登录", true)}${action("logout_private_oauth", "退出私有登录")}`
+      : state === "running"
+        ? `${link ? `<a class="btn btn-sm" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">打开登录链接</a>` : ""}${action("get_private_oauth_status", "刷新状态")}${action("cancel_private_oauth_login", "取消登录")}`
+        : action("start_private_oauth_login", "为插件独立登录", true);
   return `<section class="section-card s-card private-oauth-card" aria-label="私有独立登录" aria-busy="${busy}">
-    <div class="section-title section-card-head"><span>${state === "ready" ? "私有独立登录已就绪" : "私有独立登录（解锁实时插话与断线重连）"}</span>
-      ${state === "running" ? '<span class="badge badge-warn">登录中</span>' : ""}</div>
+    <div class="section-title section-card-head"><span>${title}</span>
+      ${state === "running" ? '<span class="badge badge-warn">登录中</span>' : state === "verification_required" ? '<span class="badge badge-warn">校验已过期</span>' : ""}</div>
     ${message ? `<div class="trace-muted" role="status">${escapeHtml(message)}</div>` : ""}
-    ${state === "ready" || state === "running" ? "" : '<div class="trace-muted">不会复制个人 auth.json；取消登录不影响默认执行。</div>'}
-    <div class="section-actions">${state === "ready" ? action("logout_private_oauth", "退出私有登录")
-      : state === "running" ? `${link ? `<a class="btn btn-sm" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">打开登录链接</a>` : ""}${action("get_private_oauth_status", "刷新状态")}${action("cancel_private_oauth_login", "取消登录")}`
-      : action("start_private_oauth_login", "为插件独立登录", true)}</div>
+    ${state === "ready" || state === "running" || state === "verification_required" ? "" : '<div class="trace-muted">不会复制个人 auth.json；取消登录不影响默认执行。</div>'}
+    <div class="section-actions">${actionsHtml}</div>
   </section>`;
 }
 

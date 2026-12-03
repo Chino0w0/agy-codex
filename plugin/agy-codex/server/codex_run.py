@@ -548,6 +548,93 @@ def run_git(cwd: Path, args: list[str], timeout: int = 10) -> subprocess.Complet
     )
 
 
+def run_git_limited(
+    cwd: Path,
+    args: list[str],
+    *,
+    max_bytes: int,
+    timeout: int = 10,
+    stdin_bytes: bytes | None = None,
+) -> tuple[int, bytes, bool]:
+    """Stream Git stdout up to max_bytes without buffering unbounded output in memory."""
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    argv, env = _git_invocation(cwd, args)
+    popen_kwargs = _silent_subprocess_kwargs()
+    popen_kwargs["stdin"] = subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL
+    proc = subprocess.Popen(
+        argv,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        **popen_kwargs,
+    )
+    timed_out = False
+    timer: threading.Timer | None = None
+    if timeout > 0:
+        def _kill_on_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+            terminate_process_tree(proc, force=True)
+        timer = threading.Timer(timeout, _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+    writer: threading.Thread | None = None
+    if stdin_bytes is not None and proc.stdin is not None:
+        def _feed_stdin() -> None:
+            try:
+                proc.stdin.write(stdin_bytes)
+                proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        writer = threading.Thread(target=_feed_stdin, daemon=True)
+        writer.start()
+    buf = bytearray()
+    truncated = False
+    limit = max_bytes + 1
+    try:
+        assert proc.stdout is not None
+        while True:
+            remaining = limit - len(buf)
+            if remaining <= 0:
+                truncated = True
+                break
+            chunk = proc.stdout.read(min(8192, remaining))
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) >= limit:
+                truncated = True
+                break
+        if truncated and proc.poll() is None:
+            terminate_process_tree(proc, force=True)
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        if writer is not None:
+            writer.join(timeout=2)
+        try:
+            rc = proc.wait(timeout=max(1, min(timeout, 5)))
+        except subprocess.TimeoutExpired:
+            terminate_process_tree(proc, force=True)
+            rc = proc.wait(timeout=2)
+            timed_out = True
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if proc.poll() is None:
+            terminate_process_tree(proc, force=True)
+    if timed_out:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    return (0 if truncated else rc), bytes(buf[:max_bytes]), truncated
+
+
 def is_git_repo(path: Path) -> bool:
     try:
         res = run_git(path, ["rev-parse", "--is-inside-work-tree"], timeout=5)
@@ -1270,6 +1357,38 @@ def probe_cli_capabilities(codex_bin: str, *, env: Mapping[str, str] | None = No
         return {**cached, "flags": list(cached["flags"]), "resume_flags": list(cached["resume_flags"])}
 
 
+_APP_SERVER_PROBE_CACHE: dict[tuple[Path, int, int], bool] = {}
+
+
+def supports_app_server(codex_bin: str, *, env: Mapping[str, str] | None = None) -> bool:
+    """Cached probe for whether the installed Codex CLI supports `app-server --stdio`."""
+    launcher = _codex_launcher(codex_bin)
+    binary = Path(launcher[-1]).resolve()
+    try:
+        info = binary.stat()
+    except OSError:
+        return False
+    key = (binary, info.st_mtime_ns, info.st_size)
+    with _CLI_PROBE_LOCK:
+        cached = _APP_SERVER_PROBE_CACHE.get(key)
+        if cached is not None:
+            return cached
+    try:
+        proc = subprocess.run(
+            [*launcher, "app-server", "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env, timeout=5, **_silent_subprocess_kwargs(),
+        )
+        out = "\n".join((proc.stdout, proc.stderr)).strip()
+        supported = proc.returncode == 0 and ("--stdio" in out or bool(re.search(r"^\s*Usage:", out, re.M | re.I)))
+    except (OSError, subprocess.TimeoutExpired):
+        supported = False
+    with _CLI_PROBE_LOCK:
+        if len(_APP_SERVER_PROBE_CACHE) >= 32:
+            _APP_SERVER_PROBE_CACHE.pop(next(iter(_APP_SERVER_PROBE_CACHE)))
+        _APP_SERVER_PROBE_CACHE[key] = supported
+    return supported
+
+
 def _check_image_path_syntax(path: str, label: str) -> None:
     if not isinstance(path, str) or not path.strip() or "\0" in path:
         raise ValueError(f"{label} must be a local file path.")
@@ -1600,6 +1719,7 @@ def build_codex_command(
     probe_minimal: bool = False,
     review_target: Mapping[str, Any] | None = None,
     handoff_images: Sequence[Mapping[str, Any]] = (),
+    out_secret_env: dict[str, str] | None = None,
 ) -> LaunchPlan:
     """Build full Codex CLI command and resolution metadata consistently for CLI, MCP, and preview."""
     if fork_session_id is not None:
@@ -1727,6 +1847,7 @@ def build_codex_command(
             extra_instructions=extra_instructions,
             probe_minimal=probe_minimal,
             resolved_config=resolved_cfg if probe_minimal else None,
+            out_secret_env=out_secret_env,
         )
         for key, val in overrides:
             cmd.extend(["-c", f"{key}={codex_catalog.to_toml_literal(val)}"])
@@ -1754,8 +1875,7 @@ def build_codex_command(
     if effective_config_mode in ("profile", "inherit"):
         wb_cfg = resolved_cfg["wb_cfg"]
         worker_cfg = resolved_cfg["worker_cfg"]
-        if review_target is not None:
-            cmd.extend(["-c", "features.browser_use=false", "-c", "features.computer_use=false"])
+        cmd.extend(["-c", "features.browser_use=false", "-c", "features.computer_use=false"])
         allow_nested = bool((wb_cfg.get("mapping") or {}).get("allow_nested_subagents", False))
         if not allow_nested:
             cmd.extend(["-c", "agents.enabled=false"])
@@ -2019,9 +2139,12 @@ def run_codex(
     cwd: Path | None = None,
     codex_home: Path | None = None,
     worktree: Mapping[str, str] | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute Codex CLI via Popen, stream milestones to stderr, and capture telemetry."""
     env = build_worker_env(get_codex_home(codex_home), get_plugin_data_dir(data_dir), cwd, worktree=worktree)
+    if extra_env:
+        env.update(extra_env)
     start = time.monotonic()
     timed_out = False
     log_lines: list[str] = []
@@ -2742,6 +2865,7 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
 
     has_prompt = False
     prompt_text = ""
+    secret_env: dict[str, str] = {}
 
     if args.subcommand == "exec":
         prompt_text = read_prompt(args.prompt, args.prompt_file)
@@ -2771,6 +2895,7 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
             check_git=not wants_worktree,
             quiet=args.quiet,
             resolved_config=resolved, images=images, staging_dir=staging_dir,
+            out_secret_env=secret_env,
         )
         has_prompt = True
     elif args.subcommand == "resume":
@@ -2802,6 +2927,7 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
             quiet=args.quiet,
             resolved_config=resolved, images=images, staging_dir=staging_dir, resume_last=args.last,
             resume_session_id=None if args.last else args.session_id,
+            out_secret_env=secret_env,
         )
         has_prompt = True
     elif args.subcommand == "review":
@@ -2828,6 +2954,7 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
             allow_json=False,
             check_git=False,
             quiet=args.quiet, resolved_config=resolved,
+            out_secret_env=secret_env,
         )
         cmd.append("review")
         if args.uncommitted:
@@ -2907,7 +3034,7 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
         data_dir=data_dir,
         stdin_prompt=prompt_text if has_prompt else None,
         raw=args.raw or args.subcommand == "review",
-        cwd=cwd, codex_home=runtime_codex_home, worktree=worktree_info,
+        cwd=cwd, codex_home=runtime_codex_home, worktree=worktree_info, extra_env=secret_env,
     )
     summary["config_mode"] = eff.get("config_mode")
     summary["provider"] = eff.get("provider")

@@ -1028,13 +1028,15 @@ def _walk_private_rollouts(
     return deleted
 
 
-def delete_private_codex_sessions(data_dir: Path, session_ids: Iterable[str]) -> int:
+def delete_private_codex_sessions(
+    data_dir: Path, session_ids: Iterable[str], *, home_id: str = "default",
+) -> int:
     """Remove matching rollouts only from a verified, non-linked, plugin-owned session tree."""
     ids = {sid.lower() for sid in session_ids if isinstance(sid, str) and _SESSION_UUID_RE.fullmatch(sid)}
     if not ids:
         return 0
     names = re.compile(r"(?<![0-9a-f])(?:" + "|".join(sorted(ids)) + r")(?![0-9a-f])", re.IGNORECASE)
-    home = codex_catalog.get_private_codex_home(data_dir).absolute()
+    home = codex_catalog.get_private_codex_home_by_id(data_dir, home_id).absolute()
     sessions = home / "sessions"
     try:
         directories = {}
@@ -1045,13 +1047,13 @@ def delete_private_codex_sessions(data_dir: Path, session_ids: Iterable[str]) ->
             directories[path] = identity
         if not codex_catalog.is_managed_private_codex_home(home):
             return 0
+        codex_catalog._read_private_home_receipt(home, home_id)
         if any(codex_catalog._private_home_overlaps(home, personal) for personal in (
             Path.home() / ".codex", get_codex_home(),
             codex_catalog.get_codex_home(codex_catalog.read_install_receipt().get("codexHome")),
         )):
             return 0
-        receipt = Path(data_dir) / codex_catalog.DATA_RECEIPT_FILENAME
-        if codex_catalog._read_json_object(receipt, reject_symlink=True).get("protected_private_codex_home") is True:
+        if codex_catalog._private_home_is_protected(data_dir, home_id):
             return 0
     except (OSError, RuntimeError, ValueError):
         return 0

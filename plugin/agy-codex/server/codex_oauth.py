@@ -143,19 +143,22 @@ _UI_STATE_MAP = {
     "login_failed": "error",
     "unsafe_home": "error",
     "not_logged_in": "idle",
-    "verification_required": "idle",
+    "verification_required": "verification_required",
 }
 
 
 def _response(home_id: str, status: str, *, exists: bool = False, verified: bool = False, **extra: Any) -> dict[str, Any]:
     ready = exists and verified
     ui_state = "ready" if ready else _UI_STATE_MAP.get(status, "idle")
+    if ui_state == "ready" and not ready:
+        ui_state = "verification_required" if exists else "idle"
     reason_code = extra.get("reason_code")
     login_url = extra.get("login_url")
     device_code = extra.get("device_code")
     message = (f"一次性验证码: {device_code}" if device_code else
                "正在等待官方私有登录完成" if ui_state == "running" else
                "私有独立登录已就绪" if ui_state == "ready" else
+               "私有登录校验已过期，请重新验证或重新登录" if ui_state == "verification_required" else
                "已取消私有登录" if ui_state == "cancelled" else
                str(reason_code or status) if ui_state == "error" else None)
     last_error = str(reason_code or status) if ui_state == "error" else None
@@ -194,8 +197,13 @@ def get_private_oauth_status(data_dir: Path, source_codex_home: Path, *, home_id
             when = receipt.get("verified_at")
             verified = (exists and receipt.get("home_created_at") == marker["created_at"]
                         and type(when) in (int, float) and 0 <= time.time() - when <= _HANDSHAKE_TTL)
-        return _response(home_id, "ready" if verified else (outcome or ("verification_required" if exists else "not_logged_in")),
-                         exists=exists, verified=verified)
+        if verified:
+            status = "ready"
+        elif exists:
+            status = outcome if outcome in ("login_failed", "cancelled", "unsafe_home") else "verification_required"
+        else:
+            status = outcome if outcome not in (None, "ready") else "not_logged_in"
+        return _response(home_id, status, exists=exists, verified=verified, last_outcome=outcome)
     except (OSError, ValueError, RuntimeError):
         return _response(home_id, "unsafe_home", reason_code="unsafe_private_oauth_home")
 

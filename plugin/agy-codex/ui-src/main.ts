@@ -155,6 +155,7 @@ const followupDrafts = new Map<string, FollowupDraft>();
 // 响应丢失时复用幂等键，避免服务端重复创建轮次或 Worktree。
 const pendingRetryRequestIds = new Map<string, string>();
 const pendingFollowupRequestIds = new Map<string, { sig: string; requestId: string }>();
+const pendingSteerRequestIds = new Map<string, { sig: string; requestId: string }>();
 let retrySending = false;
 let pendingWriteRetryRunId: string | null = null;
 let transitionFeedback: TransitionFeedback | null = null;
@@ -1636,7 +1637,10 @@ async function submitSteer(run: RunSnapshot, draft: FollowupDraft): Promise<void
   const prompt = draft.prompt.trim();
   if (steerSending || followupSending || !prompt || activeRunId !== run.run_id || run.status !== "running" || run.can_steer_live !== true || !run.active_turn_id ||
       (transitionFeedback?.runId === run.run_id && transitionFeedback.reasonCode === "turn_already_completed")) return;
-  const requestId = createClientRequestId();
+  const sig = JSON.stringify([run.active_turn_id, run.control_seq ?? 0, prompt]);
+  const pending = pendingSteerRequestIds.get(run.run_id);
+  const requestId = pending?.sig === sig ? pending.requestId : createClientRequestId();
+  pendingSteerRequestIds.set(run.run_id, { sig, requestId });
   steerSending = true;
   transitionFeedback = null;
   render();
@@ -1649,8 +1653,9 @@ async function submitSteer(run: RunSnapshot, draft: FollowupDraft): Promise<void
     const reason = result?.reason_code;
     const updateControl = (snapshot: RunSnapshot): RunSnapshot => {
       const seq = result?.control_seq;
-      if (typeof seq !== "number" || seq < (snapshot.control_seq ?? 0)) return snapshot;
-      return { ...snapshot, control_seq: seq, ...(result?.ok === false && result.control_events ? { control_events: result.control_events } : {}) };
+      const nextEvents = Array.isArray(result?.control_events) ? { control_events: result.control_events } : {};
+      if (typeof seq !== "number" || seq < (snapshot.control_seq ?? 0)) return { ...snapshot, ...nextEvents };
+      return { ...snapshot, control_seq: seq, ...nextEvents };
     };
     if (result) {
       panelRuns = panelRuns.map((snapshot) => snapshot.run_id === run.run_id ? updateControl(snapshot) : snapshot);
@@ -1659,10 +1664,16 @@ async function submitSteer(run: RunSnapshot, draft: FollowupDraft): Promise<void
     if (result?.disposition === "unknown" || reason === "delivery_unknown") {
       transitionFeedback = { runId: run.run_id, error: "投递状态未知", disposition: "unknown" };
     } else if (reason === "turn_already_completed") {
+      pendingSteerRequestIds.delete(run.run_id);
       transitionFeedback = { runId: run.run_id, error: "已拒绝 (本轮已结束)", disposition: "rejected", reasonCode: reason };
+    } else if (reason === "control_conflict") {
+      pendingSteerRequestIds.delete(run.run_id);
+      transitionFeedback = { runId: run.run_id, error: "已拒绝：控制序号已更新，请核对最新事件后重试", disposition: "rejected", reasonCode: reason };
     } else if (result?.disposition === "rejected") {
+      pendingSteerRequestIds.delete(run.run_id);
       transitionFeedback = { runId: run.run_id, error: result.error ? `已拒绝：${result.error}` : "已拒绝", disposition: "rejected" };
-    } else if (!res?.isError && result?.ok === true && result.disposition === "accepted") {
+    } else if (!res?.isError && result?.disposition === "accepted" && result.ok !== false) {
+      pendingSteerRequestIds.delete(run.run_id);
       const key = runThreadId(run);
       const stored = followupDrafts.get(key);
       if (stored?.images.length || stored?.imageInput) followupDrafts.set(key, { ...stored, prompt: "" });

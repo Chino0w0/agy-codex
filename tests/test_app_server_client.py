@@ -290,7 +290,34 @@ class AppServerClientTests(unittest.TestCase):
         finally:
             second.close()
 
+    def test_rejects_credentialed_base_url_and_disables_browser_computer_use(self):
+        for bad_url in (
+            "https://user:secret-pass@relay.example.invalid/v1",
+            "https://relay.example.invalid/v1?api_key=sk-leak-123",
+        ):
+            with self.subTest(bad_url=bad_url), self.assertRaises(ValueError):
+                build_secret_free_app_server_config(
+                    {"effective": {"provider": "relay"}, "model_providers": {"relay": {"base_url": bad_url}}},
+                    sandbox_mode="read-only",
+                )
+        toml, _, _ = build_secret_free_app_server_config(
+            {"effective": {"provider": "relay"}, "model_providers": {"relay": {"base_url": "https://relay.example.invalid/v1"}}},
+            sandbox_mode="read-only",
+        )
+        self.assertIn("features.browser_use = false", toml)
+        self.assertIn("features.computer_use = false", toml)
+
+    def test_pool_replaces_disconnected_client_on_same_key(self):
+        pool = AppServerPool(max_clients=2, idle_timeout_sec=60.0)
+        key = ("home-a", 1, "policy-a", "0.172.0", "thread-a")
+        try:
+            first = pool.acquire(key, cmd=self.cmd, cwd=self.root, env=self.env)
+            first._disconnected = True
+            second = pool.acquire(key, cmd=self.cmd, cwd=self.root, env=self.env)
+            self.assertIsNot(first, second)
+        finally:
+            pool.shutdown_all()
+
 
 if __name__ == "__main__":
     unittest.main()
-

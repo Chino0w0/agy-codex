@@ -153,19 +153,27 @@ class TestCatalogAndWhitelist(unittest.TestCase):
         self.assertTrue(any(p["id"] == "relay" and p["has_auth_token"] for p in disc["providers"]))
         self.assertTrue(any(m["slug"] == "relay/fast-coder" and m["source"] == "custom" for m in disc["models"]))
 
+        secret_env: dict[str, str] = {}
         overrides, meta = codex_catalog.collect_isolated_overrides(
-            self.codex_home, self.data_dir, cli_model="relay/fast-coder", cli_effort="xhigh"
+            self.codex_home, self.data_dir, cli_model="relay/fast-coder", cli_effort="xhigh",
+            out_secret_env=secret_env,
         )
         ov_dict = dict(overrides)
-        # Real command gets real token
-        self.assertEqual(ov_dict["model_providers.relay.experimental_bearer_token"], "sk-super-secret-token-123")
-        self.assertEqual(ov_dict["model_providers.relay.http_headers.X-Custom-Auth"], "header-secret-456")
+        # Raw secrets never enter -c argv overrides; they are injected via ephemeral env vars.
+        serialized_ov = json.dumps(overrides)
+        self.assertNotIn("sk-super-secret-token-123", serialized_ov)
+        self.assertNotIn("header-secret-456", serialized_ov)
+        env_key = ov_dict["model_providers.relay.env_key"]
+        header_env = ov_dict["model_providers.relay.env_http_headers.X-Custom-Auth"]
+        self.assertEqual(secret_env[env_key], "sk-super-secret-token-123")
+        self.assertEqual(secret_env[header_env], "header-secret-456")
         # Metadata redacts secrets completely
         serialized_meta = json.dumps(meta)
         self.assertNotIn("sk-super-secret-token-123", serialized_meta)
         self.assertNotIn("header-secret-456", serialized_meta)
+        self.assertEqual(meta["redacted_overrides"]["model_providers.relay.env_key"], env_key)
         self.assertEqual(
-            meta["redacted_overrides"]["model_providers.relay.experimental_bearer_token"], "<redacted>"
+            meta["redacted_overrides"]["model_providers.relay.env_http_headers.X-Custom-Auth"], "<redacted>"
         )
 
     def test_catalog_json_relative_path_visibility_effort_clamp_and_context_window(self) -> None:
@@ -668,6 +676,21 @@ url = "{endpoint}"
         disc = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir)
         self.assertEqual(disc["providers"][0]["base_url"], safe_url)
         self.assertEqual(disc["mcp_servers"][0]["url"], safe_url)
+        # Credential-bearing provider base_url is rejected instead of entering argv or config.toml
+        with self.assertRaisesRegex(ValueError, "must not embed credentials"):
+            codex_catalog.collect_isolated_overrides(self.codex_home, self.data_dir)
+        (self.codex_home / "config.toml").write_text(
+            f'''approval_policy = "always"
+sandbox_mode = "danger-full-access"
+"features.multi_agent_v2" = true
+sample_pref = "safe"
+model_provider = "provider-fixture"
+[model_providers.provider-fixture]
+base_url = "{safe_url}"
+[mcp_servers.{server_id}]
+url = "{endpoint}"
+''', encoding="utf-8",
+        )
         values, meta = codex_catalog.collect_isolated_overrides(self.codex_home, self.data_dir)
         overrides = dict(values)
         self.assertEqual(overrides["approval_policy"], "never")
@@ -675,9 +698,10 @@ url = "{endpoint}"
         for key in ("features.multi_agent", "features.multi_agent_v2", "agents.enabled"):
             self.assertIs(overrides[key], False)
         self.assertEqual(overrides["sample_pref"], "safe")
+        self.assertEqual(overrides["model_providers.provider-fixture.base_url"], safe_url)
+        self.assertEqual(overrides[f"mcp_servers.{server_id}.url"], endpoint)
+        self.assertEqual(meta["redacted_overrides"][f"mcp_servers.{server_id}.url"], safe_url)
         for key in ("model_providers.provider-fixture.base_url", f"mcp_servers.{server_id}.url"):
-            self.assertEqual(overrides[key], endpoint)
-            self.assertEqual(meta["redacted_overrides"][key], safe_url)
             self.assertEqual(codex_run.sanitize_command_for_meta(["-c", f'{key}="{endpoint}"'], False),
                              ["-c", f'{key}="{safe_url}"'])
         self.assertEqual(codex_catalog.redact_url(safe_url + "?page=2#private"), safe_url + "?page=2")

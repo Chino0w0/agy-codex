@@ -360,6 +360,49 @@ class TestReverseHandoff(HandoffFilesystemCase):
         self.assertGreaterEqual(len(patch), 256 * 1024 - 3)
         self.assertTrue(patch.decode("utf-8").startswith("diff --git"))
 
+    def test_reverse_handoff_omits_tracked_and_untracked_sensitive_files(self):
+        # Commit a tracked .env on base commit, then modify it in the worktree alongside a safe file.
+        env_file = self.cwd / ".env"
+        env_file.write_text("SECRET_KEY=OLD_SYNTHETIC_SECRET_111\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.cwd), "add", ".env"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.cwd), "commit", "-m", "track env"], check=True, capture_output=True)
+        new_base = subprocess.run(["git", "-C", str(self.cwd), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        wt2 = self.root / "work-secret"
+        subprocess.run(["git", "-C", str(self.cwd), "worktree", "add", "--detach", str(wt2), new_base], check=True, capture_output=True)
+        self.addCleanup(subprocess.run, ["git", "-C", str(self.cwd), "worktree", "remove", "--force", str(wt2)], capture_output=True)
+        (wt2 / ".env").write_text("SECRET_KEY=NEW_SYNTHETIC_SECRET_222\n", encoding="utf-8")
+        (wt2 / "auth.json").write_text('{"token":"UNTRACKED_SECRET_333"}\n', encoding="utf-8")
+        (wt2 / "tracked.txt").write_text("safe-edit\n", encoding="utf-8")
+        result = self.collect(wt2, {"path": str(wt2)}, base=new_base)
+        self.assertEqual(result["source"], "observed_git")
+        self.assertEqual(result["observed_files"], ["tracked.txt"])
+        self.assertEqual(result.get("omitted_sensitive_count"), 2)
+        patch = (self.run / "artifacts" / "diff.patch").read_text(encoding="utf-8")
+        self.assertIn("+safe-edit", patch)
+        self.assertNotIn("OLD_SYNTHETIC_SECRET_111", patch)
+        self.assertNotIn("NEW_SYNTHETIC_SECRET_222", patch)
+        self.assertNotIn("UNTRACKED_SECRET_333", patch)
+        self.assertNotIn(".env", result["stats"])
+
+    def test_rejects_malformed_nested_items_and_partial_review_no_findings(self):
+        for bad in (
+            final(changed_files=[42]),
+            final(risks=[None]),
+            final(next_steps=[{}]),
+            final(verification=[{}]),
+            final(verification=[42]),
+            final(verification=["not run"]),
+        ):
+            with self.subTest(bad=bad):
+                payload, warnings, reason = handoff.decode_structured_handoff(json.dumps(bad), "", **OK)
+                self.assertIsNone(payload)
+                self.assertEqual(reason, "invalid_structured_handoff")
+                self.assertTrue(warnings)
+        partial_review = handoff.decode_native_review(
+            json.dumps({"status": "partial", "findings": []}), "", target=TARGET, **OK,
+        )
+        self.assertEqual(partial_review["verdict"], "inconclusive")
+
 
 if __name__ == "__main__":
     unittest.main()

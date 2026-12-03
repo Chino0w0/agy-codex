@@ -105,3 +105,18 @@ class PrivateOAuthTests(unittest.TestCase):
         self.assertEqual(self.status()['status'], 'unsafe_home')
         self.assertEqual(oauth.logout_private_oauth(self.data)['status'], 'unsafe_home')
         self.assertEqual(self.personal.read_bytes(), b'PERSONAL MUST NOT MOVE')
+
+    def test_expired_handshake_never_reports_ready_state(self):
+        import json
+        self.start('ok')
+        self.until(lambda: self.status()['ready'])
+        hs_path = self.home / oauth._HANDSHAKE
+        receipt = json.loads(hs_path.read_text(encoding='utf-8'))
+        receipt['verified_at'] = time.time() - (oauth._HANDSHAKE_TTL + 60)
+        hs_path.write_text(json.dumps(receipt), encoding='utf-8')
+        expired = self.status()
+        self.assertFalse(expired['ready'])
+        self.assertEqual(expired['status'], 'verification_required')
+        self.assertEqual(expired['state'], 'verification_required')
+        self.assertEqual(expired['private_oauth']['state'], 'verification_required')
+        self.assertFalse(expired['private_oauth']['ready'])

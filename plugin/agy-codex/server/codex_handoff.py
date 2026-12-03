@@ -57,16 +57,32 @@ def _texts(raw_output: str, last_agent_message: str) -> Iterator[str]:
     yield from dict.fromkeys(text for raw in (raw_output, last_agent_message) if (text := raw.strip()))
 
 
-def _verification(items: list[Any], warnings: list[str]) -> list[dict[str, Any]]:
+_LIST_ITEM_TEXT_KEYS = ("path", "file", "summary", "message", "title", "text", "description", "step", "command")
+
+
+def _valid_handoff_list_item(item: Any) -> str | None:
+    if isinstance(item, str):
+        return item.strip() or None
+    if isinstance(item, dict) and item:
+        formatted = codex_run.format_handoff_list_item(item)
+        return formatted.strip() or None
+    return None
+
+
+def _verification(items: list[Any], warnings: list[str]) -> tuple[list[dict[str, Any]], bool]:
     checks = []
     for item in items:
-        if command := _text(item):
+        if isinstance(item, str):
+            command = item.strip()
+            if not command:
+                return [], False
             warnings.append(f"Omitted unverified command string from verification: {codex_run.truncate_text(command, 80)}")
-        if not isinstance(item, dict):
             continue
+        if not isinstance(item, dict):
+            return [], False
         command = next((s for key in ("command", "cmd", "name") if (s := _text(item.get(key)))), "")
         if not command:
-            continue
+            return [], False
         passed, code = item.get("passed"), item.get("exit_code")
         status = _text(item.get("status")).lower()
         if isinstance(passed, bool):
@@ -84,7 +100,9 @@ def _verification(items: list[Any], warnings: list[str]) -> list[dict[str, Any]]
             continue
         notes = _text(item.get("notes")) or (f"exit_code={code}" if type(code) is int and code != 0 else "")
         checks.append({"command": command, "passed": passed, "notes": notes})
-    return checks
+    if items and not checks:
+        return [], False
+    return checks, True
 
 
 def decode_structured_handoff(
@@ -112,15 +130,31 @@ def decode_structured_handoff(
         reason, warning = "invalid_structured_handoff", "Structured handoff has invalid status, summary, or fields."
     else:
         warnings: list[str] = []
-        result = {"status": payload["status"], "summary": _text(payload["summary"])}
+        result: dict[str, Any] = {"status": payload["status"], "summary": _text(payload["summary"])}
+        valid = True
         for key in _HANDOFF_KEYS[2:]:
-            result[key] = (
-                _verification(payload[key], warnings) if key == "verification" else
-                [s for item in payload[key] if (s := codex_run.format_handoff_list_item(item))]
-            )
-        if result != payload and not warnings:
-            warnings.append("Normalized model handoff fields.")
-        return result, warnings, None
+            if key == "verification":
+                checks, ok_checks = _verification(payload[key], warnings)
+                if not ok_checks:
+                    valid = False
+                    break
+                result[key] = checks
+            else:
+                normalized: list[str] = []
+                for item in payload[key]:
+                    formatted = _valid_handoff_list_item(item)
+                    if formatted is None:
+                        valid = False
+                        break
+                    normalized.append(formatted)
+                if not valid:
+                    break
+                result[key] = normalized
+        if valid:
+            if result != payload and not warnings:
+                warnings.append("Normalized model handoff fields.")
+            return result, warnings, None
+        reason, warning = "invalid_structured_handoff", "Structured handoff contains invalid nested field items."
     if timed_out:
         return None, [], "timed_out"
     if exit_code != 0:
@@ -164,16 +198,22 @@ def _review_content(text: str) -> tuple[str, list[dict[str, Any]], str] | None:
     obj = _json_object(text)
     if obj is not None:
         summary = _text(obj.get("summary")) or _text(obj.get("overall_explanation"))
-        if _text(obj.get("verdict")) == "inconclusive" or _text(obj.get("status")) in {"error", "failed"}:
+        status = _text(obj.get("status")).lower()
+        incomplete_status = bool(status and status not in {"done", "completed", "ok"})
+        if _text(obj.get("verdict")) == "inconclusive" or status in {"error", "failed", "cancelled", "blocked"}:
             return "inconclusive", [], summary or "Review did not complete conclusively."
         entries = obj.get("findings")
         if isinstance(entries, list):
             if not entries:
+                if incomplete_status:
+                    return "inconclusive", [], summary or "Review did not complete conclusively."
                 return "no_findings", [], summary or "No issues found."
             findings = [entry for item in entries if (entry := _finding(item)) is not None]
             if findings:
                 return "findings", findings, summary or "Review reported findings."
         elif "findings" not in obj and _text(obj.get("verdict")) == "no_findings":
+            if incomplete_status:
+                return "inconclusive", [], summary or "Review did not complete conclusively."
             return "no_findings", [], summary or "No issues found."
         return None
     if text.startswith(("{", "[", "```")) and not _REVIEW_HEADING.fullmatch(text.splitlines()[0]):
@@ -431,6 +471,27 @@ def _untracked_note(root: Path, name: str) -> str:
     return f"# {json.dumps(name, ensure_ascii=True)}: bytes={size}, binary={binary}\n"
 
 
+_MANIFEST_BYTE_LIMIT = 512 * 1024
+_STAT_BYTE_LIMIT = 16 * 1024
+_OBSERVED_FILES_LIMIT = 200
+
+
+def _is_sensitive_relpath(rel_path: str) -> bool:
+    for part in re.split(r"[\\/]", rel_path):
+        if part and _sensitive(Path(part)):
+            return True
+    return _sensitive(Path(rel_path))
+
+
+def _git_limited(cwd: Path, *args: str, max_bytes: int, stdin_bytes: bytes | None = None) -> tuple[bytes, bool]:
+    rc, data, truncated = codex_run.run_git_limited(
+        cwd, ["-c", "core.fsmonitor=false", *args], max_bytes=max_bytes, stdin_bytes=stdin_bytes,
+    )
+    if rc != 0:
+        raise ValueError("Git handoff collection could not validate the worktree or baseline.")
+    return data, truncated
+
+
 def collect_reverse_handoff(
     run_dir: Path, cwd: Path, *, worktree: Mapping[str, str] | None, base_oid: str | None,
     model_changed_files: Sequence[str],
@@ -456,23 +517,68 @@ def collect_reverse_handoff(
         if _git(root, "cat-file", "-t", base_oid).strip() != "commit":
             return result
         diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--ignore-submodules=none")
-        stats = _git(root, *diff, "--stat", base_oid, "--").strip()
-        tracked = _git(root, *diff, "--name-only", "-z", base_oid, "--").split("\0")
-        untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--").split("\0")
-        patch = _git(root, *diff, "--patch", base_oid, "--")
+        tracked_raw, tracked_trunc = _git_limited(root, *diff, "--name-only", "-z", base_oid, "--", max_bytes=_MANIFEST_BYTE_LIMIT)
+        untracked_raw, untracked_trunc = _git_limited(
+            root, "ls-files", "--others", "--exclude-standard", "-z", "--", max_bytes=_MANIFEST_BYTE_LIMIT,
+        )
+        tracked_all = [name for name in tracked_raw.decode("utf-8", errors="replace").split("\0") if name]
+        untracked_all = [name for name in untracked_raw.decode("utf-8", errors="replace").split("\0") if name]
+        safe_tracked = [name for name in tracked_all if not _is_sensitive_relpath(name)]
+        safe_untracked = [name for name in untracked_all if not _is_sensitive_relpath(name)]
+        omitted_sensitive = (len(tracked_all) - len(safe_tracked)) + (len(untracked_all) - len(safe_untracked))
+        stats_parts: list[str] = []
+        patch_bytes = bytearray()
+        patch_trunc = False
+        if safe_tracked:
+            chunk_size = 64
+            stat_budget = _STAT_BYTE_LIMIT
+            for offset in range(0, len(safe_tracked), chunk_size):
+                chunk = safe_tracked[offset:offset + chunk_size]
+                if stat_budget > 0:
+                    stat_raw, _ = _git_limited(root, *diff, "--stat", base_oid, "--", *chunk, max_bytes=stat_budget)
+                    stat_text = stat_raw.decode("utf-8", errors="replace").strip()
+                    if stat_text:
+                        stats_parts.append(stat_text)
+                        stat_budget = max(0, stat_budget - len(stat_raw))
+                if not patch_trunc:
+                    rem = _PATCH_LIMIT - len(patch_bytes)
+                    if rem <= 0:
+                        patch_trunc = True
+                    else:
+                        part_raw, part_trunc = _git_limited(root, *diff, "--patch", base_oid, "--", *chunk, max_bytes=rem)
+                        patch_bytes.extend(part_raw)
+                        if part_trunc:
+                            patch_trunc = True
+        stats = "\n".join(stats_parts)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return result
-    tracked, untracked = [name for name in tracked if name], [name for name in untracked if name]
-    patch_bytes = bytearray(patch[:_PATCH_LIMIT + 1].encode("utf-8")[:_PATCH_LIMIT + 1])
-    if untracked and len(patch_bytes) <= _PATCH_LIMIT:
-        patch_bytes.extend(b"\n# Untracked files (not included in the diff)\n")
-        for name in untracked:
-            if len(patch_bytes) > _PATCH_LIMIT:
-                break
-            patch_bytes.extend(_untracked_note(root, name).encode("utf-8"))
+    overflow = patch_trunc or tracked_trunc or untracked_trunc
+    if omitted_sensitive and len(patch_bytes) < _PATCH_LIMIT:
+        note = f"\n# Omitted {omitted_sensitive} sensitive file(s) from reverse diff patch\n".encode("utf-8")
+        if len(patch_bytes) + len(note) <= _PATCH_LIMIT:
+            patch_bytes.extend(note)
+        else:
+            overflow = True
+    if safe_untracked and not overflow and len(patch_bytes) < _PATCH_LIMIT:
+        header = b"\n# Untracked files (not included in the diff)\n"
+        if len(patch_bytes) + len(header) <= _PATCH_LIMIT:
+            patch_bytes.extend(header)
+            for name in safe_untracked:
+                entry = _untracked_note(root, name).encode("utf-8")
+                if len(patch_bytes) + len(entry) > _PATCH_LIMIT:
+                    overflow = True
+                    break
+                patch_bytes.extend(entry)
+        else:
+            overflow = True
+    all_observed = sorted(set(safe_tracked + safe_untracked))
+    if len(all_observed) > _OBSERVED_FILES_LIMIT:
+        all_observed = all_observed[:_OBSERVED_FILES_LIMIT]
+        overflow = True
     artifact_ref = "artifacts/diff.patch"
     artifact = _local_path(run_dir / artifact_ref, "Reverse handoff patch")
     codex_catalog.atomic_write_text(artifact, patch_bytes[:_PATCH_LIMIT].decode("utf-8", errors="ignore"))
     result.update(source="observed_git", artifact_ref=artifact_ref, stats=stats[:4096],
-                  truncated=len(patch_bytes) > _PATCH_LIMIT, observed_files=sorted(set(tracked + untracked)))
+                  truncated=overflow, observed_files=all_observed,
+                  **({"omitted_sensitive_count": omitted_sensitive} if omitted_sensitive else {}))
     return result

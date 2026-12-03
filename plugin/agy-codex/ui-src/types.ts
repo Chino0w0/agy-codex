@@ -133,11 +133,34 @@ export interface ControlEvent {
 
 export interface PrivateOAuthState {
   ready?: boolean;
-  state?: "idle" | "running" | "ready" | "error" | "cancelled";
+  state?: "idle" | "running" | "ready" | "error" | "cancelled" | "verification_required";
+  status?: string | null;
   last_error?: string | null;
+  reason_code?: string | null;
   login_url?: string | null;
+  device_code?: string | null;
   message?: string | null;
   home_id?: string | null;
+}
+
+export interface PendingQuestionOption {
+  label: string;
+  description?: string | null;
+}
+
+export interface PendingQuestion {
+  question_id: string;
+  turn_id?: string | null;
+  header?: string | null;
+  question?: string | null;
+  prompt?: string | null;
+  options?: Array<string | PendingQuestionOption>;
+  is_other?: boolean;
+}
+
+export interface PlanStepPreview {
+  step: string;
+  status?: string | null;
 }
 
 export interface RunSnapshot extends RunLifecycle, RunMetrics {
@@ -150,9 +173,9 @@ export interface RunSnapshot extends RunLifecycle, RunMetrics {
   control_seq?: number;
   control_events?: ControlEvent[];
   transport_state?: "attached" | "reconciling" | "lost" | null;
-  pending_question?: { question_id: string; prompt: string; options?: string[] } | null;
+  pending_question?: PendingQuestion | null;
   live_diff_preview?: string | null;
-  live_plan_preview?: string | null;
+  live_plan_preview?: string | PlanStepPreview[] | null;
   forked_from_run_id?: string | null;
   cwd: string;
   mode: string;

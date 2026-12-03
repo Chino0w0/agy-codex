@@ -350,9 +350,51 @@ function renderControlEvents(run: RunSnapshot): string {
   return `<section class="control-events" aria-label="控制事件"><div class="handoff-section-label">控制事件</div>${events.slice(-8).map((event) => `<div class="control-event"><span class="badge badge-info">${escapeHtml(actor(event.actor))}</span><span>${escapeHtml(event.summary || event.kind)}</span><span class="badge ${cls(event.disposition)}">${disposition(event.disposition)}</span>${event.reason_code ? `<code>${escapeHtml(event.reason_code)}</code>` : ""}</div>`).join("")}</section>`;
 }
 
+function formatPlanPreview(plan: RunSnapshot["live_plan_preview"]): string {
+  if (!plan) return "";
+  if (typeof plan === "string") return plan.trim();
+  if (!Array.isArray(plan) || !plan.length) return "";
+  return plan
+    .map((item) => {
+      const step = typeof item?.step === "string" ? item.step.trim() : "";
+      if (!step) return "";
+      const status = typeof item?.status === "string" && item.status.trim() ? `[${item.status.trim()}] ` : "";
+      return `${status}${step}`;
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
 function renderLivePreviews(run: RunSnapshot): string {
-  if (!run.live_diff_preview && !run.live_plan_preview) return "";
-  return `<section class="live-preview-stack" aria-label="实时预览">${run.live_diff_preview ? `<details data-live-preview="diff"><summary>实时 diff 预览</summary><pre>${escapeHtml(run.live_diff_preview)}</pre></details>` : ""}${run.live_plan_preview ? `<details data-live-preview="plan"><summary>实时计划预览</summary><pre>${escapeHtml(run.live_plan_preview)}</pre></details>` : ""}</section>`;
+  const planText = formatPlanPreview(run.live_plan_preview);
+  if (!run.live_diff_preview && !planText) return "";
+  return `<section class="live-preview-stack" aria-label="实时预览">${run.live_diff_preview ? `<details data-live-preview="diff"><summary>实时 diff 预览</summary><pre>${escapeHtml(run.live_diff_preview)}</pre></details>` : ""}${planText ? `<details data-live-preview="plan"><summary>实时计划预览</summary><pre>${escapeHtml(planText)}</pre></details>` : ""}</section>`;
+}
+
+function renderPendingQuestionStrip(run: RunSnapshot): string {
+  const pq = run.pending_question;
+  if (!pq) return "";
+  const header = typeof pq.header === "string" && pq.header.trim() ? `${pq.header.trim()}：` : "";
+  const body = (typeof pq.question === "string" && pq.question.trim())
+    || (typeof pq.prompt === "string" && pq.prompt.trim())
+    || "";
+  const options = Array.isArray(pq.options)
+    ? pq.options
+      .map((opt) => {
+        if (typeof opt === "string") return opt.trim();
+        if (opt && typeof opt === "object") {
+          const label = typeof opt.label === "string" ? opt.label.trim() : "";
+          const desc = typeof opt.description === "string" ? opt.description.trim() : "";
+          return label && desc ? `${label} (${desc})` : label || desc;
+        }
+        return "";
+      })
+      .filter(Boolean)
+    : [];
+  const optionsHtml = options.length
+    ? `<div class="pending-question-options">${options.map((text) => `<span class="badge badge-info">${escapeHtml(text)}</span>`).join("")}</div>`
+    : "";
+  return `<div class="pending-question-strip" role="alert"><strong>等待主 Agent 回答盘中提问</strong><span>${escapeHtml(`${header}${body}`)}</span>${optionsHtml}</div>`;
 }
 
 export function renderTraceView(
@@ -641,7 +683,7 @@ export function renderTraceView(
     ${ctxBarHtml}
     ${renderMetricStrip(run, group)}
     ${renderTurnStrip(group, run.run_id, readOnly)}
-    ${run.pending_question ? `<div class="pending-question-strip" role="alert"><strong>等待主 Agent 回答盘中提问</strong><span>${escapeHtml(run.pending_question.prompt)}</span></div>` : ""}
+    ${renderPendingQuestionStrip(run)}
     <div class="trace-scroll-wrap">
       <div class="trace-scroll custom-scroll" id="timeline-box">
         ${healthBannerHtml || recentErrorsHtml ? `<div class="trace-alerts">${healthBannerHtml}${recentErrorsHtml}</div>` : ""}

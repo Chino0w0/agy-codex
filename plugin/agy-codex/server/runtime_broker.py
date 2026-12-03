@@ -1,4 +1,4 @@
-"""Per-data-directory task owner and authenticated, loopback-only control plane.
+"""Per-data-directory task owner and OS-ACL local IPC control plane.
 
 MCP and Sidecar are clients. Neither a client connection nor UI attachment owns
 an AppServerClient, a pool lease, or a run. The on-disk journal is not a retry
@@ -11,13 +11,14 @@ import copy
 import errno
 import hashlib
 import hmac
-import http.client
 import json
 import math
 import os
 import re
 import secrets
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -25,7 +26,6 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +37,10 @@ from codex_app_server_client import AppServerClient, AppServerError, AppServerPo
 __all__ = ["BrokerSingletonLock", "GroupControlLedger", "RuntimeBroker",
            "RuntimeBrokerServer", "RuntimeBrokerClient", "start_or_connect_broker"]
 
-_HOST = "127.0.0.1"
 _TOKEN = "runtime-broker.token"
 _METADATA = "runtime-broker.json"
+_IPC_SOCKET = "runtime-broker.sock"
+_IPC_TRANSPORT = "named_pipe" if os.name == "nt" else "unix_socket"
 _TERMINAL = codex_recovery.TERMINAL_RUN_STATUSES
 _FILE_FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _MAX_IPC_BODY = 2 * 1024 * 1024
@@ -250,11 +251,11 @@ class BrokerSingletonLock:
             if fd != -1:
                 os.close(fd)
 
-    def publish(self, ipc_port: int, *, ui_attached: bool) -> dict[str, Any]:
-        if self._fd is None or not 0 < ipc_port < 65536:
+    def publish(self, ipc_endpoint: str, *, ui_attached: bool, ipc_transport: str = _IPC_TRANSPORT) -> dict[str, Any]:
+        if self._fd is None or not isinstance(ipc_endpoint, str) or not ipc_endpoint.strip():
             raise RuntimeError("cannot publish broker without a lock and listener")
-        metadata = {"pid": os.getpid(), "owner_epoch": self.owner_epoch, "ipc_host": _HOST,
-                    "ipc_port": ipc_port, "started_at": self.started_at, "ui_attached": bool(ui_attached)}
+        metadata = {"pid": os.getpid(), "owner_epoch": self.owner_epoch, "ipc_transport": ipc_transport,
+                    "ipc_endpoint": ipc_endpoint, "started_at": self.started_at, "ui_attached": bool(ui_attached)}
         _atomic_write(self.data_dir / _METADATA, _json(metadata))
         return metadata
 
@@ -266,6 +267,11 @@ class BrokerSingletonLock:
                     with suppress(OSError):
                         _regular(path)
                         path.unlink()
+                if os.name == "posix":
+                    sock_path = self.data_dir / _IPC_SOCKET
+                    with suppress(OSError):
+                        if stat.S_ISSOCK(sock_path.lstat().st_mode):
+                            sock_path.unlink()
             finally:
                 os.close(self._fd)
                 self._fd = None
@@ -330,8 +336,10 @@ class GroupControlLedger:
             if entry is None:
                 return None
             if entry["payload_hash"] != digest:
-                return {**entry["receipt"], "disposition": "rejected", "reason_code": "idempotency_conflict"}
-            return copy.deepcopy(entry["receipt"])
+                return {**entry["receipt"], "ok": False, "disposition": "rejected", "reason_code": "idempotency_conflict"}
+            result = copy.deepcopy(entry["receipt"])
+            result["ok"] = result.get("disposition") == "accepted"
+            return result
 
     def _event(self, state: dict[str, Any], actor: str, kind: str, disposition: str, reason: str | None) -> int:
         state["control_seq"] += 1
@@ -345,6 +353,7 @@ class GroupControlLedger:
         with self.lock:
             state = copy.deepcopy(self._state)
             receipt = copy.deepcopy(receipt)
+            receipt["ok"] = receipt.get("disposition") == "accepted"
             key = self._key(receipt["actor"], receipt["request_id"])
             if key in state["receipts"]:
                 raise RuntimeError("idempotency key already recorded")
@@ -357,7 +366,7 @@ class GroupControlLedger:
     @staticmethod
     def _finish_in(state: dict[str, Any], entry: dict[str, Any], disposition: str, reason: str | None) -> None:
         receipt = entry["receipt"]
-        receipt.update(disposition=disposition, reason_code=reason)
+        receipt.update(ok=(disposition == "accepted"), disposition=disposition, reason_code=reason)
         for event in reversed(state["events"]):
             if event["seq"] == receipt["control_seq"]:
                 event.update(disposition=disposition, reason_code=reason)
@@ -425,6 +434,7 @@ class _Run:
     structured: bool = False
     worktree: Mapping[str, str] | None = None
     timeout_timer: threading.Timer | None = None
+    completing: bool = False
 
 
 class RuntimeBroker:
@@ -458,7 +468,16 @@ class RuntimeBroker:
                     run_key = _identifier(record["run_id"]).casefold()
                     if run_key in self._runs:
                         raise ValueError("duplicate journaled run identifier")
-                    self._runs[run_key] = _Run(record)
+                    raw_cwd = record.get("cwd")
+                    raw_run_dir = record.get("run_dir")
+                    raw_wt = record.get("worktree")
+                    self._runs[run_key] = _Run(
+                        record,
+                        cwd=Path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else None,
+                        run_dir=Path(raw_run_dir) if isinstance(raw_run_dir, str) and raw_run_dir else None,
+                        worktree=dict(raw_wt) if isinstance(raw_wt, Mapping) else None,
+                        structured=bool(record.get("structured", False)),
+                    )
         except BaseException:
             self.owner.release()
             raise
@@ -587,7 +606,9 @@ class RuntimeBroker:
                     return {"run_id": run_id, "reason_code": "invalid_launch"}
             run = _Run({"group_id": group_id, "run_id": run_id, "status": "starting", "thread_id": None,
                         "turn_id": None, "started_at": time.time(), "batch_seq": initial_handoff_batch_seq,
-                        "staged_bytes": initial_handoff_bytes},
+                        "staged_bytes": initial_handoff_bytes, "cwd": str(workdir), "run_dir": str(staged),
+                        "worktree": dict(worktree) if worktree else None,
+                        "structured": turn_params.get("output_schema") is not None},
                        pool_key=key, cwd=workdir, run_dir=staged, worktree=dict(worktree) if worktree else None,
                        artifact_registry=dict(artifact_registry or {}), structured=turn_params.get("output_schema") is not None)
             with self._table_lock:
@@ -644,13 +665,66 @@ class RuntimeBroker:
             except (AppServerError, OSError, ValueError, TypeError) as exc:
                 reason = self._app_reason(exc)
                 if sent_start and reason in ("delivery_unknown", "transport_lost", "timeout"):
-                    run.transport = "lost"
-                    self._save_run(group, run, reason_code="delivery_unknown")
-                    # Keep the lease until transport loss is observed or the owner is shut down.
+                    recovered = None
+                    if run.client is not None and self.pool._client_alive(run.client):
+                        with suppress(AppServerError, OSError):
+                            recovered = self._read_latest_turn(run)
+                    if recovered and recovered.get("status") in _END_REMOTE:
+                        if isinstance(recovered.get("id"), str) and recovered["id"]:
+                            self._save_run(group, run, turn_id=recovered["id"])
+                        run.transport = "attached"
+                        self._complete(group, run, recovered)
+                    elif recovered and recovered.get("status") in _ACTIVE_REMOTE and isinstance(recovered.get("id"), str):
+                        run.transport = "attached"
+                        self._save_run(group, run, turn_id=recovered["id"], status="running")
+                    else:
+                        run.transport = "lost"
+                        self._save_run(group, run, reason_code="delivery_unknown")
+                        if reason == "transport_lost" or run.client is None or not self.pool._client_alive(run.client):
+                            self._release(run)
+                        else:
+                            # Schedule bounded reconciliation so a wedged turn/start never leaks a pool slot forever.
+                            reconcile_delay = min(15.0, float(timeout_sec)) if timeout_sec else 15.0
+                            run.timeout_timer = threading.Timer(reconcile_delay, self._reconcile_ambiguous_start, args=(run_id,))
+                            run.timeout_timer.daemon = True
+                            run.timeout_timer.start()
                 else:
                     self._save_run(group, run, status="error", reason_code=reason, finished_at=time.time())
                     self._release(run)
             return self._view(group, run)
+
+    def _reconcile_ambiguous_start(self, run_id: str) -> None:
+        run = self._run(run_id)
+        if run is None:
+            return
+        group = self._group(run.record["group_id"])
+        with group.lock:
+            if self._closing or run.record["status"] in _TERMINAL or run.record.get("turn_id") is not None:
+                return
+            turn = None
+            if run.client is not None and self.pool._client_alive(run.client):
+                with suppress(AppServerError, OSError):
+                    turn = self._read_latest_turn(run)
+            if turn and turn.get("status") in _END_REMOTE:
+                if isinstance(turn.get("id"), str) and turn["id"]:
+                    self._save_run(group, run, turn_id=turn["id"])
+                self._complete(group, run, turn)
+            elif turn and turn.get("status") in _ACTIVE_REMOTE and isinstance(turn.get("id"), str):
+                run.transport = "attached"
+                self._save_run(group, run, turn_id=turn["id"], status="running", reason_code=None)
+            else:
+                if run.client is not None:
+                    with suppress(Exception):
+                        run.client.close()
+                self._finalize_lost_run(group, run, reason_code="delivery_unknown")
+
+    def _finalize_lost_run(self, group: GroupControlLedger, run: _Run, *, reason_code: str = "transport_lost",
+                           status: str = "error") -> None:
+        run.transport = "lost"
+        self._close_questions(group, run, "question_disconnected", respond=False)
+        if run.record["status"] not in _TERMINAL:
+            self._save_run(group, run, status=status, reason_code=reason_code, finished_at=time.time())
+        self._release(run)
 
     @staticmethod
     def _app_reason(exc: Exception) -> str:
@@ -669,7 +743,7 @@ class RuntimeBroker:
     def _final_text(value: Any) -> str:
         return value[:_MAX_FINAL_BYTES + 1] if isinstance(value, str) else ""
 
-    def _complete(self, group: GroupControlLedger, run: _Run, turn: dict[str, Any]) -> None:
+    def _prepare_complete(self, group: GroupControlLedger, run: _Run, turn: dict[str, Any]) -> dict[str, Any]:
         status = _END_REMOTE.get(turn.get("status"), "error")
         reason = None
         final = None
@@ -695,50 +769,81 @@ class RuntimeBroker:
                 status = final["status"] if final else "error"
         elif status == "done":
             final = encoded[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore") or None
-        reverse = None
-        if run.run_dir is not None and run.cwd is not None:
-            try:
-                reverse = codex_handoff.collect_reverse_handoff(
-                    run.run_dir, run.cwd, worktree=run.worktree, base_oid=(run.worktree or {}).get("base_oid"),
-                    model_changed_files=final.get("changed_files", ()) if isinstance(final, dict) else (),
-                )
-            except (OSError, RuntimeError, ValueError):
-                reverse = {"source": "unknown", "artifact_ref": None, "observed_files": [], "model_reported_files": []}
         self._close_questions(group, run, "question_expired", respond=run.transport == "attached")
-        self._save_run(group, run, status=status, reason_code=reason, finished_at=time.time(), result=final,
-                       last_agent_message=encoded[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore"),
-                       handoff_failure_reason=reason, reverse_handoff=reverse)
+        return {
+            "status": status, "reason": reason, "final": final,
+            "last_agent_message": encoded[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore"),
+            "run_dir": run.run_dir, "cwd": run.cwd, "worktree": copy.deepcopy(run.worktree),
+            "model_changed_files": list(final.get("changed_files", ())) if isinstance(final, dict) else [],
+        }
+
+    @staticmethod
+    def _collect_reverse(prepared: Mapping[str, Any]) -> dict[str, Any] | None:
+        if prepared["run_dir"] is None or prepared["cwd"] is None:
+            return None
+        try:
+            return codex_handoff.collect_reverse_handoff(
+                prepared["run_dir"], prepared["cwd"], worktree=prepared["worktree"],
+                base_oid=(prepared["worktree"] or {}).get("base_oid"),
+                model_changed_files=prepared["model_changed_files"],
+            )
+        except (OSError, RuntimeError, ValueError):
+            return {"source": "unknown", "artifact_ref": None, "observed_files": [], "model_reported_files": []}
+
+    def _finish_complete(self, group: GroupControlLedger, run: _Run, prepared: Mapping[str, Any],
+                         reverse: dict[str, Any] | None) -> None:
+        run.completing = False
+        self._save_run(group, run, status=prepared["status"], reason_code=prepared["reason"],
+                       finished_at=time.time(), result=prepared["final"],
+                       last_agent_message=prepared["last_agent_message"],
+                       handoff_failure_reason=prepared["reason"], reverse_handoff=reverse)
         self._release(run)
+
+    def _complete(self, group: GroupControlLedger, run: _Run, turn: dict[str, Any]) -> None:
+        prepared = self._prepare_complete(group, run, turn)
+        reverse = self._collect_reverse(prepared)
+        self._finish_complete(group, run, prepared, reverse)
 
     def _on_notification(self, group: GroupControlLedger, binding: Mapping[str, AppServerClient],
                          method: str, params: dict[str, Any]) -> None:
+        pending_complete: tuple[_Run, dict[str, Any]] | None = None
         with group.lock:
             run = self._head_from(group, binding)
-            if run is None or self._closing or run.record["status"] in _TERMINAL:
+            if run is None or self._closing or run.completing or run.record["status"] in _TERMINAL:
                 return
             thread_id, turn_id = run.record["thread_id"], run.record["turn_id"]
             if not thread_id or params.get("threadId") != thread_id:
                 return
             if method == "turn/completed":
                 turn = params.get("turn", {})
-                if turn_id and turn.get("id") == turn_id:
-                    self._complete(group, run, turn)
-                return
-            if params.get("turnId", turn_id) != turn_id:
-                return
-            if method == "turn/diff/updated":
-                latest = getattr(run.client, "turn_diff_snapshots", {}).get((thread_id, turn_id), params.get("diff", ""))
-                run.telemetry[method] = {"diff": latest}
-            elif method == "thread/status/changed":
-                run.telemetry[method] = {"status": params.get("status")}
-            elif method == "turn/plan/updated":
-                run.telemetry[method] = {"plan": params.get("plan")}
-            elif method == "thread/tokenUsage/updated":
-                run.telemetry[method] = {"tokenUsage": params.get("tokenUsage")}
-            elif method == "error.willRetry":
-                run.telemetry[method] = {"willRetry": True}
-            elif method == "item/completed" and params.get("item", {}).get("type") == "agentMessage":
-                run.telemetry["_agent_message"] = self._final_text(params["item"].get("text"))
+                completed_id = turn.get("id")
+                if (turn_id and completed_id == turn_id) or (
+                    turn_id is None and run.record["status"] == "starting"
+                ):
+                    if turn_id is None and isinstance(completed_id, str) and completed_id:
+                        self._save_run(group, run, turn_id=completed_id)
+                    run.completing = True
+                    pending_complete = (run, self._prepare_complete(group, run, turn))
+            elif params.get("turnId", turn_id) == turn_id:
+                if method == "turn/diff/updated":
+                    latest = getattr(run.client, "turn_diff_snapshots", {}).get((thread_id, turn_id), params.get("diff", ""))
+                    run.telemetry[method] = {"diff": latest}
+                elif method == "thread/status/changed":
+                    run.telemetry[method] = {"status": params.get("status")}
+                elif method == "turn/plan/updated":
+                    run.telemetry[method] = {"plan": params.get("plan")}
+                elif method == "thread/tokenUsage/updated":
+                    run.telemetry[method] = {"tokenUsage": params.get("tokenUsage")}
+                elif method == "error.willRetry":
+                    run.telemetry[method] = {"willRetry": True}
+                elif method == "item/completed" and params.get("item", {}).get("type") == "agentMessage":
+                    run.telemetry["_agent_message"] = self._final_text(params["item"].get("text"))
+        if pending_complete is not None:
+            run, prepared = pending_complete
+            # Collect Git reverse handoff outside group.lock so slow diffs never block group control operations.
+            reverse = self._collect_reverse(prepared)
+            with group.lock:
+                self._finish_complete(group, run, prepared, reverse)
 
     def _on_disconnect(self, group: GroupControlLedger, binding: Mapping[str, AppServerClient]) -> None:
         with group.lock:
@@ -752,14 +857,14 @@ class RuntimeBroker:
     def _check_control(self, group: GroupControlLedger, *, run_id: str, turn_id: str, request_id: str,
                        actor: str, expected_control_seq: int, digest: str, question: bool = False,
                        question_id: str | None = None) -> tuple[_Run | None, dict[str, Any], bool]:
-        receipt = {"run_id": run_id, "turn_id": turn_id, "request_id": request_id, "actor": actor,
+        receipt = {"ok": False, "run_id": run_id, "turn_id": turn_id, "request_id": request_id, "actor": actor,
                    "control_seq": group.control_seq, "disposition": "rejected", "reason_code": None}
         if replay := group.lookup(actor, request_id, digest):
             return None, replay, False
         run = self._run(run_id)
         if group.head_run_id != run_id or run is None:
             reason = "stale_head"
-        elif run.record["status"] != "running":
+        elif run.completing or run.record["status"] != "running":
             reason = "question_expired" if question else "turn_already_completed"
         elif run.record["turn_id"] != turn_id:
             reason = "turn_mismatch"
@@ -1000,10 +1105,11 @@ class RuntimeBroker:
                 batch.timer.cancel()
             return result
 
-    def _read_turn(self, run: _Run) -> dict[str, Any] | None:
-        if run.client is None or not run.record.get("thread_id") or not run.record.get("turn_id"):
+    def _read_turn(self, run: _Run, *, client: AppServerClient | None = None) -> dict[str, Any] | None:
+        target = client or run.client
+        if target is None or not run.record.get("thread_id") or not run.record.get("turn_id"):
             return None
-        thread = run.client.thread_read(run.record["thread_id"], include_turns=True).get("thread")
+        thread = target.thread_read(run.record["thread_id"], include_turns=True).get("thread")
         if not isinstance(thread, dict) or thread.get("id") != run.record["thread_id"]:
             return None
         turns = thread.get("turns")
@@ -1012,7 +1118,24 @@ class RuntimeBroker:
         matches = [turn for turn in turns if isinstance(turn, dict) and turn.get("id") == run.record["turn_id"]]
         return matches[0] if len(matches) == 1 else None
 
-    def reconcile_run(self, run_id: str) -> dict[str, Any]:
+    def _read_latest_turn(self, run: _Run, *, client: AppServerClient | None = None) -> dict[str, Any] | None:
+        target = client or run.client
+        if target is None or not run.record.get("thread_id"):
+            return None
+        thread = target.thread_read(run.record["thread_id"], include_turns=True).get("thread")
+        if not isinstance(thread, dict) or thread.get("id") != run.record["thread_id"]:
+            return None
+        turns = thread.get("turns")
+        if not isinstance(turns, list) or not turns:
+            return None
+        if run.record.get("turn_id"):
+            matches = [turn for turn in turns if isinstance(turn, dict) and turn.get("id") == run.record["turn_id"]]
+            return matches[0] if len(matches) == 1 else None
+        last = turns[-1]
+        return last if isinstance(last, dict) else None
+
+    def reconcile_run(self, run_id: str, *, cmd: Sequence[str] | None = None,
+                      env: Mapping[str, str] | None = None, pool_key: Sequence[Any] | None = None) -> dict[str, Any]:
         run = self._run(run_id)
         if run is None:
             return {"run_id": run_id, "reason_code": "run_not_found"}
@@ -1021,18 +1144,46 @@ class RuntimeBroker:
             if run.record["status"] in _TERMINAL:
                 return self._view(group, run)
             run.transport = "reconciling"
+            temp_client: AppServerClient | None = None
             try:
-                turn = self._read_turn(run)
-            except (AppServerError, OSError):
+                if run.client is None and cmd and run.record.get("thread_id") and run.cwd is not None:
+                    launch_env = dict(env) if env is not None else dict(os.environ)
+                    if self._require_private_home:
+                        home = _directory(Path(launch_env["CODEX_HOME"]))
+                        home_id = str(pool_key[0]) if pool_key and len(pool_key) == 5 else "default"
+                        expected = _directory(codex_catalog.get_private_codex_home_by_id(self.data_dir, home_id))
+                        if home != expected:
+                            raise ValueError("not the managed private home")
+                        codex_catalog._read_private_home_receipt(home, home_id)
+                    temp_client = self.pool.client_factory(cmd, cwd=run.cwd, env=launch_env)
+                    temp_client.initialize()
+                reader = temp_client or run.client
+                turn = self._read_turn(run, client=reader) if run.record.get("turn_id") else self._read_latest_turn(run, client=reader)
+            except (AppServerError, OSError, KeyError, ValueError):
                 turn = None
-            if turn and turn.get("status") in _ACTIVE_REMOTE:
+            finally:
+                if temp_client is not None:
+                    with suppress(Exception):
+                        temp_client.close()
+            if turn and turn.get("status") in _ACTIVE_REMOTE and run.client is not None:
                 run.transport = "attached"
+                if run.record.get("turn_id") is None and isinstance(turn.get("id"), str):
+                    self._save_run(group, run, turn_id=turn["id"], status="running")
             elif turn and turn.get("status") in _END_REMOTE:
-                run.transport = "attached"
+                if run.record.get("turn_id") is None and isinstance(turn.get("id"), str):
+                    self._save_run(group, run, turn_id=turn["id"])
+                run.transport = "attached" if run.client is not None else "lost"
                 self._complete(group, run, turn)
             else:
-                run.transport = "lost"
-                self._close_questions(group, run, "question_disconnected")
+                if run.client is None and cmd is not None:
+                    # Fresh app-server thread/read verified no live turn remains after broker crash;
+                    # finalize to a resumable terminal state so this group is unblocked.
+                    self._finalize_lost_run(group, run, reason_code="transport_lost", status="error")
+                else:
+                    run.transport = "lost"
+                    self._close_questions(group, run, "question_disconnected")
+                    if run.client is not None:
+                        self._release(run)
             self._notify()
             view = self._view(group, run)
             if run.transport == "lost" and not view["reason_code"]:
@@ -1045,10 +1196,15 @@ class RuntimeBroker:
             return {"run_id": run_id, "reason_code": "run_not_found"}
         group = self._group(run.record["group_id"])
         with group.lock:
-            if run.record["status"] != "running":
+            if run.record["status"] in _TERMINAL:
                 return self._view(group, run)
             if run.client is None or run.transport != "attached":
-                return {**self._view(group, run), "reason_code": "transport_lost"}
+                self._finalize_lost_run(group, run, reason_code="transport_lost", status="cancelled")
+                group.append_event("broker", "interrupt", "accepted", "transport_lost")
+                self._notify()
+                return self._view(group, run)
+            if run.record["status"] != "running":
+                return self._view(group, run)
             self._save_run(group, run, status="interrupting")
             try:
                 run.client.turn_interrupt(run.record["thread_id"], run.record["turn_id"])
@@ -1064,6 +1220,40 @@ class RuntimeBroker:
             group.append_event("broker", "interrupt", "accepted")
             self._notify()
             return self._view(group, run)
+
+    def forget_group(self, group_id: str) -> dict[str, Any]:
+        gid = _identifier(group_id)
+        key = gid.casefold()
+        with self._table_lock:
+            group = self._groups.get(key)
+        if group is not None:
+            with group.lock:
+                for record in group.runs():
+                    run = self._run(record["run_id"])
+                    if run is not None and run.record["status"] not in _TERMINAL and run.transport == "attached":
+                        return {"ok": False, "group_id": gid, "reason_code": "group_active"}
+                for record in group.runs():
+                    run = self._run(record["run_id"])
+                    if run is not None:
+                        self._close_questions(group, run, "question_expired", respond=False)
+                        self._release(run)
+                with self._table_lock:
+                    for record in group.runs():
+                        self._runs.pop(record["run_id"].casefold(), None)
+                    for pkey, owner_gid in list(self._key_owners.items()):
+                        if owner_gid == gid:
+                            self._key_owners.pop(pkey, None)
+                    self._groups.pop(key, None)
+                path = group.path
+        else:
+            path = _directory(self.data_dir / "broker-control", create=True, private=True) / f"{gid}.json"
+        deleted = False
+        with suppress(FileNotFoundError):
+            _regular(path)
+            path.unlink()
+            deleted = True
+        self._notify()
+        return {"ok": True, "group_id": gid, "deleted": deleted}
 
     def wait_for_events(self, run_ids: Sequence[str], *, wait_mode: str = "all", timeout: float = 120.0,
                         after_control_seq: Mapping[str, int] | int | None = None) -> dict[str, Any]:
@@ -1102,6 +1292,8 @@ class RuntimeBroker:
                         if page["control_seq"] > cursors[run_id]:
                             advanced = True
                             pending |= bool(view["pending_questions"])
+                    elif view["pending_questions"]:
+                        pending = True
             terminal = (all if wait_mode == "all" else any)(run.get("status") in _TERMINAL for run in runs)
             remaining = deadline - time.monotonic()
             reason = ("question_pending" if pending else "control_changed" if advanced else "terminal" if terminal
@@ -1152,83 +1344,312 @@ class RuntimeBroker:
 
 
 _OPERATIONS = frozenset({"start_managed_turn", "get_run", "steer_turn", "answer_pending_question",
-                         "interrupt_turn", "reconcile_run", "wait_for_events", "attach_ui", "detach_ui"})
+                         "interrupt_turn", "reconcile_run", "wait_for_events", "attach_ui", "detach_ui",
+                         "forget_group"})
 
 
-class _IPCServer(ThreadingHTTPServer):
-    daemon_threads = False
-    allow_reuse_address = False
-
-    def get_request(self):
-        sock, address = super().get_request()
-        sock.settimeout(5.0)
-        return sock, address
+def _encode_frame(payload: bytes) -> bytes:
+    if not 0 < len(payload) <= _MAX_IPC_BODY:
+        raise ValueError("invalid IPC frame size")
+    return struct.pack("!I", len(payload)) + payload
 
 
-class _Handler(BaseHTTPRequestHandler):
-    server_version = "RuntimeBroker"
-    sys_version = ""
+def _read_exact_socket(conn: socket.socket, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = conn.recv(count - len(buf))
+        if not chunk:
+            raise EOFError("unexpected EOF on IPC socket")
+        buf.extend(chunk)
+    return bytes(buf)
 
-    def log_message(self, *_: Any) -> None:
-        pass
 
-    def _reply(self, code: int, value: dict[str, Any]) -> None:
-        body = _json(value).encode("ascii")
-        with suppress(OSError):
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
+def _win_ipc_api():
+    import ctypes as c
+    import ctypes.wintypes as w
 
-    def do_POST(self) -> None:
-        endpoint = self.server.endpoint
-        headers = self.headers.get_all("X-Broker-Token") or []
-        actual = headers[0].encode("latin-1") if len(headers) == 1 else b""
-        # Always compare fixed-length values. A missing or malformed token is never valid.
-        valid_size = len(actual) == 64
-        matched = hmac.compare_digest(actual if valid_size else bytes(64), endpoint._token_bytes)
-        if not valid_size or not matched:
-            self._reply(403, {"reason_code": "broker_unauthorized"})
-            return
-        if self.path != "/ipc" or self.headers.get("Host") != f"{_HOST}:{self.server.server_port}":
-            self._reply(404, {"reason_code": "ipc_not_found"})
-            return
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    k32 = c.WinDLL("kernel32", use_last_error=True)
+
+    class SecurityAttributes(c.Structure):
+        _fields_ = [("length", w.DWORD), ("descriptor", c.c_void_p), ("inherit", w.BOOL)]
+
+    k32.GetCurrentProcess.restype = w.HANDLE
+    k32.CreateNamedPipeW.argtypes = (
+        w.LPCWSTR, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, c.POINTER(SecurityAttributes),
+    )
+    k32.CreateNamedPipeW.restype = w.HANDLE
+    k32.ConnectNamedPipe.argtypes = (w.HANDLE, c.c_void_p)
+    k32.DisconnectNamedPipe.argtypes = (w.HANDLE,)
+    k32.WaitNamedPipeW.argtypes = (w.LPCWSTR, w.DWORD)
+    k32.CreateFileW.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, w.DWORD, w.HANDLE)
+    k32.CreateFileW.restype = w.HANDLE
+    k32.ReadFile.argtypes = (w.HANDLE, c.c_void_p, w.DWORD, c.POINTER(w.DWORD), c.c_void_p)
+    k32.WriteFile.argtypes = (w.HANDLE, c.c_void_p, w.DWORD, c.POINTER(w.DWORD), c.c_void_p)
+    k32.FlushFileBuffers.argtypes = (w.HANDLE,)
+    k32.CancelIoEx.argtypes = (w.HANDLE, c.c_void_p)
+    k32.CloseHandle.argtypes = (w.HANDLE,)
+    k32.LocalFree.argtypes = (c.c_void_p,)
+    k32.LocalFree.restype = c.c_void_p
+    adv.OpenProcessToken.argtypes = (w.HANDLE, w.DWORD, c.POINTER(w.HANDLE))
+    adv.GetTokenInformation.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.POINTER(w.DWORD))
+    adv.ConvertSidToStringSidW.argtypes = (c.c_void_p, c.POINTER(w.LPWSTR))
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+        w.LPCWSTR, w.DWORD, c.POINTER(c.c_void_p), c.POINTER(w.DWORD),
+    )
+    return c, w, adv, k32, SecurityAttributes
+
+
+def _win_owner_sd():
+    c, w, adv, k32, SecurityAttributes = _win_ipc_api()
+    tok, sid, sd = w.HANDLE(), w.LPWSTR(), c.c_void_p()
+    if not adv.OpenProcessToken(k32.GetCurrentProcess(), 8, c.byref(tok)):
+        raise c.WinError(c.get_last_error())
+    try:
+        size = w.DWORD()
+        adv.GetTokenInformation(tok, 1, None, 0, c.byref(size))
+        buf = c.create_string_buffer(size.value)
+        if not adv.GetTokenInformation(tok, 1, buf, size, c.byref(size)):
+            raise c.WinError(c.get_last_error())
+        if not adv.ConvertSidToStringSidW(c.cast(buf, c.POINTER(c.c_void_p))[0], c.byref(sid)):
+            raise c.WinError(c.get_last_error())
+        if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f"D:P(A;;GA;;;{sid.value})(A;;GA;;;SY)", 1, c.byref(sd), None,
+        ):
+            raise c.WinError(c.get_last_error())
+        return c, w, k32, SecurityAttributes, sd
+    finally:
+        if sid:
+            k32.LocalFree(c.cast(sid, c.c_void_p))
+        k32.CloseHandle(tok)
+
+
+def _win_pipe_read_exact(c: Any, w: Any, k32: Any, handle: Any, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        need = count - len(buf)
+        chunk = c.create_string_buffer(min(65536, need))
+        got = w.DWORD(0)
+        if not k32.ReadFile(handle, chunk, len(chunk), c.byref(got), None):
+            err = c.get_last_error()
+            if err == 995:  # ERROR_OPERATION_ABORTED
+                raise TimeoutError("broker IPC timed out")
+            raise OSError(err, "ReadFile failed on broker pipe")
+        if got.value == 0:
+            raise EOFError("unexpected EOF on broker pipe")
+        buf.extend(chunk.raw[:got.value])
+    return bytes(buf)
+
+
+def _win_pipe_write_all(c: Any, w: Any, k32: Any, handle: Any, data: bytes) -> None:
+    view = memoryview(data)
+    written_total = 0
+    while written_total < len(data):
+        part = bytes(view[written_total:written_total + 65536])
+        written = w.DWORD(0)
+        if not k32.WriteFile(handle, part, len(part), c.byref(written), None):
+            err = c.get_last_error()
+            if err == 995:
+                raise TimeoutError("broker IPC write timed out")
+            raise OSError(err, "WriteFile failed on broker pipe")
+        if written.value == 0:
+            raise OSError("short write on broker pipe")
+        written_total += written.value
+
+
+def _win_pipe_call(endpoint: str, payload: bytes, timeout: float) -> bytes:
+    c, w, _, k32, _ = _win_ipc_api()
+    invalid = c.c_void_p(-1).value
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    handle = invalid
+    while True:
+        handle = k32.CreateFileW(endpoint, 0xC0000000, 0, None, 3, 0, None)
+        if handle != invalid:
+            break
+        err = c.get_last_error()
+        rem = deadline - time.monotonic()
+        if err == 231 and rem > 0:  # ERROR_PIPE_BUSY
+            k32.WaitNamedPipeW(endpoint, max(10, int(min(rem, 0.25) * 1000)))
+            continue
+        raise ConnectionError(f"cannot connect to broker pipe (winerror={err})")
+    timer: threading.Timer | None = None
+    try:
+        rem = max(0.05, deadline - time.monotonic())
+        timer = threading.Timer(rem, lambda: k32.CancelIoEx(handle, None))
+        timer.daemon = True
+        timer.start()
+        _win_pipe_write_all(c, w, k32, handle, _encode_frame(payload))
+        header = _win_pipe_read_exact(c, w, k32, handle, 4)
+        (size,) = struct.unpack("!I", header)
+        if not 0 < size <= _MAX_IPC_BODY:
+            raise ValueError("invalid IPC response length")
+        return _win_pipe_read_exact(c, w, k32, handle, size)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        k32.CloseHandle(handle)
+
+
+def _unix_socket_call(endpoint: str, payload: bytes, timeout: float) -> bytes:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(max(0.05, float(timeout)))
+        sock.connect(endpoint)
+        sock.sendall(_encode_frame(payload))
+        (size,) = struct.unpack("!I", _read_exact_socket(sock, 4))
+        if not 0 < size <= _MAX_IPC_BODY:
+            raise ValueError("invalid IPC response length")
+        return _read_exact_socket(sock, size)
+    finally:
+        sock.close()
+
+
+class _WinNamedPipeServer:
+    def __init__(self, endpoint: str, dispatch: Callable[[bytes], bytes]) -> None:
+        self.endpoint = endpoint
+        self._dispatch = dispatch
+        self._stop = threading.Event()
+        self._c, self._w, self._k32, self._SA, self._sd = _win_owner_sd()
+        self._invalid = self._c.c_void_p(-1).value
+        self._sa = self._SA(self._c.sizeof(self._SA), self._sd, False)
+        self._workers: set[threading.Thread] = set()
+        self._workers_lock = threading.Lock()
+        self._next_handle = self._create_instance()
+
+    def _create_instance(self):
+        # PIPE_ACCESS_DUPLEX=0x3, PIPE_REJECT_REMOTE_CLIENTS=0x8, PIPE_UNLIMITED_INSTANCES=255
+        handle = self._k32.CreateNamedPipeW(
+            self.endpoint, 0x3, 0x8, 255, 65536, 65536, 0, self._c.byref(self._sa),
+        )
+        if handle == self._invalid:
+            raise self._c.WinError(self._c.get_last_error())
+        return handle
+
+    def _handle_client(self, handle: Any) -> None:
         try:
-            sizes = self.headers.get_all("Content-Length") or []
-            if (len(sizes) != 1 or self.headers.get("Transfer-Encoding") is not None
-                    or self.headers.get_content_type() != "application/json"
-                    or not re.fullmatch(r"[0-9]{1,8}", sizes[0])):
-                raise ValueError("invalid body framing")
-            size = int(sizes[0])
+            header = _win_pipe_read_exact(self._c, self._w, self._k32, handle, 4)
+            (size,) = struct.unpack("!I", header)
             if not 0 < size <= _MAX_IPC_BODY:
-                raise ValueError("invalid body length")
-            body = json.loads(self.rfile.read(size), parse_constant=codex_catalog._reject_json_constant)
-            if not isinstance(body, dict) or set(body) != {"method", "params"} or not isinstance(body["params"], dict):
-                raise ValueError("invalid broker IPC request")
-            method = body["method"]
-            if not isinstance(method, str):
-                raise ValueError("invalid method")
-            if method == "ping" and not body["params"]:
-                result = {"owner_epoch": endpoint.broker.owner.owner_epoch, "pid": os.getpid(),
-                          "ui_attached": endpoint.broker.ui_attached}
-            elif method in _OPERATIONS:
-                result = getattr(endpoint.broker, method)(**body["params"])
+                resp = _json({"ok": False, "reason_code": "invalid_request"}).encode("ascii")
             else:
-                self._reply(404, {"reason_code": "unknown_method"})
-                return
-            self._reply(200, {"result": result})
-        except (ValueError, TypeError, RecursionError):
-            self._reply(400, {"reason_code": "invalid_request"})
-        except Exception:
-            # Never reflect raw RPC error messages, paths, or launch secrets.
-            self._reply(500, {"reason_code": "broker_error"})
+                raw = _win_pipe_read_exact(self._c, self._w, self._k32, handle, size)
+                resp = self._dispatch(raw)
+            _win_pipe_write_all(self._c, self._w, self._k32, handle, _encode_frame(resp))
+            self._k32.FlushFileBuffers(handle)
+        except (OSError, EOFError, ValueError, TimeoutError):
+            pass
+        finally:
+            with suppress(Exception):
+                self._k32.DisconnectNamedPipe(handle)
+                self._k32.CloseHandle(handle)
+            with self._workers_lock:
+                self._workers.discard(threading.current_thread())
+
+    def serve_forever(self) -> None:
+        while not self._stop.is_set():
+            handle = self._next_handle
+            self._next_handle = None
+            if handle is None:
+                try:
+                    handle = self._create_instance()
+                except OSError:
+                    if self._stop.is_set():
+                        break
+                    time.sleep(0.02)
+                    continue
+            connected = bool(self._k32.ConnectNamedPipe(handle, None))
+            if not connected and self._c.get_last_error() != 535:  # ERROR_PIPE_CONNECTED
+                self._k32.CloseHandle(handle)
+                continue
+            if self._stop.is_set():
+                with suppress(Exception):
+                    self._k32.DisconnectNamedPipe(handle)
+                    self._k32.CloseHandle(handle)
+                break
+            try:
+                self._next_handle = self._create_instance()
+            except OSError:
+                self._next_handle = None
+            worker = threading.Thread(target=self._handle_client, args=(handle,), name="agy-codex-ipc-worker", daemon=True)
+            with self._workers_lock:
+                self._workers.add(worker)
+            worker.start()
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        # Connect a dummy local client to wake ConnectNamedPipe cleanly.
+        wake = self._k32.CreateFileW(self.endpoint, 0xC0000000, 0, None, 3, 0, None)
+        if wake != self._invalid:
+            self._k32.CloseHandle(wake)
+
+    def server_close(self) -> None:
+        if self._next_handle is not None:
+            with suppress(Exception):
+                self._k32.CloseHandle(self._next_handle)
+            self._next_handle = None
+        with self._workers_lock:
+            workers = list(self._workers)
+        for worker in workers:
+            worker.join(timeout=1.0)
+        if self._sd:
+            self._k32.LocalFree(self._sd)
+            self._sd = None
+
+
+class _UnixSocketIPCServer:
+    def __init__(self, endpoint: str, dispatch: Callable[[bytes], bytes]) -> None:
+        self.endpoint = endpoint
+        self._dispatch = dispatch
+        self._stop = threading.Event()
+        path = Path(endpoint)
+        with suppress(FileNotFoundError):
+            if stat.S_ISSOCK(path.lstat().st_mode):
+                path.unlink()
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(endpoint)
+        os.chmod(endpoint, 0o600)
+        self._sock.listen(64)
+        self._sock.settimeout(0.25)
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(5.0)
+            (size,) = struct.unpack("!I", _read_exact_socket(conn, 4))
+            if not 0 < size <= _MAX_IPC_BODY:
+                resp = _json({"ok": False, "reason_code": "invalid_request"}).encode("ascii")
+            else:
+                raw = _read_exact_socket(conn, size)
+                resp = self._dispatch(raw)
+            conn.sendall(_encode_frame(resp))
+        except (OSError, EOFError, ValueError):
+            pass
+        finally:
+            conn.close()
+
+    def serve_forever(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle_client, args=(conn,), name="agy-codex-ipc-worker", daemon=True).start()
+
+    def shutdown(self) -> None:
+        self._stop.set()
+
+    def server_close(self) -> None:
+        with suppress(OSError):
+            self._sock.close()
+        with suppress(OSError):
+            path = Path(self.endpoint)
+            if stat.S_ISSOCK(path.lstat().st_mode):
+                path.unlink()
 
 
 class RuntimeBrokerServer:
-    """Host broker IPC only. Sidecar attachment cannot change socket ownership."""
+    """Host OS-ACL local broker IPC only (no TCP/HTTP listener in headless MCP-only mode)."""
 
     def __init__(self, data_dir: Path | str, *, enable_ui: bool = False, broker: RuntimeBroker | None = None,
                  client_factory: Callable[..., AppServerClient] = AppServerClient) -> None:
@@ -1242,23 +1663,54 @@ class RuntimeBrokerServer:
         try:
             assert self.broker.owner._token is not None
             self._token_bytes = self.broker.owner._token.encode("ascii")
-            self._server = _IPCServer((_HOST, 0), _Handler)
-            self._server.endpoint = self
-            self.broker._publish_ui = lambda flag: self.broker.owner.publish(self.port, ui_attached=flag)
+            if os.name == "nt":
+                digest = hashlib.sha256(str(self.broker.data_dir).encode("utf-8")).hexdigest()[:24]
+                self.ipc_endpoint = rf"\\.\pipe\agy-codex-broker-{digest}-{self.broker.owner.owner_epoch}"
+                self._server: Any = _WinNamedPipeServer(self.ipc_endpoint, self._dispatch_ipc_payload)
+            else:
+                self.ipc_endpoint = str(self.broker.data_dir / _IPC_SOCKET)
+                self._server = _UnixSocketIPCServer(self.ipc_endpoint, self._dispatch_ipc_payload)
+            self.broker._publish_ui = lambda flag: self.broker.owner.publish(
+                self.ipc_endpoint, ui_attached=flag, ipc_transport=_IPC_TRANSPORT,
+            )
             self.broker.ui_attached = bool(enable_ui or self.broker.ui_attached)
         except BaseException:
             self.broker.close()
             raise
 
-    @property
-    def port(self) -> int:
-        return self._server.server_port
+    def _dispatch_ipc_payload(self, raw: bytes) -> bytes:
+        try:
+            body = json.loads(raw.decode("utf-8"), parse_constant=codex_catalog._reject_json_constant)
+            if not isinstance(body, dict) or set(body) != {"token", "method", "params"}:
+                return _json({"ok": False, "reason_code": "invalid_request"}).encode("ascii")
+            presented = body.get("token")
+            actual = presented.encode("latin-1") if isinstance(presented, str) else b""
+            valid_size = len(actual) == 64
+            matched = hmac.compare_digest(actual if valid_size else bytes(64), self._token_bytes)
+            if not valid_size or not matched:
+                return _json({"ok": False, "reason_code": "broker_unauthorized"}).encode("ascii")
+            method, params = body.get("method"), body.get("params")
+            if not isinstance(method, str) or not isinstance(params, dict):
+                return _json({"ok": False, "reason_code": "invalid_request"}).encode("ascii")
+            if method == "ping" and not params:
+                result: Any = {"owner_epoch": self.broker.owner.owner_epoch, "pid": os.getpid(),
+                               "ui_attached": self.broker.ui_attached}
+            elif method in _OPERATIONS:
+                result = getattr(self.broker, method)(**params)
+            else:
+                return _json({"ok": False, "reason_code": "unknown_method"}).encode("ascii")
+            return _json({"ok": True, "result": result}).encode("ascii")
+        except (ValueError, TypeError, RecursionError, UnicodeDecodeError):
+            return _json({"ok": False, "reason_code": "invalid_request"}).encode("ascii")
+        except Exception:
+            # Never reflect raw RPC error messages, paths, or launch secrets.
+            return _json({"ok": False, "reason_code": "broker_error"}).encode("ascii")
 
     def start(self) -> RuntimeBrokerServer:
         if self._closed:
             raise RuntimeError("broker server is closed")
         if self._thread is None:
-            self.broker.owner.publish(self.port, ui_attached=self.broker.ui_attached)
+            self.broker.owner.publish(self.ipc_endpoint, ui_attached=self.broker.ui_attached, ipc_transport=_IPC_TRANSPORT)
             self._thread = threading.Thread(target=self._server.serve_forever, name="agy-codex-broker-ipc", daemon=True)
             self._thread.start()
         return self
@@ -1275,7 +1727,7 @@ class RuntimeBrokerServer:
         try:
             if self._thread is not None:
                 self._server.shutdown()
-                self._thread.join()
+                self._thread.join(timeout=5.0)
             self._server.server_close()
         finally:
             self.broker._publish_ui = None
@@ -1292,8 +1744,11 @@ class RuntimeBrokerServer:
         self.close()
 
 
+_WIN_PIPE_RE = re.compile(r"^\\\\\.\\pipe\\agy-codex-broker-[a-f0-9]{24}-[1-9][0-9]*\Z")
+
+
 class RuntimeBrokerClient:
-    """No run ownership: each request uses its own authenticated HTTP connection."""
+    """No run ownership: each request uses an OS-ACL local IPC channel (Named Pipe / Unix socket)."""
 
     def __init__(self, data_dir: Path | str, *, connect_timeout: float = 2.0) -> None:
         self.data_dir = _directory(Path(data_dir), private=True)
@@ -1301,11 +1756,18 @@ class RuntimeBrokerClient:
         meta = json.loads(_read(self.data_dir / _METADATA))
         self.owner_epoch = meta["owner_epoch"]
         self.pid = meta["pid"]
-        self.port = meta["ipc_port"]
+        self.ipc_transport = meta["ipc_transport"]
+        self.ipc_endpoint = meta["ipc_endpoint"]
         token = _read(self.data_dir / _TOKEN, secret=True)
-        if (meta["ipc_host"] != _HOST or type(self.port) is not int or not 0 < self.port < 65536
+        if (self.ipc_transport != _IPC_TRANSPORT or not isinstance(self.ipc_endpoint, str)
                 or type(self.owner_epoch) is not int or self.owner_epoch < 1 or not re.fullmatch(r"[a-f0-9]{64}", token)):
             raise ValueError("invalid broker endpoint")
+        if os.name == "nt":
+            if not _WIN_PIPE_RE.fullmatch(self.ipc_endpoint):
+                raise ValueError("invalid broker pipe endpoint")
+        else:
+            if Path(self.ipc_endpoint).parent.resolve() != self.data_dir:
+                raise ValueError("invalid broker socket endpoint")
         self._token = token
         pong = self._call("ping", {}, connect_timeout)
         if pong["owner_epoch"] != self.owner_epoch or pong["pid"] != self.pid:
@@ -1314,18 +1776,13 @@ class RuntimeBrokerClient:
     def _call(self, method: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
         if self._closed:
             raise ConnectionError("broker client is closed")
-        conn = http.client.HTTPConnection(_HOST, self.port, timeout=timeout)
-        try:
-            body = json.dumps({"method": method, "params": params}, ensure_ascii=True, allow_nan=False,
-                              default=lambda p: str(p) if isinstance(p, Path) else _not_json(p))
-            conn.request("POST", "/ipc", body, {"X-Broker-Token": self._token, "Content-Type": "application/json"})
-            response = conn.getresponse()
-            output = json.loads(response.read())
-            if response.status != 200:
-                raise AppServerError("broker IPC request failed", reason_code=output["reason_code"])
-            return output["result"]
-        finally:
-            conn.close()
+        body = json.dumps({"token": self._token, "method": method, "params": params}, ensure_ascii=True, allow_nan=False,
+                          default=lambda p: str(p) if isinstance(p, Path) else _not_json(p)).encode("ascii")
+        raw = _win_pipe_call(self.ipc_endpoint, body, timeout) if os.name == "nt" else _unix_socket_call(self.ipc_endpoint, body, timeout)
+        output = json.loads(raw.decode("utf-8"))
+        if not output.get("ok"):
+            raise AppServerError("broker IPC request failed", reason_code=output.get("reason_code", "broker_error"))
+        return output["result"]
 
     def call(self, method: str, **params: Any) -> dict[str, Any]:
         # Launch may wait for initialize, thread/start and turn/start RPCs.
@@ -1349,8 +1806,8 @@ class RuntimeBrokerClient:
     def interrupt_turn(self, run_id: str) -> dict[str, Any]:
         return self.call("interrupt_turn", run_id=run_id)
 
-    def reconcile_run(self, run_id: str) -> dict[str, Any]:
-        return self.call("reconcile_run", run_id=run_id)
+    def reconcile_run(self, run_id: str, **params: Any) -> dict[str, Any]:
+        return self.call("reconcile_run", run_id=run_id, **params)
 
     def wait_for_events(self, run_ids: Sequence[str], **params: Any) -> dict[str, Any]:
         return self.call("wait_for_events", run_ids=run_ids, **params)
@@ -1360,6 +1817,9 @@ class RuntimeBrokerClient:
 
     def detach_ui(self) -> dict[str, Any]:
         return self.call("detach_ui")
+
+    def forget_group(self, group_id: str) -> dict[str, Any]:
+        return self.call("forget_group", group_id=group_id)
 
     def close(self) -> None:
         self._closed = True
@@ -1386,7 +1846,7 @@ def start_or_connect_broker(data_dir: Path | str, *, enable_ui: bool = False) ->
             if enable_ui:
                 client.attach_ui()
             return client
-        except (OSError, http.client.HTTPException, AppServerError, KeyError, TypeError, ValueError):
+        except (OSError, EOFError, TimeoutError, AppServerError, KeyError, TypeError, ValueError):
             return None
 
     client = connect()

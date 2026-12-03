@@ -2,6 +2,22 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.7.3 (Bundled v1.7.1 + v1.7.2 + v1.7.3)
+
+- **v1.7.1 — Strict Handoff, Non-Blocking Collaboration, Immutable File Sharing & Native Git Review**:
+  - Added strict structured handoff & native review decoders (`codex_handoff.py`): incomplete, malformed, or nested-invalid JSON outputs and incomplete reviews can never spoof `done` or `no_findings`.
+  - Added immutable forward handoff batches (`images` + `context_files` / `artifact:` refs) with quota enforcement and sensitive-file denylist, plus bounded streaming reverse Git diff artifacts (`artifacts/diff.patch`) that automatically omit sensitive paths (`.env`, `.pem`, `.key`, `auth.json`, etc.) without buffering unbounded Git output in memory.
+  - Added tri-state persistence (`persist="auto"` never writes to personal `~/.codex/sessions`), explicit `resume` vs `retry` semantics, receipt-backed F1 pruning (`codex_recovery.py`), native Git `review_target`, unconditional `browser_use=false` / `computer_use=false` isolation across all config modes, and non-blocking dispatch guidance in skills.
+- **v1.7.2 — Real-Time Mid-Flight Steer, OS-ACL Runtime Broker & Pending Question Bridge**:
+  - Added detached per-data-directory `runtime_broker.py` + `codex_app_server_client.py` with OS-ACL local IPC (Windows Named Pipe with owner-only DACL and `PIPE_REJECT_REMOTE_CLIENTS`; POSIX `0o600` Unix domain socket — zero TCP HTTP listener in MCP-only mode).
+  - Enabled zero-config managed broker by default for API key and custom relay setups when local Codex CLI supports `app-server`, unlocking live mid-flight `steer_codex_task` with `expected_turn_id`, `expected_control_seq`, `request_id` idempotency, late-turn rejection (`turn_already_completed`), and `control_conflict` / `delivery_unknown` receipts.
+  - Added scoped `requestUserInput` business-question bridge with `question_pending` wakeup (both with and without `after_control_seq`), fail-closed `ServerRequest` handling for approvals/unknown requests, live diff/plan previews, and Workbench dual-entry UI (live steer box while running + draft preservation on late rejection + structured question/plan display).
+- **v1.7.3 — Read-Only Conversation Fork, Isolated Private OAuth & Security Hardening**:
+  - Added read-only conversation `fork_from_run_id` with pinned source turn and strict ownership/sandbox enforcement.
+  - Added optional 1-click isolated private OAuth (`codex_oauth.py` + Sidecar Settings card) in a plugin-owned `CODEX_HOME` that never copies or touches personal `~/.codex/auth.json`, with explicit expiry/re-verify state (`verification_required`) and clean logout/cancel rollback.
+  - Hardened credential hygiene across both `exec` and `app-server` backends (rejecting credential-bearing `base_url`/`query_params`, routing static provider tokens & headers exclusively via ephemeral child env vars instead of `-c` argv or `config.toml`), tightened cross-session status projection so unauthorized callers never receive prompts, attachment excerpts, or foreign active run lists, and ensured `destroy_run` / TTL cleanup also purges `broker-control/<group>.json` and all private-home rollouts.
+  - Preserved strict model-visible tool budget: 10 tools (`steer_codex_task` as the sole new model-visible tool), 8,564-byte compact JSON schema, and slim `AGENTS.md` (544 chars).
+
 ## v1.7.0
 
 - **Aurora Teal Workbench Redesign & Focused Subagent UX**: Rebuilt the Sidecar and MCP workbench visual system with tactile micro-gradient buttons, solid Aurora Teal primary actions, clean hairline card rows (eliminating nested double-boxed cards), stacked responsive Preset rows for narrow 380-400px Sidecar panes, and full Dark/Light host theme support. Removed the standalone Direct Chat 10-field drawer and Edit-and-Clone UI so the workbench focuses cleanly on Antigravity-orchestrated subagents (keeping 1-line in-thread follow-up replies and frozen-parameter retry). Moved plugin version & update checks to a compact 1-line bottom footer strip linking externally to GitHub Releases without embedding release-note walls inside Settings.

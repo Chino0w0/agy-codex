@@ -13,13 +13,35 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import parse_qsl, urlsplit
 
 
 _SECRET_WORDS = re.compile(r"(?:api[-_]?key|bearer|secret|password|authorization|cookie|credential|access[-_]?token|refresh[-_]?token|id[-_]?token|private[-_]?key|jwt)", re.I)
 _SECRET_VALUE_WORDS = re.compile(r"(?:^|[-_])(?:token|key|secret|password|credential|authorization|cookie)$", re.I)
+_SENSITIVE_QUERY_RE = re.compile(
+    r"key|token|secret|password|passwd|credential|signature|oauth|verifier|(?:^|[-_])(?:sig|code|auth)(?:$|[-_])",
+    re.I,
+)
+
+
+def _is_sensitive_query_key(key: str) -> bool:
+    return bool(_SECRET_WORDS.search(key) or _SENSITIVE_QUERY_RE.search(key))
+
+
+def _validate_secret_free_url(url: str, *, label: str = "base_url") -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        raise ValueError(f"{label} is not a valid URL.") from exc
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError(f"{label} must not embed credentials.")
+    if any(_is_sensitive_query_key(key) for key, _ in parse_qsl(parts.query, keep_blank_values=True)):
+        raise ValueError(f"{label} must not contain credential query parameters.")
+    return url
 
 
 def _is_reparse_or_link(path: Path) -> bool:
@@ -97,6 +119,13 @@ def build_secret_free_app_server_config(
     model = _clean_text(effective.get("model") or resolved_config.get("model"))
     effort = _clean_text(effective.get("effort") or effective.get("model_reasoning_effort") or resolved_config.get("model_reasoning_effort"))
     base_url = _clean_text(provider_cfg.get("base_url") or resolved_config.get("base_url"))
+    if base_url:
+        _validate_secret_free_url(base_url, label="model_provider.base_url")
+    query_params = provider_cfg.get("query_params")
+    if isinstance(query_params, Mapping):
+        for q_key in query_params:
+            if isinstance(q_key, str) and _is_sensitive_query_key(q_key):
+                raise ValueError(f"model_provider.query_params.{q_key} must not contain credentials.")
     wire_api = _clean_text(provider_cfg.get("wire_api") or resolved_config.get("wire_api"))
     env_key = _clean_text(provider_cfg.get("env_key") or resolved_config.get("env_key"))
 
@@ -137,6 +166,8 @@ def build_secret_free_app_server_config(
     lines.extend([
         'approval_policy = "never"',
         f"sandbox_mode = {_toml_scalar(sandbox_mode)}",
+        "features.browser_use = false",
+        "features.computer_use = false",
     ])
     if extra_instructions:
         lines.append(f"developer_instructions = {_toml_scalar(extra_instructions)}")
@@ -557,6 +588,12 @@ class AppServerPool:
         normalized = self._key(key)
         with self._lock:
             client = self._clients.get(normalized)
+            if client is not None and not self._client_alive(client):
+                self._clients.pop(normalized, None)
+                self._leases.pop(normalized, None)
+                with suppress(Exception):
+                    client.close()
+                client = None
             if client is None:
                 self.evict_idle(now=time.monotonic())
                 if len(self._clients) >= self.max_clients:
@@ -572,6 +609,19 @@ class AppServerPool:
             if lease:
                 self.acquire_lease(normalized)
             return client
+
+    @staticmethod
+    def _client_alive(client: AppServerClient) -> bool:
+        if getattr(client, "_closed", False) or getattr(client, "_disconnected", False):
+            return False
+        proc = getattr(client, "_proc", None)
+        if proc is not None and callable(getattr(proc, "poll", None)):
+            try:
+                if proc.poll() is not None:
+                    return False
+            except OSError:
+                return False
+        return True
 
     acquire = get_or_create
 
@@ -620,4 +670,3 @@ __all__ = [
     "AppServerError", "AppServerClient", "AppServerPool", "build_secret_free_app_server_config",
     "write_private_app_server_config",
 ]
-

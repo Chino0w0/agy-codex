@@ -112,7 +112,7 @@ class TestWorkbenchUiContract(unittest.TestCase):
                        'expected_control_seq: run.control_seq ?? 0', 'control_seq: seq', '投递状态未知'):
             self.assertIn(marker, steer)
         self.assertNotIn('"send_followup"', steer)
-        before_ack, acknowledged = steer.split('result.disposition === "accepted"', 1)
+        before_ack, acknowledged = steer.split('result?.disposition === "accepted"', 1)
         self.assertIn('已拒绝 (本轮已结束)', before_ack)
         self.assertIn('reasonCode: reason', before_ack)
         self.assertNotIn('followupDrafts.delete', before_ack)
@@ -129,7 +129,9 @@ class TestWorkbenchUiContract(unittest.TestCase):
         for marker in ('pending-question-strip', '等待主 Agent 回答盘中提问', '正在重连核对', '连接已断开',
                        '主 Agent', '用户', '已送达', '已拒绝', '状态未知', '实时 diff 预览', '实时计划预览'):
             self.assertIn(marker, self.app)
-        self.assertIn('escapeHtml(run.pending_question.prompt)', self.trace)
+        self.assertIn('renderPendingQuestionStrip(run)', self.trace)
+        self.assertIn('pq.question', self.trace)
+        self.assertIn('formatPlanPreview(run.live_plan_preview)', self.trace)
         self.assertIn('renderControlEvents(run)', self.trace)
         self.assertIn('if (run.pending_question)', (self.source / 'views' / 'monitor.ts').read_text(encoding='utf-8'))
 

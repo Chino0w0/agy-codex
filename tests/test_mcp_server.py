@@ -3810,6 +3810,83 @@ finally:
         self.assertIn(f"v{manifest_ver}", (repo_root / "README.md").read_text(encoding="utf-8"))
         self.assertIn(f"v{manifest_ver}", (repo_root / "README.en.md").read_text(encoding="utf-8"))
 
+    def test_v173_security_hardening_regressions(self) -> None:
+        # 1. Cross-session get_codex_task_status must never leak staged attachment excerpts or foreign active runs.
+        secret_doc = self.workdir / "notes.txt"
+        secret_doc.write_text("TOP_SECRET_ATTACHMENT_EXCERPT_9911", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-owner-A"}):
+            started = self._runtime_tool(
+                "start_codex_task", prompt="Review notes", cwd=str(self.workdir),
+                mode="read-only", context_files=["notes.txt"],
+            )
+            rid = started["run_id"]
+            self.manager.wait_runs([rid], timeout=10)
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-foreign-B"}):
+            foreign = self._runtime_tool("get_codex_task_status", run_id=rid)["runs"][0]
+            self.assertFalse(foreign.get("authorized"))
+            self.assertNotIn("prompt", foreign)
+            self.assertNotIn("prompt_preview", foreign)
+            self.assertNotIn("TOP_SECRET_ATTACHMENT_EXCERPT_9911", json.dumps(foreign))
+            listed = self._runtime_tool("get_codex_task_status")["runs"]
+            self.assertEqual([r for r in listed if r["run_id"] == rid], [])
+
+        # 2. profile and inherit modes must unconditionally disable browser_use and computer_use.
+        for cfg_mode in ("profile", "inherit"):
+            with self.subTest(cfg_mode=cfg_mode):
+                cmd, _ = codex_run.build_codex_command(
+                    str(self.fake_bin), self.workdir, self.root / "out.json",
+                    codex_home=self.codex_home, data_dir=self.data_dir,
+                    cli_mode="read-only", cli_config_mode=cfg_mode, check_git=False,
+                )
+                self.assertIn("features.browser_use=false", cmd)
+                self.assertIn("features.computer_use=false", cmd)
+
+        # 3. Default RunManager enables broker automatically unless AGY_CODEX_DISABLE_BROKER=1.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGY_CODEX_DISABLE_BROKER", None)
+            default_mgr = mcp_server.RunManager(self.data_dir, self.codex_home)
+            self.addCleanup(default_mgr.shutdown)
+            self.assertTrue(default_mgr.enable_broker)
+        with mock.patch.dict(os.environ, {"AGY_CODEX_DISABLE_BROKER": "1"}):
+            disabled_mgr = mcp_server.RunManager(self.data_dir, self.codex_home)
+            self.addCleanup(disabled_mgr.shutdown)
+            self.assertFalse(disabled_mgr.enable_broker)
+
+        # 4. destroy_run deletes broker-control/<group>.json and non-default OAuth private rollouts.
+        import codex_catalog
+        import codex_oauth
+        oauth_home, _ = codex_catalog.ensure_private_codex_home_with_receipt(
+            self.data_dir, self.codex_home, home_id=codex_oauth.OAUTH_PRIVATE_HOME_ID,
+        )
+        sid = "01234567-89ab-7cde-8123-456789abcdef"
+        rollout = oauth_home / "sessions" / "2026" / "12" / "03" / f"rollout-{sid}.jsonl"
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+        rollout.write_text('{"type":"session_meta"}\n', encoding="utf-8")
+        broker_dir = self.data_dir / "broker-control"
+        broker_dir.mkdir(parents=True, exist_ok=True)
+        gid = "20261203-120000-oauthgrp"
+        journal = broker_dir / f"{gid}.json"
+        journal.write_text(json.dumps({"group_id": gid, "control_seq": 1, "events": [], "receipts": {}, "head_run_id": gid, "runs": {}}), encoding="utf-8")
+        rdir = self.manager.runs_dir / gid
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "state.json").write_text(json.dumps({
+            "run_id": gid, "thread_group_id": gid, "status": "done", "ok": True,
+            "session_id": sid, "codex_home_mode": "private", "home_id": codex_oauth.OAUTH_PRIVATE_HOME_ID,
+            "cwd": str(self.workdir), "mode": "read-only", "config_mode": "isolated",
+            "started_at": 1.0, "finished_at": 2.0,
+        }), encoding="utf-8")
+        with self.manager._locked_groups() as groups:
+            groups[gid] = {
+                "head_run_id": gid, "turns": [gid], "turn_count": 1, "status": "done",
+                "session_id": sid, "codex_home_mode": "private", "home_id": codex_oauth.OAUTH_PRIVATE_HOME_ID,
+                "origin": "agent", "closed": False, "pinned": False,
+            }
+            self.manager._write_groups(groups)
+        destroyed = self.manager.destroy_run(gid)
+        self.assertTrue(destroyed["ok"])
+        self.assertFalse(journal.exists())
+        self.assertFalse(rollout.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

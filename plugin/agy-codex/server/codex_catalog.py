@@ -816,6 +816,19 @@ def _is_sensitive_query_key(key: str) -> bool:
     return is_sensitive_key(key.lower()) or bool(_SENSITIVE_QUERY_KEY_RE.search(key))
 
 
+def validate_secret_free_url(url: str, *, label: str = "base_url") -> str:
+    """Reject URLs with embedded userinfo or credential-like query parameters."""
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        raise ValueError(f"{label} is not a valid URL.") from exc
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError(f"{label} must not embed credentials.")
+    if any(_is_sensitive_query_key(key) for key, _ in parse_qsl(parts.query, keep_blank_values=True)):
+        raise ValueError(f"{label} must not contain credential query parameters.")
+    return url
+
+
 def redact_url(url: str | None) -> str | None:
     """Redact credentials and sensitive query strings without changing the execution URL."""
     if url is None:
@@ -1876,6 +1889,7 @@ def collect_isolated_overrides(
     extra_instructions: str | None = None,
     probe_minimal: bool = False,
     resolved_config: dict[str, Any] | None = None,
+    out_secret_env: dict[str, str] | None = None,
 ) -> tuple[list[tuple[str, Any]], dict[str, Any]]:
     """Build whitelisted `(dotted_key, scalar_value)` overrides for `--ignore-user-config`."""
     resolved = resolved_config if resolved_config is not None else resolve_effective_run_config(
@@ -1979,26 +1993,83 @@ def collect_isolated_overrides(
             extra_instructions=" ".join(dict.fromkeys(part for part in instruction_parts if part)),
         )
 
-    # Active model provider table (scalars + 1-level string maps)
+    # Active model provider table (scalars + 1-level string maps; credentials injected via env only)
     active_provider = eff.get("provider")
     provider_keys: list[str] = []
+    secret_env: dict[str, str] = {}
+
+    def _inject_secret(name: str, value: Any) -> str:
+        safe = re.sub(r"[^A-Za-z0-9_]", "_", name).upper().strip("_") or "VALUE"
+        env_name = f"AGY_CODEX_{safe}"
+        suffix = 2
+        while env_name in secret_env:
+            env_name = f"AGY_CODEX_{safe}_{suffix}"
+            suffix += 1
+        secret_env[env_name] = str(value)
+        return env_name
+
     if isinstance(active_provider, str) and active_provider:
         merged_provider = _merged_provider_config(base_cfg, worker_cfg, active_provider)
 
         p_prefix = f"model_providers.{to_toml_key(active_provider)}"
+        existing_env_key = _clean_optional_str(merged_provider.get("env_key"))
+        static_secret = None
+        for secret_field in ("api_key", "experimental_bearer_token", "token", "access_token"):
+            val = merged_provider.get(secret_field)
+            if isinstance(val, (str, bool, int, float)) and str(val).strip():
+                static_secret = val
+                break
+        if static_secret is not None:
+            env_name = existing_env_key if existing_env_key and existing_env_key not in os.environ else _inject_secret("API_KEY", static_secret)
+            secret_env[env_name] = str(static_secret)
+            overrides[f"{p_prefix}.env_key"] = env_name
+            provider_keys.append("env_key")
+
         for p_key, p_val in merged_provider.items():
             if not isinstance(p_key, str):
                 continue
+            if p_key in ("api_key", "experimental_bearer_token", "token", "access_token"):
+                continue
+            if p_key == "env_key" and f"{p_prefix}.env_key" in overrides:
+                continue
+            if p_key == "base_url" and isinstance(p_val, str) and p_val.strip():
+                validate_secret_free_url(p_val, label=f"{p_prefix}.base_url")
             if isinstance(p_val, (str, bool, int, float)):
                 dotted = f"{p_prefix}.{to_toml_key(p_key)}"
-                overrides[dotted] = p_val
-                provider_keys.append(p_key)
-            elif isinstance(p_val, dict) and p_key in ("http_headers", "env_http_headers", "query_params"):
+                if is_sensitive_key(dotted):
+                    env_name = _inject_secret(f"PROVIDER_{p_key}", p_val)
+                    overrides[f"{p_prefix}.env_key"] = env_name
+                    if "env_key" not in provider_keys:
+                        provider_keys.append("env_key")
+                else:
+                    overrides[dotted] = p_val
+                    provider_keys.append(p_key)
+            elif isinstance(p_val, dict) and p_key == "http_headers":
                 for sub_k, sub_v in p_val.items():
                     if isinstance(sub_k, str) and isinstance(sub_v, (str, bool, int, float)):
-                        dotted = f"{p_prefix}.{to_toml_key(p_key)}.{to_toml_key(sub_k)}"
+                        env_name = _inject_secret(f"HEADER_{sub_k}", sub_v)
+                        dotted = f"{p_prefix}.env_http_headers.{to_toml_key(sub_k)}"
+                        overrides[dotted] = env_name
+                        provider_keys.append(f"env_http_headers.{sub_k}")
+            elif isinstance(p_val, dict) and p_key == "env_http_headers":
+                for sub_k, sub_v in p_val.items():
+                    if isinstance(sub_k, str) and isinstance(sub_v, str):
+                        dotted = f"{p_prefix}.env_http_headers.{to_toml_key(sub_k)}"
+                        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", sub_v):
+                            overrides[dotted] = sub_v
+                        else:
+                            overrides[dotted] = _inject_secret(f"HEADER_{sub_k}", sub_v)
+                        provider_keys.append(f"env_http_headers.{sub_k}")
+            elif isinstance(p_val, dict) and p_key == "query_params":
+                for sub_k, sub_v in p_val.items():
+                    if isinstance(sub_k, str) and isinstance(sub_v, (str, bool, int, float)):
+                        if _is_sensitive_query_key(sub_k):
+                            raise ValueError(f"{p_prefix}.query_params.{sub_k} must not contain credentials.")
+                        dotted = f"{p_prefix}.query_params.{to_toml_key(sub_k)}"
                         overrides[dotted] = sub_v
-                        provider_keys.append(f"{p_key}.{sub_k}")
+                        provider_keys.append(f"query_params.{sub_k}")
+    if out_secret_env is not None:
+        out_secret_env.update(secret_env)
 
     # Shell environment policy (inherit + proxy/env `set` scalars)
     env_policy_keys: list[str] = []

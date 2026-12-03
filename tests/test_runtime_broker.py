@@ -207,7 +207,7 @@ while not (markers / "go").exists():
     time.sleep(0.005)
 won = lock.acquire()
 if won:
-    lock.publish(12345, ui_attached=False)
+    lock.publish("\\\\.\\pipe\\agy-codex-broker-000000000000000000000000-1", ui_attached=False)
 (markers / (name + ".json")).write_text(json.dumps([won, lock.owner_epoch]))
 while not (markers / "release").exists():
     time.sleep(0.005)
@@ -233,27 +233,30 @@ lock.release()
             self.assertEqual(successor.owner_epoch, 2)
 
     def test_headless_ipc_auth_and_no_ui_listener_or_token(self):
+        import runtime_broker as rb
         server = self.server()
         meta = json.loads((self.data / "runtime-broker.json").read_text())
-        self.assertEqual(set(meta), {"pid", "owner_epoch", "ipc_host", "ipc_port", "started_at", "ui_attached"})
+        self.assertEqual(set(meta), {"pid", "owner_epoch", "ipc_transport", "ipc_endpoint", "started_at", "ui_attached"})
         self.assertFalse(meta["ui_attached"])
-        self.assertEqual(meta["ipc_host"], "127.0.0.1")
+        self.assertNotIn("ipc_port", meta)
+        self.assertNotIn("ipc_host", meta)
+        self.assertEqual(meta["ipc_transport"], "named_pipe" if os.name == "nt" else "unix_socket")
         token = (self.data / "runtime-broker.token").read_text()
         self.assertNotIn(token, json.dumps(meta))
         self.assertEqual([p.name for p in self.data.iterdir() if "token" in p.name], ["runtime-broker.token"])
         if os.name == "posix":
             self.assertEqual((self.data / "runtime-broker.token").stat().st_mode & 0o777, 0o600)
-        body = '{"method":"ping","params":{}}'
-        for path, method, credentials, expected in (
-            ("/ipc", "POST", {}, 403), ("/ipc", "POST", {"X-Broker-Token": "b" * 64}, 403),
-            ("/", "POST", {"X-Broker-Token": token}, 404), ("/", "GET", {}, 501),
+            self.assertEqual(Path(meta["ipc_endpoint"]).stat().st_mode & 0o777, 0o600)
+        raw_call = rb._win_pipe_call if os.name == "nt" else rb._unix_socket_call
+        for payload, expected_reason in (
+            ({"token": "", "method": "ping", "params": {}}, "broker_unauthorized"),
+            ({"token": "b" * 64, "method": "ping", "params": {}}, "broker_unauthorized"),
+            ({"token": token, "method": "unknown_op", "params": {}}, "unknown_method"),
+            ({"method": "ping", "params": {}}, "invalid_request"),
         ):
-            conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=2)
-            try:
-                conn.request(method, path, body, {"Content-Type": "application/json", **credentials})
-                self.assertEqual(conn.getresponse().status, expected)
-            finally:
-                conn.close()
+            reply = json.loads(raw_call(server.ipc_endpoint, json.dumps(payload).encode("ascii"), 2.0).decode("utf-8"))
+            self.assertFalse(reply["ok"])
+            self.assertEqual(reply["reason_code"], expected_reason)
         with RuntimeBrokerClient(self.data) as client:
             self.assertEqual(client.call("ping")["owner_epoch"], meta["owner_epoch"])
 
@@ -484,6 +487,54 @@ broker.steer_turn("group1", run_id="run1", expected_turn_id=run["turn_id"], prom
         for name in ("../outside", "NUL", "trailing.", "file:ads"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 GroupControlLedger(self.data, name)
+
+    def test_wait_without_cursor_wakes_on_pending_question_and_steer_receipt_ok(self):
+        broker = self.broker()
+        run = self.start(broker)
+        accepted = self.steer(broker, run)
+        self.assertTrue(accepted["ok"])
+        self.assertEqual(accepted["disposition"], "accepted")
+        conflict = self.steer(broker, run, request_id="request2", expected_control_seq=0)
+        self.assertFalse(conflict["ok"])
+        self.assertEqual(conflict["reason_code"], "control_conflict")
+        self.assertTrue(conflict["control_events"])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
+            wait = workers.submit(broker.wait_for_events, ["run1"], timeout=4)
+            self.peer(broker, run).request("test/question", {})
+            woken = wait.result(timeout=2)
+            self.assertEqual(woken["wake_reason"], "question_pending")
+            self.assertEqual(woken["runs"][0]["pending_questions"][0]["question_id"], "q1")
+
+    def test_broker_restart_reconcile_interrupt_and_forget_group(self):
+        code = '''
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+from runtime_broker import RuntimeBroker
+broker = RuntimeBroker(sys.argv[2])
+run = broker.start_managed_turn("group-recover", run_id="run-old", prompt="initial", **json.loads(sys.argv[3]))
+assert run["status"] == "running", run
+os._exit(74)
+'''
+        launch = {**self.launch, "cwd": str(self.cwd)}
+        proc = self.process(code, self.data, json.dumps(launch))
+        proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 74)
+        successor = self.broker()
+        # Verified reconcile with fresh launch cmd/env finalizes the orphaned run and unblocks next turn.
+        reconciled = successor.reconcile_run("run-old", cmd=self.cmd, env=self.env)
+        self.assertEqual(reconciled["status"], "error")
+        self.assertEqual(reconciled["reason_code"], "transport_lost")
+        next_run = successor.start_managed_turn("group-recover", run_id="run-new", prompt="resume", **self.launch)
+        self.assertEqual(next_run["status"], "running")
+        self.peer(successor, next_run).request("test/complete", {})
+        self.assertEqual(successor.wait_for_events(["run-new"], timeout=3)["wake_reason"], "terminal")
+        journal = self.data / "broker-control" / "group-recover.json"
+        self.assertTrue(journal.exists())
+        forgot = successor.forget_group("group-recover")
+        self.assertTrue(forgot["ok"])
+        self.assertTrue(forgot["deleted"])
+        self.assertFalse(journal.exists())
+        self.assertEqual(successor.get_run("run-new")["reason_code"], "run_not_found")
 
 
 if __name__ == "__main__":
