@@ -155,7 +155,7 @@ const followupDrafts = new Map<string, FollowupDraft>();
 // 响应丢失时复用幂等键，避免服务端重复创建轮次或 Worktree。
 const pendingRetryRequestIds = new Map<string, string>();
 const pendingFollowupRequestIds = new Map<string, { sig: string; requestId: string }>();
-const pendingSteerRequestIds = new Map<string, { sig: string; requestId: string }>();
+const pendingSteerRequestIds = new Map<string, { sig: string; requestId: string; expectedControlSeq: number }>();
 let retrySending = false;
 let pendingWriteRetryRunId: string | null = null;
 let transitionFeedback: TransitionFeedback | null = null;
@@ -1637,17 +1637,19 @@ async function submitSteer(run: RunSnapshot, draft: FollowupDraft): Promise<void
   const prompt = draft.prompt.trim();
   if (steerSending || followupSending || !prompt || activeRunId !== run.run_id || run.status !== "running" || run.can_steer_live !== true || !run.active_turn_id ||
       (transitionFeedback?.runId === run.run_id && transitionFeedback.reasonCode === "turn_already_completed")) return;
-  const sig = JSON.stringify([run.active_turn_id, run.control_seq ?? 0, prompt]);
+  const sig = JSON.stringify([run.active_turn_id, prompt]);
   const pending = pendingSteerRequestIds.get(run.run_id);
-  const requestId = pending?.sig === sig ? pending.requestId : createClientRequestId();
-  pendingSteerRequestIds.set(run.run_id, { sig, requestId });
+  const reuse = pending?.sig === sig ? pending : null;
+  const requestId = reuse ? reuse.requestId : createClientRequestId();
+  const expectedControlSeq = reuse ? reuse.expectedControlSeq : (run.control_seq ?? 0);
+  pendingSteerRequestIds.set(run.run_id, { sig, requestId, expectedControlSeq });
   steerSending = true;
   transitionFeedback = null;
   render();
   try {
     const res = await callTool("steer_run", {
       run_id: run.run_id, expected_turn_id: run.active_turn_id, prompt,
-      request_id: requestId, expected_control_seq: run.control_seq ?? 0,
+      request_id: requestId, expected_control_seq: expectedControlSeq,
     });
     const result = res?.structuredContent as SteerRunReceipt | undefined;
     const reason = result?.reason_code;

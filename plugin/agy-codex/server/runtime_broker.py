@@ -44,6 +44,7 @@ _IPC_TRANSPORT = "named_pipe" if os.name == "nt" else "unix_socket"
 _TERMINAL = codex_recovery.TERMINAL_RUN_STATUSES
 _FILE_FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _MAX_IPC_BODY = 2 * 1024 * 1024
+_MAX_IPC_RESPONSE_BODY = 32 * 1024 * 1024
 _MAX_WAIT = 300.0
 _MAX_FINAL_BYTES = 64 * 1024
 _MAX_HANDOFF_BYTES = 20 * 1024 * 1024
@@ -434,6 +435,8 @@ class _Run:
     structured: bool = False
     worktree: Mapping[str, str] | None = None
     timeout_timer: threading.Timer | None = None
+    timeout_sec: int = 0
+    prior_turn_ids: frozenset[str] = field(default_factory=frozenset)
     completing: bool = False
 
 
@@ -610,7 +613,8 @@ class RuntimeBroker:
                         "worktree": dict(worktree) if worktree else None,
                         "structured": turn_params.get("output_schema") is not None},
                        pool_key=key, cwd=workdir, run_dir=staged, worktree=dict(worktree) if worktree else None,
-                       artifact_registry=dict(artifact_registry or {}), structured=turn_params.get("output_schema") is not None)
+                       artifact_registry=dict(artifact_registry or {}), structured=turn_params.get("output_schema") is not None,
+                       timeout_sec=timeout_sec)
             with self._table_lock:
                 if run_key in self._runs:
                     return {"run_id": run_id, "reason_code": "run_id_conflict"}
@@ -646,6 +650,14 @@ class RuntimeBroker:
                 if (not isinstance(actual_thread, str) or not actual_thread or (thread_id and thread_id != actual_thread)
                         or actual_thread == fork_from_thread_id):
                     raise AppServerError("thread identity unavailable", reason_code="thread_mismatch")
+                prior_ids = {
+                    rec["turn_id"] for rec in group.runs()
+                    if rec.get("thread_id") == actual_thread and isinstance(rec.get("turn_id"), str) and rec["turn_id"]
+                }
+                for hist in (reply.get("thread") or {}).get("turns") or ():
+                    if isinstance(hist, dict) and isinstance(hist.get("id"), str) and hist["id"]:
+                        prior_ids.add(hist["id"])
+                run.prior_turn_ids = frozenset(prior_ids)
                 self._save_run(group, run, thread_id=actual_thread)
                 sent_start = True
                 reply = run.client.turn_start(actual_thread, inputs, **turn_params)
@@ -655,14 +667,14 @@ class RuntimeBroker:
                     raise AppServerError("turn identity unavailable", reason_code="delivery_unknown")
                 run.transport = "attached"
                 self._save_run(group, run, turn_id=actual_turn, status="running")
+                pending_complete: dict[str, Any] | None = None
                 if turn.get("status") in _END_REMOTE:
-                    self._complete(group, run, turn)
-                elif timeout_sec:
-                    capped = min(timeout_sec, int(threading.TIMEOUT_MAX))
-                    run.timeout_timer = threading.Timer(capped, self.interrupt_turn, args=(run_id,))
-                    run.timeout_timer.daemon = True
-                    run.timeout_timer.start()
+                    run.completing = True
+                    pending_complete = self._prepare_complete(group, run, turn)
+                else:
+                    self._arm_timeout(run)
             except (AppServerError, OSError, ValueError, TypeError) as exc:
+                pending_complete = None
                 reason = self._app_reason(exc)
                 if sent_start and reason in ("delivery_unknown", "transport_lost", "timeout"):
                     recovered = None
@@ -673,10 +685,12 @@ class RuntimeBroker:
                         if isinstance(recovered.get("id"), str) and recovered["id"]:
                             self._save_run(group, run, turn_id=recovered["id"])
                         run.transport = "attached"
-                        self._complete(group, run, recovered)
+                        run.completing = True
+                        pending_complete = self._prepare_complete(group, run, recovered)
                     elif recovered and recovered.get("status") in _ACTIVE_REMOTE and isinstance(recovered.get("id"), str):
                         run.transport = "attached"
                         self._save_run(group, run, turn_id=recovered["id"], status="running")
+                        self._arm_timeout(run)
                     else:
                         run.transport = "lost"
                         self._save_run(group, run, reason_code="delivery_unknown")
@@ -691,15 +705,35 @@ class RuntimeBroker:
                 else:
                     self._save_run(group, run, status="error", reason_code=reason, finished_at=time.time())
                     self._release(run)
+            if pending_complete is None:
+                return self._view(group, run)
+        # Collect Git reverse handoff strictly outside group.lock.
+        reverse = self._collect_reverse(pending_complete)
+        with group.lock:
+            self._finish_complete(group, run, pending_complete, reverse)
             return self._view(group, run)
+
+    def _arm_timeout(self, run: _Run) -> None:
+        if run.timeout_timer is not None:
+            run.timeout_timer.cancel()
+            run.timeout_timer = None
+        if run.timeout_sec <= 0:
+            return
+        started = float(run.record.get("started_at") or time.time())
+        remaining = max(0.05, float(run.timeout_sec) - max(0.0, time.time() - started))
+        capped = min(remaining, float(int(threading.TIMEOUT_MAX)))
+        run.timeout_timer = threading.Timer(capped, self.interrupt_turn, args=(run.record["run_id"],))
+        run.timeout_timer.daemon = True
+        run.timeout_timer.start()
 
     def _reconcile_ambiguous_start(self, run_id: str) -> None:
         run = self._run(run_id)
         if run is None:
             return
         group = self._group(run.record["group_id"])
+        pending_complete: dict[str, Any] | None = None
         with group.lock:
-            if self._closing or run.record["status"] in _TERMINAL or run.record.get("turn_id") is not None:
+            if self._closing or run.completing or run.record["status"] in _TERMINAL or run.record.get("turn_id") is not None:
                 return
             turn = None
             if run.client is not None and self.pool._client_alive(run.client):
@@ -708,15 +742,21 @@ class RuntimeBroker:
             if turn and turn.get("status") in _END_REMOTE:
                 if isinstance(turn.get("id"), str) and turn["id"]:
                     self._save_run(group, run, turn_id=turn["id"])
-                self._complete(group, run, turn)
+                run.completing = True
+                pending_complete = self._prepare_complete(group, run, turn)
             elif turn and turn.get("status") in _ACTIVE_REMOTE and isinstance(turn.get("id"), str):
                 run.transport = "attached"
                 self._save_run(group, run, turn_id=turn["id"], status="running", reason_code=None)
+                self._arm_timeout(run)
             else:
                 if run.client is not None:
                     with suppress(Exception):
                         run.client.close()
                 self._finalize_lost_run(group, run, reason_code="delivery_unknown")
+        if pending_complete is not None:
+            reverse = self._collect_reverse(pending_complete)
+            with group.lock:
+                self._finish_complete(group, run, pending_complete, reverse)
 
     def _finalize_lost_run(self, group: GroupControlLedger, run: _Run, *, reason_code: str = "transport_lost",
                            status: str = "error") -> None:
@@ -952,12 +992,16 @@ class RuntimeBroker:
             inputs = AppServerClient.build_user_inputs(prompt, staged_images=staged_images, excerpts=excerpts)
             thread_id = run.record["thread_id"]
 
+            late_complete: list[dict[str, Any]] = []
+
             def reject(reason: str) -> str:
                 if reason in ("rpc_error", "app_server_error", "turn_mismatch", "turn_already_completed"):
                     with suppress(AppServerError, OSError):
                         turn = self._read_turn(run)
                         if turn and turn.get("status") in _END_REMOTE:
-                            self._complete(group, run, turn)
+                            if not run.completing and run.record["status"] not in _TERMINAL:
+                                run.completing = True
+                                late_complete.append(self._prepare_complete(group, run, turn))
                             return "turn_already_completed"
                 return reason
 
@@ -968,7 +1012,13 @@ class RuntimeBroker:
                 if ack.get("turnId", expected_turn_id) != expected_turn_id:
                     raise AppServerError("steer ACK did not identify the expected turn", reason_code="delivery_unknown")
 
-            return self._commit_call(group, receipt, digest, "steer", send, reject=reject)
+            outcome = self._commit_call(group, receipt, digest, "steer", send, reject=reject)
+        if late_complete:
+            prepared = late_complete[0]
+            reverse = self._collect_reverse(prepared)
+            with group.lock:
+                self._finish_complete(group, run, prepared, reverse)
+        return outcome
 
     @staticmethod
     def _pending(run: _Run) -> list[dict[str, Any]]:
@@ -1106,33 +1156,49 @@ class RuntimeBroker:
             return result
 
     def _read_turn(self, run: _Run, *, client: AppServerClient | None = None) -> dict[str, Any] | None:
+        turn, _ = self._read_turn_with_status(run, client=client)
+        return turn
+
+    def _read_turn_with_status(
+        self, run: _Run, *, client: AppServerClient | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
         target = client or run.client
         if target is None or not run.record.get("thread_id") or not run.record.get("turn_id"):
-            return None
+            return None, False
         thread = target.thread_read(run.record["thread_id"], include_turns=True).get("thread")
         if not isinstance(thread, dict) or thread.get("id") != run.record["thread_id"]:
-            return None
+            return None, False
         turns = thread.get("turns")
         if not isinstance(turns, list):
-            return None
+            return None, False
         matches = [turn for turn in turns if isinstance(turn, dict) and turn.get("id") == run.record["turn_id"]]
-        return matches[0] if len(matches) == 1 else None
+        return (matches[0] if len(matches) == 1 else None), True
 
     def _read_latest_turn(self, run: _Run, *, client: AppServerClient | None = None) -> dict[str, Any] | None:
+        turn, _ = self._read_latest_turn_with_status(run, client=client)
+        return turn
+
+    def _read_latest_turn_with_status(
+        self, run: _Run, *, client: AppServerClient | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
         target = client or run.client
         if target is None or not run.record.get("thread_id"):
-            return None
+            return None, False
         thread = target.thread_read(run.record["thread_id"], include_turns=True).get("thread")
         if not isinstance(thread, dict) or thread.get("id") != run.record["thread_id"]:
-            return None
+            return None, False
         turns = thread.get("turns")
-        if not isinstance(turns, list) or not turns:
-            return None
+        if not isinstance(turns, list):
+            return None, False
         if run.record.get("turn_id"):
             matches = [turn for turn in turns if isinstance(turn, dict) and turn.get("id") == run.record["turn_id"]]
-            return matches[0] if len(matches) == 1 else None
-        last = turns[-1]
-        return last if isinstance(last, dict) else None
+            return (matches[0] if len(matches) == 1 else None), True
+        # Never mistake a pre-existing historical turn on a resumed thread for the newly launched turn.
+        fresh = [
+            turn for turn in turns
+            if isinstance(turn, dict) and isinstance(turn.get("id"), str) and turn["id"] not in run.prior_turn_ids
+        ]
+        return (fresh[-1] if fresh else None), True
 
     def reconcile_run(self, run_id: str, *, cmd: Sequence[str] | None = None,
                       env: Mapping[str, str] | None = None, pool_key: Sequence[Any] | None = None) -> dict[str, Any]:
@@ -1140,11 +1206,15 @@ class RuntimeBroker:
         if run is None:
             return {"run_id": run_id, "reason_code": "run_not_found"}
         group = self._group(run.record["group_id"])
+        pending_complete: dict[str, Any] | None = None
         with group.lock:
             if run.record["status"] in _TERMINAL:
                 return self._view(group, run)
+            if run.completing:
+                return self._view(group, run)
             run.transport = "reconciling"
             temp_client: AppServerClient | None = None
+            verified_read = False
             try:
                 if run.client is None and cmd and run.record.get("thread_id") and run.cwd is not None:
                     launch_env = dict(env) if env is not None else dict(os.environ)
@@ -1158,25 +1228,35 @@ class RuntimeBroker:
                     temp_client = self.pool.client_factory(cmd, cwd=run.cwd, env=launch_env)
                     temp_client.initialize()
                 reader = temp_client or run.client
-                turn = self._read_turn(run, client=reader) if run.record.get("turn_id") else self._read_latest_turn(run, client=reader)
+                if run.record.get("turn_id"):
+                    turn, verified_read = self._read_turn_with_status(run, client=reader)
+                else:
+                    turn, verified_read = self._read_latest_turn_with_status(run, client=reader)
             except (AppServerError, OSError, KeyError, ValueError):
-                turn = None
+                turn, verified_read = None, False
             finally:
                 if temp_client is not None:
                     with suppress(Exception):
                         temp_client.close()
-            if turn and turn.get("status") in _ACTIVE_REMOTE and run.client is not None:
-                run.transport = "attached"
-                if run.record.get("turn_id") is None and isinstance(turn.get("id"), str):
-                    self._save_run(group, run, turn_id=turn["id"], status="running")
+            if turn and turn.get("status") in _ACTIVE_REMOTE:
+                if run.client is not None:
+                    run.transport = "attached"
+                    if run.record.get("turn_id") is None and isinstance(turn.get("id"), str):
+                        self._save_run(group, run, turn_id=turn["id"], status="running")
+                        self._arm_timeout(run)
+                else:
+                    # Remote turn is still active, but no live stdio pipe is attached to this broker.
+                    # Never fabricate terminal error while remote work is verified active.
+                    run.transport = "lost"
             elif turn and turn.get("status") in _END_REMOTE:
                 if run.record.get("turn_id") is None and isinstance(turn.get("id"), str):
                     self._save_run(group, run, turn_id=turn["id"])
                 run.transport = "attached" if run.client is not None else "lost"
-                self._complete(group, run, turn)
+                run.completing = True
+                pending_complete = self._prepare_complete(group, run, turn)
             else:
-                if run.client is None and cmd is not None:
-                    # Fresh app-server thread/read verified no live turn remains after broker crash;
+                if run.client is None and cmd is not None and verified_read:
+                    # Verified thread/read succeeded and confirmed no active turn remains after broker crash;
                     # finalize to a resumable terminal state so this group is unblocked.
                     self._finalize_lost_run(group, run, reason_code="transport_lost", status="error")
                 else:
@@ -1184,11 +1264,17 @@ class RuntimeBroker:
                     self._close_questions(group, run, "question_disconnected")
                     if run.client is not None:
                         self._release(run)
-            self._notify()
-            view = self._view(group, run)
-            if run.transport == "lost" and not view["reason_code"]:
-                view["reason_code"] = "transport_lost"
-            return view
+            if pending_complete is None:
+                self._notify()
+                view = self._view(group, run)
+                if run.transport == "lost" and not view["reason_code"]:
+                    view["reason_code"] = "transport_lost"
+                return view
+        # Collect Git reverse handoff strictly outside group.lock.
+        reverse = self._collect_reverse(pending_complete)
+        with group.lock:
+            self._finish_complete(group, run, pending_complete, reverse)
+            return self._view(group, run)
 
     def interrupt_turn(self, run_id: str) -> dict[str, Any]:
         run = self._run(run_id)
@@ -1348,8 +1434,8 @@ _OPERATIONS = frozenset({"start_managed_turn", "get_run", "steer_turn", "answer_
                          "forget_group"})
 
 
-def _encode_frame(payload: bytes) -> bytes:
-    if not 0 < len(payload) <= _MAX_IPC_BODY:
+def _encode_frame(payload: bytes, *, max_bytes: int = _MAX_IPC_BODY) -> bytes:
+    if not 0 < len(payload) <= max_bytes:
         raise ValueError("invalid IPC frame size")
     return struct.pack("!I", len(payload)) + payload
 
@@ -1478,10 +1564,10 @@ def _win_pipe_call(endpoint: str, payload: bytes, timeout: float) -> bytes:
         timer = threading.Timer(rem, lambda: k32.CancelIoEx(handle, None))
         timer.daemon = True
         timer.start()
-        _win_pipe_write_all(c, w, k32, handle, _encode_frame(payload))
+        _win_pipe_write_all(c, w, k32, handle, _encode_frame(payload, max_bytes=_MAX_IPC_BODY))
         header = _win_pipe_read_exact(c, w, k32, handle, 4)
         (size,) = struct.unpack("!I", header)
-        if not 0 < size <= _MAX_IPC_BODY:
+        if not 0 < size <= _MAX_IPC_RESPONSE_BODY:
             raise ValueError("invalid IPC response length")
         return _win_pipe_read_exact(c, w, k32, handle, size)
     finally:
@@ -1495,9 +1581,9 @@ def _unix_socket_call(endpoint: str, payload: bytes, timeout: float) -> bytes:
     try:
         sock.settimeout(max(0.05, float(timeout)))
         sock.connect(endpoint)
-        sock.sendall(_encode_frame(payload))
+        sock.sendall(_encode_frame(payload, max_bytes=_MAX_IPC_BODY))
         (size,) = struct.unpack("!I", _read_exact_socket(sock, 4))
-        if not 0 < size <= _MAX_IPC_BODY:
+        if not 0 < size <= _MAX_IPC_RESPONSE_BODY:
             raise ValueError("invalid IPC response length")
         return _read_exact_socket(sock, size)
     finally:
@@ -1534,7 +1620,9 @@ class _WinNamedPipeServer:
             else:
                 raw = _win_pipe_read_exact(self._c, self._w, self._k32, handle, size)
                 resp = self._dispatch(raw)
-            _win_pipe_write_all(self._c, self._w, self._k32, handle, _encode_frame(resp))
+            if len(resp) > _MAX_IPC_RESPONSE_BODY:
+                resp = _json({"ok": False, "reason_code": "response_too_large"}).encode("ascii")
+            _win_pipe_write_all(self._c, self._w, self._k32, handle, _encode_frame(resp, max_bytes=_MAX_IPC_RESPONSE_BODY))
             self._k32.FlushFileBuffers(handle)
         except (OSError, EOFError, ValueError, TimeoutError):
             pass
@@ -1620,7 +1708,9 @@ class _UnixSocketIPCServer:
             else:
                 raw = _read_exact_socket(conn, size)
                 resp = self._dispatch(raw)
-            conn.sendall(_encode_frame(resp))
+            if len(resp) > _MAX_IPC_RESPONSE_BODY:
+                resp = _json({"ok": False, "reason_code": "response_too_large"}).encode("ascii")
+            conn.sendall(_encode_frame(resp, max_bytes=_MAX_IPC_RESPONSE_BODY))
         except (OSError, EOFError, ValueError):
             pass
         finally:

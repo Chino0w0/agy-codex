@@ -3887,6 +3887,45 @@ finally:
         self.assertFalse(journal.exists())
         self.assertFalse(rollout.exists())
 
+        # 5. profile/inherit modes reject credential-bearing base_url, and supports_app_server requires --stdio.
+        (self.codex_home / "config.toml").write_text(
+            'model_provider = "relay"\n[model_providers.relay]\nbase_url = "https://user:secret@relay.invalid/v1"\n',
+            encoding="utf-8",
+        )
+        for cfg_mode in ("profile", "inherit"):
+            with self.subTest(cred_mode=cfg_mode), self.assertRaisesRegex(ValueError, "must not embed credentials"):
+                codex_run.build_codex_command(
+                    str(self.fake_bin), self.workdir, self.root / "out.json",
+                    codex_home=self.codex_home, data_dir=self.data_dir,
+                    cli_mode="read-only", cli_config_mode=cfg_mode, check_git=False,
+                )
+        codex_run._APP_SERVER_PROBE_CACHE.clear()
+        with mock.patch.object(
+            codex_run.subprocess, "run",
+            return_value=subprocess.CompletedProcess(["codex"], 0, "Usage: codex app-server [OPTIONS]\n", ""),
+        ):
+            self.assertFalse(codex_run.supports_app_server(str(self.fake_bin)))
+
+        # 6. Cross-session projection strips title/work_digest when owner_instance_id is missing (persisted run).
+        redacted, = self.manager.redact_model_recovery([{
+            "run_id": "20261203-120000-legacy", "thread_group_id": "20261203-120000-legacy",
+            "status": "done", "ok": True, "title": "SECRET_TITLE", "work_digest": "SECRET_DIGEST",
+        }])
+        self.assertFalse(redacted.get("authorized"))
+        self.assertNotIn("title", redacted)
+        self.assertNotIn("work_digest", redacted)
+
+        # 7. _delete_broker_group_journal refuses to unlink when broker reports group_active.
+        active_journal = broker_dir / "20261203-120000-activegrp.json"
+        active_journal.write_text('{"group_id":"20261203-120000-activegrp"}', encoding="utf-8")
+        with (mock.patch.object(self.manager, "_broker_client", return_value=object()),
+              mock.patch.object(self.manager, "_broker_call", return_value={"ok": False, "reason_code": "group_active"})):
+            with self.assertRaises(ValueError):
+                self.manager._delete_broker_group_journal("20261203-120000-activegrp", strict=True)
+            self.assertFalse(self.manager._delete_broker_group_journal("20261203-120000-activegrp", strict=False))
+        self.assertTrue(active_journal.exists())
+        active_journal.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

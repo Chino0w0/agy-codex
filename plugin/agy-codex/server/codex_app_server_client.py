@@ -122,10 +122,15 @@ def build_secret_free_app_server_config(
     if base_url:
         _validate_secret_free_url(base_url, label="model_provider.base_url")
     query_params = provider_cfg.get("query_params")
+    safe_query_params: dict[str, Any] = {}
     if isinstance(query_params, Mapping):
-        for q_key in query_params:
-            if isinstance(q_key, str) and _is_sensitive_query_key(q_key):
+        for q_key, q_val in query_params.items():
+            if not isinstance(q_key, str):
+                continue
+            if _is_sensitive_query_key(q_key):
                 raise ValueError(f"model_provider.query_params.{q_key} must not contain credentials.")
+            if isinstance(q_val, (str, bool, int, float)):
+                safe_query_params[q_key] = q_val
     wire_api = _clean_text(provider_cfg.get("wire_api") or resolved_config.get("wire_api"))
     env_key = _clean_text(provider_cfg.get("env_key") or resolved_config.get("env_key"))
 
@@ -166,12 +171,10 @@ def build_secret_free_app_server_config(
     lines.extend([
         'approval_policy = "never"',
         f"sandbox_mode = {_toml_scalar(sandbox_mode)}",
-        "features.browser_use = false",
-        "features.computer_use = false",
     ])
     if extra_instructions:
         lines.append(f"developer_instructions = {_toml_scalar(extra_instructions)}")
-    if base_url or wire_api or env_key:
+    if base_url or wire_api or env_key or safe_query_params:
         lines.append("")
         lines.append(f"[model_providers.{_toml_key(provider or 'default')}]")
         if base_url:
@@ -180,6 +183,8 @@ def build_secret_free_app_server_config(
             lines.append(f"wire_api = {_toml_scalar(wire_api)}")
         if env_key:
             lines.append(f"env_key = {_toml_scalar(env_key)}")
+        if safe_query_params:
+            lines.append("query_params = " + _toml_scalar({k: safe_query_params[k] for k in sorted(safe_query_params)}))
 
     headers = provider_cfg.get("http_headers")
     env_headers = provider_cfg.get("env_http_headers")

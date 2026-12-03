@@ -109,7 +109,8 @@ class TestWorkbenchUiContract(unittest.TestCase):
     def test_steer_late_rejection_keeps_draft_and_requires_explicit_next_turn(self) -> None:
         steer = self.main.split('async function submitSteer(', 1)[1].split('async function submitFollowup(', 1)[0]
         for marker in ('callTool("steer_run"', 'expected_turn_id: run.active_turn_id',
-                       'expected_control_seq: run.control_seq ?? 0', 'control_seq: seq', '投递状态未知'):
+                       'const expectedControlSeq = reuse ? reuse.expectedControlSeq : (run.control_seq ?? 0)',
+                       'expected_control_seq: expectedControlSeq', 'control_seq: seq', '投递状态未知'):
             self.assertIn(marker, steer)
         self.assertNotIn('"send_followup"', steer)
         before_ack, acknowledged = steer.split('result?.disposition === "accepted"', 1)

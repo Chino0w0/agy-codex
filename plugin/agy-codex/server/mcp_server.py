@@ -956,6 +956,7 @@ class RunManager:
         self._lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._prune_lock = threading.Lock()
+        self._reconcile_attempts: dict[str, float] = {}
         self._any_done_cond = threading.Condition(self._lock)
         self._shutting_down = False
 
@@ -998,11 +999,73 @@ class RunManager:
         if self.broker is not None:
             self._broker_call("detach_ui")
 
+    def _reconcile_broker_run(self, run_id: str) -> dict[str, Any]:
+        """Reconcile a detached broker run by supplying fresh secret-free app-server launch context."""
+        spec = self._read_launch_spec(run_id)
+        if not spec or spec.get("backend") != "broker":
+            return self._broker_call("reconcile_run", run_id)
+        try:
+            codex_home = codex_run.get_codex_home(self.codex_home)
+            home_id = str(spec.get("home_id") or "default")
+            home = codex_catalog.get_private_codex_home_by_id(self.data_dir, home_id)
+            codex_catalog._read_private_home_receipt(home, home_id)
+            cwd = Path(spec["cwd"])
+            oauth = home_id == codex_oauth.OAUTH_PRIVATE_HOME_ID
+            resolved = codex_catalog.resolve_effective_run_config(
+                codex_home, self.data_dir,
+                cli_model=(spec.get("effective") or {}).get("model"),
+                cli_provider=(spec.get("effective") or {}).get("provider"),
+                cli_effort=(spec.get("effective") or {}).get("effort"),
+                preset=spec.get("preset"),
+                cli_mode=spec.get("mode"),
+                cli_config_mode="isolated",
+                enforce_orchestrator_guard=False,
+            )
+            sandbox = "read-only" if spec.get("mode") == "read-only" else "workspace-write"
+            toml, credential_env, policy_hash = build_secret_free_app_server_config(
+                {**resolved, "environment": os.environ}, sandbox_mode=sandbox,
+            )
+            if oauth:
+                if not codex_oauth.get_private_oauth_status(self.data_dir, codex_home).get("ready"):
+                    return self._broker_call("reconcile_run", run_id)
+                toml = 'cli_auth_credentials_store = "file"\n' + toml
+                env = codex_oauth.private_oauth_env(home)
+            else:
+                env = codex_run.build_worker_env(codex_home, self.data_dir, cwd, runtime_codex_home=home,
+                                                 worktree=spec.get("worktree"))
+                env.update(credential_env)
+            env.pop("ANTIGRAVITY_SIDECAR_UI_TOKEN", None)
+            env["CODEX_HOME"] = str(home)
+            codex_bin = codex_run.find_codex_bin()
+            launcher = codex_run._codex_launcher(codex_bin)
+            cli = codex_run.probe_cli_capabilities(codex_bin, env=env)
+            generation = self._hash_payload(env)
+            gid = spec.get("thread_group_id") or run_id
+            with codex_catalog._workbench_config_lock(self.data_dir):
+                codex_catalog._read_private_home_receipt(home, home_id)
+                write_private_app_server_config(home, toml)
+                return self._broker_call(
+                    "reconcile_run", run_id,
+                    cmd=[*launcher, "app-server", "--stdio"], env=env,
+                    pool_key=(home_id, generation, policy_hash, cli.get("version", ""), gid),
+                )
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            return self._broker_call("reconcile_run", run_id)
+
     def _broker_merge(self, data, *, view=None):
         if data.get("backend") != "broker":
             return data
         if view is None:
             view = self._broker_call("get_run", data["run_id"])
+            if (view.get("transport") == "lost" and view.get("thread_id")
+                    and view.get("status") not in (None, *codex_recovery.TERMINAL_RUN_STATUSES)):
+                now_mono = time.monotonic()
+                rid = data["run_id"]
+                if now_mono - self._reconcile_attempts.get(rid, 0.0) >= 5.0:
+                    self._reconcile_attempts[rid] = now_mono
+                    reconciled = self._reconcile_broker_run(rid)
+                    if reconciled.get("status") is not None:
+                        view = reconciled
         status = view.get("status")
         if status is None:
             data.update(can_steer_live=False, active_turn_id=None, transport_state="lost", pending_question=None)
@@ -1360,31 +1423,43 @@ class RunManager:
                             if not active_ids.intersection(group["turns"]) and not any(
                                 os.path.lexists(self.runs_dir / rid) for rid in group["turns"]
                             ):
+                                if not self._delete_broker_group_journal(group_id, strict=False):
+                                    continue
                                 gone.update(group["turns"])
                                 del groups[group_id]
                                 removed_group_ids.append(group_id)
                         self._evict_runs(gone)
                         if removed_group_ids:
                             self._write_groups(groups)
-                            for group_id in removed_group_ids:
-                                self._delete_broker_group_journal(group_id)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
                 self.last_private_home_prune = {"pruned_sessions": [], "skipped_active": [], "errors": [{"error": str(exc)}]}
                 _LOG.warning("Codex retention cleanup failed", exc_info=True)
 
-    def _delete_broker_group_journal(self, group_id: str | None) -> None:
+    def _delete_broker_group_journal(self, group_id: str | None, *, strict: bool = False) -> bool:
         if not isinstance(group_id, str) or not group_id:
-            return
+            return True
         if self._broker_client() is not None:
-            self._broker_call("forget_group", group_id)
+            res = self._broker_call("forget_group", group_id)
+            reason = res.get("reason_code")
+            if reason == "group_active":
+                if strict:
+                    raise ValueError("Cannot destroy a running task; stop it first.")
+                return False
+            if res.get("ok") is not True and reason != "transport_lost":
+                if strict:
+                    raise RuntimeError(f"Broker refused journal cleanup for {group_id}: {reason or 'unknown'}")
+                return False
         try:
             gid = runtime_broker._identifier(group_id)
             path = self.data_dir / "broker-control" / f"{gid}.json"
             if path.exists():
                 runtime_broker._regular(path)
                 path.unlink()
+            return True
         except (OSError, ValueError):
-            pass
+            if strict:
+                raise
+            return False
 
     @staticmethod
     def _collect_private_session(run_or_group: dict[str, Any], ids: set[tuple[str, str]]) -> None:
@@ -3097,15 +3172,16 @@ class RunManager:
         while True:
             summaries = [self._get_summary(rid) for rid in run_ids]
             groups = self._read_groups() if model_visible else {}
-            scoped = self._scoped_cursors(summaries, cursors, reply_token, model_visible)
+            authorized_broker = [
+                s for s in summaries
+                if s.get("backend") == "broker"
+                and (not model_visible or self._reply_authorized(groups.get(s.get("thread_group_id")), reply_token))
+            ]
+            scoped = self._scoped_cursors(authorized_broker, cursors, reply_token, model_visible)
             if scoped and page.get("wake_reason") not in ("control_changed", "question_pending"):
-                page = self._control_page(summaries, scoped)
+                page = self._control_page(authorized_broker, scoped)
             elif after_control_seq is None and page.get("wake_reason") != "question_pending":
-                if any(
-                    s.get("backend") == "broker" and s.get("pending_question")
-                    and (not model_visible or self._reply_authorized(groups.get(s.get("thread_group_id")), reply_token))
-                    for s in summaries
-                ):
+                if any(s.get("pending_question") for s in authorized_broker):
                     page = {"wake_reason": "question_pending"}
             finished_ids = [s["run_id"] for s in summaries if s.get("status") in terminal]
             still_running_ids = [s["run_id"] for s in summaries if s.get("status") not in terminal]
@@ -3721,7 +3797,7 @@ class RunManager:
         if group and group.get("origin") != "agent":
             return True
         run_owner = summary.get("owner_instance_id")
-        return bool(run_owner and run_owner != self.owner_instance_id)
+        return run_owner != self.owner_instance_id
 
     def redact_model_recovery(self, summaries, *, reply_token=None, strict_projection: bool = False):
         groups = self._read_groups()
@@ -4099,6 +4175,8 @@ class RunManager:
             for summary in summaries.values():
                 self._append_ledger(summary)
                 self._collect_private_session(summary, private_sessions)
+            if group_id is not None:
+                self._delete_broker_group_journal(group_id, strict=True)
             for turn_id in summaries:
                 directory = codex_telemetry.verified_run_directory(self.runs_dir, turn_id)
                 if directory is None:
@@ -4110,7 +4188,6 @@ class RunManager:
             if group_id is not None:
                 del groups[group_id]
                 self._write_groups(groups)
-                self._delete_broker_group_journal(group_id)
             deleted = self._delete_private_sessions(private_sessions, groups)
             return {"ok": True, "destroyed_ids": list(summaries), "thread_group_id": group_id,
                     "deleted_private_sessions": deleted}

@@ -387,8 +387,11 @@ class TestReverseHandoff(HandoffFilesystemCase):
     def test_rejects_malformed_nested_items_and_partial_review_no_findings(self):
         for bad in (
             final(changed_files=[42]),
+            final(changed_files=[{"unexpected": 42}]),
             final(risks=[None]),
+            final(risks=[{"unexpected": 42}]),
             final(next_steps=[{}]),
+            final(next_steps=[{"unexpected": 42}]),
             final(verification=[{}]),
             final(verification=[42]),
             final(verification=["not run"]),

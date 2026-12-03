@@ -57,16 +57,29 @@ def _texts(raw_output: str, last_agent_message: str) -> Iterator[str]:
     yield from dict.fromkeys(text for raw in (raw_output, last_agent_message) if (text := raw.strip()))
 
 
-_LIST_ITEM_TEXT_KEYS = ("path", "file", "summary", "message", "title", "text", "description", "step", "command")
+_CHANGED_FILE_DICT_KEYS = ("path", "file")
+_NEXT_STEP_DICT_KEYS = ("step", "summary", "message", "title", "text", "description", "action")
+_RISK_DICT_KEYS = ("risk", "summary", "message", "title", "text", "description", "detail", "issue")
 
 
-def _valid_handoff_list_item(item: Any) -> str | None:
+def _valid_handoff_list_item(key: str, item: Any) -> str | None:
     if isinstance(item, str):
         return item.strip() or None
-    if isinstance(item, dict) and item:
-        formatted = codex_run.format_handoff_list_item(item)
-        return formatted.strip() or None
-    return None
+    if not isinstance(item, dict) or not item:
+        return None
+    if key == "changed_files":
+        if not any(isinstance(item.get(k), str) and item[k].strip() for k in _CHANGED_FILE_DICT_KEYS):
+            return None
+    elif key == "next_steps":
+        if not any(isinstance(item.get(k), str) and item[k].strip() for k in _NEXT_STEP_DICT_KEYS):
+            return None
+    elif key == "risks":
+        has_text = any(isinstance(item.get(k), str) and item[k].strip() for k in _RISK_DICT_KEYS)
+        has_nested_detail = isinstance(item.get("detail"), dict) and bool(item["detail"])
+        if not (has_text or has_nested_detail):
+            return None
+    formatted = codex_run.format_handoff_list_item(item)
+    return formatted.strip() or None
 
 
 def _verification(items: list[Any], warnings: list[str]) -> tuple[list[dict[str, Any]], bool]:
@@ -142,7 +155,7 @@ def decode_structured_handoff(
             else:
                 normalized: list[str] = []
                 for item in payload[key]:
-                    formatted = _valid_handoff_list_item(item)
+                    formatted = _valid_handoff_list_item(key, item)
                     if formatted is None:
                         valid = False
                         break
@@ -521,8 +534,11 @@ def collect_reverse_handoff(
         untracked_raw, untracked_trunc = _git_limited(
             root, "ls-files", "--others", "--exclude-standard", "-z", "--", max_bytes=_MANIFEST_BYTE_LIMIT,
         )
-        tracked_all = [name for name in tracked_raw.decode("utf-8", errors="replace").split("\0") if name]
-        untracked_all = [name for name in untracked_raw.decode("utf-8", errors="replace").split("\0") if name]
+        # Drop any trailing incomplete filename fragment when the NUL-delimited stream hit max_bytes.
+        tracked_complete = tracked_raw.rsplit(b"\0", 1)[0] if tracked_trunc and not tracked_raw.endswith(b"\0") else tracked_raw
+        untracked_complete = untracked_raw.rsplit(b"\0", 1)[0] if untracked_trunc and not untracked_raw.endswith(b"\0") else untracked_raw
+        tracked_all = [name for name in tracked_complete.decode("utf-8", errors="replace").split("\0") if name]
+        untracked_all = [name for name in untracked_complete.decode("utf-8", errors="replace").split("\0") if name]
         safe_tracked = [name for name in tracked_all if not _is_sensitive_relpath(name)]
         safe_untracked = [name for name in untracked_all if not _is_sensitive_relpath(name)]
         omitted_sensitive = (len(tracked_all) - len(safe_tracked)) + (len(untracked_all) - len(safe_untracked))
@@ -532,8 +548,11 @@ def collect_reverse_handoff(
         if safe_tracked:
             chunk_size = 64
             stat_budget = _STAT_BYTE_LIMIT
-            for offset in range(0, len(safe_tracked), chunk_size):
-                chunk = safe_tracked[offset:offset + chunk_size]
+            # Prefix every entry with :(literal) so Git never interprets wildcards or pathspec magic
+            # that could accidentally pull excluded sensitive files into the diff.
+            literal_tracked = [f":(literal){name}" for name in safe_tracked]
+            for offset in range(0, len(literal_tracked), chunk_size):
+                chunk = literal_tracked[offset:offset + chunk_size]
                 if stat_budget > 0:
                     stat_raw, _ = _git_limited(root, *diff, "--stat", base_oid, "--", *chunk, max_bytes=stat_budget)
                     stat_text = stat_raw.decode("utf-8", errors="replace").strip()

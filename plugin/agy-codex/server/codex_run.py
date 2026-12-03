@@ -1379,7 +1379,7 @@ def supports_app_server(codex_bin: str, *, env: Mapping[str, str] | None = None)
             env=env, timeout=5, **_silent_subprocess_kwargs(),
         )
         out = "\n".join((proc.stdout, proc.stderr)).strip()
-        supported = proc.returncode == 0 and ("--stdio" in out or bool(re.search(r"^\s*Usage:", out, re.M | re.I)))
+        supported = proc.returncode == 0 and bool(re.search(r"(?:^|\s)--stdio(?:\s|,|$)", out, re.M))
     except (OSError, subprocess.TimeoutExpired):
         supported = False
     with _CLI_PROBE_LOCK:
@@ -1875,6 +1875,21 @@ def build_codex_command(
     if effective_config_mode in ("profile", "inherit"):
         wb_cfg = resolved_cfg["wb_cfg"]
         worker_cfg = resolved_cfg["worker_cfg"]
+        active_provider = eff.get("provider")
+        if isinstance(active_provider, str) and active_provider:
+            merged_provider = codex_catalog._merged_provider_config(
+                resolved_cfg.get("base_cfg") or {}, worker_cfg or {}, active_provider,
+            )
+            raw_base_url = merged_provider.get("base_url")
+            if isinstance(raw_base_url, str) and raw_base_url.strip():
+                codex_catalog.validate_secret_free_url(
+                    raw_base_url, label=f"model_providers.{active_provider}.base_url",
+                )
+            raw_qparams = merged_provider.get("query_params")
+            if isinstance(raw_qparams, Mapping):
+                for q_key in raw_qparams:
+                    if isinstance(q_key, str) and codex_catalog._is_sensitive_query_key(q_key):
+                        raise ValueError(f"model_providers.{active_provider}.query_params.{q_key} must not contain credentials.")
         cmd.extend(["-c", "features.browser_use=false", "-c", "features.computer_use=false"])
         allow_nested = bool((wb_cfg.get("mapping") or {}).get("allow_nested_subagents", False))
         if not allow_nested:

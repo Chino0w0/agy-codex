@@ -300,12 +300,17 @@ class AppServerClientTests(unittest.TestCase):
                     {"effective": {"provider": "relay"}, "model_providers": {"relay": {"base_url": bad_url}}},
                     sandbox_mode="read-only",
                 )
+        import tomllib
         toml, _, _ = build_secret_free_app_server_config(
-            {"effective": {"provider": "relay"}, "model_providers": {"relay": {"base_url": "https://relay.example.invalid/v1"}}},
+            {"effective": {"provider": "relay"},
+             "model_providers": {"relay": {"base_url": "https://relay.example.invalid/v1",
+                                           "query_params": {"deployment": "blue"}}}},
             sandbox_mode="read-only",
         )
-        self.assertIn("features.browser_use = false", toml)
-        self.assertIn("features.computer_use = false", toml)
+        parsed = tomllib.loads(toml)
+        self.assertFalse(parsed["features"]["browser_use"])
+        self.assertFalse(parsed["features"]["computer_use"])
+        self.assertEqual(parsed["model_providers"]["relay"]["query_params"], {"deployment": "blue"})
 
     def test_pool_replaces_disconnected_client_on_same_key(self):
         pool = AppServerPool(max_clients=2, idle_timeout_sec=60.0)

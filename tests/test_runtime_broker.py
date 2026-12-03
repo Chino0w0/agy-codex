@@ -51,8 +51,9 @@ for line in sys.stdin:
     if method in ("thread/start", "thread/resume", "thread/fork"):
         result = {"thread": {"id":thread_id}}
     elif method == "thread/read":
-        entries = [{"id":turn_id, "status":status}] if params.get("includeTurns") is True and turn_id else []
-        result = {"thread": {"id":thread_id, "turns":entries}}
+        req_tid = params.get("threadId") or thread_id
+        entries = [{"id":turn_id, "status":status}] if params.get("includeTurns") is True and turn_id and req_tid == thread_id else []
+        result = {"thread": {"id":req_tid, "turns":entries}}
     elif method == "turn/start":
         count += 1
         turn_id, status = "turn-%s" % count, "inProgress"
@@ -535,6 +536,52 @@ os._exit(74)
         self.assertTrue(forgot["deleted"])
         self.assertFalse(journal.exists())
         self.assertEqual(successor.get_run("run-new")["reason_code"], "run_not_found")
+
+    def test_reconcile_fail_closed_prior_turn_guard_and_large_ipc_frame(self):
+        import runtime_broker as rb
+        # 1. Failing reconcile client must NOT falsely finalize a lost run.
+        code = '''
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+from runtime_broker import RuntimeBroker
+broker = RuntimeBroker(sys.argv[2])
+run = broker.start_managed_turn("group-failclose", run_id="run-fc", prompt="initial", **json.loads(sys.argv[3]))
+assert run["status"] == "running", run
+os._exit(75)
+'''
+        proc = self.process(code, self.data, json.dumps({**self.launch, "cwd": str(self.cwd)}))
+        proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 75)
+        successor = self.broker()
+        bad_reconcile = successor.reconcile_run("run-fc", cmd=[sys.executable, "-c", "import sys; sys.exit(2)"], env=self.env)
+        self.assertEqual(bad_reconcile["status"], "running")
+        self.assertEqual(bad_reconcile["transport"], "lost")
+
+        # 2. _read_latest_turn must ignore prior_turn_ids on a resumed thread.
+        run_obj = successor._run("run-fc")
+        assert run_obj is not None
+        fake_client = type("FakeClient", (), {
+            "thread_read": lambda _self, tid, include_turns=True: {
+                "thread": {"id": tid, "turns": [{"id": "turn-old", "status": "completed"}]}
+            }
+        })()
+        run_obj.record["turn_id"] = None
+        run_obj.prior_turn_ids = frozenset({"turn-old"})
+        turn, verified = successor._read_latest_turn_with_status(run_obj, client=fake_client)
+        self.assertTrue(verified)
+        self.assertIsNone(turn)
+
+        # 3. Large IPC response (> 2 MiB) transfers cleanly over OS-ACL IPC without dropping the connection.
+        big_data = self.root / "big-ipc-data"
+        server = RuntimeBrokerServer(big_data)
+        self.addCleanup(server.close)
+        server.start()
+        big_payload = "X" * (2_400_000)
+        server.broker.get_run = lambda run_id: {"run_id": run_id, "status": "done", "last_agent_message": big_payload}  # type: ignore[method-assign]
+        with RuntimeBrokerClient(big_data) as client:
+            got = client.get_run("big-run")
+            self.assertEqual(len(got["last_agent_message"]), len(big_payload))
+            self.assertLess(rb._MAX_IPC_BODY, len(big_payload))
 
 
 if __name__ == "__main__":
