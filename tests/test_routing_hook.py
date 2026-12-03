@@ -244,6 +244,8 @@ class TestRoutingHook(unittest.TestCase):
             "禁止重复",
             "发车不干等",
             "next_action=\"reply\"",
+            "steer_codex_task",
+            "question_pending",
             "[SINGLE-PASS PRECHECK]",
             "close_codex_task",
         )

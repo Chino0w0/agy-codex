@@ -30,14 +30,15 @@ description: >-
 
 ### 2. 并发派发（强制写任务启用 `worktree`）
 - **写任务**：为每个分支传唯一的 `worktree` 名称（例如 `worktree="auth-fix"`、`worktree="cli-flags"`），每个子 Agent 会在独立 Git worktree（分支 `codex/<name>`）中工作，主工作区保持干净。
-- **只读任务**：可传 `mode="read-only"`，无需创建 `worktree`。独立找反证时选用 `preset="adversarial-review"`，默认 `high` 且严格只读。
+- **只读任务与只读分身克隆（`fork_from_run_id`）**：可传 `mode="read-only"`，无需创建 `worktree`。独立找反证时选用 `preset="adversarial-review"`，默认 `high` 且严格只读。若某条只读调研已在干净固定 Git 基线上完成并读熟代码库，后续多视角只读分析可传 `fork_from_run_id` 从该已完成会话克隆分身（严禁对写任务、运行中或脏工作区使用 `fork`）。
 - 调用 `start_codex_task`（保持默认 `timeout=0` 不限总时长）时传入可选结构化参数 `title`、`role`、`conversation_id`、`conversation_title`、`context_files`、`acceptance_criteria`、`non_goals`；需要截图或设计稿时通过 `images` 传本地 PNG/JPEG 路径列表。按任务复杂度混搭模型与档位（例如轻量批量脚本用 `preset="fast"`，核心模块用 `preset="coding"`，避免常规编码滥用 `xhigh`）。
 - 一批任务发出后，只调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，将该批进度汇总为一张紧凑内联卡。滚动等待不刷新进度卡。只要 `start_codex_task` 或 `show_codex_progress` 的返回结果包含 `sidecar://agy-codex/workbench/` 链接（或 `sidecar_ready=true`），必须在本次派发进度消息及最终回复的末尾独立一行输出 `[Open Agy Codex](sidecar://agy-codex/workbench/)` 胶囊按钮；未就绪时不输出该链接。
 
 ### 3. 发车不干等与滚动验收（Rolling Verification）
 不要派完就原地干等，更不要死等所有分支全部跑完才开始看结果：
-1. 发出并发批次并调用一次 `show_codex_progress` 后，主 Agent 应先推进自身不冲突的只读分析、文档校验或无交集准备，再调用 `wait_codex_task(run_ids=[id1, id2, ...], wait_mode="any", timeout=120)`（单次等待封顶 120s，若返回 `wait_timed_out=true` 则继续轮询等待而非重复派发）：
-   - 只要任一分支先完成就会立即返回；
+1. 发出并发批次并调用一次 `show_codex_progress` 后，主 Agent 应先推进自身不冲突的只读分析、文档校验或无交集准备，再调用 `wait_codex_task(run_ids=[id1, id2, ...], wait_mode="any", timeout=120, after_control_seq=...)`（单次等待封顶 120s，若返回 `wait_timed_out=true` 则继续轮询等待而非重复派发）：
+   - 只要任一分支先完成、用户在侧边栏插话（`wake_reason="control_changed"`）或子代理盘中举手提问（`wake_reason="question_pending"`）就会立即提前唤醒；
+   - 若分支 A 先完成且其新发现影响仍在跑的分支 B（`can_steer_live=true`），可直接用 `steer_codex_task` 同步新线索/截图给 B，无需等 B 跑完返工；若 B 举手提问业务歧义，用 `steer_codex_task(..., answer={question_id, answer_text})` 应答（绝不代人审批权限）；
    - 或用 `get_codex_task_status(run_ids=[...])` 随时非阻塞查看全部槽位进展。
 2. 对已完成的 `codex/<name>` 分支立即做增量审查（优先结合反向交接的 `artifact_ref` 与真实观测变更，再核对 `git diff HEAD...codex/<name>`）：
    - `partial` 表示未完成，不直接合入。若 `blocked` / `partial` 回传编号裁决单，或 `error` / `cancelled` 返回 `can_resume_next_turn=true`（`next_action="reply"`），主 Agent 先核对已有改动，一次裁决全部编号，用 `reply_codex_task(run_id, prompt, request_id, reply_token=..., images?)` 在原线程续接，不销毁重起。同一问题没有新证据或无进展则主 Agent 接管，禁止盲目 R3；
