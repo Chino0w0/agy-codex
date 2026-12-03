@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -525,13 +526,18 @@ def terminate_process_tree(proc_or_pid: subprocess.Popen[Any] | int | None, *, f
             pass
 
 
-def run_git(cwd: Path, args: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str]:
+def _git_invocation(cwd: Path, args: list[str]) -> tuple[list[str], dict[str, str]]:
     env = build_exec_env(cwd)
     git_bin = find_git_bin(env)
     if not git_bin:
         raise FileNotFoundError("Git executable not found; install Git or add it to PATH.")
+    return [git_bin, "-C", str(cwd), *args], env
+
+
+def run_git(cwd: Path, args: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str]:
+    argv, env = _git_invocation(cwd, args)
     return subprocess.run(
-        [git_bin, "-C", str(cwd), *args],
+        argv,
         env=env,
         capture_output=True,
         text=True,
@@ -638,7 +644,8 @@ def create_isolated_worktree(
             f"Worktree path already exists: {wt_path}. Choose another name or remove it first."
         )
 
-    res = run_git(base_repo, ["worktree", "add", "-b", branch, str(wt_path), "HEAD"], timeout=20)
+    base_oid = head_check.stdout.strip()
+    res = run_git(base_repo, ["worktree", "add", "-b", branch, str(wt_path), base_oid], timeout=20)
     if res.returncode != 0:
         detail = (res.stderr or res.stdout).strip()
         raise RuntimeError(f"Failed to create git worktree at {wt_path}: {detail}")
@@ -653,6 +660,7 @@ def create_isolated_worktree(
         "branch": branch,
         "base_repo": str(base_repo),
         "git_common_dir": git_common_dir,
+        "base_oid": base_oid,
         "cleanup_command": cleanup_cmd,
     }
 
@@ -1073,23 +1081,26 @@ def normalize_handoff_payload(raw_text: str | None, parsed: Any) -> tuple[Any, l
     return normalized, warnings
 
 
+def resolve_handoff_output_detailed(
+    raw_output: str, last_agent_message: str, *, raw: bool, exit_code: int, timed_out: bool, cancelled: bool,
+) -> tuple[Any, list[str], str | None]:
+    """Resolve strict structured output while preserving the legacy two-value wrapper."""
+    text = raw_output.strip() or last_agent_message.strip()
+    if raw:
+        return ((raw_output.strip() if timed_out else text) or None), [], None
+    import codex_handoff
+    return codex_handoff.decode_structured_handoff(
+        raw_output, last_agent_message, exit_code=exit_code, timed_out=timed_out, cancelled=cancelled,
+    )
+
+
 def resolve_handoff_output(
     raw_output: str, last_agent_message: str, *, raw: bool, exit_code: int, timed_out: bool, cancelled: bool,
 ) -> tuple[Any, list[str]]:
-    """Prefer the output file, but recover an event's structured handoff over plain text."""
-    text = raw_output.strip() or last_agent_message.strip()
-    if raw:
-        return (raw_output.strip() if timed_out else text) or None, []
-    parsed = safe_parse_handoff(text)
-    if not isinstance(parsed, dict) and raw_output.strip() and last_agent_message.strip():
-        candidate = safe_parse_handoff(last_agent_message)
-        if isinstance(candidate, dict):
-            text, parsed = last_agent_message.strip(), candidate
-    if timed_out and not raw_output.strip() and not isinstance(parsed, dict):
-        return None, []  # A progress preamble is not a terminal result after timeout.
-    if exit_code != 0 or timed_out or cancelled:
-        return parsed or None, []
-    return normalize_handoff_payload(text, parsed)
+    payload, warnings, _ = resolve_handoff_output_detailed(
+        raw_output, last_agent_message, raw=raw, exit_code=exit_code, timed_out=timed_out, cancelled=cancelled,
+    )
+    return payload, warnings
 
 
 def extract_mcp_tool_call_event(
@@ -1451,6 +1462,82 @@ def validate_image_attachments(
     return metadata
 
 
+_GIT_OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.IGNORECASE)
+
+
+def _review_git(cwd: Path, args: list[str], error: str) -> bytes:
+    try:
+        argv, env = _git_invocation(cwd, ["-c", "core.fsmonitor=false", *args])
+        result = subprocess.run(argv, env=env, capture_output=True, timeout=10, **_silent_subprocess_kwargs())
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(error) from exc
+    if result.returncode != 0:
+        raise ValueError(error)
+    return result.stdout
+
+
+def compute_uncommitted_fingerprint(cwd: Path) -> str:
+    """Hash the baseline, staged and unstaged patches, and untracked contents."""
+    error = "Cannot fingerprint the Git worktree."
+    root = Path(os.fsdecode(_review_git(cwd, ["rev-parse", "--show-toplevel"], error).removesuffix(b"\n"))).resolve()
+    digest = hashlib.sha256()
+    diff = ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none"]
+    for args in (["rev-parse", "--verify", "HEAD"], [*diff, "--cached", "HEAD", "--"], [*diff, "--"]):
+        digest.update(_review_git(root, args, error))
+        digest.update(b"\0")
+    names = _review_git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--"], error)
+    for name in sorted(filter(None, names.split(b"\0"))):
+        path = root / os.fsdecode(name)
+        digest.update(name + b"\0")
+        try:
+            if not path.is_relative_to(root) or path.parent.resolve() != path.parent:
+                raise ValueError(error)
+            before = path.lstat()
+            if stat.S_ISLNK(before.st_mode):
+                digest.update(b"link\0" + os.fsencode(os.readlink(path)))
+            elif stat.S_ISREG(before.st_mode) and not codex_catalog._is_link_or_reparse_point(path):
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+                with os.fdopen(_open_local_image(path, flags), "rb") as stream:
+                    opened, info = path.lstat(), os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(before, opened)
+                            or codex_catalog._is_link_or_reparse_point(path)
+                            or not _image_fd_matches_path(stream.fileno(), path, info, opened)):
+                        raise ValueError(error)
+                    digest.update(str(stat.S_IMODE(info.st_mode)).encode("ascii") + b"\0")
+                    digest.update(hashlib.file_digest(stream, "sha256").digest())
+            else:
+                digest.update(str((before.st_mode, before.st_size, before.st_mtime_ns)).encode("ascii"))
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(error) from exc
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def validate_review_target(cwd: Path, review_target: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a native review target before it reaches Git or Codex argv."""
+    if not isinstance(review_target, Mapping):
+        raise ValueError("review_target must be an object.")
+    kind = review_target.get("kind")
+    if kind not in ("uncommitted", "base", "commit"):
+        raise ValueError("review_target.kind must be 'uncommitted', 'base', or 'commit'.")
+    field = {"base": "ref", "commit": "sha"}.get(kind)
+    if set(review_target) != ({"kind", field} if field else {"kind"}):
+        raise ValueError("review_target contains unsupported or missing fields.")
+    value = review_target.get(field) if field else "HEAD"
+    if (not isinstance(value, str) or not value or value.startswith("-")
+            or any(unicodedata.category(ch) in ("Cc", "Cs") for ch in value)):
+        raise ValueError(f"review_target {field} must be a non-empty non-option string without control characters.")
+    root_bytes = _review_git(cwd, ["rev-parse", "--show-toplevel"], "review_target requires a Git worktree.")
+    root = Path(os.fsdecode(root_bytes.removesuffix(b"\n"))).resolve()
+    error = f"review_target {field or 'HEAD'} does not resolve to a Git commit."
+    oid = _review_git(root, ["rev-parse", "--verify", "--end-of-options", f"{value}^{{commit}}"], error).decode(
+        "ascii", errors="replace").strip()
+    if not _GIT_OID_RE.fullmatch(oid):
+        raise ValueError(error)
+    return {**review_target, "repo_root": str(root), "base_oid": oid.lower(),
+            "initial_fingerprint": compute_uncommitted_fingerprint(root) if not field else None}
+
+
 def normalize_session_uuid(session_id: str) -> str:
     if not isinstance(session_id, str) or not re.fullmatch(
         r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", session_id,
@@ -1510,10 +1597,19 @@ def build_codex_command(
     resume_last: bool = False,
     resume_session_id: str | None = None,
     probe_minimal: bool = False,
+    review_target: Mapping[str, Any] | None = None,
+    handoff_images: Sequence[Mapping[str, Any]] = (),
 ) -> LaunchPlan:
     """Build full Codex CLI command and resolution metadata consistently for CLI, MCP, and preview."""
+    if review_target is not None:
+        if probe_minimal or resume_session_id is not None or resume_last or images or handoff_images:
+            raise ValueError("review_target cannot be combined with probe, resume, or images.")
+        review_target = validate_review_target(cwd, review_target)
+        subcommand, cli_mode, raw = "review", "read-only", False
+        allow_schema = allow_json = allow_thread_source = allow_extra_dirs = allow_search = False
+        add_dir = []
     if probe_minimal:
-        if subcommand != "exec" or resume_session_id is not None or resume_last or images:
+        if subcommand != "exec" or resume_session_id is not None or resume_last or images or handoff_images:
             raise ValueError("A connectivity probe must use fresh exec without attachments.")
         cli_mode, cli_config_mode = "read-only", "isolated"
         no_worker_profile, persist = False, False
@@ -1530,7 +1626,10 @@ def build_codex_command(
         allow_ephemeral = allow_thread_source = False
     # 附件根目录与 CLI 授权目录使用相同的相对路径口径。
     extra_dirs = [str((cwd / path).resolve()) for path in add_dir or []] if allow_extra_dirs else []
-    attachments = validate_image_attachments(images, cwd, extra_dirs, staging_dir)
+    if images and handoff_images:
+        raise ValueError("Provide either image paths or staged handoff images, not both.")
+    attachments = ([dict(image) for image in handoff_images] if handoff_images
+                   else validate_image_attachments(images, cwd, extra_dirs, staging_dir))
     image_args = [item.get("staged_path", item["path"]) for item in attachments]
     if any("," in path for path in image_args):
         raise ValueError("Image paths with commas must be staged before invoking Codex.")
@@ -1551,7 +1650,7 @@ def build_codex_command(
     effective_config_mode = resolve_config_mode(req_cfg_mode, no_worker_profile, quiet)
     if probe_minimal and effective_config_mode != "isolated":
         raise RuntimeError("Isolated configuration is required for a connectivity probe.")
-    eff_mode = "read-only" if probe_minimal else eff.get("mode") or "write"
+    eff_mode = "read-only" if probe_minimal or review_target is not None else eff.get("mode") or "write"
     sandbox = "read-only" if (subcommand == "review" or eff_mode == "read-only") else "workspace-write"
 
     structured = allow_schema and not raw
@@ -1585,8 +1684,10 @@ def build_codex_command(
 
     cmd = _codex_launcher(codex_bin)
     if os.name == "nt" and Path(cmd[0]).suffix.lower() in (".cmd", ".bat"):
-        if any(re.search(r"[%!&|<>^\r\n]", path) for path in image_args):
+        if any(re.search(r'["%!&|<>^\r\n]', path) for path in image_args):
             raise ValueError("Image paths with shell metacharacters require the native Codex launcher on Windows.")
+        if review_target is not None and re.search(r'["%!&|<>^]', review_target.get("ref") or review_target.get("sha") or ""):
+            raise ValueError("Review refs with shell metacharacters require the native Codex launcher on Windows.")
     if allow_search and search:
         cmd.append("--search")
     cmd.append("exec")
@@ -1598,6 +1699,7 @@ def build_codex_command(
         "whitelisted_keys": [],
         "redacted_overrides": {},
         "images": attachments,
+        "review_target": dict(review_target) if review_target is not None else None,
     }
     extra_instructions = resolved_cfg.get("preset_instructions")
 
@@ -1644,6 +1746,8 @@ def build_codex_command(
     if effective_config_mode in ("profile", "inherit"):
         wb_cfg = resolved_cfg["wb_cfg"]
         worker_cfg = resolved_cfg["worker_cfg"]
+        if review_target is not None:
+            cmd.extend(["-c", "features.browser_use=false", "-c", "features.computer_use=false"])
         allow_nested = bool((wb_cfg.get("mapping") or {}).get("allow_nested_subagents", False))
         if not allow_nested:
             cmd.extend(["-c", "agents.enabled=false"])
@@ -1677,6 +1781,15 @@ def build_codex_command(
     if allow_json:
         cmd.append("--json")
     cmd.extend(["-o", str(output_file)])
+    if review_target is not None:
+        cmd.append("review")
+        kind = review_target["kind"]
+        if kind == "uncommitted":
+            cmd.append("--uncommitted")
+        elif kind == "base":
+            cmd.extend(["--base", review_target["ref"]])
+        else:
+            cmd.extend(["--commit", review_target["sha"]])
     if resume_session_id or resume_last:
         cmd.extend(["resume", *image_flags])
     if resume_last:
@@ -1702,15 +1815,14 @@ def classify_terminal_result(
         return "error", error or f"codex exited with code {exit_code}"
     if raw:
         return "done", None
-    normalized, norm_warnings = normalize_handoff_payload(None, parsed_result)
-    if normalized is not None:
-        status = normalized["status"]
-        return status, truncate_text(normalized["summary"], 300) if status != "done" else None
     if isinstance(parsed_result, dict):
-        fail_summary = next((s for key in _HANDOFF_SUMMARIES if isinstance(parsed_result.get(key), str) and (s := parsed_result[key].strip())), None)
-        if fail_summary:
-            return "error", truncate_text(fail_summary, 300)
-    return "error", (norm_warnings[0] if norm_warnings else "Structured handoff output missing required fields or invalid schema")
+        required = {"status", "summary", "changed_files", "verification", "risks", "next_steps"}
+        if (set(parsed_result) == required and parsed_result.get("status") in ("done", "partial", "blocked")
+                and isinstance(parsed_result.get("summary"), str) and parsed_result["summary"].strip()
+                and all(isinstance(parsed_result.get(key), list) for key in required - {"status", "summary"})):
+            status = parsed_result["status"]
+            return status, truncate_text(parsed_result["summary"], 300) if status != "done" else None
+    return "error", "Structured handoff output missing required fields or invalid schema"
 
 
 @contextmanager
@@ -1756,6 +1868,16 @@ def apply_run_cancellation(payload: dict[str, Any], flag: dict[str, Any]) -> Non
     payload.update(status="cancelled", ok=False, pid=None, remaining_timeout_sec=None, in_flight_command=None,
                    health="healthy", health_reason=None, idle_sec=None, finished_at=finished_at, updated_at=finished_at,
                    error=reason if isinstance(reason, str) and reason else "Cancelled by user.")
+    if not payload.get("raw"):
+        review = payload.get("review_result")
+        if isinstance(review, dict) and review.get("verdict") == "inconclusive":
+            payload["result"] = review
+        else:
+            payload["result"] = None
+            if "review_result" in payload:
+                payload["review_result"] = None
+        if "diagnostic_output" in payload:
+            payload["diagnostic_output"] = None
     if isinstance(started_at := payload.get("started_at"), (int, float)):
         payload["duration_sec"] = payload["elapsed_sec"] = round(max(0.0, finished_at - started_at), 2)
 
