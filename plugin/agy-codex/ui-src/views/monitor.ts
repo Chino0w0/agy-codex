@@ -12,7 +12,7 @@ import {
   getRunStatusMeta,
   statusDotClass,
 } from "../utils";
-import { renderTraceView, type TraceViewState } from "./trace";
+import { renderPersistenceBadge, renderTraceView, type TraceViewState } from "./trace";
 
 export interface MonitorScopeInfo {
   sessionId: string | null;
@@ -107,6 +107,7 @@ export function renderNarrowAgentSwitcher(
   activeRunId: string | null,
   open: boolean,
   scope?: MonitorScopeInfo,
+  retentionHours = 24,
 ): string {
   const activeGroup = groups.find((group) => group.runs.some((run) => run.run_id === activeRunId)) ?? groups[0];
   if (!activeGroup) {
@@ -182,6 +183,7 @@ export function renderNarrowAgentSwitcher(
                 <span class="switcher-option-badges">
                   <span class="badge badge-info">${escapeHtml(getRunRole(run))}</span>
                   ${renderTurnCountBadge(group)}
+                  ${renderPersistenceBadge(run, group, retentionHours)}
                   ${alert ? `<span class="badge ${alert.badgeClass}" title="${escapeHtml(run.health_reason || alert.label)}">${alert.label}</span>` : ""}
                 </span>
                 <span class="switcher-option-meta trace-muted">${escapeHtml(meta)}</span>

@@ -55,12 +55,31 @@ export interface UsageInfo {
 }
 
 export interface HandoffResult {
+  kind?: never;
   status?: string;
   summary?: string;
   changed_files?: string[];
   verification?: Array<{ command: string; passed: boolean; notes: string }>;
   risks?: string[];
   next_steps?: string[];
+}
+
+export interface ReverseHandoff {
+  source: "observed_git" | "model_reported" | "unknown";
+  artifact_ref?: string | null;
+  stats?: string | null;
+  truncated?: boolean;
+  observed_files?: string[];
+  model_reported_files?: string[];
+}
+
+export interface NativeReviewResult {
+  kind: "review";
+  target?: Record<string, unknown>;
+  verdict: "findings" | "no_findings" | "inconclusive";
+  findings?: Array<{ message: string; path?: string; line?: number }>;
+  summary?: string;
+  target_changed?: boolean;
 }
 
 export interface IdentityInfo {
@@ -139,6 +158,12 @@ export interface RunSnapshot extends RunLifecycle, RunMetrics {
   recent_errors?: string[];
   session_id?: string | null;
   resumable?: boolean;
+  session_id_seen?: boolean;
+  can_steer_live?: boolean;
+  can_resume_next_turn?: boolean;
+  next_action?: "wait" | "steer" | "reply" | "reconcile" | "none";
+  persist_requested?: boolean | "auto" | null;
+  persist_effective?: boolean;
   images?: RunImageMeta[];
   thread_group_id?: string;
   parent_run_id?: string | null;
@@ -147,11 +172,13 @@ export interface RunSnapshot extends RunLifecycle, RunMetrics {
   cloned_from_run_id?: string | null;
   scope_unknown?: boolean;
   persist_fallback_reason?: string | null;
-  codex_home_mode?: "private" | "shared" | "temporary" | string;
+  codex_home_mode?: "private" | "shared" | "temporary";
   tokens_used?: number | null;
   usage?: UsageInfo | null;
   worktree?: WorktreeInfo | null;
-  result?: HandoffResult | string | null;
+  result?: HandoffResult | NativeReviewResult | string | null;
+  reverse_handoff?: ReverseHandoff | null;
+  review_result?: NativeReviewResult | null;
   error?: string | null;
   events?: TimelineEvent[];
   latest_seq?: number;

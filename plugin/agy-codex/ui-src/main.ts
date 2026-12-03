@@ -28,7 +28,7 @@ import { renderHistoryView, visibleHistorySessions, type HistoryFilter } from ".
 import { isBuiltinPreset, isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning, visibleCatalogModels } from "./views/models";
 import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, renderScopeSelectOptions } from "./views/monitor";
 import { renderStatsView } from "./views/stats";
-import { canFollowup, renderTraceView, type FollowupDraft, type TraceViewState, type TransitionFeedback } from "./views/trace";
+import { canFollowup, canRetry, renderTraceView, type FollowupDraft, type TraceViewState, type TransitionFeedback } from "./views/trace";
 import { UI_VERSION } from "./version";
 
 const AuxPaneResponseSchema = z.object({ isError: z.boolean().optional() }).passthrough();
@@ -580,6 +580,16 @@ function runMetricSignature(run: RunSnapshot | null): string {
   return JSON.stringify([run?.context_usage_pct, run?.context_tokens, run?.context_window, run?.last_turn_usage, run?.usage, run?.pinned]);
 }
 
+function runRecoverySignature(run: RunSnapshot | null): string {
+  return JSON.stringify([run?.can_resume_next_turn, run?.resumable, run?.persist, run?.session_id,
+    run?.closed, run?.expired, run?.codex_home_mode, run?.persist_effective, run?.persist_fallback_reason, run?.expires_at]);
+}
+
+function runNativeResultSignature(run: RunSnapshot | null): string {
+  const result = run?.result;
+  return JSON.stringify([run?.reverse_handoff, run?.review_result, typeof result === "object" && result?.kind === "review" ? result : null]);
+}
+
 function activeScopeParentSessionId(): string | undefined {
   return scopeMode === "session" && scopeSessionId ? scopeSessionId : undefined;
 }
@@ -608,7 +618,7 @@ function computeMonitorSnapshotSig(): string {
         typeof r.latest_seq === "number"
           ? `s${r.latest_seq}`
           : `e${Math.floor((r.duration_sec ?? r.elapsed_sec ?? 0) / 5)}`;
-      return `${r.run_id}:${r.status}:${r.closed ? 1 : 0}:${r.tokens_used ?? 0}:${seqOrBucket}:${runAlertSignature(r)}:${runMetricSignature(r)}`;
+      return `${r.run_id}:${r.status}:${r.closed ? 1 : 0}:${r.tokens_used ?? 0}:${seqOrBucket}:${runAlertSignature(r)}:${runMetricSignature(r)}:${runRecoverySignature(r)}`;
     })
     .join(",");
   const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}:${g.pinned}:${g.total_tokens}:${g.total_duration_sec}`).join(",");
@@ -635,6 +645,8 @@ async function fetchIncrementalEvents(): Promise<void> {
     const prevError = currentRun?.error ?? null;
     const prevAlerts = runAlertSignature(currentRun);
     const prevMetrics = runMetricSignature(currentRun);
+    const prevRecovery = runRecoverySignature(currentRun);
+    const prevNativeResult = runNativeResultSignature(currentRun);
     const prevSeq = latestSeq;
     const incomingEvents = Array.isArray(data.events) ? data.events : [];
 
@@ -650,6 +662,8 @@ async function fetchIncrementalEvents(): Promise<void> {
       (data.error ?? null) !== prevError ||
       runAlertSignature(data) !== prevAlerts ||
       runMetricSignature(data) !== prevMetrics ||
+      runRecoverySignature(currentRun) !== prevRecovery ||
+      runNativeResultSignature(currentRun) !== prevNativeResult ||
       latestSeq !== prevSeq;
 
     if (data.status !== "running" && viewMode === "panel" && prevStatus === "running") {
@@ -836,7 +850,7 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
       if (
         fresh &&
         !monitorSelectionPending &&
-        fresh.status !== currentRun.status &&
+        (fresh.status !== currentRun.status || runRecoverySignature({ ...currentRun, ...fresh }) !== runRecoverySignature(currentRun)) &&
         viewMode === "panel" &&
         activeTab === "subagents"
       ) {
@@ -1621,7 +1635,7 @@ async function submitFollowup(run: RunSnapshot, draft: FollowupDraft): Promise<v
     const result = res?.structuredContent as SendFollowupPayload | undefined;
     if (typeof result?.ok === "boolean") pendingFollowupRequestIds.delete(run.run_id);
     if (result?.ok === false && result.reason_code === "idempotency_conflict") {
-      throw new Error(`${result.error} 请再次点击「原线程回复」。`);
+      throw new Error(`${result.error} 请再次点击「同线程继续」。`);
     }
     if (res?.isError || result?.ok !== true || !result.run_id) {
       throw new Error(extractToolErrorMessage(res, "服务端未返回新轮次"));
@@ -1634,7 +1648,7 @@ async function submitFollowup(run: RunSnapshot, draft: FollowupDraft): Promise<v
     focusTransitionRun({ origin: run.origin, raw: run.raw, ...snapshot });
     showToast("已在原 Codex 线程发起新轮次");
   } catch (err) {
-    transitionFeedback = { runId: run.run_id, error: `原线程回复失败: ${errorText(err)}` };
+    transitionFeedback = { runId: run.run_id, error: `同线程继续失败: ${errorText(err)}` };
   } finally {
     followupSending = false;
     render();
@@ -1643,7 +1657,12 @@ async function submitFollowup(run: RunSnapshot, draft: FollowupDraft): Promise<v
 
 async function submitRetry(runId: string, confirmed: boolean): Promise<void> {
   const run = findActionRun(runId);
-  if (retrySending || !run || run.expired || run.status === "running") return;
+  if (retrySending || !run) return;
+  const groups = activeTab === "history"
+    ? visibleHistorySessions(historyPayload, historyFilter).flatMap((session) => session.groups)
+    : getMonitorGroups();
+  const group = groups.find((item) => item.runs.some((turn) => turn.run_id === runId));
+  if (!canRetry(run, group)) return;
   if (run.mode !== "read-only" && (!confirmed || pendingWriteRetryRunId !== runId)) {
     pendingWriteRetryRunId = runId;
     transitionFeedback = null;
@@ -1661,14 +1680,14 @@ async function submitRetry(runId: string, confirmed: boolean): Promise<void> {
     const result = res?.structuredContent as RetryRunPayload | undefined;
     if (typeof result?.ok === "boolean") pendingRetryRequestIds.delete(runId);
     if (result?.ok === false && result.reason_code === "idempotency_conflict") {
-      throw new Error(`${result.error} 请再次点击「原参数重试」。`);
+      throw new Error(`${result.error} 请再次点击「新任务重试」。`);
     }
     if (res?.isError || result?.ok !== true || !result.run_id) throw new Error(extractToolErrorMessage(res, "服务端未返回重试轮次"));
     if (!resourcesActive || viewMode !== "panel") return;
     focusTransitionRun(result);
-    showToast("已按原参数发起重试");
+    showToast("已发起新任务重试");
   } catch (err) {
-    transitionFeedback = { runId, error: `原参数重试失败: ${errorText(err)}` };
+    transitionFeedback = { runId, error: `新任务重试失败: ${errorText(err)}` };
   } finally {
     retrySending = false;
     render();
@@ -2580,7 +2599,7 @@ function render(): void {
     });
   }
 
-  const narrowSwitcherHtml = isMonitor ? renderNarrowAgentSwitcher(groups, activeRunId, narrowPickerOpen, scopeInfo) : "";
+  const narrowSwitcherHtml = isMonitor ? renderNarrowAgentSwitcher(groups, activeRunId, narrowPickerOpen, scopeInfo, retentionHours) : "";
   root.innerHTML = `${topbarHtml}<div id="version-mismatch-banner" class="version-mismatch-banner" role="status" hidden></div><div id="panel-update-region">${renderUpdateBanner()}</div>${narrowScopeBarHtml}${narrowSwitcherHtml}${pausedBannerHtml}${wideStripHtml}<div class="panel-body">${bodyHtml}</div>`;
   updateVersionBanner();
   bindInteractions();
@@ -2957,7 +2976,7 @@ function bindInteractions(): void {
     if (!currentRun) return;
     const resObj =
       currentRun.result && typeof currentRun.result === "object" ? currentRun.result : null;
-    const files = (Array.isArray(resObj?.changed_files)
+    const files = (resObj?.kind !== "review" && Array.isArray(resObj?.changed_files)
       ? resObj.changed_files.filter((file) => typeof file === "string").join(", ") : "") || "无变更文件";
     const wt = currentRun.worktree?.branch ? `，分支 ${currentRun.worktree.branch}` : "";
     const rawAnswer = typeof currentRun.result === "string" ? currentRun.result : resObj?.summary;

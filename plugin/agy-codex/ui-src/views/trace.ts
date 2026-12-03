@@ -131,7 +131,7 @@ export function renderStepEvent(
 
 export function renderHandoffFlat(run: RunSnapshot): string {
   const res = run.result;
-  if (!res || run.status === "running") return "";
+  if (!res || run.status === "running" || (typeof res === "object" && res.kind === "review")) return "";
 
   if (typeof res === "string") {
     return `<div class="handoff-flat">
@@ -190,9 +190,77 @@ export function renderHandoffFlat(run: RunSnapshot): string {
   </div>`;
 }
 
+function persistenceMeta(run: RunSnapshot, group: ThreadGroupSummary | null | undefined, retentionHours: number) {
+  if (run.pinned || group?.pinned) {
+    return { label: "已固定", badgeClass: "badge-ok", title: "归档已保留，不会自动销毁" };
+  }
+  if (run.codex_home_mode === "private") {
+    const expires = run.expires_at != null ? new Date(run.expires_at * 1000) : null;
+    const pad = (value: number) => String(value).padStart(2, "0");
+    const stamp = expires && Number.isFinite(expires.getTime())
+      ? `${pad(expires.getMonth() + 1)}-${pad(expires.getDate())} ${pad(expires.getHours())}:${pad(expires.getMinutes())}`
+      : null;
+    return { label: stamp ? `私有保存至 ${stamp}` : "私有保存 24h", badgeClass: "badge-info" };
+  }
+  if (run.codex_home_mode === "shared") {
+    return { label: "个人存储 (不受插件 TTL 管理)", badgeClass: "badge-info" };
+  }
+  if (run.codex_home_mode === "temporary" || run.persist_effective === false) {
+    return { label: "临时", badgeClass: "badge-warn", title: run.persist_fallback_reason };
+  }
+  return { label: formatTtlRemaining(group ?? run, retentionHours), badgeClass: "badge-warn" };
+}
+
+export function renderPersistenceBadge(run: RunSnapshot, group?: ThreadGroupSummary | null, retentionHours = 24): string {
+  const { label, badgeClass, title } = persistenceMeta(run, group, retentionHours);
+  return `<span class="badge persistence-badge ${badgeClass}"${title ? ` title="${escapeHtml(title)}"` : ""}>${escapeHtml(label)}</span>`;
+}
+
+function renderReverseHandoff(run: RunSnapshot): string {
+  const handoff = run.reverse_handoff;
+  if (!handoff) return "";
+  let content: string;
+  if (handoff.source === "observed_git") {
+    content = `<strong>Git 实测改动</strong><span>${handoff.observed_files?.length ?? 0} 个文件</span>
+      ${handoff.stats ? `<span class="reverse-handoff-stats">${escapeHtml(handoff.stats.trim().replace(/\s+/g, " "))}</span>` : ""}
+      ${handoff.artifact_ref ? `<code class="artifact-ref">${escapeHtml(handoff.artifact_ref)}</code>` : ""}
+      ${handoff.truncated ? '<span class="badge badge-warn">已截断</span>' : ""}`;
+  } else if (handoff.source === "model_reported") {
+    content = `<strong>模型自报改动</strong><span>${handoff.model_reported_files?.length ?? 0} 个文件</span>`;
+  } else {
+    content = "<strong>未采集改动观测</strong>";
+  }
+  return `<div class="reverse-handoff-bar" aria-label="改动观测">${content}</div>`;
+}
+
+function renderNativeReview(run: RunSnapshot): string {
+  const review = run.review_result ?? (typeof run.result === "object" && run.result?.kind === "review" ? run.result : null);
+  if (!review) return "";
+  const findings = review.findings ?? [];
+  const verdict = review.verdict === "findings" ? `发现 ${findings.length} 项问题`
+    : review.verdict === "no_findings" ? "未发现问题" : "结论未定";
+  const badgeClass = review.verdict === "no_findings" ? "badge-ok" : "badge-warn";
+  return `<section class="native-review-card" aria-label="原生 Git 审查">
+    <div class="native-review-head"><strong>原生 Git 审查</strong><span class="badge ${badgeClass}">${verdict}</span></div>
+    ${review.target_changed === true ? '<div class="banner-warn">审查期间工作区已变化</div>' : ""}
+    ${review.summary ? `<div class="native-review-summary">${escapeHtml(review.summary)}</div>` : ""}
+    ${findings.length ? `<ul class="native-review-findings">${findings.map((finding) => `<li>
+      ${finding.path ? `<code>${escapeHtml(finding.path)}${finding.line != null ? `:${escapeHtml(String(finding.line))}` : ""}</code>` : ""}
+      <span>${escapeHtml(finding.message)}</span></li>`).join("")}</ul>` : ""}
+  </section>`;
+}
+
+export function canRetry(run: RunSnapshot, group?: ThreadGroupSummary | null): boolean {
+  return !run.expired && !run.closed && run.status !== "running" && (!group || (
+    !group.closed && group.head_run_id === run.run_id && !groupRunning(group)
+  ));
+}
+
 export function canFollowup(run: RunSnapshot, group?: ThreadGroupSummary | null): boolean {
+  const canResume = typeof run.can_resume_next_turn === "boolean" ? run.can_resume_next_turn
+    : run.can_resume_next_turn === undefined && Boolean(run.resumable && run.persist && run.session_id);
   return Boolean(!run.expired && !run.closed && !group?.closed && run.status !== "running" &&
-    run.resumable && run.persist && run.session_id && (!group || (
+    canResume && (!group || (
       group.head_run_id === run.run_id && !groupRunning(group) &&
       (run.turn_index == null || run.turn_index >= group.turn_count)
     )));
@@ -288,8 +356,7 @@ export function renderTraceView(
   const statusMeta = getRunStatusMeta(run.status);
   const modelLabel = run.observed?.model || run.model || run.effective?.model || "默认模型";
   const effortLabel = run.observed?.effort || run.effort || run.effective?.effort || "";
-  const ttlText = formatTtlRemaining(group ?? run, st.retentionHours);
-  const pinned = group?.pinned ?? run.pinned;
+  const storage = persistenceMeta(run, group, st.retentionHours);
   const provOpen = st.provenanceExpandedIds.has(run.run_id);
   const promptOpen = st.promptExpandedIds.has(run.run_id);
 
@@ -335,7 +402,7 @@ export function renderTraceView(
         <div>实测模型: <span class="prov-val">${escapeHtml(observedText)}</span></div>
         <div>会话模式: <span class="prov-val">${run.persist ? "持久化恢复模式 (persist=true)" : "--ephemeral --thread-source subagent"}</span></div>
         <div>权限沙箱: <span class="prov-val">${escapeHtml(run.mode)} (${escapeHtml(run.config_mode || "isolated")})</span></div>
-        <div>留存策略: <span class="prov-val">${escapeHtml(ttlText)}</span></div>
+        <div>留存策略: <span class="prov-val">${escapeHtml(storage.label)}</span></div>
         ${
           typeof run.timeout_sec === "number" && run.timeout_sec > 0
             ? `<div>超时限制: <span class="prov-val">${escapeHtml(formatDuration(run.timeout_sec))}${remTimeoutSec !== null ? ` (<span${!readOnly ? ' id="timeout-remaining-hint"' : ""}>超时剩余 ${escapeHtml(formatDuration(remTimeoutSec))}</span>)` : ""}</span></div>`
@@ -362,7 +429,7 @@ export function renderTraceView(
             ? `<button type="button" class="wt-chip" data-copy="${escapeHtml(run.worktree.branch)}" title="点击复制 Worktree 分支">wt: ${escapeHtml(run.worktree.branch)}</button>`
             : ""
         }
-        <span class="badge ${pinned ? "badge-ok" : "badge-warn"}"${pinned ? ' title="归档已保留，不会自动销毁"' : ""}>${escapeHtml(ttlText)}</span>
+        ${renderPersistenceBadge(run, group, st.retentionHours)}
       </div>
       <div class="trace-ctx-right">
         <button type="button" class="btn btn-sm" data-toggle-prov="${escapeHtml(run.run_id)}">${provOpen ? "收起详情" : "详情"}</button>
@@ -475,7 +542,7 @@ export function renderTraceView(
       ? `<div class="log-error">${escapeHtml(run.error)}</div>`
       : "";
 
-  const handoffHtml = renderHandoffFlat(run);
+  const resultHtml = renderNativeReview(run) || renderHandoffFlat(run);
 
   const feedbackHtml = st.actionFeedback
     ? `<div class="banner-ok">${escapeHtml(st.actionFeedback)}</div>`
@@ -487,12 +554,14 @@ export function renderTraceView(
 
   const runId = escapeHtml(run.run_id);
   const head = group ? groupHead(group) : run;
-  const retryDisabled = run.expired ? "原冻结契约已过期" : run.status === "running" ? "当前轮正在运行" : st.retrySending ? "正在发起重试" : "";
-  const retryButton = opts.inline ? "" : `<button type="button" class="btn btn-sm" data-retry-run="${runId}"${retryDisabled ? ` disabled title="${retryDisabled}"` : ' title="按冻结参数启动一轮新执行，不续接原 Codex 会话"'}>原参数重试</button>`;
+  const showRetry = !opts.inline && canRetry(run, group);
+  const retryTip = run.mode === "write" ? "按冻结参数开启新线程和新工作树，不续接原线程"
+    : "按冻结参数开启新线程，不续接原线程";
+  const retryButton = showRetry ? `<button type="button" class="btn btn-sm" data-retry-run="${runId}" title="${retryTip}"${st.retrySending ? " disabled" : ""}>新任务重试</button>` : "";
   const lifecycleActions = opts.inline ? "" : renderLifecycleActions(run, group, st);
-  const confirmationHtml = !opts.inline && st.pendingWriteRetryRunId === run.run_id ? `<div class="trace-action-note banner-warn" role="group" aria-label="确认可写重试">
+  const confirmationHtml = showRetry && st.pendingWriteRetryRunId === run.run_id ? `<div class="trace-action-note banner-warn" role="group" aria-label="确认可写重试">
     <span>可写重试将在 Git 仓库创建新的独立 Worktree 分支，不覆盖旧目录。非 Git 工作目录不支持可写重试。</span>
-    <button type="button" class="btn btn-sm btn-primary" data-confirm-retry-run="${runId}"${retryDisabled ? " disabled" : ""}>确认重试</button>
+    <button type="button" class="btn btn-sm btn-primary" data-confirm-retry-run="${runId}"${st.retrySending ? " disabled" : ""}>确认新任务重试</button>
     <button type="button" class="btn btn-sm" data-cancel-retry-run="${runId}">取消</button>
   </div>` : "";
   const failure = st.transitionFeedback?.runId === run.run_id ? st.transitionFeedback : null;
@@ -511,7 +580,7 @@ export function renderTraceView(
         <span class="status-dot is-running" aria-hidden="true"></span>
         <span id="running-footer-elapsed">已运行 ${escapeHtml(formatDuration(elapsedSec))}</span>
       </div>
-      <div class="trace-footer-actions">${retryButton}${lifecycleActions}<button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}">停止</button></div>
+      <div class="trace-footer-actions">${lifecycleActions}<button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}">停止</button></div>
       ${failureHtml}
     </div>`;
   } else {
@@ -520,9 +589,9 @@ export function renderTraceView(
     const sending = st.followupSending ? " disabled" : "";
     const attachDisabled = st.followupSending || images.length >= MAX_RUN_IMAGES ? " disabled" : "";
     const followupForm = !opts.inline && canFollowup(run, group) ? `<form class="trace-footer-form followup-form" data-followup-form="${runId}">
-      <input id="followup-prompt" type="text" data-followup-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="续聊消息" placeholder="在原 Codex 线程继续回复…"${sending} />
+      <input id="followup-prompt" type="text" data-followup-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="同线程继续" placeholder="同线程继续：输入消息"${sending} />
       <button type="button" id="followup-toggle-images" class="btn btn-sm" aria-expanded="${Boolean(draft?.imagesOpen)}"${sending}>+ 图片${images.length ? ` (${images.length})` : ""}</button>
-      <button type="submit" class="btn btn-primary btn-sm"${sending}>${st.followupSending ? "发送中…" : "原线程回复"}</button>
+      <button type="submit" class="btn btn-primary btn-sm"${sending}>${st.followupSending ? "发送中…" : "同线程继续"}</button>
       ${draft?.imagesOpen ? `<div class="attachment-field">
         <div class="image-path-row"><input id="followup-image-input" type="text" spellcheck="false" aria-label="本地图片路径" aria-describedby="followup-image-note" value="${escapeHtml(draft.imageInput ?? "")}"${attachDisabled} />
         <button type="button" id="followup-add-image" class="btn btn-sm"${attachDisabled}>添加</button></div>
@@ -531,7 +600,7 @@ export function renderTraceView(
       </div>` : ""}
     </form>` : "";
     const headHint = !opts.inline && head.run_id !== run.run_id && canFollowup(head, group)
-      ? `<div class="trace-action-note"><span class="trace-muted">当前查看较早轮次。</span><button type="button" class="link-btn" data-select-turn="${escapeHtml(head.run_id)}">切到最新轮继续回复</button></div>` : "";
+      ? `<div class="trace-action-note"><span class="trace-muted">当前查看较早轮次。</span><button type="button" class="link-btn" data-select-turn="${escapeHtml(head.run_id)}">切到最新轮同线程继续</button></div>` : "";
     const canArchive = !run.closed && !run.expired && (!group || !groupRunning(group));
     const statusDesc = !followupForm && !headHint
       ? `<span class="trace-muted">${run.persist ? "此轮不可续聊" : "会话不可续聊"}</span>` : "";
@@ -554,7 +623,8 @@ export function renderTraceView(
         ${promptCardHtml}
         ${execRailHtml}
         ${errorBannerHtml}
-        ${handoffHtml}
+        ${renderReverseHandoff(run)}
+        ${resultHtml}
       </div>
       ${
         !readOnly && run.status === "running"

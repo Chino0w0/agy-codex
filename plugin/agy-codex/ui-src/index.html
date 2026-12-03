@@ -1116,6 +1116,53 @@
       gap: 6px;
     }
 
+    .persistence-badge,
+    .reverse-handoff-bar,
+    .native-review-card {
+      min-width: 0;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+    }
+
+    .persistence-badge {
+      display: inline-block;
+      border-radius: 999px;
+      white-space: normal;
+    }
+
+    .reverse-handoff-bar,
+    .native-review-card {
+      padding: 8px 10px;
+      border: 1px solid var(--agy-line);
+      border-radius: 8px;
+      background: var(--agy-surface);
+    }
+
+    .reverse-handoff-bar,
+    .native-review-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 8px;
+    }
+
+    .reverse-handoff-bar { font-size: 12px; }
+    .reverse-handoff-bar > *, .native-review-head > * { min-width: 0; max-width: 100%; }
+    .reverse-handoff-stats { color: var(--color-text-secondary, light-dark(#505965, #8b949e)); }
+    .artifact-ref {
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--agy-accent-soft);
+      color: var(--agy-accent-ink);
+      white-space: normal;
+    }
+
+    .native-review-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+    .native-review-summary { white-space: pre-wrap; }
+    .native-review-findings { margin: 0; padding-inline-start: 20px; }
+    .native-review-findings li + li { margin-block-start: 5px; }
+    .native-review-findings code { display: block; color: var(--agy-accent-ink); white-space: normal; }
+
     .trace-ctx-row {
       display: flex;
       align-items: center;
@@ -1125,6 +1172,7 @@
     }
 
     .trace-ctx-left {
+      max-width: 100%;
       display: flex;
       align-items: center;
       gap: 6px;
@@ -1157,6 +1205,10 @@
     }
 
     .wt-chip {
+      min-width: 0;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      white-space: normal;
       padding: 2px 7px;
       border-radius: 5px;
       border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.28));
@@ -2816,7 +2868,7 @@
     }
     .turn-pill.is-active { border-color: var(--color-text-info, var(--agy-accent-ink)); }
     .turn-pill small { color: var(--color-text-secondary, light-dark(#505965, #8b949e)); }
-    .trace-footer .followup-form { flex: 1 0 100%; padding: 0; border: 0; background: transparent; }
+    .trace-footer .followup-form { flex: 1 0 100%; min-width: 0; padding: 0; border: 0; background: transparent; }
     .trace-footer-actions { flex-wrap: wrap; }
     .trace-action-note { flex: 1 0 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere; }
     .trace-action-note > span { flex: 1 1 200px; }

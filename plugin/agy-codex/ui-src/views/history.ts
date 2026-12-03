@@ -7,14 +7,13 @@ import {
   formatDuration,
   formatTimestamp,
   formatTokensBadge,
-  formatTtlRemaining,
   getRunDisplayTitle,
   getRunRole,
   getRunStatusMeta,
   getRunWorkDigest,
   statusDotClass,
 } from "../utils";
-import { renderLifecycleActions, renderTraceView, type TraceViewState } from "./trace";
+import { renderLifecycleActions, renderPersistenceBadge, renderTraceView, type TraceViewState } from "./trace";
 
 export type HistoryFilter = "all" | "pinned" | "temporary" | "issue";
 
@@ -175,7 +174,6 @@ export function renderHistoryView(st: HistoryViewState): string {
               r.status === "cancelled";
             const title = getRunDisplayTitle(r);
             const digest = getRunWorkDigest(r);
-            const ttlText = formatTtlRemaining(group, retentionHours);
             const model = r.observed?.model || r.model || r.effective?.model || "默认模型";
             const effort = r.observed?.effort || r.effort || r.effective?.effort || "默认";
             const metaLine = [model, effort, ...summarizeGroupMetrics(group)]
@@ -188,9 +186,9 @@ export function renderHistoryView(st: HistoryViewState): string {
                   <span class="${statusDotClass(r.status)}" aria-hidden="true"></span>
                   <span class="history-run-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
                 </div>
-                <span class="badge ${group.pinned ? "badge-ok" : "badge-warn"}"${group.pinned ? ' title="归档已保留，不会自动销毁"' : ""}>${escapeHtml(ttlText)}</span>
               </div>
               <div class="history-run-badges">
+                ${renderPersistenceBadge(r, group, retentionHours)}
                 <span class="badge badge-info badge-nowrap" title="${escapeHtml(role)}">${escapeHtml(role)}</span>
                 ${showStatusBadge ? `<span class="badge ${statusMeta.badgeClass} badge-nowrap">${escapeHtml(statusMeta.label)}</span>` : ""}
                 ${renderTurnCountBadge(group)}

@@ -8,6 +8,7 @@ import http.client
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -41,6 +42,59 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 def write_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value) + "\n", encoding="utf-8", newline="\n")
+
+
+class TestWorkbenchUiContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.plugin = SERVER.parent.parent
+        asset = (cls.plugin / "assets" / "app.html").read_text(encoding="utf-8")
+        # esbuild may escape Unicode in bundled JS strings while leaving the template literal HTML intact.
+        cls.app = re.sub(r"\\u([0-9A-Fa-f]{4})", lambda match: chr(int(match[1], 16)), asset)
+
+    def test_persistence_badges_and_wrapping(self) -> None:
+        for label in ("已固定", "私有保存至", "私有保存 24h", "个人存储 (不受插件 TTL 管理)", '"临时"'):
+            with self.subTest(label=label):
+                self.assertIn(label, self.app)
+        for field in ("codex_home_mode", "persist_effective", "expires_at", "persist_fallback_reason"):
+            self.assertIn(field, self.app)
+        self.assertRegex(self.app, r"title:\w+\.persist_fallback_reason")
+        self.assertRegex(
+            self.app,
+            r"\.persistence-badge,\s*\.reverse-handoff-bar,\s*\.native-review-card\s*\{"
+            r"[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere;",
+        )
+
+    def test_same_thread_and_new_task_have_separate_controls(self) -> None:
+        self.assertIn('placeholder="同线程继续：输入消息"', self.app)
+        self.assertRegex(self.app, r'data-retry-run="[^"\n]+"[^\n]*>新任务重试</button>')
+        self.assertIn("开启新线程和新工作树，不续接原线程", self.app)
+        self.assertIn('"send_followup",{run_id:', self.app)
+        self.assertIn('"retry_run",{run_id:', self.app)
+        self.assertRegex(
+            self.app, r'typeof \w+\.can_resume_next_turn\s*={2,3}\s*"boolean"\?\w+\.can_resume_next_turn:'
+            r'[^;]*\.resumable[^;]*\.persist[^;]*\.session_id',
+        )
+
+    def test_reverse_handoff_and_native_review_output(self) -> None:
+        for marker in (
+            "reverse_handoff", "observed_git", "model_reported", "artifact_ref", "observed_files",
+            "model_reported_files", "Git 实测改动", "模型自报改动", "未采集改动观测", "已截断",
+            "review_result", "native-review-card", "原生 Git 审查", "未发现问题", "发现 ${",
+            "项问题", "结论未定", "审查期间工作区已变化", "target_changed",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, self.app)
+        self.assertRegex(self.app, r'\.result\??\.kind={2,3}"review"')
+
+    def test_no_unicode_middle_dot_in_workbench(self) -> None:
+        source = self.plugin / "ui-src"
+        assets = self.plugin / "assets"
+        for path in (*source.glob("*.ts"), *source.glob("views/*.ts"), *source.glob("*.html"),
+                     assets / "app.html", assets / "progress.html", Path(__file__)):
+            with self.subTest(path=path.name):
+                self.assertNotIn(chr(0xB7), path.read_text(encoding="utf-8"))
+        self.assertNotIn(chr(0xB7), self.app)
 
 
 class TestSidecar(unittest.TestCase):
