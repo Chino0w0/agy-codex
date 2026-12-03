@@ -957,6 +957,67 @@ url = "{endpoint}"
         self.assertTrue(catalog.is_managed_private_codex_home(private))
         self.assertEqual(catalog.ensure_private_codex_home(self.data_dir, self.codex_home), private.resolve())
 
+    def test_private_home_receipts_map_default_and_named_homes_and_filter_invalid_markers(self) -> None:
+        catalog = codex_catalog
+        default = catalog.get_private_codex_home(self.data_dir)
+        self.assertEqual(catalog.get_private_codex_home_by_id(str(self.data_dir)), default)
+        default.mkdir()
+        old = {"plugin": "agy-codex", "schema": 1, "kind": "private-codex-home",
+               "created_at": "2026-01-01T00:00:00Z"}
+        (default / catalog.PRIVATE_HOME_RECEIPT).write_text(json.dumps(old), encoding="utf-8")
+        self.assertEqual(catalog.ensure_private_codex_home_with_receipt(self.data_dir, self.codex_home),
+                         (default.resolve(), "default"))
+        named = self.data_dir / "private_homes" / "relay-1"
+        self.assertEqual(catalog.ensure_private_codex_home_with_receipt(str(self.data_dir), str(self.codex_home),
+                                                                        home_id="relay-1"),
+                         (named.resolve(), "relay-1"))
+        marker_path = named / catalog.PRIVATE_HOME_RECEIPT
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        self.assertEqual({k: marker[k] for k in old if k != "created_at"},
+                         {k: old[k] for k in old if k != "created_at"})
+        self.assertEqual((marker["product"], marker["home_id"]), ("agy-codex", "relay-1"))
+        self.assertTrue(catalog.is_managed_private_codex_home(named))
+        catalog.ensure_private_codex_home_with_receipt(self.data_dir, self.codex_home, home_id="relay-1")
+        self.assertEqual(json.loads(marker_path.read_text(encoding="utf-8")), marker)
+        duplicate = named.with_name("copy")
+        duplicate.mkdir()
+        (duplicate / catalog.PRIVATE_HOME_RECEIPT).write_text(json.dumps(marker), encoding="utf-8")
+        receipts = catalog.list_private_home_receipts(self.data_dir)
+        self.assertEqual([(row["home_id"], row["path"]) for row in receipts],
+                         [("default", default), ("relay-1", named)])
+        self.assertEqual(receipts[0]["created_at"], old["created_at"])
+        for home_id in ("", "..", "../safe", "a:b", r"a\b", "con", "lpt1", "a" * 65):
+            with self.subTest(home_id=home_id), self.assertRaisesRegex(ValueError, "ID"):
+                catalog.get_private_codex_home_by_id(self.data_dir, home_id)
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            catalog.ensure_private_codex_home_with_receipt(self.data_dir, named / "personal", home_id="relay-1")
+        origin = {"OPENAI_API_KEY": "fixture"}
+        self.assertTrue(catalog.can_use_private_codex_home(default, self.data_dir, env=origin, home_id="relay-1")[0])
+        self.assertFalse(catalog.can_use_private_codex_home(named, self.data_dir, env=origin, home_id="relay-1")[0])
+
+    def test_browser_and_computer_features_are_hard_disabled_in_both_isolation_modes(self) -> None:
+        catalog = codex_catalog
+        protected = ("features.browser_use", "features.computer_use", "features.multi_agent", "features.multi_agent_v2",
+                     "features.multi_agent_future", "agents.enabled", "features", "agents",
+                     "features.browser_use.enabled", "features.computer_use.enabled")
+        for key in protected:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Reserved or invalid"):
+                catalog.save_workbench_config({"mapping": {"extra_whitelist_keys": [key]}}, self.data_dir)
+        resolved = catalog.resolve_effective_run_config(self.codex_home, self.data_dir)
+        resolved["wb_cfg"]["mapping"]["extra_whitelist_keys"] = [*protected, "safe_flag", 5]
+        resolved["base_cfg"].update(dict.fromkeys((*protected, "safe_flag"), True))
+        resolved["worker_cfg"].update(dict.fromkeys(protected, True))
+        for minimal in (False, True):
+            with self.subTest(probe=minimal):
+                values, meta = catalog.collect_isolated_overrides(probe_minimal=minimal, resolved_config=resolved)
+                overrides = dict(values)
+                for key in protected[:4] + ("agents.enabled",):
+                    self.assertIs(overrides[key], False)
+                    self.assertIs(meta["redacted_overrides"][key], False)
+                for key in protected[4:5] + protected[6:]:
+                    self.assertNotIn(key, overrides)
+                self.assertEqual("safe_flag" in overrides, not minimal)
+
     def test_private_codex_home_eligibility_uses_active_provider_and_copies_nothing(self) -> None:
         catalog = codex_catalog
         self.assertEqual(catalog.load_workbench_config(self.data_dir)["mapping"]["subagent_storage_mode"], "private")

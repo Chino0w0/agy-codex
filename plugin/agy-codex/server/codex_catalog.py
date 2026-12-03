@@ -33,7 +33,10 @@ EFFORT_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 EXTRA_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DATA_RECEIPT_FILENAME = ".agy-codex-data.json"
 PRIVATE_CODEX_HOME_DIRNAME = "codex_home"
-PRIVATE_CODEX_HOME_MARKER = ".agy-codex-private-home.json"
+PRIVATE_CODEX_HOME_MARKER = PRIVATE_HOME_RECEIPT = ".agy-codex-private-home.json"
+_PRIVATE_HOME_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_PRIVATE_HOME_CONTAINER = "private_homes"
+_WINDOWS_DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"{prefix}{i}" for prefix in ("com", "lpt") for i in range(1, 10))})
 SIDECAR_READY_FILENAME = "sidecar-ready.json"
 VALID_UI_LAYOUTS = ("sidecar-capsule", "mcp-only", "mcp-default")
 _WORKBENCH_CONFIG_FILENAME = "workbench-config.json"
@@ -58,15 +61,21 @@ _MAPPING_TOGGLES = ("allow_nested_subagents", "auto_check_updates", "include_mod
 _MAPPING_LISTS = ("extra_whitelist_keys", "forwarded_mcp_servers", "native_passthrough_subagents")
 _RESERVED_EXTRA_KEYS = frozenset({
     "approval_policy", "sandbox_mode", "agents.enabled", "features.multi_agent",
-    "features.multi_agent_v2", "developer_instructions", "model", "model_provider",
+    "features.multi_agent_v2", "features.browser_use", "features.computer_use",
+    "developer_instructions", "model", "model_provider",
 })
 
 
 def _valid_extra_key(key: str) -> bool:
-    return bool(EXTRA_KEY_RE.fullmatch(key)) and all(key.split(".")) and not any(
+    if not isinstance(key, str) or not EXTRA_KEY_RE.fullmatch(key) or not all(key.split(".")):
+        return False
+    if key.startswith("features.multi_agent"):
+        return False
+    return not any(
         key == reserved or key.startswith(reserved + ".") or reserved.startswith(key + ".")
         for reserved in _RESERVED_EXTRA_KEYS
     )
+
 
 _SINGLE_PASS_PRECHECK = (
     "[SINGLE-PASS PRECHECK] Before the first edit, read all whitelisted anchors (`context_files`, reference docs, "
@@ -310,6 +319,16 @@ def get_private_codex_home(data_dir: Path | str | None = None) -> Path:
     return get_plugin_data_dir(data_dir) / PRIVATE_CODEX_HOME_DIRNAME
 
 
+def get_private_codex_home_by_id(data_dir: Path | str, home_id: str = "default") -> Path:
+    """Map a portable, unambiguous home ID to its plugin-owned location."""
+    if (not isinstance(home_id, str) or not _PRIVATE_HOME_ID_RE.fullmatch(home_id)
+            or home_id in _WINDOWS_DEVICE_NAMES):
+        raise ValueError("Invalid private CODEX_HOME ID.")
+    if home_id == "default":
+        return get_private_codex_home(data_dir)
+    return get_plugin_data_dir(data_dir) / _PRIVATE_HOME_CONTAINER / home_id
+
+
 def data_dir_fingerprint(data_dir: Path) -> str:
     """Fingerprint the canonical data root used to scope a Sidecar heartbeat."""
     return hashlib.sha256(str(Path(data_dir).expanduser().resolve()).encode("utf-8")).hexdigest()[:16]
@@ -404,36 +423,143 @@ def is_managed_private_codex_home(path: Path) -> bool:
         return False
 
 
-def ensure_private_codex_home(data_dir: Path, source_home: Path) -> Path:
-    home = get_private_codex_home(data_dir)
-    if _private_home_overlaps(home, source_home):
-        raise ValueError("Private CODEX_HOME overlaps personal CODEX_HOME.")
-    if _is_link_or_reparse_point(data_dir) or _is_link_or_reparse_point(home):
-        raise ValueError("Private CODEX_HOME must be a non-linked directory.")
-    if _read_json_object(data_dir / DATA_RECEIPT_FILENAME, reject_symlink=True).get("protected_private_codex_home") is True:
-        raise ValueError("Private CODEX_HOME was previously identified as personal and is preserved.")
-    if is_managed_private_codex_home(home):
-        if not os.access(home, os.W_OK):
-            raise ValueError("Private CODEX_HOME is not writable.")
-        return home.resolve()
-    if home.exists() and (not home.is_dir() or any(home.iterdir())):
-        raise ValueError("Private CODEX_HOME is non-empty and lacks a valid ownership receipt.")
-    ensure_data_receipt(data_dir)
-    # 与其他实例串行认领；绝不覆盖非空目录中的未知文件或凭据。
-    with _workbench_config_lock(data_dir):
-        if (_is_link_or_reparse_point(home) or home.resolve().parent != data_dir.resolve()
-                or _private_home_overlaps(home, source_home)):
-            raise ValueError("Private CODEX_HOME is linked or overlaps personal CODEX_HOME.")
-        home.mkdir(mode=0o700, exist_ok=True)
-        if not is_managed_private_codex_home(home):
-            if any(home.iterdir()):
+def _check_private_local_path(path: Path) -> None:
+    if (".." in path.parts or (os.name == "nt" and (
+            path.drive.startswith(chr(92) * 2) or any(":" in part for part in path.parts[1:])
+    ))):
+        raise ValueError("Private CODEX_HOME requires a local path without parent traversal, UNC, or ADS.")
+
+
+def _check_private_directory_chain(path: Path) -> None:
+    """Reject non-local paths, links, and non-directories in the existing prefix."""
+    _check_private_local_path(path)
+    for directory in (*reversed(path.parents), path):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            break
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Private CODEX_HOME requires a non-linked directory: {directory}")
+
+
+def _read_private_receipt_json(path: Path) -> dict[str, Any]:
+    def identity(info: os.stat_result) -> tuple[int, int] | None:
+        if stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return info.st_dev, info.st_ino
+        return None
+
+    expected = identity(path.lstat())
+    if expected is None:
+        raise ValueError(f"Private CODEX_HOME receipt must be a non-linked regular file: {path}")
+
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, encoding="utf-8-sig", opener=opener) as fh:
+        if identity(os.fstat(fh.fileno())) != expected or identity(path.lstat()) != expected:
+            raise ValueError(f"Private CODEX_HOME receipt changed while opening: {path}")
+        value = json.load(fh, parse_constant=_reject_json_constant)
+        if identity(path.lstat()) != expected:
+            raise ValueError(f"Private CODEX_HOME receipt changed while reading: {path}")
+    if not isinstance(value, dict):
+        raise ValueError(f"Invalid private CODEX_HOME receipt: {path}")
+    return value
+
+
+def _private_home_is_protected(data_dir: Path, home_id: str) -> bool:
+    if home_id != "default":
+        return False
+    try:
+        data_receipt = _read_private_receipt_json(data_dir / DATA_RECEIPT_FILENAME)
+    except FileNotFoundError:
+        return False
+    return data_receipt.get("protected_private_codex_home") is True
+
+
+def _read_private_home_receipt(home: Path, home_id: str) -> dict[str, Any]:
+    """Read a receipt in a verified directory; keep failure details for cleanup callers."""
+    _check_private_directory_chain(home)
+    marker = _read_private_receipt_json(home / PRIVATE_HOME_RECEIPT)
+    legacy = home_id == "default" and "home_id" not in marker and marker.get("product", "agy-codex") == "agy-codex"
+    if (not _valid_data_receipt({"product": marker.get("plugin"), "schema_version": marker.get("schema"),
+                                 "created_at": marker.get("created_at")})
+            or marker.get("kind") != "private-codex-home"
+            or (not legacy and (marker.get("product") != "agy-codex" or marker.get("home_id") != home_id))):
+        raise ValueError(f"Private CODEX_HOME lacks a valid ownership receipt: {home}")
+    return {"plugin": "agy-codex", "schema": 1, "kind": "private-codex-home",
+            "created_at": marker["created_at"], "product": "agy-codex", "home_id": home_id}
+
+
+def ensure_private_codex_home_with_receipt(
+    data_dir: Path | str, source_codex_home: Path | str, *, home_id: str = "default",
+) -> tuple[Path, str]:
+    """Ensure a safe plugin-owned home without importing any personal credentials."""
+    root = get_plugin_data_dir(data_dir).absolute()
+    home = get_private_codex_home_by_id(root, home_id)
+    source = Path(source_codex_home).expanduser()
+
+    def check_destination() -> None:
+        _check_private_directory_chain(home)
+        if _private_home_overlaps(home, source):
+            raise ValueError("Private CODEX_HOME overlaps personal CODEX_HOME.")
+        if _private_home_is_protected(root, home_id):
+            raise ValueError("Private CODEX_HOME was previously identified as personal and is preserved.")
+
+    def existing_receipt() -> dict[str, Any] | None:
+        try:
+            return _read_private_home_receipt(home, home_id)
+        except FileNotFoundError:
+            try:
+                empty = not any(home.iterdir())
+            except FileNotFoundError:
+                empty = True
+            if not empty:
                 raise ValueError("Private CODEX_HOME is non-empty and lacks a valid ownership receipt.")
-            marker = {"plugin": "agy-codex", "schema": 1, "kind": "private-codex-home",
-                      "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")}
-            atomic_write_text(home / PRIVATE_CODEX_HOME_MARKER, json.dumps(marker) + "\n")
-        if not os.access(home, os.W_OK):
-            raise ValueError("Private CODEX_HOME is not writable.")
-    return home.resolve()
+            return None
+
+    check_destination()
+    if existing_receipt() is None:
+        ensure_data_receipt(root)
+        with _workbench_config_lock(root):
+            check_destination()
+            if existing_receipt() is None:
+                home.mkdir(mode=0o700, parents=True, exist_ok=True)
+                check_destination()
+                if existing_receipt() is None:
+                    marker = {"plugin": "agy-codex", "schema": 1, "kind": "private-codex-home",
+                              "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                              "product": "agy-codex", "home_id": home_id}
+                    atomic_write_text(home / PRIVATE_HOME_RECEIPT, json.dumps(marker) + "\n")
+    if not os.access(home, os.W_OK):
+        raise ValueError("Private CODEX_HOME is not writable.")
+    return home.resolve(), home_id
+
+
+def list_private_home_receipts(data_dir: Path | str) -> list[dict[str, Any]]:
+    """List valid private homes with normalized receipt fields and their absolute Path."""
+    root = get_plugin_data_dir(data_dir).absolute()
+    container = root / _PRIVATE_HOME_CONTAINER
+    home_ids = ["default"]
+    try:
+        _check_private_directory_chain(container)
+        home_ids.extend(path.name for path in sorted(container.iterdir()) if path.name != "default")
+    except (OSError, ValueError):
+        pass  # An invalid named-home container must not hide the independent default home.
+    receipts = []
+    for home_id in home_ids:
+        try:
+            home = get_private_codex_home_by_id(root, home_id)
+            receipt = _read_private_home_receipt(home, home_id)
+            if not _private_home_is_protected(root, home_id):
+                receipts.append({**receipt, "path": home})
+        except (OSError, ValueError, RecursionError):
+            continue
+    return receipts
+
+
+def ensure_private_codex_home(data_dir: Path, source_home: Path) -> Path:
+    home, _ = ensure_private_codex_home_with_receipt(data_dir, source_home)
+    return home
 
 
 def check_sidecar_ready(
@@ -1716,9 +1842,10 @@ def can_use_private_codex_home(
     *,
     cfg: dict[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
+    home_id: str = "default",
 ) -> tuple[bool, str]:
     """Check private persistence eligibility without copying or linking personal auth.json."""
-    if _private_home_overlaps(get_private_codex_home(data_dir), source_codex_home):
+    if _private_home_overlaps(get_private_codex_home_by_id(data_dir, home_id), source_codex_home):
         return False, "Private CODEX_HOME overlaps personal CODEX_HOME."
     auth = check_active_provider_auth(source_codex_home, data_dir, cfg=cfg, env=env)
     source = auth["source"]
@@ -1833,6 +1960,8 @@ def collect_isolated_overrides(
     overrides["approval_policy"] = "never"
     overrides["sandbox_mode"] = "read-only" if probe_minimal or eff["mode"] == "read-only" else "workspace-write"
     overrides["suppress_unstable_features_warning"] = True
+    overrides["features.browser_use"] = False
+    overrides["features.computer_use"] = False
 
     allow_nested = not probe_minimal and bool(mapping.get("allow_nested_subagents", False))
     if not allow_nested:
