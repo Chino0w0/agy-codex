@@ -235,7 +235,7 @@ class TestSidecar(unittest.TestCase):
         asset.parent.mkdir()
         asset.write_text("<!doctype html><html><head><title>Fixture</title></head><body>FULL WORKBENCH</body></html>", encoding="utf-8")
         write_json(receipt, {"product": "agy-codex", "commitSha": "a" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.7.4"})
+        write_json(plugin / "plugin.json", {"version": "1.7.5"})
         self._launch(server=installed_server)
         write_json(receipt, {"product": "agy-codex", "commitSha": "b" * 40})
         write_json(plugin / "plugin.json", {"version": "1.8.0"})
@@ -246,7 +246,7 @@ class TestSidecar(unittest.TestCase):
         status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
         self.assertEqual(status, 200)
         payload = json.loads(body)
-        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.4", "a" * 40))
+        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.5", "a" * 40))
         self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.8.0", "b" * 40))
 
     def test_authenticated_sidecar_can_pin_and_destroy_runs(self) -> None:
@@ -418,7 +418,7 @@ class TestSidecar(unittest.TestCase):
         code, panel = tool("open_codex_panel")
         self.assertEqual(code, 200)
         self.assertIs(panel["structuredContent"]["enabled"], False)
-        self.assertEqual(panel["structuredContent"]["server_version"], "1.7.4")
+        self.assertEqual(panel["structuredContent"]["server_version"], "1.7.5")
         out, err = self._stop(proc)
         self.assertEqual(proc.returncode, 0, err)
         self.assertNotIn(sid, out + err)

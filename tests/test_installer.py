@@ -53,7 +53,7 @@ class TestInstaller(unittest.TestCase):
         for name in (
             "plugin.json", "hooks.json", "mcp_config.json", "rules/AGENTS.md",
             "skills/codex-dispatch/SKILL.md", "server/routing_hook.py", "server/codex_run.py",
-            "server/codex_catalog.py", "server/codex_telemetry.py",
+            "server/codex_briefs.py", "server/codex_catalog.py", "server/codex_telemetry.py",
             "server/sidecar_server.py", "server/mcp_server.py", "server/codex_updater.py", "sidecars/workbench/sidecar.json",
         ):
             dest = self.source_plugin / name

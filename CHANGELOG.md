@@ -2,6 +2,24 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.7.5
+
+- **P0 — Windows Silent Subprocess Spawn (Zero Black Console Popups) (`codex_app_server_client.py`, `runtime_broker.py`)**:
+  - Added shared `windows_no_window_popen_kwargs(*, new_process_group=False)` returning `CREATE_NO_WINDOW` (plus optional `CREATE_NEW_PROCESS_GROUP`, never `DETACHED_PROCESS`) and hidden `STARTUPINFO` (`STARTF_USESHOWWINDOW` + `SW_HIDE`) on Windows (`{}` on POSIX).
+  - Applied to both `AppServerClient` (`codex app-server --stdio`) and `start_or_connect_broker()` so detached Broker and concurrent app-server workers never pop up visible `codex.exe` console windows on Windows.
+- **P0 — Windows Broker Write Sandbox Parity (`codex_app_server_client.py`)**:
+  - Added `_extract_sandbox_config_sections()` to allowlist safe non-secret sandbox settings into the Broker's private secret-free `config.toml`: top-level `allow_login_shell` (bool), `[windows]` (`sandbox` in `{"unelevated", "elevated"}`, `sandbox_private_desktop` bool), and `[sandbox_workspace_write]` (`network_access`, `exclude_tmpdir_env_var`, `exclude_slash_tmp` bools — emitted only for `workspace-write`, never forwarding `writable_roots`).
+  - Fixes Windows `codex app-server` silently downgrading Broker `workspace-write` threads to `readOnly` and rejecting `CreateProcess`.
+- **P1 — Live Control Metadata in MCP Text Briefs & Brief Module Extraction (`codex_briefs.py`, `mcp_server.py`)**:
+  - Extracted MCP text brief and digest formatting out of `mcp_server.py` into a dedicated `plugin/agy-codex/server/codex_briefs.py` module (with compatibility re-exports in `mcp_server.py`).
+  - Surfaced `can_steer_live`, `active_turn_id`, `control_seq`, `wake_reason`, `control_events` (including `has_more` / `cursor_expired` flags), and structured `pending_question` (`question_id`, `turn_id`, `header`, `question`, `options`, `[other allowed]`) directly in plain-text MCP briefs (`start_codex_task`, `reply_codex_task`, `wait_codex_task`, `get_codex_task_status`) so hosts that only expose text output can issue mid-flight `steer_codex_task` calls and answer pending questions.
+- **P2 — Broker Context Window Forwarding & Trailing Fenced JSON Tolerance (`codex_app_server_client.py`, `codex_handoff.py`)**:
+  - Added `_extract_context_window_config()` to forward `model_context_window` and `model_auto_compact_token_limit` into the Broker's private `config.toml` respecting `matched_model.context_window` and `workbench-config.json` `mapping.context_window_policy` (`same_model_only` / `always_forward` / `never_forward`), fixing F2 context window fallback to `258400` on Broker runs.
+  - Relaxed `decode_structured_handoff()` to accept short natural-language preambles followed by a unique trailing ```` ```json ... ``` ```` fence (emitting a warning while still rejecting prior code fences, multiple JSON fences, trailing junk, duplicate keys, or invalid schema).
+- **Real-CLI Zero-Network Smoke Test & Adversarial Review Hardening (`codex_handoff.py`, `mcp_server.py`, `codex_app_server_client.py`, `tests/`)**:
+  - Added a real local `codex app-server --stdio` zero-network smoke test with an isolated minimal allowlisted environment and 10s RPC timeouts to catch Windows sandbox/custom-provider regressions before release.
+  - Hardened `_SECRET_HINT` redaction for compound secret variable names (`*_SECRET_ACCESS_KEY`, `*_API_KEY_*`, `*_PASSWORD_*`), PEM private key blocks, and `Basic` auth headers; aligned `reply_codex_task` to render plain-text briefs instead of raw JSON dumps; hardened trailing JSON fence validation against earlier code fences; added configurable `timeout` to `AppServerClient.initialize()` and `thread_start()`.
+
 ## v1.7.4
 
 - **P0 — Custom Provider Broker `thread/start` Fix (`codex_app_server_client.py`)**:

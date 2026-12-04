@@ -652,6 +652,33 @@ for line in sys.stdin:
         self.assertNotIn("sk-proj-LEAKTEST1234567890", log_text)
         self.assertNotIn("ENV_SECRET_DIAG_999", log_text)
 
+    @unittest.skipUnless(os.name == "nt", "Windows console suppression flags")
+    def test_windows_broker_spawn_uses_create_no_window_not_detached_process(self):
+        from unittest import mock
+        import runtime_broker as rb
+        captured: dict[str, object] = {}
+
+        class _AbortSpawn(RuntimeError):
+            pass
+
+        def fake_popen(*args, **kwargs):
+            captured.update(kwargs)
+            raise _AbortSpawn("captured")
+
+        spawn_dir = self.root / "spawn-flags-data"
+        with mock.patch.object(rb.subprocess, "Popen", side_effect=fake_popen):
+            with self.assertRaises(_AbortSpawn):
+                rb.start_or_connect_broker(spawn_dir)
+
+        flags = int(captured.get("creationflags") or 0)
+        self.assertTrue(flags & subprocess.CREATE_NO_WINDOW, f"missing CREATE_NO_WINDOW in {flags:#x}")
+        self.assertTrue(flags & subprocess.CREATE_NEW_PROCESS_GROUP, f"missing CREATE_NEW_PROCESS_GROUP in {flags:#x}")
+        self.assertFalse(flags & subprocess.DETACHED_PROCESS, f"DETACHED_PROCESS causes black console popups: {flags:#x}")
+        si = captured.get("startupinfo")
+        self.assertIsNotNone(si)
+        self.assertTrue(si.dwFlags & subprocess.STARTF_USESHOWWINDOW)
+        self.assertEqual(si.wShowWindow, subprocess.SW_HIDE)
+
 
 if __name__ == "__main__":
     unittest.main()

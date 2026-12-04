@@ -188,7 +188,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
     def test_protocol_and_visibility_separation(self) -> None:
         init = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-codex")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.4")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.5")
 
         tools_resp = self.server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
@@ -2471,6 +2471,117 @@ class TestMcpServerAndRunner(unittest.TestCase):
         self.assertTrue(state3.recent_errors)
         self.assertIn(raw_msg, state3.recent_errors[-1])
 
+    def test_live_control_metadata_rendered_in_start_wait_and_status_briefs(self) -> None:
+        start_brief = mcp_server.format_start_brief({
+            "run_id": "run-live-1",
+            "title": "Live Broker Task",
+            "model": "axon/deepseek-flash",
+            "provider": "custom",
+            "effort": "low",
+            "mode": "write",
+            "can_steer_live": True,
+            "active_turn_id": "turn-live-1",
+            "control_seq": 0,
+        })
+        self.assertIn("can_steer_live=true", start_brief)
+        self.assertIn("turn_id=turn-live-1", start_brief)
+        self.assertIn("control_seq=0", start_brief)
+
+        no_steer_brief = mcp_server.format_start_brief({
+            "run_id": "run-exec-1",
+            "title": "Exec Task",
+            "can_steer_live": False,
+        })
+        self.assertNotIn("can_steer_live=true", no_steer_brief)
+
+        status_brief = mcp_server.format_wait_or_status_brief({
+            "active_runs": 1,
+            "max_concurrent_runs": 5,
+            "runs": [{
+                "run_id": "run-live-2",
+                "status": "running",
+                "title": "Question Run",
+                "model": "axon/deepseek-flash",
+                "effort": "low",
+                "can_steer_live": True,
+                "active_turn_id": "turn-live-2",
+                "control_seq": 3,
+                "pending_question": {
+                    "question_id": "q-arch-1",
+                    "turn_id": "turn-live-2",
+                    "header": "Storage choice",
+                    "question": "Use SQLite or JSONL?",
+                    "options": [
+                        {"label": "SQLite", "description": "ACID local DB"},
+                        {"label": "JSONL", "description": "Append-only log"},
+                    ],
+                    "is_other": True,
+                },
+            }],
+        }, is_wait=False)
+        self.assertIn("live_control: can_steer_live=true | turn_id=turn-live-2 | control_seq=3", status_brief)
+        self.assertIn("question_id=q-arch-1", status_brief)
+        self.assertIn("Storage choice", status_brief)
+        self.assertIn("Use SQLite or JSONL?", status_brief)
+        self.assertIn("SQLite (ACID local DB)", status_brief)
+        self.assertIn("JSONL (Append-only log)", status_brief)
+        self.assertIn("other allowed", status_brief)
+
+        wait_brief = mcp_server.format_wait_or_status_brief({
+            "run_id": "run-live-2",
+            "status": "running",
+            "title": "Steered Run",
+            "wait_mode": "single",
+            "wait_timed_out": False,
+            "wake_reason": "control_changed",
+            "can_steer_live": True,
+            "active_turn_id": "turn-live-2",
+            "control_seq": 4,
+            "has_more": True,
+            "control_events": {
+                "run-live-2": [
+                    {"seq": 4, "kind": "steer", "actor": "user", "disposition": "accepted", "reason_code": None, "summary": "steer"},
+                ],
+            },
+        }, is_wait=True)
+        self.assertIn("wake_reason=control_changed", wait_brief)
+        self.assertIn("live_control: can_steer_live=true | turn_id=turn-live-2 | control_seq=4", wait_brief)
+        self.assertIn("control_events (run-live-2):", wait_brief)
+        self.assertIn("#4 user/steer:accepted", wait_brief)
+        self.assertIn("has_more=true", wait_brief)
+        self.assertIn("A human supplemented the active turn.", wait_brief)
+
+        # Compound secret env vars inside pending_question text must be redacted before brief display.
+        pq = mcp_server._pending_question({
+            "question_id": "q-sec",
+            "turn_id": "turn-live-2",
+            "header": "Check AWS_SECRET_ACCESS_KEY=supersecret123",
+            "question": "Verify AZURE_API_KEY_PRIMARY=azkey999 and MY_TOKEN_VALUE=tok777",
+            "options": [{"label": "OK", "description": "Use DB_PASSWORD_PROD=pw888"}],
+        })
+        self.assertIsNotNone(pq)
+        pq_brief = mcp_server.format_wait_or_status_brief({
+            "run_id": "run-live-sec",
+            "status": "running",
+            "pending_question": pq,
+        }, is_wait=False)
+        for leaked in ("supersecret123", "azkey999", "tok777", "pw888"):
+            self.assertNotIn(leaked, pq_brief)
+
+        # reply_codex_task must also emit plain-text start/live-control brief (or concise rejection brief).
+        with mock.patch.object(
+            self.manager, "reply_run",
+            return_value={
+                "ok": True, "run_id": "run-reply-2", "title": "Follow-up",
+                "model": "axon/deepseek-flash", "provider": "custom", "effort": "low", "mode": "write",
+                "can_steer_live": True, "active_turn_id": "turn-reply-2", "control_seq": 1,
+            },
+        ):
+            raw_resp = self._call_tool_raw(299, "reply_codex_task", {"run_id": "run-1", "prompt": "next", "request_id": "req-1"})
+            reply_text = raw_resp["result"]["content"][0]["text"]
+            self.assertIn("Started Codex task: run-reply-2", reply_text)
+            self.assertIn("can_steer_live=true | turn_id=turn-reply-2 | control_seq=1", reply_text)
+
     def test_round2_reconcile_preserves_legacy_events_and_respects_live_owner_pid(self) -> None:
         dead_cli = subprocess.Popen([sys.executable, "-c", "pass"])
         dead_cli.wait(timeout=5)
@@ -3034,7 +3145,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
             for name in ("open_codex_panel", "list_runs", "get_workbench_config", "get_update_status"):
                 with self.subTest(name=name):
                     payload = self._runtime_tool(name)
-                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.4", "a" * 40))
+                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.5", "a" * 40))
                     self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("2.0.0", "b" * 40))
 
     def test_actual_mcp_access_override_changes_frozen_policy_without_plaintext(self) -> None:

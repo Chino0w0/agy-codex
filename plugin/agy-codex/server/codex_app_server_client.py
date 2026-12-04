@@ -88,6 +88,25 @@ def _env_secret_values(env: Mapping[str, str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(secrets_list))
 
 
+def windows_no_window_popen_kwargs(*, new_process_group: bool = False) -> dict[str, Any]:
+    """Return Windows Popen kwargs that suppress console windows without DETACHED_PROCESS popup cascades."""
+    if os.name != "nt":
+        return {}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if new_process_group:
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    kwargs: dict[str, Any] = {"creationflags": flags}
+    startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+    use_show = getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+    sw_hide = getattr(subprocess, "SW_HIDE", 0)
+    if startupinfo_cls is not None and use_show:
+        si = startupinfo_cls()
+        si.dwFlags |= use_show
+        si.wShowWindow = sw_hide
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
 def _is_sensitive_query_key(key: str) -> bool:
     return bool(_SECRET_WORDS.search(key) or _SENSITIVE_QUERY_RE.search(key))
 
@@ -166,6 +185,81 @@ def _environment_sources(resolved: Mapping[str, Any]) -> dict[str, str]:
     return result
 
 
+_ALLOWED_WINDOWS_SANDBOX = frozenset({"unelevated", "elevated"})
+_ALLOWED_WORKSPACE_WRITE_BOOL_KEYS = ("network_access", "exclude_tmpdir_env_var", "exclude_slash_tmp")
+
+
+def _extract_sandbox_config_sections(
+    resolved: Mapping[str, Any], *, sandbox_mode: str
+) -> tuple[bool | None, dict[str, Any], dict[str, bool]]:
+    """Extract only safe, non-secret Windows and workspace-write sandbox settings."""
+    allow_login_shell: bool | None = None
+    windows_cfg: dict[str, Any] = {}
+    workspace_write_cfg: dict[str, bool] = {}
+    for source in (resolved.get("base_cfg"), resolved.get("worker_cfg"), resolved):
+        if not isinstance(source, Mapping):
+            continue
+        if isinstance(source.get("allow_login_shell"), bool):
+            allow_login_shell = source["allow_login_shell"]
+        win_tbl = source.get("windows")
+        if isinstance(win_tbl, Mapping):
+            raw_sandbox = _clean_text(win_tbl.get("sandbox"))
+            if raw_sandbox in _ALLOWED_WINDOWS_SANDBOX:
+                windows_cfg["sandbox"] = raw_sandbox
+            if isinstance(win_tbl.get("sandbox_private_desktop"), bool):
+                windows_cfg["sandbox_private_desktop"] = win_tbl["sandbox_private_desktop"]
+        if sandbox_mode == "workspace-write":
+            ww_tbl = source.get("sandbox_workspace_write")
+            if isinstance(ww_tbl, Mapping):
+                for key in _ALLOWED_WORKSPACE_WRITE_BOOL_KEYS:
+                    if isinstance(ww_tbl.get(key), bool):
+                        workspace_write_cfg[key] = ww_tbl[key]
+    return allow_login_shell, windows_cfg, workspace_write_cfg
+
+
+def _pos_int(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        num = int(value)
+        if num > 0:
+            return num
+    return None
+
+
+def _extract_context_window_config(resolved: Mapping[str, Any], model: str | None) -> tuple[int | None, int | None]:
+    """Resolve safe integer context-window overrides aligned with codex_catalog policy."""
+    context_window: int | None = None
+    auto_compact: int | None = None
+    matched = resolved.get("matched_model")
+    if isinstance(matched, Mapping):
+        context_window = _pos_int(matched.get("context_window"))
+    if context_window is None and model and isinstance(resolved.get("models"), Sequence):
+        for entry in resolved["models"]:
+            if isinstance(entry, Mapping) and _clean_text(entry.get("slug")) == model:
+                context_window = _pos_int(entry.get("context_window"))
+                break
+    wb_cfg = resolved.get("wb_cfg") if isinstance(resolved.get("wb_cfg"), Mapping) else {}
+    mapping = wb_cfg.get("mapping") if isinstance(wb_cfg.get("mapping"), Mapping) else {}
+    policy = _clean_text(mapping.get("context_window_policy")) or "same_model_only"
+    base_cfg = resolved.get("base_cfg") if isinstance(resolved.get("base_cfg"), Mapping) else {}
+    worker_cfg = resolved.get("worker_cfg") if isinstance(resolved.get("worker_cfg"), Mapping) else {}
+    base_default_model = _clean_text(base_cfg.get("model"))
+    should_forward = (
+        policy == "always_forward"
+        or (policy == "same_model_only" and model is not None and model == base_default_model)
+    )
+    if should_forward:
+        for src in (base_cfg, worker_cfg):
+            if cw := _pos_int(src.get("model_context_window")):
+                context_window = cw
+            if ac := _pos_int(src.get("model_auto_compact_token_limit")):
+                auto_compact = ac
+    if cw := _pos_int(resolved.get("model_context_window")):
+        context_window = cw
+    if ac := _pos_int(resolved.get("model_auto_compact_token_limit")):
+        auto_compact = ac
+    return context_window, auto_compact
+
+
 def build_secret_free_app_server_config(
     resolved_config: Mapping[str, Any], *, sandbox_mode: str, extra_instructions: str = ""
 ) -> tuple[str, dict[str, str], str]:
@@ -221,6 +315,10 @@ def build_secret_free_app_server_config(
     elif env_key and env_key in env_sources:
         child_env[env_key] = env_sources[env_key]
 
+    allow_login_shell, windows_cfg, workspace_write_cfg = _extract_sandbox_config_sections(
+        resolved_config, sandbox_mode=sandbox_mode,
+    )
+    model_context_window, auto_compact_limit = _extract_context_window_config(resolved_config, model)
     lines: list[str] = []
     if model:
         lines.append(f"model = {_toml_scalar(model)}")
@@ -228,6 +326,12 @@ def build_secret_free_app_server_config(
         lines.append(f"model_provider = {_toml_scalar(provider)}")
     if effort:
         lines.append(f"model_reasoning_effort = {_toml_scalar(effort)}")
+    if model_context_window is not None:
+        lines.append(f"model_context_window = {_toml_scalar(model_context_window)}")
+    if auto_compact_limit is not None:
+        lines.append(f"model_auto_compact_token_limit = {_toml_scalar(auto_compact_limit)}")
+    if allow_login_shell is not None:
+        lines.append(f"allow_login_shell = {_toml_scalar(allow_login_shell)}")
     lines.extend([
         'approval_policy = "never"',
         f"sandbox_mode = {_toml_scalar(sandbox_mode)}",
@@ -300,6 +404,16 @@ def build_secret_free_app_server_config(
     for key, value in child_env.items():
         if not isinstance(key, str) or not isinstance(value, str):
             raise ValueError("invalid child environment")
+    if windows_cfg:
+        lines.append("")
+        lines.append("[windows]")
+        for key in sorted(windows_cfg):
+            lines.append(f"{_toml_key(key)} = {_toml_scalar(windows_cfg[key])}")
+    if workspace_write_cfg:
+        lines.append("")
+        lines.append("[sandbox_workspace_write]")
+        for key in sorted(workspace_write_cfg):
+            lines.append(f"{_toml_key(key)} = {_toml_scalar(workspace_write_cfg[key])}")
     lines.extend([
         "",
         "[features]",
@@ -401,6 +515,7 @@ class AppServerClient:
                 list(self.cmd), cwd=str(self.cwd), env=self.env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
+                **windows_no_window_popen_kwargs(),
             )
         except OSError as exc:
             raise AppServerError("could not start app-server", reason_code="spawn_failed") from exc
@@ -453,8 +568,12 @@ class AppServerClient:
             message["params"] = params
         self._send(message)
 
-    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.7.4") -> dict[str, Any]:
-        result = self.request("initialize", {"clientInfo": {"name": client_name, "version": client_version}, "capabilities": {"experimentalApi": False}})
+    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.7.5", *, timeout: float = 30.0) -> dict[str, Any]:
+        result = self.request(
+            "initialize",
+            {"clientInfo": {"name": client_name, "version": client_version}, "capabilities": {"experimentalApi": False}},
+            timeout=timeout,
+        )
         self.notify("initialized")
         return result
 
@@ -465,11 +584,11 @@ class AppServerClient:
 
     def thread_start(self, *, cwd: str, model: str | None = None, sandbox: str = "workspace-write",
                      approval_policy: str = "never", developer_instructions: str | None = None,
-                     ephemeral: bool = False) -> dict[str, Any]:
+                     ephemeral: bool = False, timeout: float = 30.0) -> dict[str, Any]:
         p: dict[str, Any] = {"cwd": cwd, "sandbox": sandbox, "approvalPolicy": approval_policy, "ephemeral": ephemeral}
         self._optional(p, "model", model)
         self._optional(p, "developerInstructions", developer_instructions)
-        return self.request("thread/start", p)
+        return self.request("thread/start", p, timeout=timeout)
 
     def thread_resume(self, thread_id: str, **kwargs: Any) -> dict[str, Any]:
         names = {"approval_policy": "approvalPolicy", "developer_instructions": "developerInstructions",

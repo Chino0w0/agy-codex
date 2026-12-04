@@ -179,6 +179,48 @@ class TestDecoders(unittest.TestCase):
         self.assertEqual(str_only["verification"], [])
         self.assertTrue(any("not run" in w for w in str_warnings))
 
+    def test_trailing_unique_json_fence_after_preamble_accepted_with_warning(self):
+        blocked = final(
+            "blocked",
+            summary="Sandbox prevented writing target file.",
+            risks=[{"id": "R1", "file": "app.py", "conflict": "Read-only sandbox", "decision_needed": "Enable write mode"}],
+        )
+        with_preamble = (
+            "I verified the repository state, and the sandbox blocked editing.\n"
+            "Returning the structured handoff below:\n\n"
+            "```json\n" + json.dumps(blocked) + "\n```"
+        )
+        payload, warnings, reason = handoff.decode_structured_handoff("", with_preamble, **OK)
+        self.assertIsNone(reason)
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["status"], "blocked")
+        self.assertTrue(any("preamble" in w.lower() or "fenced" in w.lower() for w in warnings))
+
+        # Trailing junk after closing fence must still be rejected.
+        trailing_junk = with_preamble + "\nHope this helps!"
+        self.assertIsNone(handoff.decode_structured_handoff("", trailing_junk, **OK)[0])
+
+        # Multiple json fences must still be rejected.
+        two_fences = "Note:\n```json\n" + json.dumps(final()) + "\n```\n```json\n" + json.dumps(blocked) + "\n```"
+        self.assertIsNone(handoff.decode_structured_handoff("", two_fences, **OK)[0])
+
+        # Truncated trailing json fence must fail as malformed_structured_handoff.
+        truncated_fence = "Summary:\n```json\n{\"status\":\"done\",\"sum\n```"
+        bad_payload, _, bad_reason = handoff.decode_structured_handoff("", truncated_fence, **OK)
+        self.assertIsNone(bad_payload)
+        self.assertEqual(bad_reason, "malformed_structured_handoff")
+
+        # Duplicate keys inside trailing json fence must still be rejected.
+        dup_key_fence = "Note:\n```json\n" + json.dumps(final())[:-1] + ',"status":"done"}\n```'
+        self.assertIsNone(handoff.decode_structured_handoff("", dup_key_fence, **OK)[0])
+
+        # Non-json code fence before trailing json fence must be rejected.
+        prior_code_fence = (
+            "Snippet:\n```python\nprint('hi')\n```\n\n"
+            "```json\n" + json.dumps(blocked) + "\n```"
+        )
+        self.assertIsNone(handoff.decode_structured_handoff("", prior_code_fence, **OK)[0])
+
     def review(self, raw="", last="", *, target_changed=False, **overrides):
         result = handoff.decode_native_review(raw, last, target=TARGET, target_changed=target_changed, **(OK | overrides))
         self.assertEqual(result["kind"], "review")

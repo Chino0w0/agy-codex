@@ -38,6 +38,7 @@ from codex_app_server_client import (
     AppServerPool,
     _env_secret_values,
     redact_diagnostic_text,
+    windows_no_window_popen_kwargs,
 )
 
 __all__ = ["BrokerSingletonLock", "GroupControlLedger", "RuntimeBroker",
@@ -2036,7 +2037,7 @@ def start_or_connect_broker(data_dir: Path | str, *, enable_ui: bool = False) ->
     if client is not None:
         return client
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--serve", str(root)]
-    isolation = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+    isolation = (windows_no_window_popen_kwargs(new_process_group=True)
                  if os.name == "nt" else {"start_new_session": True})
     child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              close_fds=True, **isolation)

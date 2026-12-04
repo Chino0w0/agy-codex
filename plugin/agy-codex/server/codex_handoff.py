@@ -43,14 +43,34 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _json_object(text: str) -> dict[str, Any] | None:
-    if fenced := _JSON_FENCE.fullmatch(text):
-        text = fenced[1]
+def _parse_strict_json_dict(raw: str) -> dict[str, Any] | None:
     try:
-        obj = json.loads(text, object_pairs_hook=_unique_object, parse_constant=codex_catalog._reject_json_constant)
+        obj = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=codex_catalog._reject_json_constant)
     except (ValueError, RecursionError):
         return None
     return obj if isinstance(obj, dict) else None
+
+
+def _extract_json_object(text: str, *, allow_trailing_fence: bool = False) -> tuple[dict[str, Any] | None, bool, bool]:
+    """Parse exact JSON or full fenced JSON; optionally allow a unique trailing ```json fence after preamble."""
+    if fenced := _JSON_FENCE.fullmatch(text):
+        obj = _parse_strict_json_dict(fenced[1])
+        return obj, False, obj is None
+    if (obj := _parse_strict_json_dict(text)) is not None:
+        return obj, False, False
+    if allow_trailing_fence:
+        matches = list(_JSON_FENCE.finditer(text))
+        if len(matches) == 1 and matches[0].end() == len(text) and "```" not in text[:matches[0].start()]:
+            obj = _parse_strict_json_dict(matches[0].group(1))
+            if obj is not None:
+                return obj, True, False
+            return None, False, True
+    return None, False, False
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    obj, _, _ = _extract_json_object(text, allow_trailing_fence=False)
+    return obj
 
 
 def _texts(raw_output: str, last_agent_message: str) -> Iterator[str]:
@@ -144,8 +164,19 @@ def decode_structured_handoff(
     if cancelled:
         return None, [], "cancelled"
     texts = list(_texts(raw_output, last_agent_message))
-    raw_payload = next((obj for text in texts if (obj := _json_object(text)) is not None), None)
+    raw_payload: dict[str, Any] | None = None
+    extracted_from_preamble = False
+    saw_malformed_fence = False
+    for text in texts:
+        obj, used_trailing, malformed = _extract_json_object(text, allow_trailing_fence=True)
+        saw_malformed_fence |= malformed
+        if obj is not None:
+            raw_payload = obj
+            extracted_from_preamble = used_trailing
+            break
     compat_warnings: list[str] = []
+    if extracted_from_preamble:
+        compat_warnings.append("Extracted trailing fenced JSON handoff object after preamble text.")
     payload: dict[str, Any] | None = None
     if raw_payload is not None:
         payload = dict(raw_payload)
@@ -161,7 +192,7 @@ def decode_structured_handoff(
     if payload is None:
         reason = "missing_structured_handoff"
         warning = "Model did not return a complete structured handoff object."
-        if any(text.startswith(("{", "[", "```")) for text in texts):
+        if saw_malformed_fence or any(text.startswith(("{", "[", "```")) for text in texts):
             reason = "malformed_structured_handoff"
     elif any(key not in payload for key in _HANDOFF_KEYS):
         reason, warning = "incomplete_structured_handoff", "Structured handoff is missing required fields."

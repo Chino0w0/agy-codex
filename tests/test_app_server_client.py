@@ -461,6 +461,221 @@ class AppServerClientTests(unittest.TestCase):
         finally:
             client.close()
 
+    @unittest.skipUnless(os.name == "nt", "Windows console suppression flags")
+    def test_windows_popen_uses_create_no_window_and_hidden_startupinfo(self):
+        from unittest import mock
+        captured: dict[str, object] = {}
+        real_popen = subprocess.Popen
+
+        def spy_popen(*args, **kwargs):
+            captured.update(kwargs)
+            return real_popen(*args, **kwargs)
+
+        with mock.patch("codex_app_server_client.subprocess.Popen", side_effect=spy_popen):
+            client = self.client()
+            try:
+                self.assertTrue(client.initialize()["ok"])
+            finally:
+                client.close()
+
+        flags = int(captured.get("creationflags") or 0)
+        self.assertTrue(flags & subprocess.CREATE_NO_WINDOW, f"missing CREATE_NO_WINDOW in {flags:#x}")
+        self.assertFalse(flags & subprocess.DETACHED_PROCESS, f"unexpected DETACHED_PROCESS in {flags:#x}")
+        si = captured.get("startupinfo")
+        self.assertIsNotNone(si)
+        self.assertTrue(si.dwFlags & subprocess.STARTF_USESHOWWINDOW)
+        self.assertEqual(si.wShowWindow, subprocess.SW_HIDE)
+
+    def test_secret_free_config_forwards_windows_and_sandbox_workspace_write_allowlist(self):
+        import tomllib
+        resolved = {
+            "effective": {"model": "axon/deepseek-flash", "provider": "custom"},
+            "base_cfg": {
+                "allow_login_shell": True,
+                "windows": {
+                    "sandbox": "unelevated",
+                    "sandbox_private_desktop": True,
+                    "secret_key": "SHOULD_NOT_APPEAR",
+                },
+                "sandbox_workspace_write": {
+                    "network_access": False,
+                    "exclude_tmpdir_env_var": True,
+                    "exclude_slash_tmp": False,
+                    "writable_roots": ["C:/Windows", "/etc"],
+                },
+            },
+            "worker_cfg": {
+                "sandbox_workspace_write": {
+                    "exclude_slash_tmp": True,
+                }
+            },
+        }
+        toml, _, policy_a = build_secret_free_app_server_config(resolved, sandbox_mode="workspace-write")
+        parsed = tomllib.loads(toml)
+        self.assertIs(parsed["allow_login_shell"], True)
+        self.assertEqual(parsed["windows"], {"sandbox": "unelevated", "sandbox_private_desktop": True})
+        self.assertEqual(
+            parsed["sandbox_workspace_write"],
+            {"network_access": False, "exclude_tmpdir_env_var": True, "exclude_slash_tmp": True},
+        )
+        self.assertNotIn("SHOULD_NOT_APPEAR", toml)
+        self.assertNotIn("writable_roots", toml)
+
+        # Invalid/unsafe windows.sandbox values must be rejected/ignored.
+        bad = {
+            "effective": {"model": "gpt-test", "provider": "custom"},
+            "base_cfg": {
+                "windows": {"sandbox": "danger-full-access"},
+                "sandbox_workspace_write": {"network_access": "yes", "writable_roots": ["/"]},
+            },
+        }
+        bad_toml, _, policy_b = build_secret_free_app_server_config(bad, sandbox_mode="workspace-write")
+        bad_parsed = tomllib.loads(bad_toml)
+        self.assertNotIn("windows", bad_parsed)
+        self.assertNotIn("sandbox_workspace_write", bad_parsed)
+        self.assertNotEqual(policy_a, policy_b)
+
+        # Read-only mode keeps [windows] but does not emit [sandbox_workspace_write].
+        ro_toml, _, _ = build_secret_free_app_server_config(resolved, sandbox_mode="read-only")
+        ro_parsed = tomllib.loads(ro_toml)
+        self.assertEqual(ro_parsed["windows"], {"sandbox": "unelevated", "sandbox_private_desktop": True})
+        self.assertNotIn("sandbox_workspace_write", ro_parsed)
+
+    def test_secret_free_config_forwards_context_window_respecting_policy(self):
+        import tomllib
+        # 1. Catalog matched_model window applies even when switching away from base default model.
+        switched = {
+            "effective": {"model": "axon/deepseek-flash", "provider": "custom"},
+            "matched_model": {"slug": "axon/deepseek-flash", "context_window": 1000000},
+            "base_cfg": {"model": "axon/gpt-6.2-sol", "model_context_window": 922000, "model_auto_compact_token_limit": 800000},
+            "wb_cfg": {"mapping": {"context_window_policy": "same_model_only"}},
+        }
+        p1 = tomllib.loads(build_secret_free_app_server_config(switched, sandbox_mode="write")[0])
+        self.assertEqual(p1["model_context_window"], 1000000)
+        self.assertNotIn("model_auto_compact_token_limit", p1)
+
+        # 2. Same model inherits base_cfg model_context_window and model_auto_compact_token_limit.
+        same = {
+            "effective": {"model": "axon/gpt-6.2-sol", "provider": "custom"},
+            "base_cfg": {"model": "axon/gpt-6.2-sol", "model_context_window": 922000, "model_auto_compact_token_limit": 800000},
+            "wb_cfg": {"mapping": {"context_window_policy": "same_model_only"}},
+        }
+        p2 = tomllib.loads(build_secret_free_app_server_config(same, sandbox_mode="write")[0])
+        self.assertEqual(p2["model_context_window"], 922000)
+        self.assertEqual(p2["model_auto_compact_token_limit"], 800000)
+
+        # 3. always_forward forwards base_cfg window across different models; never_forward omits it.
+        always = {
+            "effective": {"model": "axon/other", "provider": "custom"},
+            "base_cfg": {"model": "axon/gpt-6.2-sol", "model_context_window": 512000},
+            "wb_cfg": {"mapping": {"context_window_policy": "always_forward"}},
+        }
+        self.assertEqual(tomllib.loads(build_secret_free_app_server_config(always, sandbox_mode="write")[0])["model_context_window"], 512000)
+
+        never = {
+            "effective": {"model": "axon/gpt-6.2-sol", "provider": "custom"},
+            "base_cfg": {"model": "axon/gpt-6.2-sol", "model_context_window": 512000},
+            "wb_cfg": {"mapping": {"context_window_policy": "never_forward"}},
+        }
+        self.assertNotIn("model_context_window", tomllib.loads(build_secret_free_app_server_config(never, sandbox_mode="write")[0]))
+
+        # 4. Non-positive or bool values must be ignored.
+        invalid_cw = {
+            "effective": {"model": "axon/gpt-6.2-sol", "provider": "custom"},
+            "matched_model": {"context_window": True},
+            "base_cfg": {"model": "axon/gpt-6.2-sol", "model_context_window": -10},
+        }
+        self.assertNotIn("model_context_window", tomllib.loads(build_secret_free_app_server_config(invalid_cw, sandbox_mode="write")[0]))
+
+    def test_real_codex_app_server_zero_network_custom_provider_and_sandbox_smoke(self):
+        """Real-binary zero-network smoke test: verifies generated config loads cleanly and keeps workspaceWrite."""
+        import codex_run
+        try:
+            codex_bin = codex_run.find_codex_bin()
+        except OSError:
+            self.skipTest("codex CLI not installed in this environment")
+        launcher = codex_run._codex_launcher(codex_bin)
+        if not codex_run.supports_app_server(codex_bin):
+            self.skipTest("installed codex CLI does not support app-server --stdio")
+
+        home = self.root / "real-cli-private-home"
+        ws = self.root / "real-cli-ws"
+        ws.mkdir(exist_ok=True)
+        resolved = {
+            "effective": {"model": "axon/deepseek-flash", "provider": "custom", "effort": "low"},
+            "matched_model": {"slug": "axon/deepseek-flash", "context_window": 1000000},
+            "base_cfg": {
+                "allow_login_shell": True,
+                "windows": {"sandbox": "unelevated"},
+                "sandbox_workspace_write": {"network_access": False},
+                "model_providers": {
+                    "custom": {
+                        "name": "Local Smoke Provider",
+                        "base_url": "http://127.0.0.1:9/v1",
+                        "wire_api": "responses",
+                        "env_key": "AGY_SMOKE_TEST_KEY",
+                        "requires_openai_auth": False,
+                    }
+                },
+            },
+            "env": {"AGY_SMOKE_TEST_KEY": "sk-smoke-zero-network"},
+        }
+        toml, child_env, _ = build_secret_free_app_server_config(resolved, sandbox_mode="workspace-write")
+        write_private_app_server_config(home, toml)
+        # Minimal allowlisted OS environment: explicitly exclude proxies and ambient credentials.
+        safe_keys = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA")
+        env = {k: v for k, v in os.environ.items() if k.upper() in safe_keys}
+        env.update(child_env)
+        env["CODEX_HOME"] = str(home)
+        env["NO_PROXY"] = "*"
+        client = AppServerClient([*launcher, "app-server", "--stdio"], cwd=ws, env=env)
+        try:
+            init_resp = client.initialize(timeout=10.0)
+            self.assertIsInstance(init_resp, dict)
+            write_thr = client.thread_start(
+                cwd=str(ws),
+                model="axon/deepseek-flash",
+                sandbox="workspace-write",
+                approval_policy="never",
+                ephemeral=True,
+                timeout=10.0,
+            )
+            self.assertTrue(write_thr.get("thread", {}).get("id"), write_thr)
+            self.assertEqual(write_thr.get("sandbox", {}).get("type"), "workspaceWrite", write_thr)
+
+            ro_thr = client.thread_start(
+                cwd=str(ws),
+                model="axon/deepseek-flash",
+                sandbox="read-only",
+                approval_policy="never",
+                ephemeral=True,
+                timeout=10.0,
+            )
+            self.assertTrue(ro_thr.get("thread", {}).get("id"), ro_thr)
+            self.assertEqual(ro_thr.get("sandbox", {}).get("type"), "readOnly", ro_thr)
+        finally:
+            client.close()
+
+    def test_windows_no_window_popen_kwargs_cross_platform(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import codex_app_server_client as asc
+        with mock.patch.object(asc.os, "name", "posix"):
+            self.assertEqual(asc.windows_no_window_popen_kwargs(), {})
+            self.assertEqual(asc.windows_no_window_popen_kwargs(new_process_group=True), {})
+        fake_sub = SimpleNamespace(
+            CREATE_NO_WINDOW=0x08000000,
+            CREATE_NEW_PROCESS_GROUP=0x00000200,
+            STARTF_USESHOWWINDOW=0x00000001,
+            SW_HIDE=0,
+            STARTUPINFO=lambda: SimpleNamespace(dwFlags=0, wShowWindow=1),
+        )
+        with mock.patch.object(asc.os, "name", "nt"), mock.patch.object(asc, "subprocess", fake_sub):
+            kw = asc.windows_no_window_popen_kwargs(new_process_group=True)
+            self.assertEqual(kw["creationflags"], 0x08000200)
+            self.assertEqual(kw["startupinfo"].dwFlags, 0x00000001)
+            self.assertEqual(kw["startupinfo"].wShowWindow, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
