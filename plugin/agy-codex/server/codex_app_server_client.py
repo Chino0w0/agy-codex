@@ -13,11 +13,12 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 
 _SECRET_WORDS = re.compile(r"(?:api[-_]?key|bearer|secret|password|authorization|cookie|credential|access[-_]?token|refresh[-_]?token|id[-_]?token|private[-_]?key|jwt)", re.I)
@@ -26,6 +27,65 @@ _SENSITIVE_QUERY_RE = re.compile(
     r"key|token|secret|password|passwd|credential|signature|oauth|verifier|(?:^|[-_])(?:sig|code|auth)(?:$|[-_])",
     re.I,
 )
+_ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])")
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.IGNORECASE,
+)
+_DIAG_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"']+")
+_DIAG_SECRET_FIELD_RE = re.compile(
+    r"(\b(?:[\w-]*[-_])?(?:api[-_]?key|_?auth(?:[-_]?token)?|token|password|passwd|secret|authorization)"
+    r"[\"']?\s*[:=]\s*)(?:(?:Bearer|Basic)\s+[^\s,;\"')]+|\"[^\"]*\"|'[^']*'|[^\s,;})]+)",
+    re.IGNORECASE,
+)
+_DIAG_SECRET_TOKEN_RE = re.compile(
+    r"\b(?:(?:Bearer|Basic)\s+[^\s,;\"')]+|(?:sk-(?:proj-|ant-|live-|test-)?|npm_|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA)[A-Za-z0-9_-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_url_for_diag(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    try:
+        parts = urlsplit(raw)
+        netloc = parts.netloc.rsplit("@", 1)[-1]
+        if "@" in parts.netloc:
+            netloc = "<redacted>@" + netloc
+        query = "<redacted>" if parts.query else ""
+        return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+    except ValueError:
+        return "<redacted>"
+
+
+def redact_diagnostic_text(text: str, extra_secrets: Sequence[str] = (), *, limit: int = 512) -> str:
+    """Clean control/NUL bytes and scrub high-confidence secrets and env secret values."""
+    if not isinstance(text, str):
+        return ""
+    cleaned = text.replace("\x00", "")
+    cleaned = _ANSI_RE.sub("", cleaned)
+    cleaned = _PEM_BLOCK_RE.sub("<redacted-private-key>", cleaned)
+    cleaned = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", " ", cleaned)
+    cleaned = _DIAG_URL_RE.sub(_redact_url_for_diag, cleaned)
+    cleaned = _DIAG_SECRET_FIELD_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _DIAG_SECRET_TOKEN_RE.sub("<redacted>", cleaned)
+    for secret in extra_secrets:
+        if isinstance(secret, str) and len(secret) >= 4:
+            cleaned = cleaned.replace(secret, "<redacted>")
+    cleaned = " ".join(cleaned.split())
+    if limit > 3 and len(cleaned) > limit:
+        return cleaned[: limit - 3] + "..."
+    return cleaned[:limit]
+
+
+def _env_secret_values(env: Mapping[str, str]) -> tuple[str, ...]:
+    secrets_list: list[str] = []
+    for key, val in env.items():
+        if not isinstance(key, str) or not isinstance(val, str) or len(val) < 4:
+            continue
+        if _SECRET_WORDS.search(key) or _SECRET_VALUE_WORDS.search(key):
+            secrets_list.append(val)
+    return tuple(dict.fromkeys(secrets_list))
 
 
 def _is_sensitive_query_key(key: str) -> bool:
@@ -174,18 +234,6 @@ def build_secret_free_app_server_config(
     ])
     if extra_instructions:
         lines.append(f"developer_instructions = {_toml_scalar(extra_instructions)}")
-    if base_url or wire_api or env_key or safe_query_params:
-        lines.append("")
-        lines.append(f"[model_providers.{_toml_key(provider or 'default')}]")
-        if base_url:
-            lines.append(f"base_url = {_toml_scalar(base_url)}")
-        if wire_api:
-            lines.append(f"wire_api = {_toml_scalar(wire_api)}")
-        if env_key:
-            lines.append(f"env_key = {_toml_scalar(env_key)}")
-        if safe_query_params:
-            lines.append("query_params = " + _toml_scalar({k: safe_query_params[k] for k in sorted(safe_query_params)}))
-
     headers = provider_cfg.get("http_headers")
     env_headers = provider_cfg.get("env_http_headers")
     header_refs: dict[str, str] = {}
@@ -204,8 +252,39 @@ def build_secret_free_app_server_config(
                 header_refs[header] = value
             else:
                 header_refs[header] = inject("HEADER_" + header, value)
-    if header_refs:
-        lines.append("env_http_headers = " + _toml_scalar({k: header_refs[k] for k in sorted(header_refs)}))
+
+    raw_requires_auth = provider_cfg.get("requires_openai_auth")
+    requires_openai_auth = raw_requires_auth if isinstance(raw_requires_auth, bool) else None
+    raw_supports_ws = provider_cfg.get("supports_websockets")
+    supports_websockets = raw_supports_ws if isinstance(raw_supports_ws, bool) else None
+    provider_name = _clean_text(provider_cfg.get("name")) or provider or "default"
+
+    if (
+        base_url
+        or wire_api
+        or env_key
+        or safe_query_params
+        or header_refs
+        or requires_openai_auth is not None
+        or supports_websockets is not None
+    ):
+        lines.append("")
+        lines.append(f"[model_providers.{_toml_key(provider or 'default')}]")
+        lines.append(f"name = {_toml_scalar(provider_name)}")
+        if base_url:
+            lines.append(f"base_url = {_toml_scalar(base_url)}")
+        if wire_api:
+            lines.append(f"wire_api = {_toml_scalar(wire_api)}")
+        if env_key:
+            lines.append(f"env_key = {_toml_scalar(env_key)}")
+        if requires_openai_auth is not None:
+            lines.append(f"requires_openai_auth = {_toml_scalar(requires_openai_auth)}")
+        if supports_websockets is not None:
+            lines.append(f"supports_websockets = {_toml_scalar(supports_websockets)}")
+        if safe_query_params:
+            lines.append("query_params = " + _toml_scalar({k: safe_query_params[k] for k in sorted(safe_query_params)}))
+        if header_refs:
+            lines.append("env_http_headers = " + _toml_scalar({k: header_refs[k] for k in sorted(header_refs)}))
 
     # Copy only non-secret names from shell policy. Values are injected into env.
     for source in (resolved_config.get("base_cfg"), resolved_config.get("worker_cfg"), resolved_config):
@@ -307,6 +386,9 @@ class AppServerClient:
         self.on_disconnect = on_disconnect
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
+        self._stderr_lock = threading.Lock()
+        self._stderr_tail: deque[str] = deque(maxlen=64)
+        self._env_secrets = _env_secret_values(self.env)
         self._pending: dict[int | str, _Pending] = {}
         self._next_id = 1
         self._closed = False
@@ -365,8 +447,16 @@ class AppServerClient:
             raise pending.error
         return pending.result or {}
 
-    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.7.3") -> dict[str, Any]:
-        return self.request("initialize", {"clientInfo": {"name": client_name, "version": client_version}, "capabilities": {"experimentalApi": False}})
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        self._send(message)
+
+    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.7.4") -> dict[str, Any]:
+        result = self.request("initialize", {"clientInfo": {"name": client_name, "version": client_version}, "capabilities": {"experimentalApi": False}})
+        self.notify("initialized")
+        return result
 
     @staticmethod
     def _optional(params: dict[str, Any], key: str, value: Any) -> None:
@@ -521,10 +611,18 @@ class AppServerClient:
         finally:
             self._mark_disconnected("eof")
 
+    def stderr_tail(self, limit: int = 32) -> list[str]:
+        with self._stderr_lock:
+            items = list(self._stderr_tail)
+        return items[-limit:] if limit > 0 else []
+
     def _drain_stderr(self) -> None:
         if self.process.stderr is not None:
-            for _ in self.process.stderr:
-                pass
+            for raw_line in self.process.stderr:
+                redacted = redact_diagnostic_text(raw_line, self._env_secrets, limit=512)
+                if redacted:
+                    with self._stderr_lock:
+                        self._stderr_tail.append(redacted)
 
     def _mark_disconnected(self, reason: str) -> None:
         with self._lock:
@@ -571,7 +669,7 @@ class AppServerClient:
 
 
 class AppServerPool:
-    def __init__(self, *, max_clients: int = 4, idle_timeout_sec: float = 300.0,
+    def __init__(self, *, max_clients: int = 5, idle_timeout_sec: float = 300.0,
                  client_factory: Callable[..., AppServerClient] = AppServerClient) -> None:
         if max_clients < 1:
             raise ValueError("max_clients must be positive")
@@ -619,7 +717,9 @@ class AppServerPool:
     def _client_alive(client: AppServerClient) -> bool:
         if getattr(client, "_closed", False) or getattr(client, "_disconnected", False):
             return False
-        proc = getattr(client, "_proc", None)
+        proc = getattr(client, "process", None)
+        if proc is None:
+            proc = getattr(client, "_proc", None)
         if proc is not None and callable(getattr(proc, "poll", None)):
             try:
                 if proc.poll() is not None:

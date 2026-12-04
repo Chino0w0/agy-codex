@@ -32,7 +32,13 @@ from typing import Any
 import codex_catalog
 import codex_handoff
 import codex_recovery
-from codex_app_server_client import AppServerClient, AppServerError, AppServerPool
+from codex_app_server_client import (
+    AppServerClient,
+    AppServerError,
+    AppServerPool,
+    _env_secret_values,
+    redact_diagnostic_text,
+)
 
 __all__ = ["BrokerSingletonLock", "GroupControlLedger", "RuntimeBroker",
            "RuntimeBrokerServer", "RuntimeBrokerClient", "start_or_connect_broker"]
@@ -440,18 +446,62 @@ class _Run:
     completing: bool = False
 
 
+def _configured_max_clients(data_dir: Path, fallback: int = 5) -> int:
+    try:
+        cfg = codex_catalog.load_workbench_config(data_dir)
+        raw = int((cfg.get("mapping") or {}).get("max_concurrent_runs", fallback))
+        return max(fallback, min(20, raw))
+    except Exception:
+        return fallback
+
+
+def _append_broker_log(run_dir: Path | None, lines: Sequence[str], *, secrets: Sequence[str] = ()) -> None:
+    if run_dir is None or not lines:
+        return
+    try:
+        safe_dir = _directory(Path(run_dir), create=True)
+        target = safe_dir / "codex.log"
+        if target.exists():
+            _regular(target)
+        elif target.is_symlink():
+            return
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        rendered = []
+        for entry in lines:
+            clean = redact_diagnostic_text(str(entry), secrets, limit=600)
+            if clean:
+                rendered.append(f"[{stamp}] {clean}\n")
+        if not rendered:
+            return
+        with target.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.writelines(rendered)
+    except (OSError, ValueError):
+        pass
+
+
+def _format_exc_diagnostic(exc: Exception, *, reason: str, secrets: Sequence[str] = ()) -> str:
+    code = getattr(exc, "code", None)
+    raw_msg = str(exc) if str(exc) else ""
+    msg = redact_diagnostic_text(raw_msg, secrets, limit=480)
+    prefix = f"{reason} (code={code})" if code is not None else reason
+    return redact_diagnostic_text(f"{prefix}: {msg}" if msg else prefix, secrets, limit=600)
+
+
 class RuntimeBroker:
     """Manage one active head per group, with independent transports between groups."""
 
     def __init__(self, data_dir: Path | str, *, client_factory: Callable[..., AppServerClient] = AppServerClient,
-                 pool: AppServerPool | None = None, question_timeout: float = 120.0) -> None:
+                 pool: AppServerPool | None = None, question_timeout: float = 120.0,
+                 max_clients: int | None = None) -> None:
         if not 0 < question_timeout < math.inf:
             raise ValueError("invalid question timeout")
         self.owner = BrokerSingletonLock(data_dir)
         if not self.owner.acquire():
             raise RuntimeError("broker already owned")
         self.data_dir = self.owner.data_dir
-        self.pool = pool if pool is not None else AppServerPool(client_factory=client_factory)
+        self._pool_owned = pool is None and max_clients is None
+        resolved_max = max_clients if max_clients is not None else _configured_max_clients(self.data_dir)
+        self.pool = pool if pool is not None else AppServerPool(max_clients=resolved_max, client_factory=client_factory)
         self._require_private_home = self.pool.client_factory is AppServerClient
         self.question_timeout = question_timeout
         self.ui_attached = False
@@ -531,7 +581,7 @@ class RuntimeBroker:
         )
         fields = ("run_id", "group_id", "thread_id", "turn_id", "status", "started_at", "finished_at", "reason_code")
         fields += ("result", "reverse_handoff", "handoff_failure_reason", "last_agent_message",
-                   "batch_seq", "staged_bytes")
+                   "diagnostic_output", "batch_seq", "staged_bytes")
         return {**{key: copy.deepcopy(record.get(key)) for key in fields}, "transport": run.transport,
                 "control_seq": group.control_seq, "recovery": recovery, "pending_questions": self._pending(run)}
 
@@ -625,6 +675,9 @@ class RuntimeBroker:
             self._notify()
             binding: dict[str, AppServerClient] = {}
             sent_start = False
+            env_secrets = _env_secret_values(launch_env)
+            if self._pool_owned:
+                self.pool.max_clients = max(self.pool.max_clients, _configured_max_clients(self.data_dir))
             try:
                 run.client = self.pool.get_or_create(
                     key, cmd=cmd, cwd=workdir, env=launch_env, lease=True,
@@ -676,6 +729,19 @@ class RuntimeBroker:
             except (AppServerError, OSError, ValueError, TypeError) as exc:
                 pending_complete = None
                 reason = self._app_reason(exc)
+                diag = _format_exc_diagnostic(exc, reason=reason, secrets=env_secrets)
+                stderr_lines: list[str] = []
+                if run.client is not None and callable(getattr(run.client, "stderr_tail", None)):
+                    stderr_lines = run.client.stderr_tail(16)
+                    if not stderr_lines:
+                        time.sleep(0.03)
+                        stderr_lines = run.client.stderr_tail(16)
+                _append_broker_log(
+                    run.run_dir,
+                    [f"[broker] start_managed_turn failed run={run_id}: {diag}",
+                     *(f"[app-server stderr] {line}" for line in stderr_lines)],
+                    secrets=env_secrets,
+                )
                 if sent_start and reason in ("delivery_unknown", "transport_lost", "timeout"):
                     recovered = None
                     if run.client is not None and self.pool._client_alive(run.client):
@@ -693,7 +759,7 @@ class RuntimeBroker:
                         self._arm_timeout(run)
                     else:
                         run.transport = "lost"
-                        self._save_run(group, run, reason_code="delivery_unknown")
+                        self._save_run(group, run, reason_code="delivery_unknown", diagnostic_output=diag)
                         if reason == "transport_lost" or run.client is None or not self.pool._client_alive(run.client):
                             self._release(run)
                         else:
@@ -703,7 +769,7 @@ class RuntimeBroker:
                             run.timeout_timer.daemon = True
                             run.timeout_timer.start()
                 else:
-                    self._save_run(group, run, status="error", reason_code=reason, finished_at=time.time())
+                    self._save_run(group, run, status="error", reason_code=reason, diagnostic_output=diag, finished_at=time.time())
                     self._release(run)
             if pending_complete is None:
                 return self._view(group, run)
@@ -810,8 +876,27 @@ class RuntimeBroker:
         elif status == "done":
             final = encoded[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore") or None
         self._close_questions(group, run, "question_expired", respond=run.transport == "attached")
+        turn_err = turn.get("error")
+        turn_err_msg = ""
+        if isinstance(turn_err, dict):
+            turn_err_msg = str(turn_err.get("message") or turn_err.get("error") or "")
+        elif isinstance(turn_err, str):
+            turn_err_msg = turn_err
+        diag_output = None
+        if status == "error":
+            if turn_err_msg:
+                diag_output = redact_diagnostic_text(turn_err_msg, limit=600)
+            elif reason:
+                preview = redact_diagnostic_text(last, limit=400) if last else ""
+                diag_output = f"{reason}: {preview}" if preview else reason
+        stderr_lines = (
+            run.client.stderr_tail(16)
+            if run.client is not None and callable(getattr(run.client, "stderr_tail", None))
+            else []
+        )
         return {
-            "status": status, "reason": reason, "final": final,
+            "status": status, "reason": reason, "final": final, "diagnostic_output": diag_output,
+            "stderr_lines": stderr_lines,
             "last_agent_message": encoded[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore"),
             "run_dir": run.run_dir, "cwd": run.cwd, "worktree": copy.deepcopy(run.worktree),
             "model_changed_files": list(final.get("changed_files", ())) if isinstance(final, dict) else [],
@@ -833,8 +918,16 @@ class RuntimeBroker:
     def _finish_complete(self, group: GroupControlLedger, run: _Run, prepared: Mapping[str, Any],
                          reverse: dict[str, Any] | None) -> None:
         run.completing = False
+        log_lines = [f"[broker] run={run.record['run_id']} status={prepared['status']}"
+                     + (f" reason={prepared['reason']}" if prepared.get("reason") else "")]
+        if prepared.get("diagnostic_output"):
+            log_lines.append(f"[broker] diagnostic: {prepared['diagnostic_output']}")
+        for line in prepared.get("stderr_lines") or ():
+            log_lines.append(f"[app-server stderr] {line}")
+        _append_broker_log(run.run_dir, log_lines)
         self._save_run(group, run, status=prepared["status"], reason_code=prepared["reason"],
                        finished_at=time.time(), result=prepared["final"],
+                       diagnostic_output=prepared.get("diagnostic_output") or run.record.get("diagnostic_output"),
                        last_agent_message=prepared["last_agent_message"],
                        handoff_failure_reason=prepared["reason"], reverse_handoff=reverse)
         self._release(run)

@@ -2,6 +2,29 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.7.4
+
+- **P0 — Custom Provider Broker `thread/start` Fix (`codex_app_server_client.py`)**:
+  - `build_secret_free_app_server_config()` now always writes required `model_providers.<id>.name` (falling back to `<provider>` or `"default"`) and forwards allowlisted boolean fields `requires_openai_auth` and `supports_websockets`, unblocking custom relay/provider Broker runs (`steer_codex_task`, `question_pending`, Broker `fork_from_run_id`) under `codex-cli 0.172.0+`.
+  - `AppServerClient.initialize()` now emits the JSON-RPC `initialized` notification after receiving the `initialize` response.
+- **P1 — Handoff Decoder Compatibility & `[SINGLE-PASS PRECHECK]` Parity (`codex_handoff.py`, `codex_catalog.py`, `profiles/worker.config.toml`)**:
+  - Expanded `_RISK_DICT_KEYS` (`conflict`, `decision_needed`, `decision`, `blocker`, `reason`, `problem`, `mismatch`) so `[SINGLE-PASS PRECHECK]` `blocked` / `partial` decision objects decode cleanly instead of being misclassified as `error`.
+  - Added warned normalization for non-schema-enforced gateway model outputs: `status="completed"` -> `"done"`, `remaining_risks` -> `risks`, optional missing `next_steps` -> `[]`, `verification` dict `result: "PASS..." / "FAIL..."` parsing, and string-only `verification` omission into warnings without fabricating `passed=true`.
+  - Added a Windows `.cmd`-safe (pipe-free) JSON schema key & status reminder to `DEFAULT_DEVELOPER_INSTRUCTIONS` / `NESTED_SUBAGENT_INSTRUCTIONS` and `profiles/worker.config.toml`, preserving legacy stock profile migration.
+- **P1 — Broker Diagnostics, `codex.log`, Pool Capacity & Process Liveness (`codex_app_server_client.py`, `runtime_broker.py`, `mcp_server.py`)**:
+  - Fixed `AppServerPool._client_alive()` to check `client.process.poll()` (instead of nonexistent `_proc`).
+  - Raised `AppServerPool` default `max_clients` from `4` to `5` and wired `RuntimeBroker` to honor `workbench-config.json` `mapping.max_concurrent_runs`.
+  - Added a bounded, secret-redacted stderr ring buffer on `AppServerClient`, persisted redacted RPC error codes/messages + stderr tails to `runs/<id>/codex.log` and `diagnostic_output`, and surfaced redacted broker failure details in `get_codex_task_status` / `wait_codex_task`.
+- **P2 — F2 `context_usage_pct` Private Rollout Backfill (`codex_telemetry.py`, `mcp_server.py`)**:
+  - Added private-`CODEX_HOME` rollout tail backfill (`event_msg/token_count.info.last_token_usage` and `model_context_window`) for `exec` runs (both low-frequency while running and on completion) and Broker `thread/tokenUsage/updated` merging without touching personal `~/.codex/sessions`.
+- **P2 — Reverse `diff.patch` Secret Redaction, Review Brief Findings & UTF-16LE Cleanup (`codex_handoff.py`, `mcp_server.py`)**:
+  - Added content-level secret redaction (`sk-...`, `Bearer`/`Basic`, JWTs, GitHub/npm/Slack/Google/AWS tokens, PEM private keys, credentialed URLs) before writing `artifacts/diff.patch`.
+  - Expanded `kind == "review"` (`review_target`) text briefs in `format_wait_or_status_brief` to render `verdict`, `target_changed`, and up to 10 `findings` with `path:line`.
+  - Cleaned WSL/Windows UTF-16LE `\x00` (and BOM `\ufffd`) artifacts before storing or formatting `recent_errors` and stderr tails.
+- **Proactive Delegation Guidance & Expanded General Subagent Routing (`rules/AGENTS.md`, `routing_hook.py`)**:
+  - Restored a concise, high-density proactive delegation rule in `AGENTS.md` and `SessionStart` injection (keeping total prompt length compact) so the main agent plans/verifies and proactively delegates coding, refactoring, debugging, code review, multi-file read-only research, and 2+ parallel tasks to `agy-codex` MCP instead of doing everything inline.
+  - Expanded `routing_hook.py` `_GENERAL_SUBAGENTS` to include Antigravity's built-in `self` and Superpowers coding/review subagents (`implementer-flash`, `implementer-pro`, `code-reviewer`, `spec-reviewer`, `final-reviewer`, `re-reviewer`), while continuing to fail open for unknown agents, built-in specialized passthrough agents, and user-configured `native_passthrough_subagents`.
+
 ## v1.7.3 (Bundled v1.7.1 + v1.7.2 + v1.7.3)
 
 - **v1.7.1 — Strict Handoff, Non-Blocking Collaboration, Immutable File Sharing & Native Git Review**:

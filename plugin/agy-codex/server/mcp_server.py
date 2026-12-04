@@ -103,7 +103,7 @@ def _pending_question(value: Any) -> dict[str, Any] | None:
 
 
 _LOG = logging.getLogger(__name__)
-SERVER_VERSION = "1.7.3"
+SERVER_VERSION = "1.7.4"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 
@@ -185,8 +185,116 @@ def _context_fields(window: Any, last_usage: Any) -> dict[str, Any]:
     }
 
 
+_UTF16_BOM_NUL_RE = re.compile(r"\ufffd+(?=[\x09\x0a\x0d\x20-\x7e]\x00)")
+
+
+def _clean_error_text(text: str) -> str:
+    """Clean WSL/Windows UTF-16LE NUL-interleaved stderr/output text before storing or formatting."""
+    if not isinstance(text, str):
+        return ""
+    if "\x00" not in text:
+        return text
+    cleaned = _UTF16_BOM_NUL_RE.sub("", text)
+    return cleaned.replace("\x00", "")
+
+
 def _usage_snapshot(usage: dict[str, Any]) -> dict[str, int]:
     return {key: _positive_int(usage.get(key)) or 0 for key in _USAGE_KEYS}
+
+
+def _normalize_broker_usage_dict(obj: Any) -> dict[str, int] | None:
+    if not isinstance(obj, dict):
+        return None
+    mapping = (
+        ("input_tokens", ("input_tokens", "inputTokens")),
+        ("cached_input_tokens", ("cached_input_tokens", "cachedInputTokens")),
+        ("output_tokens", ("output_tokens", "outputTokens")),
+        ("reasoning_output_tokens", ("reasoning_output_tokens", "reasoningOutputTokens")),
+        ("total_tokens", ("total_tokens", "totalTokens")),
+    )
+    out: dict[str, int] = {}
+    found_any = False
+    for target, keys in mapping:
+        for key in keys:
+            val = obj.get(key)
+            if type(val) is int and val >= 0:
+                out[target] = val
+                found_any = True
+                break
+        if target not in out and target != "total_tokens":
+            out[target] = 0
+    if not found_any:
+        return None
+    if "total_tokens" not in out:
+        out["total_tokens"] = out["input_tokens"] + out["output_tokens"]
+    return out
+
+
+_SESSION_UUID_RE = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def _find_private_rollout(runtime_codex_home: Path | None, session_id: str | None) -> Path | None:
+    """Locate a session rollout JSONL under a plugin-owned private CODEX_HOME without following links."""
+    if runtime_codex_home is None or not isinstance(session_id, str) or not _SESSION_UUID_RE.fullmatch(session_id.strip()):
+        return None
+    home = Path(runtime_codex_home)
+    sessions = home / "sessions"
+    if _data_path_is_link(home) or _data_path_is_link(sessions) or not sessions.is_dir():
+        return None
+    suffix = f"-{session_id.strip().lower()}.jsonl"
+
+    def scan_dir(folder: Path) -> Path | None:
+        if _data_path_is_link(folder) or not folder.is_dir():
+            return None
+        matches: list[Path] = []
+        try:
+            for entry in folder.iterdir():
+                name = entry.name.lower()
+                if not name.startswith("rollout-") or not name.endswith(suffix):
+                    continue
+                if _data_path_is_link(entry) or not entry.is_file():
+                    continue
+                matches.append(entry)
+        except OSError:
+            return None
+        if not matches:
+            return None
+        return max(matches, key=lambda p: p.stat().st_mtime_ns) if len(matches) > 1 else matches[0]
+
+    # Fast path: check today and yesterday UTC/local YYYY/MM/DD directories first.
+    now = time.time()
+    checked: set[tuple[int, int, int]] = set()
+    for offset in (0, -86400):
+        for tm in (time.gmtime(now + offset), time.localtime(now + offset)):
+            ymd = (tm.tm_year, tm.tm_mon, tm.tm_mday)
+            if ymd in checked:
+                continue
+            checked.add(ymd)
+            day_dir = sessions / f"{ymd[0]:04d}" / f"{ymd[1]:02d}" / f"{ymd[2]:02d}"
+            if found := scan_dir(day_dir):
+                return found
+
+    # Bounded fallback walk across sessions/ (max depth 4, never following symlinks/reparse points).
+    stack: list[tuple[Path, int]] = [(sessions, 0)]
+    best: tuple[int, Path] | None = None
+    while stack:
+        current, depth = stack.pop()
+        if found := scan_dir(current):
+            try:
+                mtime = found.stat().st_mtime_ns
+            except OSError:
+                mtime = 0
+            if best is None or mtime > best[0]:
+                best = (mtime, found)
+        if depth >= 4:
+            continue
+        try:
+            for child in current.iterdir():
+                if not _data_path_is_link(child) and child.is_dir():
+                    stack.append((child, depth + 1))
+        except OSError:
+            continue
+    return best[1] if best is not None else None
 
 
 def _run_health(status: str, last_activity_at: float, loop_reason: str | None,
@@ -438,11 +546,33 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
         for recent in (r.get("recent_errors") or [])[-2:]:
             out.append(f"  recent_error: {recent}")
 
-    res = r.get("result")
+    res = r.get("result") or r.get("review_result")
     if isinstance(res, dict):
+        if res.get("kind") == "review":
+            verdict = codex_catalog._clean_optional_str(res.get("verdict")) or "inconclusive"
+            changed_note = " | target_changed=true" if res.get("target_changed") is True else ""
+            out.append(f"  review: verdict={verdict}{changed_note}")
         summary_txt = codex_catalog._clean_optional_str(res.get("summary"))
         if summary_txt:
             out.append(f"  summary: {codex_run.truncate_text(summary_txt, 300)}")
+        if res.get("kind") == "review":
+            findings = [
+                f for f in (res.get("findings") if isinstance(res.get("findings"), list) else [])
+                if isinstance(f, dict)
+            ]
+            if findings:
+                out.append(f"  findings ({len(findings)}):")
+                for item in findings[:10]:
+                    msg = codex_run.truncate_text(str(item.get("message") or "").strip(), 200)
+                    path = codex_catalog._clean_optional_str(item.get("path"))
+                    line = item.get("line") if type(item.get("line")) is int and item.get("line") > 0 else None
+                    loc = f"{path}:{line}" if path and line else (path or "")
+                    if loc and msg:
+                        out.append(f"    - {loc}: {msg}")
+                    elif msg:
+                        out.append(f"    - {msg}")
+                if len(findings) > 10:
+                    out.append(f"    (+{len(findings) - 10} more findings)")
         changed = [str(p) for p in (res["changed_files"] if isinstance(res.get("changed_files"), list) else []) if str(p).strip()]
         if changed:
             shown = changed[:15]
@@ -648,6 +778,9 @@ class RunState:
     tokens_used: int | None = None
     context_window: int | None = None
     last_turn_usage: dict[str, int] | None = None
+    _stdout_last_turn_usage: bool = field(default=False, repr=False)
+    _last_rollout_probe_at: float = field(default=0.0, repr=False)
+    _rollout_path_cache: Path | None = field(default=None, repr=False)
     usage: dict[str, int] = field(
         default_factory=lambda: {
             "input_tokens": 0,
@@ -689,7 +822,7 @@ class RunState:
         return True
 
     def record_error(self, message: str) -> None:
-        compact = codex_run.truncate_text(message, 300)
+        compact = codex_run.truncate_text(_clean_error_text(message), 300)
         if compact:
             if compact in self.recent_errors:
                 self.recent_errors.remove(compact)
@@ -704,7 +837,8 @@ class RunState:
             self._failure_command, self._failure_fingerprint = "", ""
             self._failure_count = self._fingerprint_count = 0
             return
-        fingerprint = hashlib.sha256(" ".join(output.split()).encode("utf-8")).hexdigest()
+        clean_output = _clean_error_text(output)
+        fingerprint = hashlib.sha256(" ".join(clean_output.split()).encode("utf-8")).hexdigest()
         same_command = normalized == self._failure_command
         self._failure_count = self._failure_count + 1 if same_command else 1
         self._fingerprint_count = (
@@ -712,7 +846,7 @@ class RunState:
         )
         self._failure_command, self._failure_fingerprint = normalized, fingerprint
         label = codex_run.truncate_text(normalized, 80)
-        excerpt = codex_run.truncate_text(output, 180)
+        excerpt = codex_run.truncate_text(clean_output, 180)
         self.record_error(f"命令 {label!r} 退出码 {exit_code}" + (f": {excerpt}" if excerpt else ""))
         if self._fingerprint_count >= 4:
             self._loop_reason = f"检测到命令 {label!r} 连续 {self._fingerprint_count} 次相同报错循环"
@@ -951,6 +1085,7 @@ class RunManager:
             self.storage_error = str(exc)
         self._runs: dict[str, RunState] = {}
         self._summary_cache: dict[str, tuple[int, dict[str, Any]]] = {}
+        self._rollout_usage_cache: dict[str, Any] = {}
         self._last_prune_ts: float = 0.0
         self.last_private_home_prune: dict[str, Any] = {}
         self._lock = threading.Lock()
@@ -1088,12 +1223,48 @@ class RunManager:
             data["next_action"] = recovery.get("next_action", "wait")
         else:
             result = view.get("result")
+            diag = codex_catalog._clean_optional_str(view.get("diagnostic_output"))
             data.update(finished_at=view.get("finished_at"), result=result, reverse_handoff=view.get("reverse_handoff"),
                         exit_code=0 if status in ("done", "partial", "blocked") else None,
-                        error=(view.get("reason_code") or "Codex turn failed.") if status == "error" else None,
+                        error=(codex_run.truncate_text(diag, 400) if diag else (view.get("reason_code") or "Codex turn failed.")) if status == "error" else None,
+                        diagnostic_output=diag or data.get("diagnostic_output"),
                         handoff_failure_reason=view.get("handoff_failure_reason"))
             if isinstance(result, dict) and result.get("summary"):
                 data["work_digest"] = codex_run.truncate_text(result["summary"], 120)
+        token_usage = (telemetry.get("thread/tokenUsage/updated") or {}).get("tokenUsage")
+        if isinstance(token_usage, dict):
+            cw = _positive_int(token_usage.get("modelContextWindow")) or _positive_int(token_usage.get("model_context_window"))
+            if cw:
+                data["context_window"] = cw
+            last_u = _normalize_broker_usage_dict(token_usage.get("last") or token_usage.get("last_token_usage"))
+            if last_u and (last_u.get("input_tokens", 0) > 0 or last_u.get("total_tokens", 0) > 0):
+                data["last_turn_usage"] = last_u
+                data["last_turn_usage_source"] = "last_token_usage"
+                data.update(_context_fields(data.get("context_window"), last_u))
+            tot_u = _normalize_broker_usage_dict(token_usage.get("total") or token_usage.get("total_token_usage"))
+            if tot_u:
+                data["usage"] = {k: tot_u[k] for k in _USAGE_KEYS}
+                data["usage_source"] = "thread/tokenUsage/updated"
+                data["tokens_used"] = tot_u.get("total_tokens") or (tot_u["input_tokens"] + tot_u["output_tokens"])
+        if data.get("last_turn_usage") is None and data.get("codex_home_mode") == "private" and data.get("session_id"):
+            home_id = data.get("home_id") or "default"
+            try:
+                private_home = codex_catalog.get_private_codex_home_by_id(self.data_dir, str(home_id))
+                rollout = _find_private_rollout(private_home, str(data["session_id"]))
+                if rollout is not None:
+                    with self._cache_lock:
+                        if len(self._rollout_usage_cache) > 256:
+                            self._rollout_usage_cache.clear()
+                        rdata, _ = codex_telemetry.parse_rollout_tail(rollout, self._rollout_usage_cache)
+                    if rdata.get("model_context_window") and not data.get("context_window"):
+                        data["context_window"] = int(rdata["model_context_window"])
+                    last_u = _normalize_broker_usage_dict(rdata.get("last_token_usage"))
+                    if last_u and (last_u.get("input_tokens", 0) > 0 or last_u.get("total_tokens", 0) > 0):
+                        data["last_turn_usage"] = last_u
+                        data["last_turn_usage_source"] = "last_token_usage"
+                        data.update(_context_fields(data.get("context_window"), last_u))
+            except (OSError, ValueError):
+                pass
         return data
 
     def _summary_recovery(self, data, **kwargs):
@@ -2487,8 +2658,18 @@ class RunManager:
         while not self._broker_stop.is_set():
             with state.lock:
                 restored = self._broker_merge(state.to_summary_dict(), view=view)
-                for field in ("status", "session_id", "result", "exit_code", "error", "finished_at", "reverse_handoff", "handoff_failure_reason"):
+                for field in ("status", "session_id", "result", "exit_code", "error", "finished_at", "reverse_handoff", "handoff_failure_reason", "diagnostic_output"):
                     setattr(state, field, restored.get(field))
+                if restored.get("context_window"):
+                    state.context_window = restored["context_window"]
+                if isinstance(restored.get("last_turn_usage"), dict):
+                    state.last_turn_usage = dict(restored["last_turn_usage"])
+                if isinstance(restored.get("usage"), dict):
+                    state.usage = {k: int(restored["usage"].get(k) or 0) for k in _USAGE_KEYS}
+                    state.saw_usage = True
+                    state.usage_source = str(restored.get("usage_source") or "thread/tokenUsage/updated")
+                if restored.get("tokens_used") is not None:
+                    state.tokens_used = restored["tokens_used"]
                 if state.finished_at is not None:
                     state.duration_sec = round(max(0, state.finished_at - state.started_at), 2)
                 state.updated_at = time.time()
@@ -2719,7 +2900,7 @@ class RunManager:
     def _handle_worker_line(
         self, state: RunState, raw_line: str, stderr: bool, stderr_tail: deque[str]
     ) -> None:
-        stripped = raw_line.strip()
+        stripped = _clean_error_text(raw_line).strip()
         if stripped.startswith("{"):
             try:
                 event = json.loads(stripped)
@@ -2739,6 +2920,48 @@ class RunManager:
             elif "ERROR" in stripped or "fatal" in stripped.lower() or "warning:" in stripped.lower():
                 self._append_event(state, {"kind": "log", "text": stripped})
             self._persist_state(state)
+
+    def _backfill_usage_from_private_rollout(self, state: RunState, *, force: bool = False) -> bool:
+        """Backfill last_turn_usage and context_window from a plugin-owned private rollout JSONL."""
+        if state.codex_home_mode != "private" or not state.session_id or state.runtime_codex_home is None:
+            return False
+        now_mono = time.monotonic()
+        if not force and (now_mono - state._last_rollout_probe_at) < 3.0:
+            return False
+        state._last_rollout_probe_at = now_mono
+        try:
+            private_root = (self.data_dir / "codex_home").resolve()
+            runtime_home = Path(state.runtime_codex_home).resolve()
+            if not runtime_home.is_relative_to(private_root):
+                return False
+        except (OSError, ValueError):
+            return False
+        rollout = state._rollout_path_cache
+        if rollout is None or _data_path_is_link(rollout) or not rollout.is_file():
+            rollout = _find_private_rollout(runtime_home, state.session_id)
+            if rollout is None:
+                return False
+            state._rollout_path_cache = rollout
+        with self._cache_lock:
+            if len(self._rollout_usage_cache) > 256:
+                self._rollout_usage_cache.clear()
+            rdata, _ = codex_telemetry.parse_rollout_tail(rollout, self._rollout_usage_cache)
+        updated = False
+        cw = _positive_int(rdata.get("model_context_window"))
+        if cw and not state.context_window:
+            state.context_window = cw
+            updated = True
+        last = rdata.get("last_token_usage")
+        if isinstance(last, dict) and any(
+            type(last.get(k)) is int and last.get(k) > 0 for k in ("input_tokens", "total_tokens")
+        ):
+            snap = _usage_snapshot(last)
+            if type(total := last.get("total_tokens")) is int and total >= 0:
+                snap["total_tokens"] = total
+            if snap != state.last_turn_usage:
+                state.last_turn_usage = snap
+                updated = True
+        return updated
 
     def _finish_worker(
         self, state: RunState, proc: subprocess.Popen[str] | None, timeout: int, timed_out: bool,
@@ -2760,6 +2983,8 @@ class RunManager:
                 state.model = state.observed["model"]
             if not state.session_id and fallback.get("session_id"):
                 state.session_id = fallback["session_id"]
+            if state.last_turn_usage is None or not state._stdout_last_turn_usage:
+                self._backfill_usage_from_private_rollout(state, force=True)
             if state.saw_usage:
                 state.tokens_used = state.usage["input_tokens"] + state.usage["output_tokens"]
             elif state.tokens_used is None and not state.resume_session_id and fallback.get("tokens_used"):
@@ -2869,6 +3094,10 @@ class RunManager:
                     state.last_turn_usage = _usage_snapshot(last)
                     if type(total := last.get("total_tokens")) is int and total >= 0:
                         state.last_turn_usage["total_tokens"] = total
+                    state._stdout_last_turn_usage = True
+                    force_write = True
+            if not state._stdout_last_turn_usage and state.session_id and state.codex_home_mode == "private":
+                if self._backfill_usage_from_private_rollout(state, force=False):
                     force_write = True
             if isinstance(evt.get("model"), str) and evt["model"].strip():
                 state.observed["model"] = evt["model"].strip()

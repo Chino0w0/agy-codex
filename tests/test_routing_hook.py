@@ -92,11 +92,29 @@ class TestRoutingHook(unittest.TestCase):
         )
         self.assertEqual(research_res["decision"], "deny")
 
+        for subagent in (
+            "self",
+            "general",
+            "implementer-flash",
+            "implementer-pro",
+            "code-reviewer",
+            "spec-reviewer",
+            "final-reviewer",
+            "re-reviewer",
+        ):
+            with self.subTest(subagent=subagent):
+                sub_res = routing_hook.handle_pre_tool_use(
+                    self._subagent_payload(subagent), self.codex_home, self.data_dir
+                )
+                self.assertEqual(sub_res["decision"], "deny")
+                self.assertIn(f"`{subagent}`", sub_res["reason"])
+
         ss = routing_hook.handle_session_start({}, self.codex_home, self.data_dir)
         msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("默认路由已激活", msg)
         self.assertIn("gpt-5.4", msg)
         self.assertIn("max_concurrent_runs=5", msg)
+        self.assertIn("优先主动派给", msg)
         self.assertIn("codex-dispatch", msg)
         self.assertIn("codex-parallel-worktree", msg)
         self.assertIn("codex-second-opinion", msg)
@@ -129,13 +147,15 @@ class TestRoutingHook(unittest.TestCase):
             self.assertEqual(res, {"decision": "allow"}, msg=f"{native_only} should pass through")
 
         codex_catalog.save_workbench_config(
-            {"mapping": {"native_passthrough_subagents": ["browser", "custom-helper"]}},
+            {"mapping": {"native_passthrough_subagents": ["browser", "custom-helper", "self", "code-reviewer"]}},
             self.data_dir,
         )
-        custom_res = routing_hook.handle_pre_tool_use(
-            self._subagent_payload("custom-helper"), self.codex_home, self.data_dir
-        )
-        self.assertEqual(custom_res, {"decision": "allow"})
+        for allowed in ("custom-helper", "self", "code-reviewer"):
+            with self.subTest(allowed=allowed):
+                custom_res = routing_hook.handle_pre_tool_use(
+                    self._subagent_payload(allowed), self.codex_home, self.data_dir
+                )
+                self.assertEqual(custom_res, {"decision": "allow"})
 
     def test_5_explicit_user_native_override_allowed(self) -> None:
         for phrase in ("这个任务不用 Codex，直接用原生子代理", "please bypass codex for this step"):
@@ -199,6 +219,8 @@ class TestRoutingHook(unittest.TestCase):
             "intercept_native_subagents=true",
             "enabled=false",
             "`intercept_native_subagents=false` 且用户未指定 Codex",
+            "优先主动派给 `agy-codex` MCP",
+            "不要主 Agent 全程包办",
             "codex exec",
             "invoke_subagent",
             "codex-dispatch",

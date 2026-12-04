@@ -583,6 +583,75 @@ os._exit(75)
             self.assertEqual(len(got["last_agent_message"]), len(big_payload))
             self.assertLess(rb._MAX_IPC_BODY, len(big_payload))
 
+    def test_broker_default_pool_supports_five_concurrent_runs_and_respects_workbench_config(self):
+        broker = self.broker()
+        self.assertGreaterEqual(broker.pool.max_clients, 5)
+        for idx in range(1, 6):
+            res = self.start(broker, group=f"conc-group-{idx}", run=f"conc-run-{idx}")
+            self.assertEqual(res["status"], "running")
+
+        custom_data = self.root / "custom-cap-data"
+        custom_data.mkdir()
+        (custom_data / "workbench-config.json").write_text(
+            json.dumps({"mapping": {"max_concurrent_runs": 7}}), encoding="utf-8",
+        )
+        broker2 = RuntimeBroker(custom_data)
+        self.addCleanup(broker2.close)
+        self.assertGreaterEqual(broker2.pool.max_clients, 7)
+
+    def test_broker_rpc_error_writes_redacted_codex_log_and_diagnostic_output(self):
+        failing_server = r'''
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}) + "\n")
+        sys.stdout.flush()
+    elif method == "thread/start":
+        sys.stderr.write("stderr config failure sk-proj-LEAKTEST1234567890 detail=missing_name\n")
+        sys.stderr.flush()
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "error": {
+                "code": -32600,
+                "message": "failed to load configuration: model_providers.custom: provider name must not be empty (Bearer SECRET_TOKEN_ABC)",
+            },
+        }) + "\n")
+        sys.stdout.flush()
+'''
+        broker = self.broker()
+        run_dir = self.data / "runs" / "run-rpc-err"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        env = dict(self.env, CUSTOM_API_KEY="ENV_SECRET_DIAG_999")
+        res = broker.start_managed_turn(
+            "group-rpc-err",
+            run_id="run-rpc-err",
+            prompt="hello",
+            cwd=self.cwd,
+            run_dir=run_dir,
+            cmd=[sys.executable, "-u", "-c", failing_server],
+            env=env,
+        )
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["reason_code"], "rpc_error")
+        diag = res.get("diagnostic_output") or ""
+        self.assertIn("-32600", diag)
+        self.assertIn("provider name must not be empty", diag)
+        self.assertNotIn("SECRET_TOKEN_ABC", diag)
+        self.assertNotIn("sk-proj-LEAKTEST1234567890", diag)
+        log_path = run_dir / "codex.log"
+        self.assertTrue(log_path.is_file())
+        log_text = log_path.read_text(encoding="utf-8")
+        self.assertIn("-32600", log_text)
+        self.assertIn("provider name must not be empty", log_text)
+        self.assertIn("detail=missing_name", log_text)
+        self.assertNotIn("SECRET_TOKEN_ABC", log_text)
+        self.assertNotIn("sk-proj-LEAKTEST1234567890", log_text)
+        self.assertNotIn("ENV_SECRET_DIAG_999", log_text)
+
 
 if __name__ == "__main__":
     unittest.main()

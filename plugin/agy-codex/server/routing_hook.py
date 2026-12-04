@@ -35,12 +35,27 @@ BUILTIN_PASSTHROUGH_SUBAGENTS: frozenset[str] = frozenset(
     }
 )
 
-# 未知类型可能是用户安装的原生子代理，只有确认的通用类型才接管。
-_GENERAL_SUBAGENTS = frozenset({"general", "implementer", "research"})
+# 未知类型可能是用户安装的原生子代理，只有确认的通用编码/调研/审查类型才接管。
+_GENERAL_SUBAGENTS = frozenset(
+    {
+        "self",
+        "general",
+        "research",
+        "implementer",
+        "implementer-flash",
+        "implementer-pro",
+        "code-reviewer",
+        "spec-reviewer",
+        "final-reviewer",
+        "re-reviewer",
+    }
+)
 _ACCOUNT_DEFAULT_MODEL = "Codex 账号默认模型（实际身份以运行观测为准）"
+_DELEGATION_RULE = (
+    "主 Agent 抓规划验收；除极小改动或专有代理外，编码/重构/排障/审查/调研/并行优先主动派给 `agy-codex`，勿包办。"
+)
 _SKILL_POINTER = (
-    "调用任何 `agy-codex` 工具前，若当前上下文未加载对应 Skill，先读取 "
-    "`codex-dispatch`（单任务）/ `codex-parallel-worktree`（并行）/ `codex-second-opinion`（只读审查与会诊）。"
+    "未读对应 Skill 先读 `codex-dispatch`/`codex-parallel-worktree`/`codex-second-opinion`。"
 )
 
 _NATIVE_TARGET = r"(?:(?:(?:the\s+)?Antigravity\s+)?native\s+subagents?|invoke_subagent)\b"
@@ -190,8 +205,7 @@ def handle_session_start(
     default_model = resolved["effective"]["model"]
     if default_model:
         model_hint = (
-            f"default_model=`{default_model}`，max_concurrent_runs={max_conc}"
-            "（常规派发直接用，无需先调 `list_codex_models`）。"
+            f"default_model=`{default_model}`，max_concurrent_runs={max_conc}（直派，免先调 `list_codex_models`）。"
         )
     elif not resolved["models"]:
         model_hint = (
@@ -208,7 +222,7 @@ def handle_session_start(
                 "systemMessage": {
                     "systemMessage": (
                         "[Agy Codex 默认路由已激活] enabled=true, intercept_native_subagents=true；"
-                        + model_hint + _SKILL_POINTER
+                        + model_hint + _DELEGATION_RULE + _SKILL_POINTER
                     )
                 }
             }

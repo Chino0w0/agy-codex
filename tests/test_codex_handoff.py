@@ -38,7 +38,7 @@ class TestDecoders(unittest.TestCase):
         self.assertEqual(reason, "missing_structured_handoff")
 
     def test_missing_status_and_other_required_fields_rejected(self):
-        for key in final():
+        for key in ("status", "summary", "changed_files", "verification", "risks"):
             with self.subTest(key=key):
                 obj = final()
                 del obj[key]
@@ -98,6 +98,86 @@ class TestDecoders(unittest.TestCase):
         self.assertEqual(payload["verification"], [{"command": "unit", "passed": True, "notes": ""},
                                                     {"command": "lint", "passed": False, "notes": "exit_code=2"},
                                                     {"command": "pack", "passed": False, "notes": ""}])
+
+    def test_single_pass_precheck_blocked_decision_list_accepted(self):
+        obj = final(
+            "blocked",
+            summary="Read-only sandbox prevents modifying target.py; awaiting parent decision.",
+            risks=[
+                {
+                    "id": "R1",
+                    "file": "src/target.py",
+                    "conflict": "Task asks to edit src/target.py, but sandbox is read-only.",
+                    "decision_needed": "Confirm whether to re-dispatch in write mode.",
+                },
+                {"blocker": "Missing schema", "reason": "Contract doc not found."},
+            ],
+        )
+        payload, warnings, reason = handoff.decode_structured_handoff(json.dumps(obj), "", **OK)
+        self.assertIsNone(reason)
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["status"], "blocked")
+        self.assertEqual(len(payload["risks"]), 2)
+        self.assertIn("#R1", payload["risks"][0])
+        self.assertIn("src/target.py", payload["risks"][0])
+        self.assertIn("conflict:", payload["risks"][0])
+        self.assertIn("decision:", payload["risks"][0])
+        self.assertIn("Missing schema", payload["risks"][1])
+        self.assertTrue(warnings)
+
+    def test_gateway_compat_variants_normalized_with_warnings(self):
+        # Case A (20261203-185742-13984e): status="completed", omitted next_steps, string verification list.
+        case_a = {
+            "status": "completed",
+            "summary": "Wrote Markdown report with all 4 sections.",
+            "changed_files": ["debate.md"],
+            "verification": ["Verified all 4 headings present"],
+            "risks": [],
+        }
+        payload_a, warnings_a, reason_a = handoff.decode_structured_handoff(json.dumps(case_a), "", **OK)
+        self.assertIsNone(reason_a)
+        self.assertEqual(payload_a["status"], "done")
+        self.assertEqual(payload_a["next_steps"], [])
+        self.assertEqual(payload_a["verification"], [])
+        self.assertGreaterEqual(len(warnings_a), 3)
+
+        # Case B (20261203-191115-46e46d): remaining_risks alias, omitted next_steps, result: "PASS..." / "FAIL...".
+        case_b = {
+            "status": "partial",
+            "summary": "Implemented module with 4/4 unit tests passing.",
+            "changed_files": ["mod.py", "test_mod.py"],
+            "verification": [
+                {"command": "python -m unittest", "result": "PASS (4/4 tests passed)"},
+                {"command": "ruff check", "result": "FAIL: 1 lint warning"},
+            ],
+            "remaining_risks": ["Follow-up cleanup pending"],
+        }
+        payload_b, warnings_b, reason_b = handoff.decode_structured_handoff(json.dumps(case_b), "", **OK)
+        self.assertIsNone(reason_b)
+        self.assertEqual(payload_b["status"], "partial")
+        self.assertEqual(payload_b["risks"], ["Follow-up cleanup pending"])
+        self.assertEqual(payload_b["next_steps"], [])
+        self.assertEqual(
+            payload_b["verification"],
+            [
+                {"command": "python -m unittest", "passed": True, "notes": "PASS (4/4 tests passed)"},
+                {"command": "ruff check", "passed": False, "notes": "FAIL: 1 lint warning"},
+            ],
+        )
+        self.assertTrue(warnings_b)
+
+        # Duplicate risks + remaining_risks must still be rejected.
+        dup = {**final(), "remaining_risks": ["dup"]}
+        self.assertEqual(handoff.decode_structured_handoff(json.dumps(dup), "", **OK)[2],
+                         "invalid_structured_handoff")
+
+        # String-only verification never promotes to passed=True.
+        str_only, str_warnings, str_reason = handoff.decode_structured_handoff(
+            json.dumps(final(verification=["not run"])), "", **OK,
+        )
+        self.assertIsNone(str_reason)
+        self.assertEqual(str_only["verification"], [])
+        self.assertTrue(any("not run" in w for w in str_warnings))
 
     def review(self, raw="", last="", *, target_changed=False, **overrides):
         result = handoff.decode_native_review(raw, last, target=TARGET, target_changed=target_changed, **(OK | overrides))
@@ -394,7 +474,8 @@ class TestReverseHandoff(HandoffFilesystemCase):
             final(next_steps=[{"unexpected": 42}]),
             final(verification=[{}]),
             final(verification=[42]),
-            final(verification=["not run"]),
+            final(verification=[""]),
+            final(verification=[{"command": "uncertain"}]),
         ):
             with self.subTest(bad=bad):
                 payload, warnings, reason = handoff.decode_structured_handoff(json.dumps(bad), "", **OK)
@@ -405,6 +486,30 @@ class TestReverseHandoff(HandoffFilesystemCase):
             json.dumps({"status": "partial", "findings": []}), "", target=TARGET, **OK,
         )
         self.assertEqual(partial_review["verdict"], "inconclusive")
+
+    def test_reverse_handoff_redacts_in_file_credentials_in_diff_patch(self):
+        secret_content = "\n".join([
+            'API_KEY = "sk-proj-SYNTHETIC1234567890ABCDEF"',
+            'AUTH = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"',
+            'URL = "https://alice:supersecretpass@relay.example.invalid/v1"',
+            'SAFE_URL = "https://docs.example.invalid/guide"',
+            "-----BEGIN PRIVATE KEY-----",
+            "MIIEvgIBADANBgkqhkiG9w0SYNTHETICKEYBODY",
+            "-----END PRIVATE KEY-----",
+        ]) + "\n"
+        (self.work / "tracked.txt").write_text(secret_content, encoding="utf-8")
+        result = self.collect(self.work, {"path": str(self.work)})
+        self.assertEqual(result["source"], "observed_git")
+        patch = (self.run / result["artifact_ref"]).read_text(encoding="utf-8")
+        for secret in (
+            "sk-proj-SYNTHETIC1234567890ABCDEF",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "supersecretpass",
+            "MIIEvgIBADANBgkqhkiG9w0SYNTHETICKEYBODY",
+        ):
+            self.assertNotIn(secret, patch)
+        self.assertIn("<redacted>", patch)
+        self.assertIn("https://docs.example.invalid/guide", patch)
 
 
 if __name__ == "__main__":

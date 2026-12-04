@@ -323,6 +323,144 @@ class AppServerClientTests(unittest.TestCase):
         finally:
             pool.shutdown_all()
 
+    def test_secret_free_config_includes_provider_name_and_allowlisted_booleans(self):
+        import tomllib
+        resolved = {
+            "effective": {"model": "axon/deepseek-flash", "provider": "custom", "effort": "low"},
+            "base_cfg": {
+                "model_providers": {
+                    "custom": {
+                        "name": "Local LiteLLM",
+                        "base_url": "http://127.0.0.1:4002/v1",
+                        "wire_api": "responses",
+                        "env_key": "LITELLM_API_KEY",
+                        "requires_openai_auth": False,
+                        "supports_websockets": True,
+                    }
+                }
+            },
+        }
+        toml, _, _ = build_secret_free_app_server_config(resolved, sandbox_mode="workspace-write")
+        parsed = tomllib.loads(toml)
+        provider_tbl = parsed["model_providers"]["custom"]
+        self.assertEqual(provider_tbl["name"], "Local LiteLLM")
+        self.assertIs(provider_tbl["requires_openai_auth"], False)
+        self.assertIs(provider_tbl["supports_websockets"], True)
+
+        # Fallback provider name when name is omitted or blank; ignore non-boolean flags.
+        resolved_fallback = {
+            "effective": {"model": "gpt-test", "provider": "relay"},
+            "model_providers": {
+                "relay": {
+                    "name": "   ",
+                    "base_url": "https://relay.example.invalid/v1",
+                    "requires_openai_auth": "sk-not-a-bool",
+                    "supports_websockets": 1,
+                }
+            },
+        }
+        toml_fb, _, _ = build_secret_free_app_server_config(resolved_fallback, sandbox_mode="read-only")
+        parsed_fb = tomllib.loads(toml_fb)
+        self.assertEqual(parsed_fb["model_providers"]["relay"]["name"], "relay")
+        self.assertNotIn("requires_openai_auth", parsed_fb["model_providers"]["relay"])
+        self.assertNotIn("supports_websockets", parsed_fb["model_providers"]["relay"])
+
+        # Headers-only custom provider must still emit [model_providers.<id>] table with name.
+        resolved_hdr = {
+            "effective": {"model": "gpt-test", "provider": "hdr-only"},
+            "model_providers": {
+                "hdr-only": {
+                    "http_headers": {"X-Relay": "SYNTHETIC_HDR_SECRET"},
+                }
+            },
+        }
+        toml_hdr, hdr_env, _ = build_secret_free_app_server_config(resolved_hdr, sandbox_mode="read-only")
+        parsed_hdr = tomllib.loads(toml_hdr)
+        self.assertNotIn("SYNTHETIC_HDR_SECRET", toml_hdr)
+        self.assertIn("SYNTHETIC_HDR_SECRET", hdr_env.values())
+        self.assertEqual(parsed_hdr["model_providers"]["hdr-only"]["name"], "hdr-only")
+        self.assertIn("X-Relay", parsed_hdr["model_providers"]["hdr-only"]["env_http_headers"])
+
+    def test_initialize_sends_initialized_notification(self):
+        wire_log = self.root / "init_wire.jsonl"
+        recorder = self.root / "init_server.py"
+        recorder.write_text(textwrap.dedent("""\
+            import json, sys
+            from pathlib import Path
+            log = Path(sys.argv[1])
+            for line in sys.stdin:
+                msg = json.loads(line)
+                with log.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(msg) + "\\n")
+                if "id" in msg and msg.get("method") == "initialize":
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}}) + "\\n")
+                    sys.stdout.flush()
+                elif "id" in msg:
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}) + "\\n")
+                    sys.stdout.flush()
+        """), encoding="utf-8")
+        client = AppServerClient([sys.executable, str(recorder), str(wire_log)], cwd=self.root, env=self.env)
+        try:
+            self.assertTrue(client.initialize()["ok"])
+            # Synchronize with a follow-up request so the server has processed the preceding notification.
+            client.request("ping", {})
+            messages = [json.loads(line) for line in wire_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([m.get("method") for m in messages[:2]], ["initialize", "initialized"])
+            self.assertNotIn("id", messages[1])
+        finally:
+            client.close()
+
+    def test_pool_client_alive_checks_real_process_poll(self):
+        pool = AppServerPool(max_clients=2, idle_timeout_sec=60.0)
+        key = ("home-a", 1, "policy-a", "0.172.0", "thread-alive")
+        try:
+            first = pool.acquire(key, cmd=self.cmd, cwd=self.root, env=self.env)
+            first.process.terminate()
+            first.process.wait(timeout=3)
+            # Simulate checking liveness before the reader thread sets _disconnected.
+            first._disconnected = False
+            first._closed = False
+            self.assertFalse(AppServerPool._client_alive(first))
+            second = pool.acquire(key, cmd=self.cmd, cwd=self.root, env=self.env)
+            self.assertIsNot(first, second)
+        finally:
+            pool.shutdown_all()
+
+    def test_pool_default_max_clients_at_least_five(self):
+        pool = AppServerPool()
+        self.assertGreaterEqual(pool.max_clients, 5)
+
+    def test_stderr_ring_buffer_is_bounded_and_redacts_secrets(self):
+        noisy = self.root / "noisy_stderr.py"
+        noisy.write_text(textwrap.dedent("""\
+            import json, sys
+            for i in range(80):
+                sys.stderr.write(f"line-{i:02d} diag Bearer SECRET_BEARER_999 sk-proj-SYNTHETIC9999999999 ENV_SUPER_SECRET_XYZ https://user:pass@relay.invalid/v1?api_key=abc\\n")
+            sys.stderr.flush()
+            for line in sys.stdin:
+                msg = json.loads(line)
+                if "id" in msg:
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}}) + "\\n")
+                    sys.stdout.flush()
+        """), encoding="utf-8")
+        env = dict(self.env, CUSTOM_API_KEY="ENV_SUPER_SECRET_XYZ")
+        client = AppServerClient([sys.executable, str(noisy)], cwd=self.root, env=env)
+        try:
+            client.request("ping", {})
+            deadline = time.monotonic() + 2.0
+            while not any("line-79 diag" in line for line in client.stderr_tail(64)) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            lines = client.stderr_tail(64)
+            self.assertTrue(lines)
+            self.assertLessEqual(len(lines), 64)
+            joined = "\n".join(lines)
+            self.assertIn("line-79 diag", joined)
+            self.assertNotIn("line-00 diag", joined)
+            for secret in ("SECRET_BEARER_999", "sk-proj-SYNTHETIC9999999999", "ENV_SUPER_SECRET_XYZ", "user:pass", "api_key=abc"):
+                self.assertNotIn(secret, joined)
+        finally:
+            client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

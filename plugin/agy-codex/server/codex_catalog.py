@@ -121,11 +121,18 @@ NESTED_SUBAGENT_PREFIX = (
     "Keep the final JSON handoff concise (short summary, key file paths, compact verification notes) and finish writing it well before timeout."
 )
 
+_JSON_HANDOFF_REMINDER = (
+    "When returning structured JSON, output exact top-level keys "
+    "(status, summary, changed_files, verification, risks, next_steps) with status set to done, partial, or blocked, "
+    "string arrays for changed_files, risks, and next_steps, and {command, passed, notes} objects in verification."
+)
+
 DEFAULT_DEVELOPER_INSTRUCTIONS = (
     SUBAGENT_ROLE_PREFIX
     + " Do not ask interactive follow-up questions, and do not modify files outside the requested scope. "
     "Run concrete verification commands (tests, linters, or scripts) for every change when possible. "
-    "Report concise, factual results: changed file paths, exact verification commands and outcomes, and any remaining risks or blockers."
+    "Report concise, factual results: changed file paths, exact verification commands and outcomes, and any remaining risks or blockers. "
+    + _JSON_HANDOFF_REMINDER
 )
 
 NESTED_SUBAGENT_INSTRUCTIONS = (
@@ -133,7 +140,8 @@ NESTED_SUBAGENT_INSTRUCTIONS = (
     + " Execute the bounded task directly and thoroughly within the workspace. "
     "Do not ask interactive follow-up questions, and do not modify files outside the requested scope. "
     "Run concrete verification commands (tests, linters, or scripts) for every change when possible. "
-    "Report concise, factual results: changed file paths, exact verification commands and outcomes, and any remaining risks or blockers."
+    "Report concise, factual results: changed file paths, exact verification commands and outcomes, and any remaining risks or blockers. "
+    + _JSON_HANDOFF_REMINDER
 )
 
 
@@ -144,7 +152,8 @@ _LEGACY_HANDOFF_END = re.compile(
     r"Do not ask interactive follow-up questions, and do not modify files outside the requested scope\. "
     r"Run concrete verification commands \(tests, linters, or scripts\) for every change when possible\. "
     r"Report concise, factual results: changed file paths, exact verification commands and outcomes, "
-    r"and any remaining risks or blockers\.)?"
+    r"and any remaining risks or blockers\."
+    r"(?: " + re.escape(_JSON_HANDOFF_REMINDER) + r")?)?"
 )
 
 

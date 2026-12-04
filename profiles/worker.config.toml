@@ -50,7 +50,9 @@ JSON handoff concise (short summary, key file paths, compact verification notes)
 before timeout. Do not ask interactive follow-up questions, and do not modify files outside the requested
 scope. Run concrete verification commands (tests, linters, or scripts) for every change when possible.
 Report concise, factual results: changed file paths, exact verification commands and outcomes, and any
-remaining risks or blockers.
+remaining risks or blockers. When returning structured JSON, output exact top-level keys
+(status, summary, changed_files, verification, risks, next_steps) with status set to done, partial, or blocked,
+string arrays for changed_files, risks, and next_steps, and {command, passed, notes} objects in verification.
 """
 
 # --- Settings below apply when running in `--config-mode profile` (`codex exec -p worker`) ---

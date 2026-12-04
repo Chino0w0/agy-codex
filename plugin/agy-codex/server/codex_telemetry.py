@@ -172,21 +172,24 @@ def parse_rollout_tail(rollout_path: Path, cache: dict[str, Any]) -> tuple[dict[
                 continue
 
             if (
-                "total_token_usage" not in data
+                ("total_token_usage" not in data or "last_token_usage" not in data)
                 and etype == "event_msg"
                 and payload.get("type") == "token_count"
                 and isinstance(payload.get("info"), dict)
             ):
                 info = payload["info"]
-                tot = _extract_usage_dict(info.get("total_token_usage"))
-                last = _extract_usage_dict(info.get("last_token_usage"))
-                cw = info.get("model_context_window")
-                if tot is not None:
-                    data["total_token_usage"] = tot
-                if last is not None:
-                    data["last_token_usage"] = last
-                if isinstance(cw, (int, float)) and int(cw) > 0:
-                    data["model_context_window"] = int(cw)
+                if "total_token_usage" not in data:
+                    tot = _extract_usage_dict(info.get("total_token_usage"))
+                    if tot is not None:
+                        data["total_token_usage"] = tot
+                if "last_token_usage" not in data:
+                    last = _extract_usage_dict(info.get("last_token_usage"))
+                    if last is not None:
+                        data["last_token_usage"] = last
+                if "model_context_window" not in data:
+                    cw = info.get("model_context_window")
+                    if isinstance(cw, (int, float)) and int(cw) > 0:
+                        data["model_context_window"] = int(cw)
 
             if "model" not in data and etype == "turn_context":
                 if isinstance(payload.get("model"), str) and payload["model"].strip():

@@ -59,7 +59,12 @@ def _texts(raw_output: str, last_agent_message: str) -> Iterator[str]:
 
 _CHANGED_FILE_DICT_KEYS = ("path", "file")
 _NEXT_STEP_DICT_KEYS = ("step", "summary", "message", "title", "text", "description", "action")
-_RISK_DICT_KEYS = ("risk", "summary", "message", "title", "text", "description", "detail", "issue")
+_RISK_DICT_KEYS = (
+    "risk", "summary", "message", "title", "text", "description", "detail", "issue",
+    "conflict", "decision_needed", "decision", "blocker", "reason", "problem", "mismatch",
+)
+_VERIF_RESULT_PASS = re.compile(r"^(?:pass(?:ed)?|ok|success(?:ful|eded)?)(?:$|[\s:(\-/])", re.IGNORECASE)
+_VERIF_RESULT_FAIL = re.compile(r"^(?:fail(?:ed)?|error)(?:$|[\s:(\-/])", re.IGNORECASE)
 
 
 def _valid_handoff_list_item(key: str, item: Any) -> str | None:
@@ -84,12 +89,15 @@ def _valid_handoff_list_item(key: str, item: Any) -> str | None:
 
 def _verification(items: list[Any], warnings: list[str]) -> tuple[list[dict[str, Any]], bool]:
     checks = []
+    omitted_strings = 0
+    omitted_dicts = 0
     for item in items:
         if isinstance(item, str):
             command = item.strip()
             if not command:
                 return [], False
             warnings.append(f"Omitted unverified command string from verification: {codex_run.truncate_text(command, 80)}")
+            omitted_strings += 1
             continue
         if not isinstance(item, dict):
             return [], False
@@ -98,6 +106,8 @@ def _verification(items: list[Any], warnings: list[str]) -> tuple[list[dict[str,
             return [], False
         passed, code = item.get("passed"), item.get("exit_code")
         status = _text(item.get("status")).lower()
+        result_text = _text(item.get("result"))
+        result_note = ""
         if isinstance(passed, bool):
             pass
         elif _text(passed).lower() in ("true", "false"):
@@ -108,12 +118,21 @@ def _verification(items: list[Any], warnings: list[str]) -> tuple[list[dict[str,
             passed = True
         elif status in ("fail", "failed", "error"):
             passed = False
+        elif result_text and _VERIF_RESULT_PASS.match(result_text):
+            passed = True
+            result_note = result_text
+        elif result_text and _VERIF_RESULT_FAIL.match(result_text):
+            passed = False
+            result_note = result_text
         else:
             warnings.append(f"Omitted verification entry without explicit pass/fail: {codex_run.truncate_text(command, 80)}")
+            omitted_dicts += 1
             continue
-        notes = _text(item.get("notes")) or (f"exit_code={code}" if type(code) is int and code != 0 else "")
+        notes = _text(item.get("notes")) or result_note or (f"exit_code={code}" if type(code) is int and code != 0 else "")
         checks.append({"command": command, "passed": passed, "notes": notes})
     if items and not checks:
+        if omitted_strings > 0 and omitted_dicts == 0:
+            return [], True
         return [], False
     return checks, True
 
@@ -125,7 +144,20 @@ def decode_structured_handoff(
     if cancelled:
         return None, [], "cancelled"
     texts = list(_texts(raw_output, last_agent_message))
-    payload = next((obj for text in texts if (obj := _json_object(text)) is not None), None)
+    raw_payload = next((obj for text in texts if (obj := _json_object(text)) is not None), None)
+    compat_warnings: list[str] = []
+    payload: dict[str, Any] | None = None
+    if raw_payload is not None:
+        payload = dict(raw_payload)
+        if "risks" not in payload and "remaining_risks" in payload:
+            payload["risks"] = payload.pop("remaining_risks")
+            compat_warnings.append("Normalized handoff field 'remaining_risks' to 'risks'.")
+        if "next_steps" not in payload and all(key in payload for key in _HANDOFF_KEYS[:-1]):
+            payload["next_steps"] = []
+            compat_warnings.append("Defaulted missing optional handoff field 'next_steps' to [].")
+        if payload.get("status") == "completed":
+            payload["status"] = "done"
+            compat_warnings.append("Normalized handoff status 'completed' to 'done'.")
     if payload is None:
         reason = "missing_structured_handoff"
         warning = "Model did not return a complete structured handoff object."
@@ -142,7 +174,7 @@ def decode_structured_handoff(
     ):
         reason, warning = "invalid_structured_handoff", "Structured handoff has invalid status, summary, or fields."
     else:
-        warnings: list[str] = []
+        warnings: list[str] = list(compat_warnings)
         result: dict[str, Any] = {"status": payload["status"], "summary": _text(payload["summary"])}
         valid = True
         for key in _HANDOFF_KEYS[2:]:
@@ -164,7 +196,7 @@ def decode_structured_handoff(
                     break
                 result[key] = normalized
         if valid:
-            if result != payload and not warnings:
+            if result != raw_payload and not warnings:
                 warnings.append("Normalized model handoff fields.")
             return result, warnings, None
         reason, warning = "invalid_structured_handoff", "Structured handoff contains invalid nested field items."
@@ -487,6 +519,36 @@ def _untracked_note(root: Path, name: str) -> str:
 _MANIFEST_BYTE_LIMIT = 512 * 1024
 _STAT_BYTE_LIMIT = 16 * 1024
 _OBSERVED_FILES_LIMIT = 200
+_PATCH_PEM_RE = re.compile(
+    r"(?m)^([ +-]?)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?^[ +-]?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.DOTALL | re.IGNORECASE,
+)
+_PATCH_PEM_TRUNC_RE = re.compile(
+    r"(?m)^([ +-]?)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*\Z",
+    re.IGNORECASE,
+)
+_PATCH_CRED_URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@\"'<>:]+:[^\s/@\"'<>]+@)")
+_PATCH_BEARER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_PATCH_SECRET_TOKEN_RE = re.compile(
+    r"\b(?:sk-(?:proj-|ant-|live-|test-|or-v1-)[A-Za-z0-9_-]{6,}"
+    r"|sk-[A-Za-z0-9_-]{16,}"
+    r"|(?:gh[pousr]_|github_pat_|npm_)[A-Za-z0-9_]{12,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
+)
+
+
+def _redact_patch_text(text: str) -> str:
+    """Scrub high-confidence credentials from reverse diff patches without altering safe diffs."""
+    text = _PATCH_PEM_RE.sub(r"\1<redacted-private-key>", text)
+    if "PRIVATE KEY-----" in text.upper():
+        text = _PATCH_PEM_TRUNC_RE.sub(r"\1<redacted-private-key>", text)
+    text = _PATCH_CRED_URL_RE.sub(r"\1<redacted>@", text)
+    text = _PATCH_BEARER_RE.sub(r"\1 <redacted>", text)
+    text = _PATCH_SECRET_TOKEN_RE.sub("<redacted>", text)
+    return text
 
 
 def _is_sensitive_relpath(rel_path: str) -> bool:
@@ -596,7 +658,12 @@ def collect_reverse_handoff(
         overflow = True
     artifact_ref = "artifacts/diff.patch"
     artifact = _local_path(run_dir / artifact_ref, "Reverse handoff patch")
-    codex_catalog.atomic_write_text(artifact, patch_bytes[:_PATCH_LIMIT].decode("utf-8", errors="ignore"))
+    patch_text = _redact_patch_text(patch_bytes[:_PATCH_LIMIT].decode("utf-8", errors="ignore"))
+    encoded_patch = patch_text.encode("utf-8")
+    if len(encoded_patch) > _PATCH_LIMIT:
+        patch_text = encoded_patch[:_PATCH_LIMIT].decode("utf-8", errors="ignore")
+        overflow = True
+    codex_catalog.atomic_write_text(artifact, patch_text)
     result.update(source="observed_git", artifact_ref=artifact_ref, stats=stats[:4096],
                   truncated=overflow, observed_files=all_observed,
                   **({"omitted_sensitive_count": omitted_sensitive} if omitted_sensitive else {}))

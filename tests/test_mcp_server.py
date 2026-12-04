@@ -188,7 +188,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
     def test_protocol_and_visibility_separation(self) -> None:
         init = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-codex")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.3")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.4")
 
         tools_resp = self.server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
@@ -2335,6 +2335,142 @@ class TestMcpServerAndRunner(unittest.TestCase):
         }}})
         self.assertEqual((state.context_tokens, state.context_usage_pct), (80, 40.0))
 
+    def test_exec_run_backfills_context_usage_from_private_rollout(self) -> None:
+        session_uuid = "01a23b8d-8f28-7050-8f69-fa93c98b121e"
+        private_home, _ = mcp_server.codex_catalog.ensure_private_codex_home_with_receipt(self.data_dir, self.codex_home)
+        rollout_dir = private_home / "sessions" / "2026" / "12" / "04"
+        rollout_dir.mkdir(parents=True, exist_ok=True)
+        rollout = rollout_dir / f"rollout-2026-12-04T09-00-00-{session_uuid}.jsonl"
+        rollout.write_text(
+            "\n".join([
+                json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": None}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                    "model_context_window": 1000000,
+                    "last_token_usage": {"input_tokens": 50000, "cached_input_tokens": 10000, "output_tokens": 500, "total_tokens": 50500},
+                    "total_token_usage": {"input_tokens": 50000, "output_tokens": 500, "total_tokens": 50500},
+                }}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                    "model_context_window": 1000000,
+                    "last_token_usage": {"input_tokens": 125000, "cached_input_tokens": 110000, "output_tokens": 1200, "reasoning_output_tokens": 300, "total_tokens": 126200},
+                    "total_token_usage": {"input_tokens": 294868, "cached_input_tokens": 269500, "output_tokens": 3000, "total_tokens": 297868},
+                }}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": None}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        run_id = "rollout-backfill-exec"
+        folder = self.manager.runs_dir / run_id
+        folder.mkdir(parents=True, exist_ok=True)
+        state = self._test_state(run_id)
+        state.codex_home_mode = "private"
+        state.runtime_codex_home = private_home
+        state.output_file = str(folder / "output.json")
+        state.log_file = str(folder / "codex.log")
+        self.manager._persist_state(state, force=True)
+        handoff = json.dumps({
+            "status": "done", "summary": "Completed.", "changed_files": [], "verification": [],
+            "risks": [], "next_steps": [],
+        })
+        code = (
+            "import json, sys; from pathlib import Path; "
+            f"print(json.dumps({{'type': 'thread.started', 'thread_id': {session_uuid!r}}}), flush=True); "
+            "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 294868, 'cached_input_tokens': 269500, 'output_tokens': 3000}}), flush=True); "
+            f"Path({str(folder / 'output.json')!r}).write_text({handoff!r}, encoding='utf-8')"
+        )
+        self.manager._execute_worker(state, [sys.executable, "-c", code], folder / "codex.log", folder / "output.json", 30)
+        self.assertEqual(state.status, "done")
+        self.assertEqual(state.context_window, 1000000)
+        self.assertEqual(state.context_tokens, 125000)
+        self.assertEqual(state.context_usage_pct, 12.5)
+        self.assertIsNotNone(state.last_turn_usage)
+        disk = mcp_server.RunManager(self.data_dir, self.codex_home)._get_summary(run_id)
+        self.assertEqual(disk["last_turn_usage_source"], "last_token_usage")
+        self.assertEqual((disk["context_tokens"], disk["context_usage_pct"]), (125000, 12.5))
+
+        # Non-private modes must never read rollout files.
+        shared_state = self._test_state("rollout-no-shared")
+        shared_state.codex_home_mode = "shared"
+        shared_state.runtime_codex_home = private_home
+        shared_state.session_id = session_uuid
+        self.assertFalse(self.manager._backfill_usage_from_private_rollout(shared_state, force=True))
+        self.assertIsNone(shared_state.last_turn_usage)
+
+        # Broker telemetry tokenUsage should also populate context_usage_pct.
+        broker_summary = {
+            "run_id": "broker-usage-1", "backend": "broker", "status": "running", "context_window": None,
+            "last_turn_usage": None, "usage": None, "tokens_used": None,
+        }
+        merged = self.manager._broker_merge(broker_summary, view={
+            "run_id": "broker-usage-1", "status": "running", "thread_id": session_uuid, "turn_id": "t1",
+            "transport": "attached", "control_seq": 0, "recovery": {"can_steer_live": True, "next_action": "wait"},
+            "pending_questions": [],
+            "telemetry": {"thread/tokenUsage/updated": {"tokenUsage": {
+                "modelContextWindow": 500000,
+                "last": {"inputTokens": 50000, "cachedInputTokens": 20000, "outputTokens": 1000, "totalTokens": 51000},
+                "total": {"inputTokens": 150000, "cachedInputTokens": 80000, "outputTokens": 4000, "totalTokens": 154000},
+            }}},
+        })
+        self.assertEqual(merged["context_window"], 500000)
+        self.assertEqual(merged["context_tokens"], 50000)
+        self.assertEqual(merged["context_usage_pct"], 10.0)
+        self.assertEqual(merged["last_turn_usage_source"], "last_token_usage")
+        self.assertEqual(merged["tokens_used"], 154000)
+
+    def test_review_target_brief_expands_verdict_and_findings(self) -> None:
+        findings = [
+            {"path": "src/app.py", "line": 42, "message": "Null dereference on empty payload"},
+            {"path": "src/util.py", "message": "Missing error handling"},
+            {"message": "General style issue"},
+        ] + [{"path": f"src/f{i}.py", "line": i + 1, "message": f"Finding #{i}"} for i in range(4, 13)]
+        payload = {
+            "run_id": "rev-brief-1",
+            "status": "done",
+            "duration_sec": 3.2,
+            "result": {
+                "kind": "review",
+                "target": {"kind": "uncommitted"},
+                "verdict": "findings",
+                "target_changed": True,
+                "summary": "Review reported findings.",
+                "findings": findings,
+            },
+        }
+        brief = mcp_server.format_wait_or_status_brief(payload, is_wait=True)
+        self.assertIn("verdict=findings", brief)
+        self.assertIn("target_changed=true", brief)
+        self.assertIn("findings (12):", brief)
+        self.assertIn("src/app.py:42: Null dereference on empty payload", brief)
+        self.assertIn("src/util.py: Missing error handling", brief)
+        self.assertIn("General style issue", brief)
+        self.assertIn("(+2 more findings)", brief)
+        self.assertNotIn("Finding #12", brief)
+
+    def test_recent_errors_cleans_wsl_utf16le_nul_bytes(self) -> None:
+        from collections import deque
+        raw_msg = "Bash/Service/CreateInstance/E_ACCESSDENIED"
+        garbled = "\ufffd\ufffd" + "".join(ch + "\x00" for ch in (raw_msg + "\r\n"))
+        state = self._test_state("wsl-utf16le")
+        state.record_error(garbled)
+        self.assertEqual(len(state.recent_errors), 1)
+        self.assertNotIn("\x00", state.recent_errors[0])
+        self.assertIn(raw_msg, state.recent_errors[0])
+        self.assertNotIn("\ufffd", state.recent_errors[0])
+
+        state2 = self._test_state("wsl-utf16le-cmd")
+        state2.record_command_outcome("bash -lc ls", 1, garbled)
+        self.assertTrue(state2.recent_errors)
+        self.assertNotIn("\x00", state2.recent_errors[-1])
+        self.assertIn(raw_msg, state2.recent_errors[-1])
+
+        state3 = self._test_state("wsl-utf16le-stderr")
+        stderr_tail: deque[str] = deque(maxlen=12)
+        self.manager._handle_worker_line(state3, garbled, True, stderr_tail)
+        self.assertTrue(stderr_tail)
+        self.assertNotIn("\x00", stderr_tail[-1])
+        self.assertIn(raw_msg, stderr_tail[-1])
+        self.assertTrue(state3.recent_errors)
+        self.assertIn(raw_msg, state3.recent_errors[-1])
+
     def test_round2_reconcile_preserves_legacy_events_and_respects_live_owner_pid(self) -> None:
         dead_cli = subprocess.Popen([sys.executable, "-c", "pass"])
         dead_cli.wait(timeout=5)
@@ -2898,7 +3034,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
             for name in ("open_codex_panel", "list_runs", "get_workbench_config", "get_update_status"):
                 with self.subTest(name=name):
                     payload = self._runtime_tool(name)
-                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.3", "a" * 40))
+                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.4", "a" * 40))
                     self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("2.0.0", "b" * 40))
 
     def test_actual_mcp_access_override_changes_frozen_policy_without_plaintext(self) -> None:

@@ -1328,6 +1328,10 @@ catalog.save_workbench_config(json.loads(sys.argv[3]), data_dir)
                     self.assertNotIn("immediately return", actual)
                     self.assertIn('`status: "blocked"`', actual)
                     self.assertIn('`status: "partial"`', actual)
+                    for req_key in ("status", "summary", "changed_files", "verification", "risks", "next_steps"):
+                        self.assertIn(req_key, actual)
+                    self.assertIn("done, partial, or blocked", actual)
+                    self.assertNotIn("|", actual)
                 for text in (stock, legacy, codex_catalog.NESTED_SUBAGENT_INSTRUCTIONS,
                              '[SUBAGENT ROLE DECLARATION] immediately return `blocked`.'):
                     actual = codex_catalog.build_worker_developer_instructions(
