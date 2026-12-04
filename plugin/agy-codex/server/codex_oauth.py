@@ -265,7 +265,7 @@ def _verify(job: _Job, launcher: list[str], env: dict[str, str]) -> bool:
     client = AppServerClient([*launcher, "-c", 'cli_auth_credentials_store="file"', "app-server", "--stdio"],
                              cwd=job.home, env=env)
     try:
-        client.request("initialize", {"clientInfo": {"name": "agy-codex-oauth", "version": "1.7.5"}}, timeout=10)
+        client.request("initialize", {"clientInfo": {"name": "agy-codex-oauth", "version": "1.7.6"}}, timeout=10)
         client._send({"jsonrpc": "2.0", "method": "initialized"})
         account = client.request("account/read", {"refreshToken": False}, timeout=10).get("account")
         return isinstance(account, dict) and account.get("type") == "chatgpt"

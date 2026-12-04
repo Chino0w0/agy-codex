@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
 import re
 import subprocess
 import tempfile
@@ -19,7 +20,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
-
 
 _SECRET_WORDS = re.compile(r"(?:api[-_]?key|bearer|secret|password|authorization|cookie|credential|access[-_]?token|refresh[-_]?token|id[-_]?token|private[-_]?key|jwt)", re.I)
 _SECRET_VALUE_WORDS = re.compile(r"(?:^|[-_])(?:token|key|secret|password|credential|authorization|cookie)$", re.I)
@@ -34,7 +34,7 @@ _PEM_BLOCK_RE = re.compile(
 )
 _DIAG_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"']+")
 _DIAG_SECRET_FIELD_RE = re.compile(
-    r"(\b(?:[\w-]*[-_])?(?:api[-_]?key|_?auth(?:[-_]?token)?|token|password|passwd|secret|authorization)"
+    r"(\b[\w-]*(?:api[-_]?key|access[-_]?key|auth(?:[-_]?token)?|token|password|passwd|secret|authorization|cookie|credential|private[-_]?key|jwt|reply[-_]?token)[\w-]*"
     r"[\"']?\s*[:=]\s*)(?:(?:Bearer|Basic)\s+[^\s,;\"')]+|\"[^\"]*\"|'[^']*'|[^\s,;})]+)",
     re.IGNORECASE,
 )
@@ -265,6 +265,8 @@ def build_secret_free_app_server_config(
 ) -> tuple[str, dict[str, str], str]:
     """Build a small allowlisted TOML and return secrets for child-process env injection."""
     effective = resolved_config.get("effective") if isinstance(resolved_config.get("effective"), Mapping) else resolved_config
+    base_cfg = resolved_config.get("base_cfg") if isinstance(resolved_config.get("base_cfg"), Mapping) else {}
+    worker_cfg = resolved_config.get("worker_cfg") if isinstance(resolved_config.get("worker_cfg"), Mapping) else {}
     provider = _clean_text(effective.get("provider") or effective.get("model_provider") or resolved_config.get("model_provider"))
     provider_cfg = _provider_config(resolved_config, provider)
     env_sources = _environment_sources(resolved_config)
@@ -319,6 +321,19 @@ def build_secret_free_app_server_config(
         resolved_config, sandbox_mode=sandbox_mode,
     )
     model_context_window, auto_compact_limit = _extract_context_window_config(resolved_config, model)
+    catalog_path = None
+    catalog_candidates = [resolved_config.get("catalog_path")]
+    for source in (worker_cfg, base_cfg):
+        if isinstance(source, Mapping):
+            catalog_candidates.append(source.get("model_catalog_json"))
+    for raw_path in catalog_candidates:
+        if not isinstance(raw_path, (str, Path)) or not str(raw_path).strip():
+            continue
+        candidate = Path(raw_path).expanduser()
+        if candidate.suffix.lower() != ".json" or not candidate.is_file() or _is_reparse_or_link(candidate):
+            continue
+        catalog_path = candidate
+        break
     lines: list[str] = []
     if model:
         lines.append(f"model = {_toml_scalar(model)}")
@@ -330,6 +345,8 @@ def build_secret_free_app_server_config(
         lines.append(f"model_context_window = {_toml_scalar(model_context_window)}")
     if auto_compact_limit is not None:
         lines.append(f"model_auto_compact_token_limit = {_toml_scalar(auto_compact_limit)}")
+    if catalog_path is not None:
+        lines.append(f"model_catalog_json = {_toml_scalar(str(catalog_path))}")
     if allow_login_shell is not None:
         lines.append(f"allow_login_shell = {_toml_scalar(allow_login_shell)}")
     lines.extend([
@@ -521,6 +538,9 @@ class AppServerClient:
             raise AppServerError("could not start app-server", reason_code="spawn_failed") from exc
         self._reader = threading.Thread(target=self._read_stdout, name="agy-codex-app-server-reader", daemon=True)
         self._stderr_reader = threading.Thread(target=self._drain_stderr, name="agy-codex-app-server-stderr", daemon=True)
+        self._notif_queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+        self._notif_worker = threading.Thread(target=self._drain_notifications, name="agy-codex-app-server-notify", daemon=True)
+        self._notif_worker.start()
         self._reader.start()
         self._stderr_reader.start()
 
@@ -568,7 +588,7 @@ class AppServerClient:
             message["params"] = params
         self._send(message)
 
-    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.7.5", *, timeout: float = 30.0) -> dict[str, Any]:
+    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.7.6", *, timeout: float = 30.0) -> dict[str, Any]:
         result = self.request(
             "initialize",
             {"clientInfo": {"name": client_name, "version": client_version}, "capabilities": {"experimentalApi": False}},
@@ -666,7 +686,20 @@ class AppServerClient:
             params["diff"] = self.turn_diff_snapshots[key]
         self.notification_snapshots[actual_method] = dict(params)
         if self.on_notification:
-            threading.Thread(target=self.on_notification, args=(actual_method, dict(params)), name="agy-codex-notification", daemon=True).start()
+            self._notif_queue.put((actual_method, dict(params)))
+
+    def _drain_notifications(self) -> None:
+        while True:
+            item = self._notif_queue.get()
+            if item is None:
+                return
+            method, params = item
+            cb = self.on_notification
+            if cb is not None:
+                try:
+                    cb(method, params)
+                except Exception:
+                    pass
 
     def _dispatch_server_request(self, message: dict[str, Any]) -> None:
         rpc_id = message.get("id")
@@ -777,6 +810,9 @@ class AppServerClient:
         self._mark_disconnected("closed")
         if self._reader.is_alive():
             self._reader.join(timeout=max(0.0, timeout))
+        self._notif_queue.put(None)
+        if self._notif_worker.is_alive():
+            self._notif_worker.join(timeout=max(0.0, timeout))
         if self._stderr_reader.is_alive():
             self._stderr_reader.join(timeout=max(0.0, timeout))
         for stream in (self.process.stdout, self.process.stderr):

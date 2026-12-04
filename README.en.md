@@ -4,7 +4,7 @@
 
 # Agy Codex
 
-**Let Antigravity (Neon) orchestrate GPT and other models in your local Codex CLI (v1.7.5)**
+**Let Antigravity (Neon) orchestrate GPT and other models in your local Codex CLI (v1.7.6)**
 
 [简体中文](README.md) | [English](README.en.md) | [Changelog](CHANGELOG.md) | [Agent Install Guide](docs/INSTALL_AGENT.md)
 

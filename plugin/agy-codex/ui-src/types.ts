@@ -129,6 +129,9 @@ export interface ControlEvent {
   reason_code?: string | null;
   summary?: string;
   ts?: number;
+  run_id?: string | null;
+  turn_id?: string | null;
+  prompt_preview?: string | null;
 }
 
 export interface PrivateOAuthState {
@@ -172,6 +175,9 @@ export interface RunSnapshot extends RunLifecycle, RunMetrics {
   active_turn_id?: string | null;
   control_seq?: number;
   control_events?: ControlEvent[];
+  steer_count?: number;
+  task_prompt?: string | null;
+  context_files?: string[];
   transport_state?: "attached" | "reconciling" | "lost" | null;
   pending_question?: PendingQuestion | null;
   live_diff_preview?: string | null;
@@ -311,6 +317,13 @@ export interface RuntimeVersion {
   server_commit?: string | null;
   disk_version?: string | null;
   disk_commit?: string | null;
+  broker_version_mismatch?: {
+    running_version?: string | null;
+    running_commit?: string | null;
+    expected_version?: string | null;
+    expected_commit?: string | null;
+    active_runs?: number;
+  } | null;
 }
 
 export interface PrivatePersistence {

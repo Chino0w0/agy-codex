@@ -18,6 +18,7 @@ from codex_app_server_client import (  # noqa: E402
     AppServerError,
     AppServerPool,
     build_secret_free_app_server_config,
+    redact_diagnostic_text,
     write_private_app_server_config,
 )
 
@@ -215,6 +216,25 @@ class AppServerClientTests(unittest.TestCase):
         self.assertEqual(items[0], {"type":"text", "text":"prompt"})
         self.assertEqual(items[1]["type"], "text")
         self.assertEqual(items[2], {"type":"localImage", "path":"/tmp/a.png", "detail":"auto"})
+
+    def test_diagnostic_redaction_covers_compound_secret_fields_and_reply_token(self):
+        text = "AWS_SECRET_ACCESS_KEY=aws-secret AZURE_API_KEY_PRIMARY=azure-secret DB_PASSWORD_PROD=db-secret reply_token=reply-secret"
+        clean = redact_diagnostic_text(text)
+        self.assertNotIn("aws-secret", clean)
+        self.assertNotIn("azure-secret", clean)
+        self.assertNotIn("db-secret", clean)
+        self.assertNotIn("reply-secret", clean)
+        self.assertEqual(clean.count("<redacted>"), 4)
+
+    def test_secret_free_config_forwards_verified_model_catalog_path(self):
+        catalog = self.root / "models.json"
+        catalog.write_text("{}", encoding="utf-8")
+        toml, _, _ = build_secret_free_app_server_config(
+            {"effective": {"provider": "relay"}, "catalog_path": str(catalog)},
+            sandbox_mode="read-only",
+        )
+        import tomllib
+        self.assertEqual(tomllib.loads(toml)["model_catalog_json"], str(catalog))
 
     def test_pool_isolation_and_idle_eviction(self):
         pool = AppServerPool(max_clients=2, idle_timeout_sec=0.1)

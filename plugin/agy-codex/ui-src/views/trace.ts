@@ -42,6 +42,8 @@ export interface TraceViewState {
   traceExpandedOverrides: Map<string, boolean>;
   promptExpandedIds: Set<string>;
   provenanceExpandedIds: Set<string>;
+  controlEventsCollapsedIds: Set<string>;
+  expandedControlPreviewKeys: Set<string>;
   followupDrafts: Map<string, FollowupDraft>;
   retrySending: boolean;
   destroyFromList: boolean;
@@ -222,17 +224,20 @@ export function renderPersistenceBadge(run: RunSnapshot, group?: ThreadGroupSumm
 function renderReverseHandoff(run: RunSnapshot): string {
   const handoff = run.reverse_handoff;
   if (!handoff) return "";
+  if (run.mode === "read-only" && !(handoff.observed_files?.length) && !handoff.artifact_ref) return "";
   let content: string;
   if (handoff.source === "observed_git") {
-    content = `<strong>Git 实测改动</strong><span>${handoff.observed_files?.length ?? 0} 个文件</span>
+    const observedCount = handoff.observed_files?.length ?? 0;
+    content = `<strong>${observedCount === 0 && !handoff.artifact_ref ? "Git 实测无文件改动" : "Git 实测改动"}</strong>${observedCount === 0 && !handoff.artifact_ref ? "" : `<span>${observedCount} 个文件</span>`}
       ${handoff.stats ? `<span class="reverse-handoff-stats">${escapeHtml(handoff.stats.trim().replace(/\s+/g, " "))}</span>` : ""}
       ${handoff.artifact_ref ? `<code class="artifact-ref">${escapeHtml(handoff.artifact_ref)}</code>` : ""}
       ${handoff.truncated ? '<span class="badge badge-warn">已截断</span>' : ""}`;
   } else if (handoff.source === "model_reported") {
     content = `<strong>模型自报改动</strong><span>${handoff.model_reported_files?.length ?? 0} 个文件</span>`;
   } else {
-    content = "<strong>未采集改动观测</strong>";
+    content = run.mode === "write" ? "<strong>非独立 Worktree 写任务</strong><span class=\"reverse-handoff-stats\">（未生成独立 diff 补丁）</span>" : "";
   }
+  if (!content) return "";
   return `<div class="reverse-handoff-bar" aria-label="改动观测">${content}</div>`;
 }
 
@@ -275,28 +280,52 @@ function safeTurnNumber(raw: unknown, fallback: number): number {
 
 function renderTurnStrip(group: ThreadGroupSummary | null | undefined, activeRunId: string, readOnly: boolean): string {
   if (!group || group.runs.length <= 1) return "";
-  return `<nav class="turn-strip custom-scroll" aria-label="查看对话轮次">${group.runs.map((turn, index) => {
+  return `<div class="turn-strip-bar"><nav class="turn-strip custom-scroll" aria-label="查看对话轮次">${group.runs.map((turn, index) => {
     const active = turn.run_id === activeRunId;
+    const steerCount = typeof turn.steer_count === "number" ? turn.steer_count : (turn.control_events ?? []).filter((event) => event.kind === "steer" && event.disposition === "accepted").length;
     return `<button type="button" class="turn-pill${active ? " is-active" : ""}" ${readOnly ? "data-hselect" : "data-select-turn"}="${escapeHtml(turn.run_id)}" aria-current="${active ? "true" : "false"}">
       <span class="${statusDotClass(turn.status)}" role="img" aria-label="${escapeHtml(getRunStatusMeta(turn.status).label)}"></span>
-      第 ${escapeHtml(String(safeTurnNumber(turn.turn_index, index + 1)))} 轮${turn.retry_of_run_id ? "<small>重试</small>" : ""}${turn.run_id === group.head_run_id ? "<small>最新</small>" : ""}
+      第 ${escapeHtml(String(safeTurnNumber(turn.turn_index, index + 1)))} 轮${steerCount > 0 ? `<small class="turn-steer-tag">+${steerCount} 插话</small>` : ""}${turn.retry_of_run_id ? "<small>重试</small>" : ""}${turn.run_id === group.head_run_id ? "<small>最新</small>" : ""}
     </button>`;
-  }).join("")}</nav>`;
+  }).join("")}</nav><span class="turn-continuity-hint" title="复用同一 Codex 线程 session_id 与工作树，上下文连续继承">同线程上下文连续</span></div>`;
 }
 
-export function renderLifecycleActions(run: RunSnapshot, group: ThreadGroupSummary | null | undefined, st: TraceViewState, quick = false): string {
+function renderPinAction(run: RunSnapshot, group: ThreadGroupSummary | null | undefined, st: TraceViewState): string {
   if (run.expired) return "";
   const rawId = group?.head_run_id ?? run.run_id;
   const id = escapeHtml(rawId);
   const pinned = group?.pinned ?? run.pinned;
   const disabled = st.lifecycleBusy ? " disabled" : "";
+  return `<button type="button" class="btn btn-sm" data-pin-run="${id}" data-pin-next="${pinned ? 0 : 1}"${disabled}>${pinned ? "取消归档" : "归档保留"}</button>`;
+}
+
+function renderDestroyAction(run: RunSnapshot, group: ThreadGroupSummary | null | undefined, st: TraceViewState, quick = false): { button: string; confirm: string } {
+  if (run.expired) return { button: "", confirm: "" };
+  const rawId = group?.head_run_id ?? run.run_id;
+  const id = escapeHtml(rawId);
+  const disabled = st.lifecycleBusy ? " disabled" : "";
   const running = group ? groupRunning(group) : run.status === "running";
-  const destroy = running ? "" : st.pendingDestroyRunId === rawId && st.destroyFromList === quick ? `<div class="trace-action-note banner-warn" role="group" aria-label="确认销毁">
+  if (running) return { button: "", confirm: "" };
+  if (st.pendingDestroyRunId === rawId && st.destroyFromList === quick) {
+    return {
+      button: "",
+      confirm: `<div class="trace-action-note banner-warn" role="group" aria-label="确认销毁">
     <span>将删除该会话的磁盘日志与私有会话文件，统计数据会保留。</span>
     <button type="button" class="btn btn-sm btn-danger" data-confirm-destroy-run="${id}"${disabled}>确认销毁</button>
     <button type="button" class="btn btn-sm btn-ghost" data-cancel-destroy-run="${id}"${disabled}>取消</button>
-  </div>` : `<button type="button" class="btn btn-sm btn-danger" data-destroy-run="${id}" data-destroy-from-list="${quick}"${disabled}>${quick ? "销毁" : "立即销毁"}</button>`;
-  return `<button type="button" class="btn btn-sm" data-pin-run="${id}" data-pin-next="${pinned ? 0 : 1}"${disabled}>${pinned ? "取消归档" : "归档保留"}</button>${destroy}`;
+  </div>`,
+    };
+  }
+  return {
+    button: `<button type="button" class="btn btn-sm ${quick ? "btn-danger" : "btn-danger-ghost"}" data-destroy-run="${id}" data-destroy-from-list="${quick}"${disabled}>${quick ? "销毁" : "立即销毁"}</button>`,
+    confirm: "",
+  };
+}
+
+export function renderLifecycleActions(run: RunSnapshot, group: ThreadGroupSummary | null | undefined, st: TraceViewState, quick = false): string {
+  const pin = renderPinAction(run, group, st);
+  const destroy = renderDestroyAction(run, group, st, quick);
+  return `${pin}${destroy.confirm || destroy.button}`;
 }
 
 export function renderMetricStrip(run: RunSnapshot, group?: ThreadGroupSummary | null): string {
@@ -336,18 +365,37 @@ export function renderMetricStrip(run: RunSnapshot, group?: ThreadGroupSummary |
       <small>${cache}${groupTokens != null ? ` | 累计 ${compact(groupTokens)}` : ""}</small>
     </div>
     <div class="metric-cell"><span>工作时长</span><strong${running ? ` id="metric-elapsed-timer" data-started-at="${started}"` : ""}>${current == null ? "--" : formatDuration(current)}</strong>
-      <small>${multi ? `第 ${safeTurnNumber(run.turn_index, 1)} 轮${cumulative != null ? ` | <span${running ? ` data-metric-duration-base="${cumulative}"` : ""}>累计 ${formatDuration(cumulative + (running ? current ?? 0 : 0))}</span>` : ""}` : running ? "运行中" : "本轮耗时"}</small>
+      <small>${multi ? `第 ${safeTurnNumber(run.turn_index, 1)} 轮${typeof run.completed_commands === "number" && run.completed_commands > 0 ? ` | ${run.completed_commands} 条命令` : ""}${cumulative != null ? ` | <span${running ? ` data-metric-duration-base="${cumulative}"` : ""}>累计 ${formatDuration(cumulative + (running ? current ?? 0 : 0))}</span>` : ""}` : `${running ? "运行中" : "本轮耗时"}${typeof run.completed_commands === "number" && run.completed_commands > 0 ? ` | ${run.completed_commands} 条命令` : ""}`}</small>
     </div>
   </div>`;
 }
 
-function renderControlEvents(run: RunSnapshot): string {
+function renderControlEvents(run: RunSnapshot, st: TraceViewState): string {
   const events = run.control_events ?? [];
   if (!events.length) return "";
-  const actor = (value: string) => value === "user" ? "用户" : value === "agent" ? "主 Agent" : value;
+  const collapsed = st.controlEventsCollapsedIds.has(run.run_id);
+  const actor = (value: string) => value === "user" ? "用户" : value === "agent" ? "主 Agent" : value === "broker" ? "系统" : value;
   const disposition = (value: string) => value === "accepted" ? "已送达" : value === "rejected" ? "已拒绝" : "状态未知";
   const cls = (value: string) => value === "accepted" ? "badge-ok" : value === "rejected" ? "badge-err" : "badge-warn";
-  return `<section class="control-events" aria-label="控制事件"><div class="handoff-section-label">控制事件</div>${events.slice(-8).map((event) => `<div class="control-event"><span class="badge badge-info">${escapeHtml(actor(event.actor))}</span><span>${escapeHtml(event.summary || event.kind)}</span><span class="badge ${cls(event.disposition)}">${disposition(event.disposition)}</span>${event.reason_code ? `<code>${escapeHtml(event.reason_code)}</code>` : ""}</div>`).join("")}</section>`;
+  const actions: Record<string, string> = { steer: "盘中插话", question_pending: "盘中提问", question_answer: "提问应答", interrupt: "中止", question_expired: "提问超时", question_disconnected: "提问断连" };
+  const time = (ts?: number) => ts == null ? "" : new Date(ts * 1000).toLocaleTimeString("zh-CN", { hour12: false });
+  const body = collapsed ? "" : events.map((event) => {
+    const key = `${run.run_id}:${event.seq}`;
+    const tsText = time(event.ts);
+    const tsHtml = tsText ? `<time class="control-event-time tabular-nums">${escapeHtml(tsText)}</time>` : "";
+    const preview = event.prompt_preview || "";
+    const expanded = st.expandedControlPreviewKeys.has(key);
+    const previewHtml = preview ? `<div class="control-event-preview-wrap"><div class="control-event-preview${expanded ? " is-expanded" : ""}">${escapeHtml(preview)}</div>${preview.length > 120 ? `<button type="button" class="link-btn control-preview-toggle" data-toggle-control-preview="${escapeHtml(key)}">${expanded ? "收起" : "展开"}</button>` : ""}</div>` : "";
+    return `<div class="control-event-item"><div class="control-event-meta">${tsHtml}<span class="badge badge-info">${escapeHtml(actor(event.actor))}</span><span>${escapeHtml(actions[event.kind] || event.kind)}</span><span class="badge ${cls(event.disposition)}">${disposition(event.disposition)}</span>${event.reason_code ? `<code>${escapeHtml(event.reason_code)}</code>` : ""}</div>${previewHtml}</div>`;
+  }).join("");
+  return `<section class="control-events" aria-label="轮内插话与控制记录"><div class="control-events-head"><span class="handoff-section-label">轮内插话与控制记录 (${events.length})</span><button type="button" class="link-btn" data-toggle-control-events="${escapeHtml(run.run_id)}">${collapsed ? "展开" : "收起"}</button></div>${body}</section>`;
+}
+
+function cleanTaskPrompt(run: RunSnapshot): string {
+  const prompt = run.task_prompt || run.prompt || run.prompt_preview || "";
+  const marker = "\n\n[TASK]\n";
+  if ((prompt.startsWith("[READ-FIRST CONTEXT FILES]") || prompt.startsWith("[ACCEPTANCE CRITERIA]") || prompt.startsWith("[NON-GOALS & BOUNDARIES]")) && prompt.includes(marker)) return prompt.slice(prompt.indexOf(marker) + marker.length).trim();
+  return prompt.trim();
 }
 
 function formatPlanPreview(plan: RunSnapshot["live_plan_preview"]): string {
@@ -477,24 +525,28 @@ export function renderTraceView(
     : "";
 
   const ctxBarHtml = `<div class="trace-ctx-bar">
-    <div class="trace-ctx-row">
-      <div class="trace-ctx-left">
+    <div class="trace-ctx-row trace-ctx-primary">
+      <div class="trace-ctx-primary-left">
         <span class="${statusDotClass(run.status)}" aria-hidden="true"></span>
         ${run.status !== "running" ? `<span class="badge ${statusMeta.badgeClass}">${escapeHtml(statusMeta.label)}</span>` : ""}
-        ${run.transport_state === "reconciling" ? `<span class="badge badge-warn">正在重连核对</span>` : run.transport_state === "lost" ? `<span class="badge badge-err">连接已断开</span>` : ""}
+        <span class="badge ${run.mode === "read-only" ? "badge-mode-ro" : "badge-mode-rw"}">${run.mode === "read-only" ? "只读" : "可写"}</span>
+        <span class="trace-model-name" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>
+        ${effortLabel ? `<span class="trace-muted">(${escapeHtml(effortLabel)})</span>` : ""}
+      </div>
+      <div class="trace-ctx-right">
+        <button type="button" class="btn btn-sm" data-toggle-prov="${escapeHtml(run.run_id)}">${provOpen ? "收起详情" : "详情"}</button>
+      </div>
+    </div>
+    <div class="trace-ctx-meta">
         <span class="badge badge-info">${escapeHtml(roleText)}</span>
-        <span class="trace-model-name">${escapeHtml(modelLabel)}</span>
-        ${effortLabel ? `<span class="trace-muted">${escapeHtml(effortLabel)}</span>` : ""}
+        ${run.transport_state === "reconciling" ? `<span class="badge badge-warn">正在重连核对</span>` : run.transport_state === "lost" ? `<span class="badge badge-err">连接已断开</span>` : ""}
         ${
           run.worktree?.branch
             ? `<button type="button" class="wt-chip" data-copy="${escapeHtml(run.worktree.branch)}" title="点击复制 Worktree 分支">wt: ${escapeHtml(run.worktree.branch)}</button>`
             : ""
         }
+        ${run.forked_from_run_id ? `<button type="button" class="link-btn" data-jump-fork-source="${escapeHtml(run.forked_from_run_id)}">分叉自 ${escapeHtml(shortFileName(run.forked_from_run_id, run.cwd || "."))}</button>` : ""}
         ${renderPersistenceBadge(run, group, st.retentionHours)}
-      </div>
-      <div class="trace-ctx-right">
-        <button type="button" class="btn btn-sm" data-toggle-prov="${escapeHtml(run.run_id)}">${provOpen ? "收起详情" : "详情"}</button>
-      </div>
     </div>
     ${run.status === "running" && run.in_flight_command
       ? `<div class="trace-in-flight trace-muted" title="${escapeHtml(run.in_flight_command)}">正在执行: <code>${escapeHtml(run.in_flight_command)}</code></div>`
@@ -520,14 +572,16 @@ export function renderTraceView(
       ? `<div class="banner-warn">${run.warnings.map((w) => escapeHtml(w)).join("<br/>")}</div>`
       : "";
 
-  const promptBodyText = run.prompt || run.prompt_preview || "";
+  const promptBodyText = cleanTaskPrompt(run);
+  const contextFilesHtml = Array.isArray(run.context_files) && run.context_files.length > 0
+    ? `<div class="prompt-context-files"><span>参考文件 (${run.context_files.length}):</span>${run.context_files.map((file) => file.startsWith("artifact:") ? `<span class="context-file-chip is-artifact">${escapeHtml(file)}</span>` : `<button type="button" class="file-link context-file-chip" data-open-file="${escapeHtml(file)}">${escapeHtml(shortFileName(file, run.cwd || "."))}</button>`).join("")}</div>` : "";
   const promptCardHtml = promptBodyText
     ? `<div class="prompt-card">
         <div class="prompt-card-head">
           <span class="prompt-card-title">${run.origin === "user" ? "用户消息" : "派发任务指令"}</span>
           <button type="button" class="link-btn" data-toggle-prompt="${escapeHtml(run.run_id)}">${promptOpen ? "收起" : "展开全文"}</button>
         </div>
-        <div class="prompt-card-body${promptOpen ? " is-expanded" : ""}">${escapeHtml(promptBodyText)}</div>
+        <div class="prompt-card-body${promptOpen ? " is-expanded" : ""}">${escapeHtml(promptBodyText)}</div>${contextFilesHtml}
       </div>`
     : "";
 
@@ -619,7 +673,8 @@ export function renderTraceView(
   const retryTip = run.mode === "write" ? "按冻结参数开启新线程和新工作树，不续接原线程"
     : "按冻结参数开启新线程，不续接原线程";
   const retryButton = showRetry ? `<button type="button" class="btn btn-sm" data-retry-run="${runId}" title="${retryTip}"${st.retrySending ? " disabled" : ""}>新任务重试</button>` : "";
-  const lifecycleActions = opts.inline ? "" : renderLifecycleActions(run, group, st);
+  const pinAction = opts.inline ? "" : renderPinAction(run, group, st);
+  const destroyAction = opts.inline ? { button: "", confirm: "" } : renderDestroyAction(run, group, st, false);
   const confirmationHtml = showRetry && st.pendingWriteRetryRunId === run.run_id ? `<div class="trace-action-note banner-warn" role="group" aria-label="确认可写重试">
     <span>可写重试将在 Git 仓库创建新的独立 Worktree 分支，不覆盖旧目录。非 Git 工作目录不支持可写重试。</span>
     <button type="button" class="btn btn-sm btn-primary" data-confirm-retry-run="${runId}"${st.retrySending ? " disabled" : ""}>确认新任务重试</button>
@@ -637,18 +692,18 @@ export function renderTraceView(
       ? `<button type="button" class="btn btn-primary btn-sm" data-reopen-run="${runId}">恢复到活跃标签栏</button>`
       : !run.closed ? `<button type="button" class="btn btn-sm" data-jump-active="${runId}">前往活跃标签</button>` : "";
     footerHtml = `<div class="trace-footer">
-      <div class="trace-footer-actions">${actionBtn}${retryButton}${lifecycleActions}</div>${confirmationHtml}${failureHtml}</div>`;
+      <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${actionBtn}${retryButton}${pinAction}</div>${destroyAction.button ? `<div class="trace-footer-danger">${destroyAction.button}</div>` : ""}</div>${destroyAction.confirm}${confirmationHtml}${failureHtml}</div>`;
   } else if (run.status === "running") {
     const draft = st.followupDrafts.get(runThreadId(run));
     const canSteer = run.can_steer_live === true && Boolean(run.active_turn_id);
     const steerForm = !opts.inline && canSteer ? `<form class="trace-footer-form steer-form" data-steer-form="${runId}">
-      <input id="steer-prompt" type="text" maxlength="4096" data-steer-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="补充本轮" placeholder="补充本轮：输入消息"${st.steerSending ? " disabled" : ""} />
-      <button type="submit" class="btn btn-primary btn-sm"${st.steerSending || st.followupSending || lateTurn ? " disabled" : ""}>${st.steerSending ? "发送中..." : "补充本轮"}</button>
+      <input id="steer-prompt" type="text" maxlength="4096" data-steer-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="盘中插话" placeholder="盘中插话：补充线索或纠偏（不中断当前轮）..."${st.steerSending ? " disabled" : ""} />
+      <button type="submit" class="btn btn-steer btn-sm"${st.steerSending || st.followupSending || lateTurn ? " disabled" : ""}>${st.steerSending ? "发送中..." : "盘中插话"}</button>
     </form>` : !opts.inline && run.can_steer_live !== true ? `<div class="trace-muted live-steer-unavailable">当前可执行（临时模式），暂不可实时插话</div>` : "";
     footerHtml = `<div class="trace-footer">
       ${steerForm}
       <div class="trace-footer-status"><span class="status-dot is-running" aria-hidden="true"></span><span id="running-footer-elapsed">已运行 ${escapeHtml(formatDuration(elapsedSec))}</span></div>
-      <div class="trace-footer-actions">${lifecycleActions}<button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}">停止</button></div>
+      <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${pinAction}</div><div class="trace-footer-danger"><button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}">停止</button></div></div>
       ${failureHtml}
     </div>`;
   } else {
@@ -657,9 +712,9 @@ export function renderTraceView(
     const sending = st.followupSending || st.steerSending ? " disabled" : "";
     const attachDisabled = st.followupSending || st.steerSending || images.length >= MAX_RUN_IMAGES ? " disabled" : "";
     const followupForm = !opts.inline && canFollowup(run, group) ? `<form class="trace-footer-form followup-form" data-followup-form="${runId}">
-      <input id="followup-prompt" type="text" data-followup-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="同线程继续" placeholder="同线程继续：输入消息"${sending} />
+      <input id="followup-prompt" type="text" data-followup-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="同线程续聊" placeholder="同线程续聊：基于当前上下文追问或下发下一轮任务..."${sending} />
       <button type="button" id="followup-toggle-images" class="btn btn-sm" aria-expanded="${Boolean(draft?.imagesOpen)}"${sending}>+ 图片${images.length ? ` (${images.length})` : ""}</button>
-      <button type="submit" class="btn btn-primary btn-sm"${sending}>${st.followupSending ? "发送中…" : "开下一轮 (同线程继续)"}</button>
+      <button type="submit" class="btn btn-primary btn-sm"${sending}>${st.followupSending ? "发送中..." : "开下一轮（同线程）"}</button>
       ${draft?.imagesOpen ? `<div class="attachment-field">
         <div class="image-path-row"><input id="followup-image-input" type="text" spellcheck="false" aria-label="本地图片路径" aria-describedby="followup-image-note" value="${escapeHtml(draft.imageInput ?? "")}"${attachDisabled} />
         <button type="button" id="followup-add-image" class="btn btn-sm"${attachDisabled}>添加</button></div>
@@ -672,10 +727,10 @@ export function renderTraceView(
     const canArchive = !run.closed && !run.expired && (!group || !groupRunning(group));
     const statusDesc = !followupForm && !headHint
       ? `<span class="trace-muted">${run.persist ? "此轮不可续聊" : "会话不可续聊"}</span>` : "";
-    footerHtml = `<div class="trace-footer">${followupForm}${headHint}${confirmationHtml}${failureHtml}${statusDesc}
-      <div class="trace-footer-actions">${retryButton}${lifecycleActions}${reviewButton}
+    footerHtml = `<div class="trace-footer">${followupForm}${headHint}${destroyAction.confirm}${confirmationHtml}${failureHtml}${statusDesc}
+      <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${retryButton}${pinAction}${reviewButton}
         ${canArchive ? `<button type="button" class="btn btn-sm" data-close-run="${escapeHtml(head.run_id)}">关闭标签</button>` : ""}
-      </div>
+      </div>${destroyAction.button ? `<div class="trace-footer-danger">${destroyAction.button}</div>` : ""}</div>
     </div>`;
   }
 
@@ -689,9 +744,9 @@ export function renderTraceView(
         ${healthBannerHtml || recentErrorsHtml ? `<div class="trace-alerts">${healthBannerHtml}${recentErrorsHtml}</div>` : ""}
         ${warnHtml}
         ${feedbackHtml}
-        ${renderControlEvents(run)}
         ${renderLivePreviews(run)}
         ${promptCardHtml}
+        ${renderControlEvents(run, st)}
         ${execRailHtml}
         ${errorBannerHtml}
         ${renderReverseHandoff(run)}

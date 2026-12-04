@@ -151,6 +151,8 @@ let monitorGroupOpenOverrides = new Map<string, boolean>();
 let traceExpandedOverrides = new Map<string, boolean>();
 let promptExpandedIds = new Set<string>();
 let provenanceExpandedIds = new Set<string>();
+let controlEventsCollapsedIds = new Set<string>();
+let expandedControlPreviewKeys = new Set<string>();
 const followupDrafts = new Map<string, FollowupDraft>();
 // 响应丢失时复用幂等键，避免服务端重复创建轮次或 Worktree。
 const pendingRetryRequestIds = new Map<string, string>();
@@ -320,6 +322,14 @@ function checkVersionMismatch(payload: RuntimeVersion): void {
   else if (diskCommit && runningCommit && diskCommit.toLowerCase() !== runningCommit.toLowerCase()) {
     versionMismatchReason = `服务提交 ${runningCommit.slice(0, 8)}，已安装提交 ${diskCommit.slice(0, 8)}`;
   } else versionMismatchReason = null;
+  const broker = payload.broker_version_mismatch;
+  if (broker) {
+    const running = [broker.running_version, broker.running_commit ? broker.running_commit.slice(0, 8) : null].filter(Boolean).join(" ");
+    const expected = [broker.expected_version, broker.expected_commit ? broker.expected_commit.slice(0, 8) : null].filter(Boolean).join(" ");
+    const active = typeof broker.active_runs === "number" ? `，存在 ${broker.active_runs} 个活跃任务，结束后将自动切换` : "，活跃任务结束后将自动切换";
+    const detail = `${running || "旧版本 Broker"}${expected ? `，预期 ${expected}` : ""}${active}`;
+    versionMismatchReason = versionMismatchReason ? `${versionMismatchReason}；后台 Broker 仍为${detail}` : `后台 Broker 仍为${detail}`;
+  }
   updateVersionBanner();
 }
 
@@ -583,13 +593,13 @@ function runAlertSignature(run: RunSnapshot | null): string {
 }
 
 function runMetricSignature(run: RunSnapshot | null): string {
-  return JSON.stringify([run?.context_usage_pct, run?.context_tokens, run?.context_window, run?.last_turn_usage, run?.usage, run?.pinned]);
+  return JSON.stringify([run?.context_usage_pct, run?.context_tokens, run?.context_window, run?.last_turn_usage, run?.usage, run?.pinned, run?.steer_count, run?.completed_commands, run?.in_flight_command, run?.task_prompt, run?.context_files]);
 }
 
 function runRecoverySignature(run: RunSnapshot | null): string {
   return JSON.stringify([run?.can_resume_next_turn, run?.resumable, run?.persist, run?.session_id,
     run?.active_turn_id, run?.can_steer_live, run?.control_seq, run?.control_events, run?.transport_state,
-    run?.pending_question, run?.live_diff_preview, run?.live_plan_preview, run?.forked_from_run_id,
+    run?.pending_question, run?.live_diff_preview, run?.live_plan_preview, run?.forked_from_run_id, run?.steer_count, run?.completed_commands, run?.in_flight_command, run?.task_prompt, run?.context_files,
     run?.closed, run?.expired, run?.codex_home_mode, run?.persist_effective, run?.persist_fallback_reason, run?.expires_at]);
 }
 
@@ -635,8 +645,16 @@ function computeMonitorSnapshotSig(): string {
 }
 
 function preserveControlCursor(data: RunSnapshot, previous: RunSnapshot | null): RunSnapshot {
-  if (!previous || previous.run_id !== data.run_id || previous.control_seq == null || (data.control_seq ?? 0) >= previous.control_seq) return data;
-  return { ...data, control_seq: previous.control_seq, control_events: previous.control_events };
+  if (!previous || previous.run_id !== data.run_id) return data;
+  const incomingSeq = data.control_seq ?? 0;
+  const previousSeq = previous.control_seq ?? 0;
+  if (previous.control_seq != null && incomingSeq < previous.control_seq) {
+    return { ...data, control_seq: previous.control_seq, control_events: previous.control_events, steer_count: previous.steer_count };
+  }
+  if (incomingSeq === previousSeq && (!Array.isArray(data.control_events) || data.control_events.length === 0) && Array.isArray(previous.control_events) && previous.control_events.length > 0) {
+    return { ...data, control_events: previous.control_events, steer_count: data.steer_count == null ? previous.steer_count : data.steer_count };
+  }
+  return data;
 }
 
 async function fetchIncrementalEvents(): Promise<void> {
@@ -2230,6 +2248,8 @@ function getMonitorTraceViewState(): TraceViewState {
     traceExpandedOverrides,
     promptExpandedIds,
     provenanceExpandedIds,
+    controlEventsCollapsedIds,
+    expandedControlPreviewKeys,
     followupDrafts,
     retrySending,
     pendingWriteRetryRunId,
@@ -2255,6 +2275,8 @@ function getHistoryTraceViewState(): TraceViewState {
     traceExpandedOverrides,
     promptExpandedIds,
     provenanceExpandedIds,
+    controlEventsCollapsedIds,
+    expandedControlPreviewKeys,
     followupDrafts,
     retrySending,
     pendingWriteRetryRunId,
@@ -3040,6 +3062,36 @@ function bindInteractions(): void {
       if (promptExpandedIds.has(id)) promptExpandedIds.delete(id);
       else promptExpandedIds.add(id);
       render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-toggle-control-events]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-toggle-control-events");
+      if (!id) return;
+      if (controlEventsCollapsedIds.has(id)) controlEventsCollapsedIds.delete(id);
+      else controlEventsCollapsedIds.add(id);
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-toggle-control-preview]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-toggle-control-preview");
+      if (!key) return;
+      if (expandedControlPreviewKeys.has(key)) expandedControlPreviewKeys.delete(key);
+      else expandedControlPreviewKeys.add(key);
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-jump-fork-source]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-jump-fork-source");
+      if (!id) return;
+      const source = panelRuns.find((run) => run.run_id === id);
+      if (source) void selectRun(id);
+      else switchTab("history", id);
     });
   });
 

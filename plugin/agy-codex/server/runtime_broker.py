@@ -32,6 +32,7 @@ from typing import Any
 import codex_catalog
 import codex_handoff
 import codex_recovery
+import codex_run
 from codex_app_server_client import (
     AppServerClient,
     AppServerError,
@@ -58,6 +59,41 @@ _MAX_HANDOFF_BYTES = 20 * 1024 * 1024
 _ACTIVE_REMOTE = {"inProgress", "running"}
 _END_REMOTE = {"completed": "done", "failed": "error", "interrupted": "cancelled", "cancelled": "cancelled"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
+_ACTIVITY_NOTIFICATIONS = frozenset({
+    "turn/completed", "turn/diff/updated", "thread/status/changed", "turn/plan/updated",
+    "thread/tokenUsage/updated", "error.willRetry", "item/started", "item/completed",
+})
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+SERVER_VERSION = "1.7.6"
+_INSTALL_RECEIPT = codex_catalog.read_install_receipt(PLUGIN_ROOT)
+_raw_startup_commit = _INSTALL_RECEIPT.get("commitSha")
+STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
+
+
+def _disk_install_identity() -> tuple[str | None, str | None]:
+    version = None
+    commit = None
+    try:
+        plugin = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        raw_version = plugin.get("version") if isinstance(plugin, dict) else None
+        version = raw_version.strip() if isinstance(raw_version, str) and raw_version.strip() else None
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        receipt = codex_catalog.read_install_receipt(PLUGIN_ROOT)
+        raw_commit = receipt.get("commitSha") if isinstance(receipt, dict) else None
+        commit = raw_commit.strip().lower() if isinstance(raw_commit, str) and raw_commit.strip() else None
+    except (OSError, ValueError, TypeError):
+        commit = STARTUP_COMMIT
+    return version, commit
+
+
+def _sanitize_control_preview(text: str, *, secrets: Sequence[str] = (), image_paths: Sequence[str] = (),
+                              limit: int = 240) -> str:
+    preview = str(text) if isinstance(text, str) else ""
+    for image_path in sorted((path for path in image_paths if isinstance(path, str) and path), key=len, reverse=True):
+        preview = preview.replace(image_path, "<image>")
+    return redact_diagnostic_text(preview, secrets, limit=limit)
 
 
 def _identifier(value: str) -> str:
@@ -349,15 +385,22 @@ class GroupControlLedger:
             result["ok"] = result.get("disposition") == "accepted"
             return result
 
-    def _event(self, state: dict[str, Any], actor: str, kind: str, disposition: str, reason: str | None) -> int:
+    def _event(self, state: dict[str, Any], actor: str, kind: str, disposition: str, reason: str | None,
+               *, run_id: str | None = None, turn_id: str | None = None,
+               prompt_preview: str | None = None) -> int:
         state["control_seq"] += 1
         seq = state["control_seq"]
-        state["events"].append({"seq": seq, "actor": actor, "kind": kind, "disposition": disposition,
-                                "reason_code": reason, "summary": kind.replace("_", " "), "ts": time.time()})
+        event = {"seq": seq, "run_id": run_id, "turn_id": turn_id, "ts": time.time(), "actor": actor,
+                 "kind": kind, "disposition": disposition, "reason_code": reason,
+                 "summary": kind.replace("_", " ")}
+        if prompt_preview:
+            event["prompt_preview"] = prompt_preview
+        state["events"].append(event)
         state["events"] = state["events"][-self.event_limit:]
         return seq
 
-    def record(self, receipt: dict[str, Any], digest: str, *, intent: str | None = None) -> dict[str, Any]:
+    def record(self, receipt: dict[str, Any], digest: str, *, intent: str | None = None,
+               prompt_preview: str | None = None) -> dict[str, Any]:
         with self.lock:
             state = copy.deepcopy(self._state)
             receipt = copy.deepcopy(receipt)
@@ -366,7 +409,10 @@ class GroupControlLedger:
             if key in state["receipts"]:
                 raise RuntimeError("idempotency key already recorded")
             if intent:
-                receipt["control_seq"] = self._event(state, receipt["actor"], intent, "unknown", "delivery_unknown")
+                receipt["control_seq"] = self._event(
+                    state, receipt["actor"], intent, "unknown", "delivery_unknown",
+                    run_id=receipt.get("run_id"), turn_id=receipt.get("turn_id"), prompt_preview=prompt_preview,
+                )
             state["receipts"][key] = {"payload_hash": digest, "receipt": receipt, "pending_intent": bool(intent)}
             self._save(state)
             return copy.deepcopy(receipt)
@@ -390,10 +436,13 @@ class GroupControlLedger:
             self._save(state)
             return copy.deepcopy(entry["receipt"])
 
-    def append_event(self, actor: str, kind: str, disposition: str, reason: str | None = None) -> int:
+    def append_event(self, actor: str, kind: str, disposition: str, reason: str | None = None, *,
+                     run_id: str | None = None, turn_id: str | None = None,
+                     prompt_preview: str | None = None) -> int:
         with self.lock:
             state = copy.deepcopy(self._state)
-            seq = self._event(state, actor, kind, disposition, reason)
+            seq = self._event(state, actor, kind, disposition, reason,
+                              run_id=run_id, turn_id=turn_id, prompt_preview=prompt_preview)
             self._save(state)
             return seq
 
@@ -445,6 +494,13 @@ class _Run:
     timeout_sec: int = 0
     prior_turn_ids: frozenset[str] = field(default_factory=frozenset)
     completing: bool = False
+    last_activity_at: float = field(default_factory=time.time)
+    completed_commands: int = 0
+    in_flight_command: str | None = None
+    completed_command_ids: set[str] = field(default_factory=set)
+    command_events: list[dict[str, Any]] = field(default_factory=list)
+    last_anon_cmd_sig: tuple[str, str] | None = None
+    env_secrets: tuple[str, ...] = ()
 
 
 def _configured_max_clients(data_dir: Path, fallback: int = 5) -> int:
@@ -558,6 +614,22 @@ class RuntimeBroker:
             self._generation += 1
             self._changed.notify_all()
 
+    def active_run_count(self) -> int:
+        with self._table_lock:
+            return sum(
+                run.record.get("status") not in _TERMINAL or run.completing
+                for run in self._runs.values()
+            )
+
+    def has_pending_control_intent(self) -> bool:
+        with self._table_lock:
+            groups = list(self._groups.values())
+        for group in groups:
+            with group.lock:
+                if any(entry.get("pending_intent") is True for entry in group._state.get("receipts", {}).values()):
+                    return True
+        return False
+
     def _save_run(self, group: GroupControlLedger, run: _Run, *, head: bool = False, **changes: Any) -> None:
         next_record = {**run.record, **changes}
         group.save_run(next_record, head=head)
@@ -584,7 +656,10 @@ class RuntimeBroker:
         fields += ("result", "reverse_handoff", "handoff_failure_reason", "last_agent_message",
                    "diagnostic_output", "batch_seq", "staged_bytes")
         return {**{key: copy.deepcopy(record.get(key)) for key in fields}, "transport": run.transport,
-                "control_seq": group.control_seq, "recovery": recovery, "pending_questions": self._pending(run)}
+                "control_seq": group.control_seq, "recovery": recovery, "pending_questions": self._pending(run),
+                "last_activity_at": run.last_activity_at,
+                "completed_commands": max(run.completed_commands, int(record.get("completed_commands") or 0)),
+                "in_flight_command": run.in_flight_command}
 
     def get_run(self, run_id: str) -> dict[str, Any]:
         run = self._run(run_id)
@@ -624,6 +699,7 @@ class RuntimeBroker:
             raise ValueError("invalid working directory")
         staged = _directory(Path(run_dir) if run_dir is not None else self.data_dir / "runs" / run_id)
         launch_env = dict(env) if env is not None else dict(os.environ)
+        env_secrets = _env_secret_values(launch_env)
         if pool_key is None:
             # Never reuse a client across implicit launch/environment changes. This
             # identity remains in memory only; explicit keys carry a credential generation.
@@ -665,7 +741,8 @@ class RuntimeBroker:
                         "structured": turn_params.get("output_schema") is not None},
                        pool_key=key, cwd=workdir, run_dir=staged, worktree=dict(worktree) if worktree else None,
                        artifact_registry=dict(artifact_registry or {}), structured=turn_params.get("output_schema") is not None,
-                       timeout_sec=timeout_sec)
+                       timeout_sec=timeout_sec, last_activity_at=0.0, env_secrets=env_secrets)
+            run.last_activity_at = run.record["started_at"]
             with self._table_lock:
                 if run_key in self._runs:
                     return {"run_id": run_id, "reason_code": "run_id_conflict"}
@@ -676,7 +753,6 @@ class RuntimeBroker:
             self._notify()
             binding: dict[str, AppServerClient] = {}
             sent_start = False
-            env_secrets = _env_secret_values(launch_env)
             if self._pool_owned:
                 self.pool.max_clients = max(self.pool.max_clients, _configured_max_clients(self.data_dir))
             try:
@@ -827,6 +903,8 @@ class RuntimeBroker:
 
     def _finalize_lost_run(self, group: GroupControlLedger, run: _Run, *, reason_code: str = "transport_lost",
                            status: str = "error") -> None:
+        run.in_flight_command = None
+        run.last_activity_at = time.time()
         run.transport = "lost"
         self._close_questions(group, run, "question_disconnected", respond=False)
         if run.record["status"] not in _TERMINAL:
@@ -919,6 +997,8 @@ class RuntimeBroker:
     def _finish_complete(self, group: GroupControlLedger, run: _Run, prepared: Mapping[str, Any],
                          reverse: dict[str, Any] | None) -> None:
         run.completing = False
+        run.in_flight_command = None
+        run.last_activity_at = time.time()
         log_lines = [f"[broker] run={run.record['run_id']} status={prepared['status']}"
                      + (f" reason={prepared['reason']}" if prepared.get("reason") else "")]
         if prepared.get("diagnostic_output"):
@@ -928,6 +1008,7 @@ class RuntimeBroker:
         _append_broker_log(run.run_dir, log_lines)
         self._save_run(group, run, status=prepared["status"], reason_code=prepared["reason"],
                        finished_at=time.time(), result=prepared["final"],
+                       completed_commands=max(run.completed_commands, int(run.record.get("completed_commands") or 0)),
                        diagnostic_output=prepared.get("diagnostic_output") or run.record.get("diagnostic_output"),
                        last_agent_message=prepared["last_agent_message"],
                        handoff_failure_reason=prepared["reason"], reverse_handoff=reverse)
@@ -954,11 +1035,55 @@ class RuntimeBroker:
                 if (turn_id and completed_id == turn_id) or (
                     turn_id is None and run.record["status"] == "starting"
                 ):
+                    run.last_activity_at = time.time()
                     if turn_id is None and isinstance(completed_id, str) and completed_id:
                         self._save_run(group, run, turn_id=completed_id)
                     run.completing = True
                     pending_complete = (run, self._prepare_complete(group, run, turn))
-            elif params.get("turnId", turn_id) == turn_id:
+            elif method in _ACTIVITY_NOTIFICATIONS and params.get("turnId", turn_id) == turn_id:
+                run.last_activity_at = time.time()
+                if method in ("item/started", "item/completed"):
+                    item = params.get("item")
+                    if isinstance(item, dict) and str(item.get("type") or "").lower().replace("_", "") == "commandexecution":
+                        item_id = str(item.get("id") or "")
+                        raw_cmd = item.get("command")
+                        if isinstance(raw_cmd, (list, tuple)):
+                            raw_cmd = " ".join(str(part) for part in raw_cmd)
+                        if not isinstance(raw_cmd, str):
+                            raw_cmd = item.get("cmd")
+                        if isinstance(raw_cmd, (list, tuple)):
+                            raw_cmd = " ".join(str(part) for part in raw_cmd)
+                        raw_cmd = raw_cmd if isinstance(raw_cmd, str) else ""
+                        display_command = codex_run.strip_shell_wrapper(raw_cmd)
+                        clean_raw = redact_diagnostic_text(raw_cmd, run.env_secrets, limit=240)
+                        clean_display = redact_diagnostic_text(display_command, run.env_secrets, limit=240)
+                        if method == "item/started":
+                            run.in_flight_command = clean_display or None
+                            run.last_anon_cmd_sig = None
+                            event = {"item_id": item_id, "command": clean_raw, "display_command": clean_display,
+                                     "status": str(item.get("status") or "in_progress"), "exit_code": None,
+                                     "output": "", "ts": time.time()}
+                        else:
+                            run.in_flight_command = None
+                            if item_id:
+                                if item_id not in run.completed_command_ids:
+                                    run.completed_commands += 1
+                                    run.completed_command_ids.add(item_id)
+                            else:
+                                anon_sig = (str(turn_id or ""), clean_raw)
+                                if anon_sig != run.last_anon_cmd_sig:
+                                    run.completed_commands += 1
+                                    run.last_anon_cmd_sig = anon_sig
+                            exit_code = item.get("exitCode", item.get("exit_code"))
+                            raw_output = item.get("aggregatedOutput", item.get("aggregated_output", item.get("output", "")))
+                            clean_output = redact_diagnostic_text(raw_output if isinstance(raw_output, str) else "",
+                                                                  run.env_secrets, limit=4000)
+                            event = {"item_id": item_id, "command": clean_raw, "display_command": clean_display,
+                                     "status": str(item.get("status") or "completed"), "exit_code": exit_code,
+                                     "output": clean_output, "ts": time.time()}
+                        run.command_events.append(event)
+                        run.command_events[:] = run.command_events[-64:]
+                        run.telemetry["command_events"] = list(run.command_events)
                 if method == "turn/diff/updated":
                     latest = getattr(run.client, "turn_diff_snapshots", {}).get((thread_id, turn_id), params.get("diff", ""))
                     run.telemetry[method] = {"diff": latest}
@@ -982,6 +1107,9 @@ class RuntimeBroker:
     def _on_disconnect(self, group: GroupControlLedger, binding: Mapping[str, AppServerClient]) -> None:
         with group.lock:
             run = self._head_from(group, binding)
+            if run is not None and run.record["status"] not in _TERMINAL:
+                run.in_flight_command = None
+                run.last_activity_at = time.time()
             if run is not None and run.record["status"] not in _TERMINAL and not self._closing:
                 run.transport = "lost"
                 self._close_questions(group, run, "question_disconnected")
@@ -1023,9 +1151,9 @@ class RuntimeBroker:
 
     def _commit_call(self, group: GroupControlLedger, receipt: dict[str, Any], digest: str, kind: str,
                      send: Callable[[], Any], *, reject: Callable[[str], str] | None = None,
-                     ambiguous_reason: str = "delivery_unknown") -> dict[str, Any]:
+                     ambiguous_reason: str = "delivery_unknown", prompt_preview: str | None = None) -> dict[str, Any]:
         receipt.update(disposition="unknown", reason_code="delivery_unknown")
-        group.record(receipt, digest, intent=kind)
+        group.record(receipt, digest, intent=kind, prompt_preview=prompt_preview)
         try:
             send()
         except (AppServerError, OSError) as exc:
@@ -1060,6 +1188,7 @@ class RuntimeBroker:
             if not ready:
                 return receipt
             assert run is not None and run.client is not None
+            run.last_activity_at = time.time()
             staged_images, excerpts = [], []
             if images or context_files:
                 try:
@@ -1106,7 +1235,10 @@ class RuntimeBroker:
                 if ack.get("turnId", expected_turn_id) != expected_turn_id:
                     raise AppServerError("steer ACK did not identify the expected turn", reason_code="delivery_unknown")
 
-            outcome = self._commit_call(group, receipt, digest, "steer", send, reject=reject)
+            outcome = self._commit_call(
+                group, receipt, digest, "steer", send, reject=reject,
+                prompt_preview=_sanitize_control_preview(prompt, secrets=run.env_secrets, image_paths=images),
+            )
         if late_complete:
             prepared = late_complete[0]
             reverse = self._collect_reverse(prepared)
@@ -1180,7 +1312,15 @@ class RuntimeBroker:
             batch = _QuestionRPC(rpc_id, normalized, time.monotonic() + self.question_timeout)
             batch.timer = threading.Timer(self.question_timeout, self._expire_question, args=(group, run, batch))
             batch.timer.daemon = True
-            group.append_event("broker", "question_pending", "accepted")
+            run.last_activity_at = time.time()
+            question_preview = "\n".join(
+                f"{item['header']}: {item['question']}" if item["header"] else item["question"]
+                for item in normalized.values()
+            )
+            group.append_event(
+                "broker", "question_pending", "accepted", run_id=run_id, turn_id=turn_id,
+                prompt_preview=_sanitize_control_preview(question_preview, secrets=run.env_secrets),
+            )
             run.questions.update(dict.fromkeys(normalized, batch))
             batch.timer.start()
             self._notify()
@@ -1193,7 +1333,9 @@ class RuntimeBroker:
 
     def _end_question(self, group: GroupControlLedger, run: _Run, batch: _QuestionRPC, reason: str, *, respond: bool) -> None:
         if batch.state == "pending":
-            group.append_event("broker", reason, "rejected", reason)
+            run.last_activity_at = time.time()
+            group.append_event("broker", reason, "rejected", reason,
+                               run_id=run.record.get("run_id"), turn_id=run.record.get("turn_id"))
             batch.state = reason
             if batch.timer:
                 batch.timer.cancel()
@@ -1237,8 +1379,12 @@ class RuntimeBroker:
                     run.client.respond_server_request(batch.rpc_id,
                                                        result={"answers": {qid: {"answers": [text]} for qid, text in answers.items()}})
 
-            result = self._commit_call(group, receipt, digest, "question_answer", send,
-                                       ambiguous_reason="question_disconnected")
+            run.last_activity_at = time.time()
+            result = self._commit_call(
+                group, receipt, digest, "question_answer", send,
+                ambiguous_reason="question_disconnected",
+                prompt_preview=_sanitize_control_preview(answer_text, secrets=run.env_secrets),
+            )
             if result["disposition"] == "accepted":
                 batch.answers = answers
                 if final_answer:
@@ -1380,7 +1526,9 @@ class RuntimeBroker:
                 return self._view(group, run)
             if run.client is None or run.transport != "attached":
                 self._finalize_lost_run(group, run, reason_code="transport_lost", status="cancelled")
-                group.append_event("broker", "interrupt", "accepted", "transport_lost")
+                group.append_event("broker", "interrupt", "accepted", "transport_lost",
+                                   run_id=run.record.get("run_id"), turn_id=run.record.get("turn_id"),
+                                   prompt_preview=_sanitize_control_preview("transport_lost", secrets=run.env_secrets))
                 self._notify()
                 return self._view(group, run)
             if run.record["status"] != "running":
@@ -1393,11 +1541,16 @@ class RuntimeBroker:
                 disposition = "unknown" if reason in ("transport_lost", "timeout") else "rejected"
                 if disposition == "rejected":
                     self._save_run(group, run, status="running")
-                group.append_event("broker", "interrupt", disposition, reason)
+                run.last_activity_at = time.time()
+                group.append_event("broker", "interrupt", disposition, reason,
+                                   run_id=run.record.get("run_id"), turn_id=run.record.get("turn_id"),
+                                   prompt_preview=_sanitize_control_preview(reason or "", secrets=run.env_secrets))
                 self._notify()
                 return {**self._view(group, run), "reason_code": reason}
             self._close_questions(group, run, "question_expired", respond=True)
-            group.append_event("broker", "interrupt", "accepted")
+            run.last_activity_at = time.time()
+            group.append_event("broker", "interrupt", "accepted",
+                               run_id=run.record.get("run_id"), turn_id=run.record.get("turn_id"))
             self._notify()
             return self._view(group, run)
 
@@ -1836,10 +1989,13 @@ class RuntimeBrokerServer:
     """Host OS-ACL local broker IPC only (no TCP/HTTP listener in headless MCP-only mode)."""
 
     def __init__(self, data_dir: Path | str, *, enable_ui: bool = False, broker: RuntimeBroker | None = None,
-                 client_factory: Callable[..., AppServerClient] = AppServerClient) -> None:
+                 client_factory: Callable[..., AppServerClient] = AppServerClient,
+                 server_version: str | None = None, server_commit: str | None = None) -> None:
         if broker is not None and broker.data_dir != _directory(Path(data_dir), private=True):
             raise ValueError("broker data directories do not match")
         self.broker = broker if broker is not None else RuntimeBroker(data_dir, client_factory=client_factory)
+        self.server_version = server_version if server_version is not None else SERVER_VERSION
+        self.server_commit = server_commit if server_commit is not None else STARTUP_COMMIT
         self._thread: threading.Thread | None = None
         self._closed = False
         if self.broker._publish_ui is not None:
@@ -1878,7 +2034,43 @@ class RuntimeBrokerServer:
                 return _json({"ok": False, "reason_code": "invalid_request"}).encode("ascii")
             if method == "ping" and not params:
                 result: Any = {"owner_epoch": self.broker.owner.owner_epoch, "pid": os.getpid(),
-                               "ui_attached": self.broker.ui_attached}
+                               "ui_attached": self.broker.ui_attached, "version": self.server_version,
+                               "commit": self.server_commit, "active_runs": self.broker.active_run_count()}
+            elif method == "shutdown_if_idle" and not params:
+                # Never hold _table_lock while acquiring any group.lock (prevents AB-BA deadlock with start_managed_turn).
+                with self.broker._table_lock:
+                    active_runs = self.broker.active_run_count()
+                    if active_runs or self.broker._closing:
+                        result = {"ok": False, "shutdown": False, "reason_code": "broker_busy",
+                                  "active_runs": active_runs}
+                        groups_to_check = None
+                    else:
+                        self.broker._closing = True
+                        groups_to_check = list(self.broker._groups.values())
+                if groups_to_check is not None:
+                    busy = False
+                    for grp in groups_to_check:
+                        with grp.lock:
+                            if any(entry.get("pending_intent") is True for entry in grp._state.get("receipts", {}).values()):
+                                busy = True
+                                break
+                            for rec in grp.runs():
+                                live_run = self.broker._run(rec.get("run_id", ""))
+                                if live_run is not None and (live_run.record.get("status") not in _TERMINAL or live_run.completing):
+                                    busy = True
+                                    break
+                            if busy:
+                                break
+                    if busy:
+                        with self.broker._table_lock:
+                            self.broker._closing = False
+                            active_now = self.broker.active_run_count()
+                        result = {"ok": False, "shutdown": False, "reason_code": "broker_busy",
+                                  "active_runs": active_now}
+                    else:
+                        result = {"ok": True, "shutdown": True, "active_runs": 0}
+                        threading.Thread(target=self._close_after_response,
+                                         name="agy-codex-broker-handoff", daemon=True).start()
             elif method in _OPERATIONS:
                 result = getattr(self.broker, method)(**params)
             else:
@@ -1889,6 +2081,10 @@ class RuntimeBrokerServer:
         except Exception:
             # Never reflect raw RPC error messages, paths, or launch secrets.
             return _json({"ok": False, "reason_code": "broker_error"}).encode("ascii")
+
+    def _close_after_response(self) -> None:
+        time.sleep(0.05)
+        self.close()
 
     def start(self) -> RuntimeBrokerServer:
         if self._closed:
@@ -1956,6 +2152,21 @@ class RuntimeBrokerClient:
         pong = self._call("ping", {}, connect_timeout)
         if pong["owner_epoch"] != self.owner_epoch or pong["pid"] != self.pid:
             raise ConnectionError("broker owner changed during connect")
+        self.server_version = pong.get("version")
+        self.server_commit = pong.get("commit")
+        self.active_runs = pong.get("active_runs")
+        self.version_mismatch = False
+        self.version_mismatch_detail: dict[str, Any] | None = None
+
+    def ping(self) -> dict[str, Any]:
+        result = self._call("ping", {}, 2.0)
+        self.server_version = result.get("version")
+        self.server_commit = result.get("commit")
+        self.active_runs = result.get("active_runs")
+        return result
+
+    def shutdown_if_idle(self) -> dict[str, Any]:
+        return self._call("shutdown_if_idle", {}, 5.0)
 
     def _call(self, method: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
         if self._closed:
@@ -2020,9 +2231,14 @@ def _not_json(value: Any) -> Any:
     raise TypeError(f"unsupported IPC value type: {type(value).__name__}")
 
 
-def start_or_connect_broker(data_dir: Path | str, *, enable_ui: bool = False) -> RuntimeBrokerClient:
+def start_or_connect_broker(data_dir: Path | str, *, enable_ui: bool = False,
+                            expected_version: str | None = None,
+                            expected_commit: str | None = None) -> RuntimeBrokerClient:
     """Discover or race to spawn the detached owner. Election occurs in the child."""
     root = _directory(Path(data_dir), create=True, private=True)
+    disk_version, disk_commit = _disk_install_identity()
+    expected_version = expected_version or disk_version or SERVER_VERSION
+    expected_commit = expected_commit or disk_commit or STARTUP_COMMIT
 
     def connect() -> RuntimeBrokerClient | None:
         try:
@@ -2035,7 +2251,48 @@ def start_or_connect_broker(data_dir: Path | str, *, enable_ui: bool = False) ->
 
     client = connect()
     if client is not None:
-        return client
+        mismatch = ((expected_version and client.server_version != expected_version)
+                    or (expected_commit and (not client.server_commit
+                                             or client.server_commit.lower() != expected_commit.lower())))
+        if mismatch:
+            detail = {"running_version": client.server_version, "running_commit": client.server_commit,
+                      "expected_version": expected_version, "expected_commit": expected_commit,
+                      "active_runs": client.active_runs}
+            shutdown = None
+            if client.active_runs in (0, None):
+                try:
+                    shutdown = client.shutdown_if_idle()
+                except (AppServerError, OSError, EOFError, TimeoutError):
+                    shutdown = None
+            if isinstance(shutdown, dict) and shutdown.get("shutdown") is True:
+                old_pid = client.pid
+                same_proc = old_pid == os.getpid()
+                client.close()
+                deadline = time.monotonic() + 3.0
+                metadata = root / _METADATA
+                gone = False
+                while time.monotonic() < deadline:
+                    meta_gone = not metadata.exists()
+                    if same_proc:
+                        proc_gone = True
+                    elif os.name == "nt":
+                        proc_gone = codex_run.process_identity_status(old_pid, None) == "exited"
+                    else:
+                        try:
+                            os.kill(old_pid, 0)
+                            proc_gone = False
+                        except (OSError, ProcessLookupError):
+                            proc_gone = True
+                    if meta_gone and proc_gone:
+                        gone = True
+                        break
+                    time.sleep(0.04)
+                if not gone:
+                    raise ConnectionError("previous runtime broker did not exit before handoff timeout")
+            else:
+                client.version_mismatch = True
+                client.version_mismatch_detail = detail
+                return client
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--serve", str(root)]
     isolation = (windows_no_window_popen_kwargs(new_process_group=True)
                  if os.name == "nt" else {"start_new_session": True})

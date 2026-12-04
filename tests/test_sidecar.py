@@ -70,7 +70,7 @@ class TestWorkbenchUiContract(unittest.TestCase):
         )
 
     def test_same_thread_and_new_task_have_separate_controls(self) -> None:
-        self.assertIn('placeholder="同线程继续：输入消息"', self.app)
+        self.assertIn('placeholder="同线程续聊：基于当前上下文追问或下发下一轮任务..."', self.app)
         self.assertRegex(self.app, r'data-retry-run="[^"\n]+"[^\n]*>新任务重试</button>')
         self.assertIn("开启新线程和新工作树，不续接原线程", self.app)
         self.assertIn('"send_followup",{run_id:', self.app)
@@ -83,7 +83,7 @@ class TestWorkbenchUiContract(unittest.TestCase):
     def test_reverse_handoff_and_native_review_output(self) -> None:
         for marker in (
             "reverse_handoff", "observed_git", "model_reported", "artifact_ref", "observed_files",
-            "model_reported_files", "Git 实测改动", "模型自报改动", "未采集改动观测", "已截断",
+            "model_reported_files", "Git 实测改动", "Git 实测无文件改动", "模型自报改动", "非独立 Worktree 写任务", "已截断",
             "review_result", "native-review-card", "原生 Git 审查", "未发现问题", "发现 ${",
             "项问题", "结论未定", "审查期间工作区已变化", "target_changed",
         ):
@@ -103,7 +103,7 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertIn('canFollowup(run, group)', terminal)
         self.assertIn('data-followup-form=', terminal)
         self.assertNotIn('data-steer-form=', terminal)
-        for marker in ('data-steer-form=', 'data-followup-form=', '开下一轮 (同线程继续)'):
+        for marker in ('data-steer-form=', 'data-followup-form=', '开下一轮（同线程）', '盘中插话', 'btn-danger-ghost'):
             self.assertIn(marker, self.app)
 
     def test_steer_late_rejection_keeps_draft_and_requires_explicit_next_turn(self) -> None:
@@ -133,7 +133,9 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertIn('renderPendingQuestionStrip(run)', self.trace)
         self.assertIn('pq.question', self.trace)
         self.assertIn('formatPlanPreview(run.live_plan_preview)', self.trace)
-        self.assertIn('renderControlEvents(run)', self.trace)
+        self.assertIn('renderControlEvents(run, st)', self.trace)
+        for marker in ('轮内插话与控制记录', '同线程上下文连续', '参考文件 ('):
+            self.assertIn(marker, self.app)
         self.assertIn('if (run.pending_question)', (self.source / 'views' / 'monitor.ts').read_text(encoding='utf-8'))
 
     def test_private_oauth_card_is_gated_and_uses_https(self) -> None:
@@ -188,7 +190,57 @@ class TestSidecar(unittest.TestCase):
             proc.kill()
             proc.communicate(timeout=5)
             self.fail("Sidecar did not stop after interrupt")
+
         return out.decode("utf-8"), err.decode("utf-8")
+
+    def test_snapshot_projection_filters_prompt_and_control_event_preview(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("tested_sidecar_projection", SERVER)
+        self.assertIsNotNone(spec)
+        module = importlib.util.module_from_spec(spec)
+        self.assertIsNotNone(spec.loader)
+        spec.loader.exec_module(module)
+        projected = module._project({
+            "run_id": "turn-two", "thread_group_id": "group", "turn_index": 2,
+            "status": "running", "control_events": [{
+                "seq": 1, "kind": "steer", "actor": "agent", "disposition": "accepted",
+                "reason_code": None, "summary": "steer", "prompt_preview": "secret prompt",
+            }], "steer_count": 2,
+        }, "turn-two")
+        encoded = json.dumps(projected, ensure_ascii=False).encode("utf-8").lower()
+        self.assertNotIn(b"prompt", encoded)
+        self.assertEqual(projected["steer_count"], 2)
+        self.assertNotIn("prompt_preview", projected["control_events"][0])
+
+    def test_iter_runs_filters_group_control_events_by_turn(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("tested_sidecar_runs", SERVER)
+        self.assertIsNotNone(spec)
+        module = importlib.util.module_from_spec(spec)
+        self.assertIsNotNone(spec.loader)
+        spec.loader.exec_module(module)
+        group = "20261203-group"
+        write_json(self.data / "runs" / "turn-one" / "state.json", {
+            "run_id": "turn-one", "thread_group_id": group, "turn_index": 1, "status": "done",
+        })
+        write_json(self.data / "runs" / "turn-two" / "state.json", {
+            "run_id": "turn-two", "thread_group_id": group, "turn_index": 2, "status": "done",
+        })
+        write_json(self.data / "broker-control" / f"{group}.json", {
+            "control_seq": 2,
+            "events": [
+                {"seq": 1, "kind": "steer", "actor": "agent", "disposition": "accepted",
+                 "reason_code": None, "run_id": "turn-one"},
+                {"seq": 2, "kind": "steer", "actor": "agent", "disposition": "accepted",
+                 "reason_code": None, "run_id": "turn-two"},
+            ],
+        })
+        runs = {run["run_id"]: run for run in module._iter_runs(self.data)}
+        self.assertEqual([event["run_id"] for event in runs["turn-one"]["control_events"]], ["turn-one"])
+        self.assertEqual([event["run_id"] for event in runs["turn-two"]["control_events"]], ["turn-two"])
+        self.assertEqual(runs["turn-two"]["steer_count"], 1)
 
     def _cleanup_process(self, proc: subprocess.Popen) -> None:
         if proc.poll() is None:
@@ -235,7 +287,7 @@ class TestSidecar(unittest.TestCase):
         asset.parent.mkdir()
         asset.write_text("<!doctype html><html><head><title>Fixture</title></head><body>FULL WORKBENCH</body></html>", encoding="utf-8")
         write_json(receipt, {"product": "agy-codex", "commitSha": "a" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.7.5"})
+        write_json(plugin / "plugin.json", {"version": "1.7.6"})
         self._launch(server=installed_server)
         write_json(receipt, {"product": "agy-codex", "commitSha": "b" * 40})
         write_json(plugin / "plugin.json", {"version": "1.8.0"})
@@ -246,7 +298,7 @@ class TestSidecar(unittest.TestCase):
         status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
         self.assertEqual(status, 200)
         payload = json.loads(body)
-        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.5", "a" * 40))
+        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.6", "a" * 40))
         self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.8.0", "b" * 40))
 
     def test_authenticated_sidecar_can_pin_and_destroy_runs(self) -> None:
@@ -418,7 +470,7 @@ class TestSidecar(unittest.TestCase):
         code, panel = tool("open_codex_panel")
         self.assertEqual(code, 200)
         self.assertIs(panel["structuredContent"]["enabled"], False)
-        self.assertEqual(panel["structuredContent"]["server_version"], "1.7.5")
+        self.assertEqual(panel["structuredContent"]["server_version"], "1.7.6")
         out, err = self._stop(proc)
         self.assertEqual(proc.returncode, 0, err)
         self.assertNotIn(sid, out + err)

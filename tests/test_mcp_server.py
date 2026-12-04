@@ -188,7 +188,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
     def test_protocol_and_visibility_separation(self) -> None:
         init = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-codex")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.5")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.6")
 
         tools_resp = self.server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
@@ -1781,6 +1781,84 @@ class TestMcpServerAndRunner(unittest.TestCase):
         return mcp_server.RunState(run_id, str(self.workdir), "read-only", "isolated",
                                    None, None, None, None, "test", **kwargs)
 
+    def test_broker_merge_preserves_explicit_context_window_and_refreshes_health(self) -> None:
+        now = time.time()
+        data = {
+            "run_id": "broker-window",
+            "backend": "broker",
+            "status": "running",
+            "last_activity_at": now - 400.0,
+            "context_window": 1_000_000,
+            "last_turn_usage": {"input_tokens": 500_000, "total_tokens": 500_000},
+            "completed_commands": 1,
+        }
+        recent = now - 5.0
+        merged = self.manager._broker_merge(data, view={
+            "status": "running", "last_activity_at": recent, "completed_commands": 4,
+            "in_flight_command": "pytest", "telemetry": {
+                "thread/tokenUsage/updated": {"tokenUsage": {
+                    "modelContextWindow": 258400,
+                    "last": {"inputTokens": 500000, "totalTokens": 500000},
+                }}
+            },
+            "recovery": {}, "pending_questions": [], "control_seq": 2,
+        })
+        self.assertEqual(merged["context_window"], 1_000_000)
+        self.assertEqual(merged["context_usage_pct"], 50.0)
+        self.assertEqual(merged["last_activity_at"], recent)
+        self.assertEqual(merged["completed_commands"], 4)
+        self.assertEqual(merged["in_flight_command"], "pytest")
+        self.assertEqual(merged["health"], "healthy")
+
+    def test_control_events_are_sanitized_and_filtered_per_turn(self) -> None:
+        group_id = "control-group"
+        control_dir = self.data_dir / "broker-control"
+        control_dir.mkdir(parents=True, exist_ok=True)
+        (control_dir / f"{group_id}.json").write_text(json.dumps({
+            "control_seq": 4,
+            "events": [
+                {"seq": 1, "kind": "steer", "actor": "agent", "disposition": "accepted",
+                 "reason_code": None, "run_id": "turn-one", "turn_id": "t1", "ts": 2.0,
+                 "prompt_preview": "hello\nreply_token=secret"},
+                {"seq": 2, "kind": "steer", "actor": "agent", "disposition": "accepted",
+                 "reason_code": None, "run_id": "turn-two"},
+                {"seq": 3, "kind": "interrupt", "actor": "user", "disposition": "rejected",
+                 "reason_code": "timeout"},
+            ],
+        }), encoding="utf-8")
+        events, steer_count, seq = self.manager._control_events_for_run("turn-one", group_id, turn_index=1)
+        self.assertEqual((steer_count, seq), (1, 4))
+        self.assertEqual(events[0]["run_id"], "turn-one")
+        self.assertNotIn("reply_token", json.dumps(events))
+        turn_two, count_two, _ = self.manager._control_events_for_run("turn-two", group_id, turn_index=2)
+        self.assertEqual(count_two, 1)
+        self.assertEqual([event.get("run_id") for event in turn_two], ["turn-two"])
+
+    def test_task_prompt_and_context_labels_are_safe(self) -> None:
+        raw = "[READ-FIRST CONTEXT FILES]\nsecret excerpt\n\n[TASK]\nImplement the change"
+        self.assertEqual(mcp_server._split_task_prompt(raw), "Implement the change")
+        labels = mcp_server._normalize_context_file_labels([
+            {"label": "README.md", "source": "C:\\private\\README.md"},
+            "artifact:review/diff.patch",
+            "artifact:C:\\Users\\Alice\\secret.txt",
+            "artifact:/etc/passwd",
+            "artifact:../escape",
+            "C:\\private\\credentials.txt",
+        ])
+        self.assertEqual(labels, ["README.md", "artifact:review/diff.patch", "credentials.txt"])
+        self.assertNotIn("private", json.dumps(labels))
+        self.assertNotIn("Alice", json.dumps(labels))
+        self.assertNotIn("passwd", json.dumps(labels))
+        secret_state = self._test_state(
+            "secret-title-run",
+            prompt_preview="check api_key=sk-secret-title-99999999 reply_token=tok-secret-8888",
+        )
+        secret_state.prompt = "check api_key=sk-secret-title-99999999 reply_token=tok-secret-8888"
+        summary = secret_state.to_summary_dict()
+        dumped = json.dumps(summary, ensure_ascii=False)
+        self.assertNotIn("sk-secret-title-99999999", dumped)
+        self.assertNotIn("tok-secret-8888", dumped)
+
     def test_live_health_detects_loop_deduplicates_commands_and_reports_stall(self) -> None:
         state = self._test_state()
         for n in range(4):
@@ -3145,7 +3223,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
             for name in ("open_codex_panel", "list_runs", "get_workbench_config", "get_update_status"):
                 with self.subTest(name=name):
                     payload = self._runtime_tool(name)
-                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.5", "a" * 40))
+                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.6", "a" * 40))
                     self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("2.0.0", "b" * 40))
 
     def test_actual_mcp_access_override_changes_frozen_policy_without_plaintext(self) -> None:
@@ -3433,12 +3511,14 @@ finally:
             response = self.server.handle_request({"jsonrpc": "2.0", "id": 88, "method": "tools/call",
                                                    "params": {"name": "steer_run", "arguments": {**base, "prompt": "spoof"}}})
             self.assertIn("error", response)
-            accepted = call("steer_run", **base, prompt="from the human", context_files=["working.txt"])
+            accepted = call("steer_run", **base, prompt="from the human sk-secret-steer-99999999", context_files=["working.txt"])
             self.assertEqual((accepted["actor"], accepted["disposition"]), ("user", "accepted"))
             control = call("get_codex_task_status", run_id=run, after_control_seq={run: 0}, reply_token=token)
             self.assertEqual(control["wake_reason"], "control_changed")
             self.assertEqual(control["control_events"][run][0]["actor"], "user")
-            self.assertNotIn("from the human", repr(control["control_events"]))
+            self.assertEqual(control["control_events"][run][0]["run_id"], run)
+            self.assertIn("from the human", control["control_events"][run][0].get("prompt_preview", ""))
+            self.assertNotIn("sk-secret-steer-99999999", repr(control["control_events"]))
             hidden = call("get_codex_task_status", run_id=run, after_control_seq={run: 0})
             self.assertEqual(hidden["control_events"], {})
             self.assertNotIn("active_turn_id", hidden["runs"][0])

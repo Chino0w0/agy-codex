@@ -2,6 +2,24 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.7.6
+
+- **Module A — Broker Real Observability & Zero-Restart Idle Hot Handoff (`runtime_broker.py`, `codex_app_server_client.py`, `mcp_server.py`, `sidecar_server.py`)**:
+  - **Anti-False-Stall Activity Tracking**: Added `last_activity_at` tracking inside `RuntimeBroker._Run` (refreshed on run start, valid notifications, and control events) and activity-signature polling in `mcp_server._execute_broker` / `_broker_merge`, eliminating false `health: stalled` alerts on active >4-minute Broker runs.
+  - **Broker `commandExecution` Telemetry & FIFO Delivery**: Handled `item/started` and `item/completed` (`commandExecution` / `CommandExecution` / `command_execution`) in `RuntimeBroker._on_notification` with per-client FIFO notification queuing in `AppServerClient`, durable `completed_commands` persistence in `broker-control`, secret redaction, and incremental `events.jsonl` sync in `_execute_broker`.
+  - **Context Window Protection**: Preserved explicitly resolved model `context_window` (e.g., `1000000`) against Codex CLI unknown-model default fallbacks (`258400` / `272000`) while still honoring real model switches, plus optional verified non-symlink `model_catalog_json` forwarding in `build_secret_free_app_server_config`.
+  - **Broker Version/Commit Check & Idle Hot Handoff**: Extended Broker `ping` with `version`, `commit`, and `active_runs`, added deadlock-free `shutdown_if_idle` RPC, and updated `start_or_connect_broker` to automatically hand off idle older Brokers on upgrade (waiting for both metadata cleanup and old process exit) or surface `broker_version_mismatch` cleanly when busy.
+- **Module B — Human Transparency for Mid-Flight Steer & Control Timeline (`runtime_broker.py`, `mcp_server.py`, `sidecar_server.py`, `ui-src/`)**:
+  - Added `run_id`, `turn_id`, `ts`, and strictly redacted `prompt_preview` (never containing credentials, `reply_token`, or raw image paths) to `broker-control/<group>.json` events across `steer_turn`, `register_pending_question`, `answer_pending_question`, and `interrupt_turn`.
+  - Added unified per-turn `_control_events_for_run` filtering (with TOCTOU-safe `O_NOFOLLOW` + `samestat` reading and legacy Turn-1 fallback) across `list_runs`, `get_run_events`, and Sidecar `/api/snapshot` (strictly omitting `prompt_preview` and scrubbing prompt-derived `title`/`work_digest` credentials in `/api/snapshot`), plus fixed `ui-src/main.ts` `preserveControlCursor` so incremental polling never wipes visible steer history.
+  - Upgraded `ui-src/views/trace.ts` `renderTurnStrip` (showing `+N 插话` per turn + `同线程上下文连续`) and `renderControlEvents` (placed directly below task instructions, showing monospace `HH:MM:SS`, actor, action, delivery badge, and expandable sanitized preview).
+- **Module C — Sidecar Narrow-Column UI Refactor (`mcp_server.py`, `ui-src/views/trace.ts`, `ui-src/index.html`, `ui-src/main.ts`)**:
+  - Separated clean `task_prompt` (stripping `[READ-FIRST CONTEXT FILES]` wrapper) from compact `context_files` display chips (strictly rejecting absolute/drive/traversal `artifact:` paths) so task instructions are immediately readable on first screen.
+  - Compacted the top context header into 2 rows with `[只读]` / `[可写]` badges, right-anchored `详情` toggle, and clickable `分叉自 ...` provenance link; hid empty read-only reverse-handoff boxes; differentiated running `盘中插话（不中断当前轮）` from terminal `开下一轮（同线程）`; and right-isolated `立即销毁` in low-saturation ghost red while preserving two-step confirmation.
+  - Strictly maintained zero Unicode middle dots (`U+00B7`) across all UI sources and built assets.
+- **Module D — Pre-Release Automated E2E Regression Gate (`tests/test_release_smoke_e2e.py`)**:
+  - Committed and expanded the pre-release E2E smoke gate covering Windows silent subprocess AST audit, real `codex app-server` zero-network sandbox parity, full Broker live-control/question/fail-closed lifecycle, 5-way concurrency, 17-case routing hook matrix, v1.7.6 anti-stall/command telemetry/1M window/per-turn redaction/prompt split/broker hot-handoff gates, and opt-in live model smoke (`AGY_CODEX_LIVE_SMOKE=1`).
+
 ## v1.7.5
 
 - **P0 — Windows Silent Subprocess Spawn (Zero Black Console Popups) (`codex_app_server_client.py`, `runtime_broker.py`)**:

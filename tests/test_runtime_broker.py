@@ -22,7 +22,8 @@ if str(SERVER) not in sys.path:
 from codex_app_server_client import AppServerError
 from codex_catalog import ensure_private_codex_home_with_receipt
 from codex_handoff import stage_handoff_batch
-from runtime_broker import BrokerSingletonLock, GroupControlLedger, RuntimeBroker, RuntimeBrokerClient, RuntimeBrokerServer
+from runtime_broker import (BrokerSingletonLock, GroupControlLedger, RuntimeBroker, RuntimeBrokerClient,
+                             RuntimeBrokerServer, _sanitize_control_preview)
 
 
 FAKE = r'''
@@ -79,6 +80,9 @@ for line in sys.stdin:
     elif method == "test/diffs":
         note("turn/diff/updated", turnId=turn_id, diff="first")
         note("turn/diff/updated", turnId=turn_id, diff="replacement")
+    elif method == "test/command":
+        note("item/started", turnId=turn_id, item={"id":"cmd-1", "type":"commandExecution", "command":["sh", "-c", "echo AWS_SECRET_ACCESS_KEY=secret-value"], "status":"in_progress"})
+        note("item/completed", turnId=turn_id, item={"id":"cmd-1", "type":"commandExecution", "command":"echo AWS_SECRET_ACCESS_KEY=secret-value", "status":"completed", "exitCode":0, "aggregatedOutput":"AWS_SECRET_ACCESS_KEY=secret-value"})
     elif method is None:
         continue
     emit(id=rpc, result=result)
@@ -337,7 +341,7 @@ with start_or_connect_broker(sys.argv[2]) as broker:
         gate = threading.Barrier(2)
         def submit(actor):
             gate.wait(3)
-            return self.steer(broker, run, actor=actor, prompt=f"prompt from {actor}")
+            return self.steer(broker, run, actor=actor, prompt=f"prompt from {actor} sk-live-secret-12345678")
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
             all_receipts = list(workers.map(submit, ("agent", "user")))
         good, bad = sorted(all_receipts, key=lambda receipt: receipt["disposition"])
@@ -345,14 +349,16 @@ with start_or_connect_broker(sys.argv[2]) as broker:
         self.assertEqual((bad["control_seq"], bad["reason_code"]), (1, "control_conflict"))
         self.assertEqual(bad["control_events"][0]["seq"], 1)
         actor = good["actor"]
-        self.assertEqual(self.steer(broker, run, actor=actor, prompt=f"prompt from {actor}"), good)
+        self.assertEqual(self.steer(broker, run, actor=actor, prompt=f"prompt from {actor} sk-live-secret-12345678"), good)
         self.assertEqual(self.steer(broker, run, actor=actor, prompt="different")["reason_code"], "idempotency_conflict")
         self.assertEqual(len(wire(self.root, "turn/steer")), 1)
         wake = broker.wait_for_events(["run1"], after_control_seq={"run1": 0}, timeout=0)
         self.assertEqual(wake["wake_reason"], "control_changed")
         events = wake["control_events"]["run1"]
-        self.assertNotIn("prompt from", json.dumps(events))
-        self.assertNotIn("prompt from", (self.data / "broker-control" / "group1.json").read_text())
+        self.assertEqual(events[0]["run_id"], "run1")
+        self.assertIn(f"prompt from {actor}", events[0].get("prompt_preview", ""))
+        self.assertNotIn("sk-live-secret-12345678", json.dumps(events))
+        self.assertNotIn("sk-live-secret-12345678", (self.data / "broker-control" / "group1.json").read_text())
 
     def test_crash_after_send_before_commit_never_resends(self):
         code = '''
@@ -488,6 +494,31 @@ broker.steer_turn("group1", run_id="run1", expected_turn_id=run["turn_id"], prom
         for name in ("../outside", "NUL", "trailing.", "file:ads"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 GroupControlLedger(self.data, name)
+
+    def test_command_telemetry_activity_and_sanitized_control_event(self):
+        self.env["AWS_SECRET_ACCESS_KEY"] = "secret-value"
+        broker = self.broker()
+        run = self.start(broker)
+        self.peer(broker, run).request("test/command", {})
+        view = eventually(lambda: broker.get_run("run1") if broker.get_run("run1")["completed_commands"] else None)
+        self.assertGreaterEqual(view["completed_commands"], 1)
+        self.assertIsNone(view["in_flight_command"])
+        events = view["telemetry"]["command_events"]
+        self.assertLessEqual(len(events), 64)
+        self.assertNotIn("secret-value", json.dumps(events))
+        self.assertTrue(view["last_activity_at"] >= view["started_at"])
+        preview = _sanitize_control_preview(
+            "prompt C:\\secret\\image.png reply_token=reply-secret",
+            secrets=("reply-secret",), image_paths=("C:\\secret\\image.png",),
+        )
+        self.assertNotIn("reply-secret", preview)
+        self.assertNotIn("C:\\secret\\image.png", preview)
+        ledger = GroupControlLedger(self.data, "event-fields")
+        ledger.append_event("broker", "steer", "accepted", run_id="run1", turn_id=run["turn_id"], prompt_preview=preview)
+        event = ledger.events_after(0)["control_events"][0]
+        self.assertEqual(event["run_id"], "run1")
+        self.assertEqual(event["turn_id"], run["turn_id"])
+        self.assertEqual(event["prompt_preview"], preview)
 
     def test_wait_without_cursor_wakes_on_pending_question_and_steer_receipt_ok(self):
         broker = self.broker()
@@ -678,6 +709,71 @@ for line in sys.stdin:
         self.assertIsNotNone(si)
         self.assertTrue(si.dwFlags & subprocess.STARTF_USESHOWWINDOW)
         self.assertEqual(si.wShowWindow, subprocess.SW_HIDE)
+
+
+    def test_ping_version_and_shutdown_if_idle_hot_handoff(self):
+        from unittest import mock
+        import runtime_broker as rb
+
+        handoff_dir = self.data
+        broker = self.broker()
+        server = RuntimeBrokerServer(handoff_dir, broker=broker, server_version="1.7.4", server_commit="1" * 40)
+        server.start()
+        self.addCleanup(server.close)
+
+        client = RuntimeBrokerClient(handoff_dir, connect_timeout=3.0)
+        self.addCleanup(client.close)
+        pong = client.ping()
+        self.assertEqual(pong["version"], "1.7.4")
+        self.assertEqual(pong["commit"], "1" * 40)
+        self.assertEqual(pong["active_runs"], 0)
+
+        # While a run is active, shutdown_if_idle refuses and start_or_connect_broker reuses with version_mismatch=True.
+        run = self.start(broker, group="grp-busy", run="run-busy")
+        self.assertEqual(client.ping()["active_runs"], 1)
+        busy_resp = client.shutdown_if_idle()
+        self.assertFalse(busy_resp["ok"])
+        self.assertFalse(busy_resp["shutdown"])
+        self.assertEqual(busy_resp["reason_code"], "broker_busy")
+
+        reused = rb.start_or_connect_broker(handoff_dir, expected_version="1.7.6", expected_commit="2" * 40)
+        self.addCleanup(reused.close)
+        self.assertTrue(reused.version_mismatch)
+        self.assertEqual(reused.version_mismatch_detail["running_version"], "1.7.4")
+        self.assertEqual(reused.version_mismatch_detail["active_runs"], 1)
+
+        # Complete the active run so broker becomes idle, then verify automatic idle shutdown + spawn attempt.
+        self.peer(broker, run).request("test/complete", {"final": '{"ok":true}'})
+        eventually(lambda: broker.active_run_count() == 0)
+
+        spawned: list[list[str]] = []
+
+        class _SpawnObserved(RuntimeError):
+            pass
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(list(cmd))
+            raise _SpawnObserved("spawned replacement broker")
+
+        with mock.patch.object(rb.subprocess, "Popen", side_effect=fake_popen):
+            with self.assertRaises(_SpawnObserved):
+                rb.start_or_connect_broker(handoff_dir, expected_version="1.7.6", expected_commit="2" * 40)
+
+        self.assertEqual(len(spawned), 1)
+        eventually(lambda: server._closed)
+
+    def test_fifo_notifications_preserve_completed_commands_on_immediate_turn_complete(self):
+        broker = self.broker()
+        run = self.start(broker, group="grp-fifo", run="run-fifo")
+        peer = self.peer(broker, run)
+        # Emit command start + complete immediately followed by turn/completed on stdout; FIFO queue must keep command count.
+        peer.request("test/command", {})
+        peer.request("test/complete", {"final": '{"ok":true}'})
+        done = eventually(lambda: broker.get_run("run-fifo") if broker.get_run("run-fifo")["status"] == "done" else None)
+        self.assertGreaterEqual(done["completed_commands"], 1)
+        self.assertIsNone(done["in_flight_command"])
+        journal = json.loads((self.data / "broker-control" / "grp-fifo.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(journal["runs"]["run-fifo"].get("completed_commands", 0), 1)
 
 
 if __name__ == "__main__":

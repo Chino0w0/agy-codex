@@ -25,6 +25,7 @@ import http.client
 import logging
 import json
 import math
+import ntpath
 import os
 import posixpath
 import queue
@@ -83,8 +84,23 @@ _SECRET_HINT = re.compile(
     r"(?is)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
     r"|\b(?:sk|ghp|github_pat|xox[baprs]|AIza|AKIA)[-_]?[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_.-]{12,}"
     r"|\bbearer\s+\S+|\bbasic\s+\S+"
+    r"|\breply[_-]?token\b(?:\s*[:=]|\s+)[^\s,;]+"
     r"|\b(?:[A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key)[A-Za-z0-9_]*|authorization)\s*[:=]\s*[^\s,;]+"
     r"|https?://[^\s<>]+)")
+_CREDENTIAL_REDACT_RE = re.compile(
+    r"(?is)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|\b(?:sk|ghp|github_pat|xox[baprs]|AIza|AKIA)[-_]?[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_.-]{12,}"
+    r"|\bbearer\s+\S+|\bbasic\s+\S+"
+    r"|\breply[_-]?token\b(?:\s*[:=]|\s+)[^\s,;]+"
+    r"|\b(?:[A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key)[A-Za-z0-9_]*|authorization)\s*[:=]\s*[^\s,;]+"
+    r"|https?://[^/\s<>]+:[^@\s<>]+@[^\s<>]+)")
+_ARTIFACT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*\Z")
+
+
+def _redact_credentials_text(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return _CREDENTIAL_REDACT_RE.sub("[redacted]", value)
 
 
 def _control_text(value: Any, limit: int = 512) -> str:
@@ -99,9 +115,22 @@ def _control_event(value: Any) -> dict[str, Any] | None:
             or value.get("disposition") not in ("accepted", "rejected", "unknown")):
         return None
     kind, reason = value["kind"], value.get("reason_code")
-    return {"seq": value["seq"], "kind": kind, "actor": value["actor"], "disposition": value["disposition"],
-            "reason_code": reason if isinstance(reason, str) and reason in _CONTROL_REASONS else None,
-            "summary": kind.replace("_", " ")}
+    event = {"seq": value["seq"], "kind": kind, "actor": value["actor"], "disposition": value["disposition"],
+             "reason_code": reason if isinstance(reason, str) and reason in _CONTROL_REASONS else None,
+             "summary": kind.replace("_", " ")}
+    for key in ("run_id", "turn_id"):
+        cleaned = _control_text(value.get(key), 128)
+        if cleaned:
+            event[key] = cleaned
+    ts = value.get("ts")
+    if type(ts) in (int, float) and math.isfinite(ts) and ts > 0:
+        event["ts"] = float(ts)
+    preview = _control_text(value.get("prompt_preview"), 240)
+    if preview:
+        preview = " ".join(preview.split())[:240]
+        if preview:
+            event["prompt_preview"] = preview
+    return event
 
 
 def _pending_question(value: Any) -> dict[str, Any] | None:
@@ -116,19 +145,22 @@ def _pending_question(value: Any) -> dict[str, Any] | None:
 
 
 _LOG = logging.getLogger(__name__)
-SERVER_VERSION = "1.7.5"
+SERVER_VERSION = "1.7.6"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 
 
-def _runtime_version_meta() -> dict[str, Any]:
+def _runtime_version_meta(manager: Any = None) -> dict[str, Any]:
     local = codex_updater.read_local_install_info(PLUGIN_ROOT)
-    return {
+    meta = {
         "server_version": SERVER_VERSION,
         "server_commit": STARTUP_COMMIT,
         "disk_version": local.get("current_version"),
         "disk_commit": local.get("current_commit"),
     }
+    if manager is not None and (mismatch := getattr(manager, "broker_version_mismatch_info", lambda: None)()):
+        meta["broker_version_mismatch"] = mismatch
+    return meta
 
 
 APP_URI = "ui://agy-codex/app.html"
@@ -147,10 +179,75 @@ _ERROR_STATUSES = frozenset({"error"})
 _HISTORY_FILTERS = ("all", "pinned", "temporary", "closed", "active", "issue")
 _CONTEXT_FIELDS = ("context_window", "last_turn_usage", "context_tokens", "context_usage_pct")
 _USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+_CODEX_DEFAULT_FALLBACK_WINDOWS = frozenset({258400, 272000})
 
 
 def _positive_int(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
+
+
+def _merge_context_window(
+    existing: int | None, incoming: int | None, *, allow_fallback_override: bool = False,
+) -> int | None:
+    existing = _positive_int(existing)
+    incoming = _positive_int(incoming)
+    if incoming is None:
+        return existing
+    if not allow_fallback_override and existing is not None and incoming in _CODEX_DEFAULT_FALLBACK_WINDOWS and existing > incoming:
+        return existing
+    return incoming
+
+
+def _split_task_prompt(raw_prompt: str | None) -> str:
+    if not isinstance(raw_prompt, str):
+        return ""
+    marker = "\n\n[TASK]\n"
+    if (raw_prompt.startswith("[READ-FIRST CONTEXT FILES]")
+            or raw_prompt.startswith("[ACCEPTANCE CRITERIA]")
+            or raw_prompt.startswith("[NON-GOALS & BOUNDARIES]")) and marker in raw_prompt:
+        return raw_prompt.split(marker, 1)[1]
+    return raw_prompt
+
+
+def _safe_task_prompt(raw_prompt: Any) -> str:
+    if not isinstance(raw_prompt, str):
+        return ""
+    cleaned = _SECRET_HINT.sub(
+        "[redacted]", "".join(char for char in raw_prompt if char.isprintable() or char == "\n")
+    )
+    return _split_task_prompt(cleaned)
+
+
+def _normalize_context_file_labels(raw_items: Any) -> list[str]:
+    if not isinstance(raw_items, (list, tuple)):
+        return []
+    labels: list[str] = []
+    for item in raw_items:
+        value = item.get("label") or item.get("source") if isinstance(item, dict) else item
+        if not isinstance(value, str):
+            continue
+        value = "".join(char for char in value.strip() if char.isprintable())
+        if not value:
+            continue
+        if value.startswith("artifact:"):
+            suffix = value.removeprefix("artifact:").strip()
+            if (not suffix or "\\" in suffix or ":" in suffix or ".." in suffix.split("/")
+                    or not _ARTIFACT_REF_RE.fullmatch(suffix)):
+                continue
+            label = "artifact:" + suffix
+        else:
+            normalized = value.replace("\\", "/")
+            if normalized.startswith("/") or ntpath.splitdrive(value)[0]:
+                normalized = normalized.rstrip("/").rsplit("/", 1)[-1]
+            label = posixpath.normpath(normalized)
+            if label in ("", "."):
+                continue
+        label = label[:160]
+        if label and label not in labels:
+            labels.append(label)
+        if len(labels) == 16:
+            break
+    return labels
 
 
 def _pin_fields(data: dict[str, Any]) -> dict[str, Any]:
@@ -371,6 +468,8 @@ class RunState:
     preset: str | None
     prompt: str
     prompt_preview: str = ""
+    task_prompt: str = ""
+    context_files: list[str] = field(default_factory=list)
     persist: bool = False
     persist_requested: bool | str | None = None
     home_id: str | None = None
@@ -577,17 +676,17 @@ class RunState:
             if (self.status == "running" and self.timeout_sec > 0)
             else None
         )
-        preview = self.prompt_preview or self.prompt[:180]
+        preview = _redact_credentials_text(self.prompt_preview or self.prompt[:180])
         digest_src = ""
         if isinstance(self.result, dict):
             digest_src = str(self.result.get("summary") or "")
         if not digest_src and self.error:
             digest_src = str(self.error)
         if not digest_src:
-            digest_src = preview or self.prompt
+            digest_src = preview or _redact_credentials_text(self.prompt)
         if pattern := _image_path_variants([*self.raw_image_paths, *(image["path"] for image in self.images)]):
             digest_src = pattern.sub("<image>", digest_src)
-        work_digest = codex_run.truncate_text(digest_src, 120)
+        work_digest = codex_run.truncate_text(_redact_credentials_text(digest_src), 120)
         usage = self.usage if self.saw_usage else self._snapshot_usage
 
         summary = {
@@ -600,7 +699,7 @@ class RunState:
             "owner_process_create_time": self.owner_process_create_time,
             "ok": self.status == "done" and (self.exit_code == 0 or self.exit_code is None),
             "status": self.status,
-            "title": self.title or codex_run.derive_short_title(preview or self.prompt, 16),
+            "title": _redact_credentials_text(self.title) or codex_run.derive_short_title(preview or _redact_credentials_text(self.prompt), 16),
             "role": self.role or ("只读探索" if self.mode == "read-only" else "代码实现"),
             "work_digest": work_digest,
             "completed_commands": self.completed_commands,
@@ -652,6 +751,8 @@ class RunState:
             "effective": copy.deepcopy(self.effective),
             "observed": copy.deepcopy(self.observed),
             "warnings": copy.deepcopy(self.warnings),
+            "task_prompt": _safe_task_prompt(self.task_prompt or self.prompt),
+            "context_files": list(self.context_files),
             "prompt_preview": preview,
             "started_at": self.started_at,
             "updated_at": self.updated_at,
@@ -781,6 +882,17 @@ class RunManager:
                     self.broker = None
             return self.broker
 
+    def broker_version_mismatch_info(self) -> dict[str, Any] | None:
+        if self.broker is None or not getattr(self.broker, "version_mismatch", False):
+            return None
+        detail = getattr(self.broker, "version_mismatch_detail", None)
+        if isinstance(detail, dict):
+            return dict(detail)
+        return {
+            "running_version": getattr(self.broker, "server_version", None),
+            "expected_version": SERVER_VERSION,
+        }
+
     def _broker_call(self, method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
         client = self._broker_client()
         if client is not None:
@@ -873,11 +985,18 @@ class RunManager:
                     reconciled = self._reconcile_broker_run(rid)
                     if reconciled.get("status") is not None:
                         view = reconciled
+        broker_activity = view.get("last_activity_at")
+        if type(broker_activity) in (int, float) and math.isfinite(broker_activity) and broker_activity > 0:
+            data["last_activity_at"] = max(float(data.get("last_activity_at") or 0), float(broker_activity))
         status = view.get("status")
         if status is None:
             data.update(can_steer_live=False, active_turn_id=None, transport_state="lost", pending_question=None)
             if data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
                 data["next_action"] = "reconcile"
+            loop_reason = data.get("health_reason") if data.get("health") == "loop_warning" else None
+            data.update(dict(zip(("health", "health_reason", "idle_sec"),
+                                 _run_health(data.get("status", ""), data.get("last_activity_at") or 0,
+                                             loop_reason, time.time()))))
             return data
         active = status not in codex_recovery.TERMINAL_RUN_STATUSES
         telemetry = view.get("telemetry") or {}
@@ -891,6 +1010,18 @@ class RunManager:
                     live_diff_preview=_control_text((telemetry.get("turn/diff/updated") or {}).get("diff"), 8192),
                     live_plan_preview=[{"step": _control_text(x.get("step"), 256), "status": _control_text(x.get("status"), 32)}
                                        for x in (plan[:20] if isinstance(plan, list) else []) if isinstance(x, dict)])
+        broker_commands = view.get("completed_commands")
+        if type(broker_commands) is int and broker_commands >= 0:
+            data["completed_commands"] = max(int(data.get("completed_commands") or 0), broker_commands)
+        inflight = view.get("in_flight_command")
+        data["in_flight_command"] = (
+            _control_text(inflight, 240)
+            if active and isinstance(inflight, str) and _control_text(inflight, 240)
+            else None
+        )
+        loop_reason = data.get("health_reason") if data.get("health") == "loop_warning" else None
+        data.update(dict(zip(("health", "health_reason", "idle_sec"),
+                             _run_health(status, data.get("last_activity_at") or 0, loop_reason, time.time()))))
         if active:
             data["next_action"] = recovery.get("next_action", "wait")
         else:
@@ -904,10 +1035,14 @@ class RunManager:
             if isinstance(result, dict) and result.get("summary"):
                 data["work_digest"] = codex_run.truncate_text(result["summary"], 120)
         token_usage = (telemetry.get("thread/tokenUsage/updated") or {}).get("tokenUsage")
+        obs_model = (data.get("observed") or {}).get("model") if isinstance(data.get("observed"), dict) else None
+        eff_model = (data.get("effective") or {}).get("model") if isinstance(data.get("effective"), dict) else data.get("model")
+        model_changed = bool(obs_model and eff_model and obs_model != eff_model)
         if isinstance(token_usage, dict):
             cw = _positive_int(token_usage.get("modelContextWindow")) or _positive_int(token_usage.get("model_context_window"))
-            if cw:
-                data["context_window"] = cw
+            data["context_window"] = _merge_context_window(
+                data.get("context_window"), cw, allow_fallback_override=model_changed,
+            )
             last_u = _normalize_broker_usage_dict(token_usage.get("last") or token_usage.get("last_token_usage"))
             if last_u and (last_u.get("input_tokens", 0) > 0 or last_u.get("total_tokens", 0) > 0):
                 data["last_turn_usage"] = last_u
@@ -928,8 +1063,9 @@ class RunManager:
                         if len(self._rollout_usage_cache) > 256:
                             self._rollout_usage_cache.clear()
                         rdata, _ = codex_telemetry.parse_rollout_tail(rollout, self._rollout_usage_cache)
-                    if rdata.get("model_context_window") and not data.get("context_window"):
-                        data["context_window"] = int(rdata["model_context_window"])
+                    data["context_window"] = _merge_context_window(
+                        data.get("context_window"), rdata.get("model_context_window")
+                    )
                     last_u = _normalize_broker_usage_dict(rdata.get("last_token_usage"))
                     if last_u and (last_u.get("input_tokens", 0) > 0 or last_u.get("total_tokens", 0) > 0):
                         data["last_turn_usage"] = last_u
@@ -937,6 +1073,8 @@ class RunManager:
                         data.update(_context_fields(data.get("context_window"), last_u))
             except (OSError, ValueError):
                 pass
+        last_usage = data.get("last_turn_usage") if isinstance(data.get("last_turn_usage"), dict) else None
+        data.update(_context_fields(data.get("context_window"), last_usage))
         return data
 
     def _summary_recovery(self, data, **kwargs):
@@ -1983,8 +2121,12 @@ class RunManager:
                 if isinstance(p_obj, dict):
                     preset_label = codex_catalog._clean_optional_str(p_obj.get("label"))
             preview = self._redact_attachment_paths({"prompt_preview": prompt, "images": meta["images"]}, input_images or ())
-            display_prompt = preview["prompt_preview"]
-            title_str = codex_catalog._clean_optional_str(params.get("title")) or codex_run.derive_short_title(display_prompt, 16)
+            display_prompt = _redact_credentials_text(preview["prompt_preview"])
+            safe_task_prompt = _safe_task_prompt(display_prompt)
+            context_labels = _normalize_context_file_labels(
+                (batch or {}).get("context_items") if batch else context_files
+            )
+            title_str = _redact_credentials_text(codex_catalog._clean_optional_str(params.get("title"))) or codex_run.derive_short_title(display_prompt, 16)
             role_str = (
                 codex_catalog._clean_optional_str(params.get("role"))
                 or preset_label
@@ -2041,6 +2183,8 @@ class RunManager:
                 preset=eff.get("preset"),
                 prompt=effective_prompt,
                 prompt_preview=display_prompt[:180],
+                task_prompt=safe_task_prompt,
+                context_files=context_labels,
                 persist=persist,
                 persist_requested=persist_fields["persist_requested"],
                 home_id=home_id,
@@ -2327,6 +2471,13 @@ class RunManager:
                 pass
             self._notify_done(state)
             return
+        prev_sig = None
+        seen_broker_cmds: set[tuple[str, str, str]] = set()
+        for event in state.events:
+            if event.get("kind") == "command":
+                item_id = str(event.get("item_id") or "")
+                status_val = str(event.get("status") or "")
+                seen_broker_cmds.add((item_id, status_val, str(event.get("ts") or "") if not item_id else ""))
         while not self._broker_stop.is_set():
             with state.lock:
                 restored = self._broker_merge(state.to_summary_dict(), view=view)
@@ -2342,6 +2493,54 @@ class RunManager:
                     state.usage_source = str(restored.get("usage_source") or "thread/tokenUsage/updated")
                 if restored.get("tokens_used") is not None:
                     state.tokens_used = restored["tokens_used"]
+                restored_activity = restored.get("last_activity_at")
+                if type(restored_activity) in (int, float) and math.isfinite(restored_activity) and restored_activity > 0:
+                    state.last_activity_at = max(state.last_activity_at, float(restored_activity))
+                broker_events = ((view.get("telemetry") or {}).get("command_events")
+                                 if isinstance(view, dict) else None)
+                if isinstance(broker_events, list):
+                    for broker_event in broker_events:
+                        if not isinstance(broker_event, dict):
+                            continue
+                        item_id = str(broker_event.get("item_id") or "")
+                        status_val = str(broker_event.get("status") or "")
+                        event_key = (item_id, status_val,
+                                     str(broker_event.get("ts") or "") if not item_id else "")
+                        if event_key in seen_broker_cmds:
+                            continue
+                        seen_broker_cmds.add(event_key)
+                        raw_command = _control_text(broker_event.get("command"), 4096)
+                        display_command = _control_text(
+                            broker_event.get("display_command") or codex_run.strip_shell_wrapper(raw_command), 240
+                        )
+                        output = _clean_error_text(str(broker_event.get("output") or ""))[:12000]
+                        exit_code = broker_event.get("exit_code")
+                        self._append_event(state, {
+                            "kind": "command", "item_id": item_id, "command": raw_command,
+                            "display_command": display_command, "status": status_val,
+                            "exit_code": exit_code, "output": output,
+                        })
+                        if status_val not in ("in_progress", "running") and state.record_command_completion(item_id):
+                            state.record_command_outcome(display_command, exit_code, output)
+                broker_commands = restored.get("completed_commands")
+                if type(broker_commands) is int and broker_commands >= 0:
+                    missing = broker_commands - state.completed_commands
+                    if missing > 0:
+                        state._anonymous_commands += missing
+                state.in_flight_command = (
+                    restored.get("in_flight_command")
+                    if state.status not in codex_recovery.TERMINAL_RUN_STATUSES else None
+                )
+                plan = restored.get("live_plan_preview")
+                plan_sig = json.dumps(plan if isinstance(plan, list) else [], sort_keys=True, ensure_ascii=False)
+                cur_sig = (
+                    restored.get("tokens_used"), restored.get("completed_commands"),
+                    restored.get("in_flight_command"), restored.get("control_seq"),
+                    len(restored.get("live_diff_preview") or ""), plan_sig, restored.get("status"),
+                )
+                if cur_sig != prev_sig:
+                    state.last_activity_at = max(state.last_activity_at, time.time())
+                prev_sig = cur_sig
                 if state.finished_at is not None:
                     state.duration_sec = round(max(0, state.finished_at - state.started_at), 2)
                 state.updated_at = time.time()
@@ -2619,8 +2818,8 @@ class RunManager:
                 self._rollout_usage_cache.clear()
             rdata, _ = codex_telemetry.parse_rollout_tail(rollout, self._rollout_usage_cache)
         updated = False
-        cw = _positive_int(rdata.get("model_context_window"))
-        if cw and not state.context_window:
+        cw = _merge_context_window(state.context_window, rdata.get("model_context_window"))
+        if cw != state.context_window:
             state.context_window = cw
             updated = True
         last = rdata.get("last_token_usage")
@@ -2754,8 +2953,9 @@ class RunManager:
             for source in (evt, info):
                 if isinstance(source, dict):
                     window = _positive_int(source.get("model_context_window")) or _positive_int(source.get("context_window"))
-                    if window and window != state.context_window:
-                        state.context_window = window
+                    merged_window = _merge_context_window(state.context_window, window)
+                    if merged_window != state.context_window:
+                        state.context_window = merged_window
                         force_write = True
             if isinstance(info, dict):
                 last = info.get("last_token_usage")
@@ -2950,6 +3150,9 @@ class RunManager:
         data.update(last_activity_at=last_activity, health=health, health_reason=reason, idle_sec=idle)
         data.setdefault("in_flight_command", None)
         data.setdefault("recent_errors", [])
+        task_source = data.get("task_prompt") or data.get("prompt") or data.get("prompt_preview")
+        data["task_prompt"] = _safe_task_prompt(task_source)
+        data["context_files"] = _normalize_context_file_labels(data.get("context_files"))
         if data.get("status") != "running":
             data["in_flight_command"] = None
         data.update(_pin_fields(data))
@@ -2985,6 +3188,63 @@ class RunManager:
             raise ValueError("after_control_seq must map run identifiers to non-negative integers.")
         return value
 
+    def _control_events_for_run(
+        self, run_id: str, group_id: str | None, *, turn_index: int = 1,
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        gid = group_id or run_id
+        if not isinstance(gid, str) or not _RUN_ID_RE.fullmatch(gid):
+            return [], 0, 0
+        path = self.data_dir / "broker-control" / f"{gid}.json"
+        if _data_path_is_link(path):
+            return [], 0, 0
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024
+                    or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                return [], 0, 0
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(path, flags), "rb") as stream:
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    return [], 0, 0
+                raw = stream.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024:
+                return [], 0, 0
+            journal = json.loads(raw.decode("utf-8-sig"))
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            return [], 0, 0
+        if not isinstance(journal, dict):
+            return [], 0, 0
+        control_seq = journal.get("control_seq")
+        control_seq = control_seq if type(control_seq) is int and control_seq >= 0 else 0
+        filtered: list[dict[str, Any]] = []
+        for raw_event in journal.get("events") if isinstance(journal.get("events"), list) else []:
+            if not isinstance(raw_event, dict):
+                continue
+            raw_run_id = raw_event.get("run_id")
+            if isinstance(raw_run_id, str) and raw_run_id.strip():
+                if raw_run_id != run_id:
+                    continue
+            elif turn_index != 1 and run_id != gid:
+                continue
+            event = _control_event(raw_event)
+            if event is not None:
+                filtered.append(event)
+        steer_count = sum(
+            1 for event in filtered if event.get("kind") == "steer" and event.get("disposition") == "accepted"
+        )
+        return filtered[-32:], steer_count, control_seq
+
+    def _attach_control_summary(self, summary: dict[str, Any]) -> dict[str, Any]:
+        events, steer_count, control_seq = self._control_events_for_run(
+            str(summary.get("run_id") or ""), summary.get("thread_group_id"),
+            turn_index=summary.get("turn_index") if type(summary.get("turn_index")) is int else 1,
+        )
+        summary["control_events"] = events
+        summary["steer_count"] = max(0, int(steer_count))
+        if control_seq > int(summary.get("control_seq") or 0):
+            summary["control_seq"] = control_seq
+        return summary
+
     def _control_page(self, summaries, cursors, *, timeout=0, wait_mode="all"):
         ids = list(dict.fromkeys(s["run_id"] for s in summaries if s.get("backend") == "broker"))[:128]
         if not ids:
@@ -2992,9 +3252,23 @@ class RunManager:
         view = self._broker_call("wait_for_events", ids, timeout=timeout, wait_mode=wait_mode,
                                  after_control_seq=cursors)
         pages = view.get("control_events") or {}
+        summary_by_id = {item.get("run_id"): item for item in summaries}
+        filtered_pages = {}
+        for rid, events in pages.items():
+            summary = summary_by_id.get(rid)
+            if rid not in cursors or not isinstance(events, list) or not summary:
+                continue
+            gid = summary.get("thread_group_id") or rid
+            turn_index = summary.get("turn_index") if type(summary.get("turn_index")) is int else 1
+            filtered_pages[rid] = [
+                item for raw in events[:32]
+                if isinstance(raw, dict)
+                and ((isinstance(raw.get("run_id"), str) and raw.get("run_id") == rid)
+                     or (not raw.get("run_id") and (turn_index == 1 or rid == gid)))
+                and (item := _control_event(raw))
+            ]
         return {"wake_reason": view.get("wake_reason"),
-                "control_events": {rid: [item for raw in events[:32] if (item := _control_event(raw))]
-                                   for rid, events in pages.items() if rid in cursors and isinstance(events, list)},
+                "control_events": filtered_pages,
                 "has_more": view.get("has_more") is True, "cursor_expired": view.get("cursor_expired") is True}
 
     def _scoped_cursors(self, summaries, cursors, reply_token, model_visible):
@@ -3246,6 +3520,7 @@ class RunManager:
             with state.lock:
                 summary = self._live_summary(state)
                 summary["prompt"] = state.prompt
+                self._attach_control_summary(summary)
                 events = [ev for ev in state.events if int(ev.get("seq", 0)) > since_seq]
                 latest_seq = state.seq
             summary["events"] = events
@@ -3266,6 +3541,15 @@ class RunManager:
         persisted["prompt"] = (
             full_prompt if full_prompt is not None else persisted.get("prompt_preview")
         )
+        if not persisted.get("context_files"):
+            spec = self._read_launch_spec(run_id) or {}
+            contract = spec.get("contract") if isinstance(spec, dict) else None
+            persisted["context_files"] = _normalize_context_file_labels(
+                contract.get("context_files") if isinstance(contract, dict) else None
+            )
+        task_source = full_prompt if full_prompt is not None else persisted.get("task_prompt") or persisted.get("prompt_preview")
+        persisted["task_prompt"] = _safe_task_prompt(task_source)
+        self._attach_control_summary(persisted)
         all_events = self._read_persisted_events(run_id)
         max_event_seq = max((int(ev.get("seq", i)) for i, ev in enumerate(all_events, 1)), default=0)
         latest_seq = max(int(persisted.pop("seq", 0) or 0), max_event_seq)
@@ -3305,6 +3589,7 @@ class RunManager:
             with state.lock:
                 state.retention_hours = retention_hours
                 seen[state.run_id] = self._live_summary(state, include_recovery=False)
+                self._attach_control_summary(seen[state.run_id])
 
         try:
             disk_entries = sorted(self.runs_dir.iterdir(), reverse=True)
@@ -3326,6 +3611,7 @@ class RunManager:
                     persisted.pop("events", None)
                     persisted.pop("seq", None)
                     persisted["expired"] = False
+                    self._attach_control_summary(persisted)
                     seen[child.name] = persisted
 
         items = [item for item in seen.values() if not item.get("launch_rolled_back")]
@@ -3710,7 +3996,8 @@ class RunManager:
                     summary = self._unauthorized_model_projection(summary)
                 else:
                     summary = _apply_recovery(dict(summary), authorized=False)
-                    for key in ("prompt", "prompt_preview", "active_turn_id", "control_seq",
+                    for key in ("prompt", "prompt_preview", "task_prompt", "context_files", "control_events", "steer_count",
+                                "active_turn_id", "control_seq",
                                 "pending_question", "live_diff_preview", "live_plan_preview"):
                         summary.pop(key, None)
                     if isinstance(summary.get("latest_event"), dict) and summary["latest_event"].get("kind") == "session":
@@ -5192,7 +5479,7 @@ class McpServer:
             global_active = sum(1 for r in all_unclosed if r.get("status") == "running")
             other_sessions = max(0, total_unclosed - len(runs)) if scope_sid else 0
             payload = {
-                **_runtime_version_meta(),
+                **_runtime_version_meta(self.manager),
                 **self.manager.persistence_meta(chome, wb_cfg),
                 **self._active_session_meta(all_unclosed, scope_sid=scope_sid, scope_title=scope_title),
                 "view": "panel",
@@ -5288,7 +5575,7 @@ class McpServer:
             if self.manager.storage_error:
                 local = codex_updater.read_local_install_info(PLUGIN_ROOT)
                 return self._tool_ok({
-                    **_runtime_version_meta(),
+                    **_runtime_version_meta(self.manager),
                     "status": "idle",
                     "phase_label": "未初始化",
                     "message": self.manager.storage_error,
@@ -5334,7 +5621,7 @@ class McpServer:
             )
             return self._tool_ok(
                 {
-                    **_runtime_version_meta(),
+                    **_runtime_version_meta(self.manager),
                     **self.manager.persistence_meta(chome, wb_cfg),
                     **self._active_session_meta(all_unclosed, scope_sid=scope_sid),
                     "runs": runs,

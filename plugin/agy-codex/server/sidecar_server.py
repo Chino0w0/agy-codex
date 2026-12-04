@@ -39,7 +39,7 @@ import codex_catalog  # noqa: E402
 import codex_updater  # noqa: E402
 import mcp_server  # noqa: E402
 
-SERVER_VERSION = "1.7.5"
+SERVER_VERSION = "1.7.6"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 SIDECAR_ALLOWED_TOOLS = frozenset({
@@ -220,9 +220,23 @@ def _clean_text(value: Any, limit: int) -> str:
     return "".join(c for c in value[:limit] if unicodedata.category(c) not in {"Cc", "Cs"}).strip()
 
 
+def _snapshot_scrub(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _snapshot_scrub(item)
+            for key, item in value.items()
+            if isinstance(key, str) and "prompt" not in key.casefold()
+        }
+    if isinstance(value, list):
+        return [_snapshot_scrub(item) for item in value]
+    return value
+
+
 def _project(state: dict[str, Any], directory_name: str) -> dict[str, Any]:
     # 显式按字段和类型投影，绝不透传任意嵌套值或回退到 prompt/result。
     run: dict[str, Any] = {key: _clean_text(state.get(key), limit) for key, limit in TEXT_FIELDS.items()}
+    run["title"] = mcp_server._redact_credentials_text(run["title"])
+    run["work_digest"] = mcp_server._redact_credentials_text(run["work_digest"])
     run["run_id"] = run["run_id"] or _clean_text(directory_name, MAX_ID)
     run["thread_group_id"] = run["thread_group_id"] or run["run_id"]
     run["parent_session_id"] = run["parent_session_id"] or "default"
@@ -240,7 +254,13 @@ def _project(state: dict[str, Any], directory_name: str) -> dict[str, Any]:
     pending = state.get("pending_question")
     run["pending_question"] = mcp_server._pending_question(pending)
     events = state.get("control_events")
-    run["control_events"] = [item for raw in events[:32] if (item := mcp_server._control_event(raw))] if isinstance(events, list) else []
+    run["control_events"] = [
+        {key: value for key, value in item.items() if key != "prompt_preview"}
+        for raw in events[:32]
+        if (item := mcp_server._control_event(raw))
+    ] if isinstance(events, list) else []
+    steer_count = state.get("steer_count")
+    run["steer_count"] = steer_count if type(steer_count) is int and steer_count >= 0 else 0
     run["live_diff_preview"] = mcp_server._control_text(state.get("live_diff_preview"), 8192)
     plan = state.get("live_plan_preview")
     run["live_plan_preview"] = [{key: mcp_server._control_text(step.get(key), 256) for key in ("step", "status")}
@@ -266,7 +286,34 @@ def _project(state: dict[str, Any], directory_name: str) -> dict[str, Any]:
                                                  for key in ("title", "message", "path", "severity")},
                                               "line": item["line"] if type(item.get("line")) is int and item["line"] >= 1 else None}
                                              for item in (findings[:24] if isinstance(findings, list) else []) if isinstance(item, dict)]}
-    return run
+    return _snapshot_scrub(run)
+
+
+def _control_events_for_run(
+    data_dir: Path, run_id: str, group_id: str | None, *, turn_index: int = 1,
+) -> tuple[list[dict[str, Any]], int, int]:
+    gid = group_id or run_id
+    if not isinstance(gid, str) or not mcp_server._RUN_ID_RE.fullmatch(gid):
+        return [], 0, 0
+    journal = _read_object(data_dir / "broker-control" / f"{gid}.json", 16 * 1024 * 1024)
+    control_seq = journal.get("control_seq")
+    control_seq = control_seq if type(control_seq) is int and control_seq >= 0 else 0
+    filtered: list[dict[str, Any]] = []
+    for raw in journal.get("events") if isinstance(journal.get("events"), list) else []:
+        if not isinstance(raw, dict):
+            continue
+        raw_run_id = raw.get("run_id")
+        if isinstance(raw_run_id, str) and raw_run_id.strip():
+            if raw_run_id != run_id:
+                continue
+        elif turn_index != 1 and run_id != gid:
+            continue
+        if event := mcp_server._control_event(raw):
+            filtered.append(event)
+    steer_count = sum(
+        1 for event in filtered if event.get("kind") == "steer" and event.get("disposition") == "accepted"
+    )
+    return filtered[-32:], steer_count, control_seq
 
 
 def _iter_runs(data_dir: Path, manager: mcp_server.RunManager | None = None) -> Iterator[dict[str, Any]]:
@@ -281,13 +328,21 @@ def _iter_runs(data_dir: Path, manager: mcp_server.RunManager | None = None) -> 
                     if manager is not None and state.get("backend") == "broker":
                         try:
                             state = manager._get_summary(run_dir.name)
-                            seq = state.get("control_seq")
-                            if type(seq) is int and seq > 0:
-                                cursor = {run_dir.name: max(0, seq - 32)}
-                                page = manager._control_page([state], cursor)
-                                state["control_events"] = (page.get("control_events") or {}).get(run_dir.name, [])
                         except (OSError, ValueError):
                             pass
+                    turn_index = state.get("turn_index") if type(state.get("turn_index")) is int else 1
+                    if manager is not None:
+                        events, steer_count, control_seq = manager._control_events_for_run(
+                            run_dir.name, state.get("thread_group_id"), turn_index=turn_index,
+                        )
+                    else:
+                        events, steer_count, control_seq = _control_events_for_run(
+                            data_dir, run_dir.name, state.get("thread_group_id"), turn_index=turn_index,
+                        )
+                    state["control_events"] = events
+                    state["steer_count"] = steer_count
+                    if control_seq > int(state.get("control_seq") or 0):
+                        state["control_seq"] = control_seq
                     yield _project(state, run_dir.name)
     except OSError:
         return
@@ -317,11 +372,14 @@ def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool
         })
     groups.sort(key=lambda group: (group["turns"][-1]["started_at"] or 0, group["thread_group_id"]), reverse=True)
     local = codex_updater.read_local_install_info(PLUGIN_ROOT)
-    return {
+    payload = {
         "groups": groups, "sessions": [{"id": key, "title": title} for key, title in sorted(sessions.items())],
         "server_version": SERVER_VERSION, "server_commit": STARTUP_COMMIT,
         "disk_version": local.get("current_version"), "disk_commit": local.get("current_commit"),
     }
+    if manager is not None and (mismatch := getattr(manager, "broker_version_mismatch_info", lambda: None)()):
+        payload["broker_version_mismatch"] = mismatch
+    return payload
 
 
 def _query(raw: str) -> dict[str, list[str]]:
