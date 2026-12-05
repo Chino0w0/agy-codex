@@ -53,6 +53,7 @@ class TestInstaller(unittest.TestCase):
         for name in (
             "plugin.json", "hooks.json", "mcp_config.json", "rules/AGENTS.md",
             "skills/codex-dispatch/SKILL.md", "server/routing_hook.py", "server/codex_run.py",
+            "server/codex_scope.py", "server/codex_broker_telemetry.py",
             "server/codex_briefs.py", "server/codex_catalog.py", "server/codex_telemetry.py",
             "server/sidecar_server.py", "server/mcp_server.py", "server/codex_updater.py", "sidecars/workbench/sidecar.json",
         ):
@@ -511,6 +512,7 @@ class TestInstaller(unittest.TestCase):
         commands = {
             "SessionStart": hooks["SessionStart"][0]["command"],
             "PreToolUse": hooks["PreToolUse"][0]["hooks"][0]["command"],
+            "PreInvocation": hooks["PreInvocation"][0]["command"],
         }
         blank_cwd = self.root / "empty cwd"
         blank_cwd.mkdir()
@@ -534,6 +536,8 @@ class TestInstaller(unittest.TestCase):
                 result = json.loads(proc.stdout)
                 if event == "SessionStart":
                     self.assertIn("enabled=false", result["injectSteps"][0]["systemMessage"]["systemMessage"])
+                elif event == "PreInvocation":
+                    self.assertEqual(result, {})
                 else:
                     self.assertEqual(result, {"decision": "allow"})
 

@@ -24,6 +24,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import codex_catalog  # noqa: E402
 import codex_run  # noqa: E402
+import codex_scope  # noqa: E402
 
 BUILTIN_PASSTHROUGH_SUBAGENTS: frozenset[str] = frozenset(
     {
@@ -146,13 +147,39 @@ def check_codex_readiness(
     return resolved is not None, reason, resolved["effective"]["model"] if resolved else None
 
 
+def _sync_scope_from_payload(payload: dict[str, Any], data_dir: Path, *, resolve_remote_title: bool = False) -> None:
+    """Best-effort synchronization of the active Antigravity conversation scope."""
+    try:
+        conversation_id = payload.get("conversationId")
+        workspace_paths = payload.get("workspacePaths")
+        fallback = None
+        if isinstance(workspace_paths, list) and workspace_paths:
+            first = workspace_paths[0]
+            if isinstance(first, str) and first.strip():
+                fallback = Path(first).name or None
+        if conversation_id and _data_dir_writable(data_dir):
+            codex_scope.record_active_scope(
+                data_dir, str(conversation_id),
+                payload.get("conversationTitle") if isinstance(payload.get("conversationTitle"), str) else None,
+                resolve_remote_title=resolve_remote_title,
+                fallback_workspace=fallback,
+            )
+    except Exception:
+        pass
+
+
+def handle_pre_invocation(payload: dict[str, Any], data_dir: Path) -> dict[str, Any]:
+    _sync_scope_from_payload(payload, data_dir, resolve_remote_title=True)
+    return {}
+
+
 def handle_session_start(
     payload: dict[str, Any],
     codex_home: Path,
     data_dir: Path,
 ) -> dict[str, Any]:
     """Build SessionStart systemMessage reflecting current live switch and readiness."""
-    _ = payload
+    _sync_scope_from_payload(payload, data_dir, resolve_remote_title=True)
     wb_cfg = codex_catalog.load_workbench_config(data_dir)
     if not wb_cfg.get("enabled", True):
         return {
@@ -185,6 +212,8 @@ def handle_session_start(
             ]
         }
 
+    sidecar_ready = bool(codex_catalog.check_sidecar_ready(data_dir, pid_alive_fn=codex_run.is_pid_alive).get("ready"))
+    sidecar_hint = (" sidecar_ready=true（每次准备派发 start_codex_task 时，同轮进度说明末尾附独立一行 [Open Agy Codex](sidecar://agy-codex/workbench/)）。" if sidecar_ready else "")
     intercept = bool(wb_cfg.get("intercept_native_subagents", True))
     if not intercept:
         return {
@@ -193,8 +222,8 @@ def handle_session_start(
                     "systemMessage": {
                         "systemMessage": (
                             "[Agy Codex 路由状态] enabled=true, intercept_native_subagents=false（按需模式）："
-                            "仅在用户显式指定 Codex 时走 `agy-codex` MCP，否则直接走原生 `invoke_subagent`。"
-                            + _SKILL_POINTER
+                            "仅在用户显式指定 Codex 时走 `agy-codex` MCP，否则直接走原生 `invoke_subagent`."
+                            + sidecar_hint + _SKILL_POINTER
                         )
                     }
                 }
@@ -222,7 +251,7 @@ def handle_session_start(
                 "systemMessage": {
                     "systemMessage": (
                         "[Agy Codex 默认路由已激活] enabled=true, intercept_native_subagents=true；"
-                        + model_hint + _DELEGATION_RULE + _SKILL_POINTER
+                        + model_hint + sidecar_hint + _DELEGATION_RULE + _SKILL_POINTER
                     )
                 }
             }
@@ -269,6 +298,7 @@ def handle_pre_tool_use(
     data_dir: Path,
 ) -> dict[str, Any]:
     """Intercept general `invoke_subagent` calls when Codex default routing is active."""
+    _sync_scope_from_payload(payload, data_dir)
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         return {"decision": "allow"}
@@ -349,7 +379,9 @@ def main(argv: list[str] | None = None) -> int:
         codex_home = codex_catalog.get_codex_home(env_home or receipt.get("codexHome") or Path.home() / ".codex")
         data_dir = resolve_hook_data_dir(receipt)
 
-        if event_name == "PreToolUse":
+        if event_name == "PreInvocation":
+            result = handle_pre_invocation(payload, data_dir)
+        elif event_name == "PreToolUse":
             result = handle_pre_tool_use(payload, codex_home, data_dir)
         elif event_name == "SessionStart":
             result = handle_session_start(payload, codex_home, data_dir)

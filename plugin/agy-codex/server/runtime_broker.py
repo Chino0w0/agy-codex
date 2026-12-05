@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import codex_catalog
+import codex_broker_telemetry
 import codex_handoff
 import codex_recovery
 import codex_run
@@ -61,10 +62,11 @@ _END_REMOTE = {"completed": "done", "failed": "error", "interrupted": "cancelled
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _ACTIVITY_NOTIFICATIONS = frozenset({
     "turn/completed", "turn/diff/updated", "thread/status/changed", "turn/plan/updated",
-    "thread/tokenUsage/updated", "error.willRetry", "item/started", "item/completed",
+    "thread/tokenUsage/updated", "codex/event/token_count", "error.willRetry", "item/started", "item/completed",
+    "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
 })
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-SERVER_VERSION = "1.7.6"
+SERVER_VERSION = "1.8.0"
 _INSTALL_RECEIPT = codex_catalog.read_install_receipt(PLUGIN_ROOT)
 _raw_startup_commit = _INSTALL_RECEIPT.get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
@@ -500,6 +502,9 @@ class _Run:
     completed_command_ids: set[str] = field(default_factory=set)
     command_events: list[dict[str, Any]] = field(default_factory=list)
     last_anon_cmd_sig: tuple[str, str] | None = None
+    activity_events: list[dict[str, Any]] = field(default_factory=list)
+    saw_reasoning: bool = False
+    observed: dict[str, str] = field(default_factory=dict)
     env_secrets: tuple[str, ...] = ()
 
 
@@ -658,6 +663,9 @@ class RuntimeBroker:
         return {**{key: copy.deepcopy(record.get(key)) for key in fields}, "transport": run.transport,
                 "control_seq": group.control_seq, "recovery": recovery, "pending_questions": self._pending(run),
                 "last_activity_at": run.last_activity_at,
+                "ephemeral": bool(record.get("ephemeral", False)),
+                "live_phase": codex_broker_telemetry.compute_live_phase(record.get("status", ""), in_flight_command=run.in_flight_command, completed_commands=run.completed_commands, saw_reasoning=run.saw_reasoning, saw_any_event=bool(run.activity_events or run.command_events)),
+                "observed": dict(run.observed),
                 "completed_commands": max(run.completed_commands, int(record.get("completed_commands") or 0)),
                 "in_flight_command": run.in_flight_command}
 
@@ -711,6 +719,9 @@ class RuntimeBroker:
         if len(key) != 5:
             raise ValueError("invalid app-server pool key")
         thread_params, turn_params = dict(thread_options or {}), dict(turn_options or {})
+        ephemeral = bool(thread_params.get("ephemeral", False))
+        if ephemeral and (fork_from_thread_id or thread_id):
+            raise ValueError("ephemeral threads cannot fork or resume an existing thread")
         inputs = input_items if input_items is not None else AppServerClient.build_user_inputs(prompt)
         with group.lock:
             if self._closing:
@@ -738,7 +749,7 @@ class RuntimeBroker:
                         "turn_id": None, "started_at": time.time(), "batch_seq": initial_handoff_batch_seq,
                         "staged_bytes": initial_handoff_bytes, "cwd": str(workdir), "run_dir": str(staged),
                         "worktree": dict(worktree) if worktree else None,
-                        "structured": turn_params.get("output_schema") is not None},
+                        "structured": turn_params.get("output_schema") is not None, "ephemeral": bool(thread_params.get("ephemeral", False))},
                        pool_key=key, cwd=workdir, run_dir=staged, worktree=dict(worktree) if worktree else None,
                        artifact_registry=dict(artifact_registry or {}), structured=turn_params.get("output_schema") is not None,
                        timeout_sec=timeout_sec, last_activity_at=0.0, env_secrets=env_secrets)
@@ -1027,63 +1038,56 @@ class RuntimeBroker:
             if run is None or self._closing or run.completing or run.record["status"] in _TERMINAL:
                 return
             thread_id, turn_id = run.record["thread_id"], run.record["turn_id"]
-            if not thread_id or params.get("threadId") != thread_id:
+            incoming_thread = params.get("threadId") or params.get("thread_id")
+            if not thread_id or incoming_thread != thread_id:
                 return
             if method == "turn/completed":
                 turn = params.get("turn", {})
                 completed_id = turn.get("id")
-                if (turn_id and completed_id == turn_id) or (
-                    turn_id is None and run.record["status"] == "starting"
-                ):
+                if (turn_id and completed_id == turn_id) or (turn_id is None and run.record["status"] == "starting"):
                     run.last_activity_at = time.time()
                     if turn_id is None and isinstance(completed_id, str) and completed_id:
                         self._save_run(group, run, turn_id=completed_id)
                     run.completing = True
                     pending_complete = (run, self._prepare_complete(group, run, turn))
-            elif method in _ACTIVITY_NOTIFICATIONS and params.get("turnId", turn_id) == turn_id:
+            elif method in _ACTIVITY_NOTIFICATIONS and params.get("turnId", params.get("turn_id", turn_id)) == turn_id:
                 run.last_activity_at = time.time()
-                if method in ("item/started", "item/completed"):
-                    item = params.get("item")
-                    if isinstance(item, dict) and str(item.get("type") or "").lower().replace("_", "") == "commandexecution":
-                        item_id = str(item.get("id") or "")
-                        raw_cmd = item.get("command")
-                        if isinstance(raw_cmd, (list, tuple)):
-                            raw_cmd = " ".join(str(part) for part in raw_cmd)
-                        if not isinstance(raw_cmd, str):
-                            raw_cmd = item.get("cmd")
-                        if isinstance(raw_cmd, (list, tuple)):
-                            raw_cmd = " ".join(str(part) for part in raw_cmd)
-                        raw_cmd = raw_cmd if isinstance(raw_cmd, str) else ""
-                        display_command = codex_run.strip_shell_wrapper(raw_cmd)
-                        clean_raw = redact_diagnostic_text(raw_cmd, run.env_secrets, limit=240)
-                        clean_display = redact_diagnostic_text(display_command, run.env_secrets, limit=240)
-                        if method == "item/started":
-                            run.in_flight_command = clean_display or None
-                            run.last_anon_cmd_sig = None
-                            event = {"item_id": item_id, "command": clean_raw, "display_command": clean_display,
-                                     "status": str(item.get("status") or "in_progress"), "exit_code": None,
-                                     "output": "", "ts": time.time()}
-                        else:
-                            run.in_flight_command = None
-                            if item_id:
-                                if item_id not in run.completed_command_ids:
-                                    run.completed_commands += 1
-                                    run.completed_command_ids.add(item_id)
+                if method in ("item/started", "item/completed") and isinstance(params.get("item"), dict):
+                    normalized = codex_broker_telemetry.normalize_broker_item_event(method, params["item"], env_secrets=run.env_secrets)
+                    if normalized:
+                        event = normalized.get("event")
+                        if normalized.get("counts_as_command"):
+                            if normalized["started"]:
+                                run.in_flight_command = normalized.get("in_flight_command") or None
+                                run.last_anon_cmd_sig = None
                             else:
-                                anon_sig = (str(turn_id or ""), clean_raw)
-                                if anon_sig != run.last_anon_cmd_sig:
-                                    run.completed_commands += 1
-                                    run.last_anon_cmd_sig = anon_sig
-                            exit_code = item.get("exitCode", item.get("exit_code"))
-                            raw_output = item.get("aggregatedOutput", item.get("aggregated_output", item.get("output", "")))
-                            clean_output = redact_diagnostic_text(raw_output if isinstance(raw_output, str) else "",
-                                                                  run.env_secrets, limit=4000)
-                            event = {"item_id": item_id, "command": clean_raw, "display_command": clean_display,
-                                     "status": str(item.get("status") or "completed"), "exit_code": exit_code,
-                                     "output": clean_output, "ts": time.time()}
-                        run.command_events.append(event)
-                        run.command_events[:] = run.command_events[-64:]
-                        run.telemetry["command_events"] = list(run.command_events)
+                                run.in_flight_command = None
+                                item_id = normalized.get("item_id") or ""
+                                if item_id:
+                                    if item_id not in run.completed_command_ids:
+                                        run.completed_commands += 1
+                                        run.completed_command_ids.add(item_id)
+                                else:
+                                    sig = (str(turn_id or ""), str((event or {}).get("command") or ""))
+                                    if sig != run.last_anon_cmd_sig:
+                                        run.completed_commands += 1
+                                        run.last_anon_cmd_sig = sig
+                            if isinstance(event, dict):
+                                run.command_events.append(event)
+                                run.command_events[:] = run.command_events[-64:]
+                                run.telemetry["command_events"] = list(run.command_events)
+                        if isinstance(event, dict):
+                            run.activity_events.append(event)
+                            run.activity_events[:] = run.activity_events[-128:]
+                            run.telemetry["activity_events"] = list(run.activity_events)
+                        if normalized.get("observed_model"):
+                            run.observed["model"] = normalized["observed_model"]
+                        if normalized.get("observed_effort"):
+                            run.observed["effort"] = normalized["observed_effort"]
+                        if normalized.get("event_kind") == "phase":
+                            run.saw_reasoning = True
+                elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+                    run.saw_reasoning = True
                 if method == "turn/diff/updated":
                     latest = getattr(run.client, "turn_diff_snapshots", {}).get((thread_id, turn_id), params.get("diff", ""))
                     run.telemetry[method] = {"diff": latest}
@@ -1091,15 +1095,18 @@ class RuntimeBroker:
                     run.telemetry[method] = {"status": params.get("status")}
                 elif method == "turn/plan/updated":
                     run.telemetry[method] = {"plan": params.get("plan")}
-                elif method == "thread/tokenUsage/updated":
-                    run.telemetry[method] = {"tokenUsage": params.get("tokenUsage")}
+                elif method in ("thread/tokenUsage/updated", "codex/event/token_count"):
+                    normalized = codex_broker_telemetry.normalize_token_usage_notification(method, params)
+                    if normalized:
+                        previous = (run.telemetry.get("thread/tokenUsage/updated") or {}).get("tokenUsage") or {}
+                        merged = {key: normalized.get(key) if normalized.get(key) is not None else previous.get(key) for key in ("last", "total", "model_context_window")}
+                        run.telemetry["thread/tokenUsage/updated"] = {"tokenUsage": merged}
                 elif method == "error.willRetry":
                     run.telemetry[method] = {"willRetry": True}
                 elif method == "item/completed" and params.get("item", {}).get("type") == "agentMessage":
                     run.telemetry["_agent_message"] = self._final_text(params["item"].get("text"))
         if pending_complete is not None:
             run, prepared = pending_complete
-            # Collect Git reverse handoff outside group.lock so slow diffs never block group control operations.
             reverse = self._collect_reverse(prepared)
             with group.lock:
                 self._finish_complete(group, run, prepared, reverse)

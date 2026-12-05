@@ -42,8 +42,8 @@ description: >-
 ```
 
 ### 3. 启动、发车不干等、单卡监控与关闭归档
-1. 调用 `start_codex_task(prompt=..., cwd=..., preset=..., model=..., provider=..., effort=..., mode=..., persist="auto", title=..., role=..., conversation_id=..., conversation_title=..., context_files=[...], acceptance_criteria=[...], non_goals=[...], images=[...])`（保持默认 `timeout=0` 不限总时长、`persist="auto"` 为读写长任务自动启用 24h 私有存档以防断网丢进度）立即拿到 `run_id`、`requested`、`effective`、恢复能力位与可能的 `warnings`。`images` 支持本地 PNG/JPEG（不可变分批暂存）；外部产物通过可信登记 ID 安全只读交接，绝不用 `--add-dir` 放大写权。
-2. 派发后调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，用一张紧凑内联卡展示当前会话的任务，后续等待无需刷新。只要 `start_codex_task` 或 `show_codex_progress` 的返回结果包含 `sidecar://agy-codex/workbench/` 链接（或 `sidecar_ready=true`），必须在本次派发进度消息及最终回复的末尾独立一行输出 `[Open Agy Codex](sidecar://agy-codex/workbench/)` 胶囊按钮；未就绪时不输出该链接。
+1. 调用 `start_codex_task(prompt=..., cwd=..., preset=..., model=..., provider=..., effort=..., mode=..., persist="auto", title=..., role=..., conversation_id=..., conversation_title=..., context_files=[...], acceptance_criteria=[...], non_goals=[...], images=[...])`（保持默认 `timeout=0` 不限总时长、只读（`read-only`）与可写（`write`）任务均默认保持 `persist="auto"`，切勿为了只读而随手传 `persist=false`；默认走隔离 Broker 通道同时支持盘中实时插话、实时 Token/上下文占用与断网续聊以防断网丢进度）立即拿到 `run_id`、`requested`、`effective`、恢复能力位与可能的 `warnings`。`images` 支持本地 PNG/JPEG（不可变分批暂存）；外部产物通过可信登记 ID 安全只读交接，绝不用 `--add-dir` 放大写权。
+2. 派发后调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，用一张紧凑内联卡展示当前会话的任务，后续等待无需刷新。只要 `SessionStart` 或前序工具已确认 `sidecar_ready=true`，每次准备调用 `start_codex_task` 时就必须在本次派发进度消息及最终回复的末尾独立一行输出 `[Open Agy Codex](sidecar://agy-codex/workbench/)`（在发起工具调用当轮立刻输出，不要等工具返回或任务结束）；未就绪时不输出该链接。
 3. **发车不干等与盘中实时插话（`steer_codex_task`）**：
    - **最小首契约**：支持盘中插话时，不必提前把每个边角细节全部查死，但首次派发仍须写清 4 项底线（1 个可交付目标 + 1 个定位入口 + 至少 1 条可观察验收条件 + 明确读写边界）。
    - **非阻塞调度**：拿到 `run_id` 后，只要主 Agent 自己还有不冲突的只读分析、文档查阅、浏览器核查或独立并行分支需要推进，就立刻继续推进，不要立刻进入 `wait_codex_task` 干等；期间发现新线索/报错截图、或巡检见错时，若 `can_steer_live=true` 可直接调用 `steer_codex_task(run_id, expected_turn_id, request_id, expected_control_seq, prompt=..., images?, context_files?, reply_token?)` 盘中补充（仅限补证据、澄清或缩小范围；若要扩大写权限、换写入根或换模型，必须先 `stop_codex_task` 再另立契约）。
@@ -51,7 +51,7 @@ description: >-
 4. **等待超时 ≠ 失败，断网/报错先看 `next_action`**：如果 `wait_codex_task` 返回 `wait_timed_out=true`，任务仍在运行中；若返回 `health="stalled"` 或 `"loop_warning"`，结合 `health_reason` / `recent_errors` 决定继续用 `get_codex_task_status` / `wait_codex_task` 跟踪或调用 `stop_codex_task(run_id)`，**禁止重复启动同一任务造成写冲突**。若终态为 `error` / `cancelled` 且 `can_resume_next_turn=true`（`next_action="reply"`），先核对上轮已发生副作用，再用 `reply_codex_task` 在原线程续跑，避免重头再做。
 5. 待验收完成后，先查看反向交接的 `artifact_ref` 与真实观测变更清单，再调用 `close_codex_task(run_id)` 退出活跃列表；批量清理时附带 `conversation_id`，避免影响其他会话。日志默认保留 24 小时，可在「历史对话」按 Antigravity 会话追溯。
 
-`write` 模式默认以插件数据目录下的私有 `CODEX_HOME` 自动持久化，支持原线程续聊，不复制或链接个人 `auth.json`。若活动 Provider 只依赖个人 `auth.json` 或无法验证的 keyring，自动持久化会回退临时模式；需要共享个人 Codex 环境时，可在设置中显式切换 `mapping.subagent_storage_mode="shared"`。
+`read-only` 与 `write` 模式默认均以插件数据目录下的私有 `CODEX_HOME` 走隔离 Broker 并自动持久化（支持盘中实时插话、实时 Token/上下文占用与原线程续聊），不复制或链接个人 `auth.json`；切勿为了只读而随手传 `persist=false`。若活动 Provider 只依赖个人 `auth.json` 或无法验证的 keyring，会回退临时通道；需要共享个人 Codex 环境时，可在设置中显式切换 `mapping.subagent_storage_mode="shared"`。
 
 ## 失败归因与控制纪律（防死循环）
 
