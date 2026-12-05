@@ -70,6 +70,8 @@ import codex_run  # noqa: E402
 import codex_telemetry  # noqa: E402
 import codex_updater  # noqa: E402
 import runtime_broker  # noqa: E402
+import codex_broker_telemetry  # noqa: E402
+import codex_scope  # noqa: E402
 from codex_app_server_client import (  # noqa: E402
     AppServerClient, AppServerError, build_secret_free_app_server_config, write_private_app_server_config,
 )
@@ -97,10 +99,48 @@ _CREDENTIAL_REDACT_RE = re.compile(
 _ARTIFACT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*\Z")
 
 
-def _redact_credentials_text(value: Any) -> str:
+_SENSITIVE_ENV_KEY_RE = re.compile(
+    r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|AUTH|CREDENTIAL|COOKIE)(?:$|_)",
+    re.I,
+)
+
+
+def _collect_runtime_secret_values(codex_home: Path | None = None) -> tuple[str, ...]:
+    """Collect non-trivial runtime secret values from sensitive environment variables for preview redaction."""
+    values: set[str] = set()
+    env_keys: set[str] = set()
+    for key in os.environ:
+        if _SENSITIVE_ENV_KEY_RE.search(key):
+            env_keys.add(key)
+    if codex_home is not None:
+        try:
+            cfg = codex_catalog.load_toml_file(codex_home / "config.toml")
+            providers = cfg.get("model_providers") if isinstance(cfg, dict) else None
+            if isinstance(providers, dict):
+                for p_cfg in providers.values():
+                    if isinstance(p_cfg, dict):
+                        ek = p_cfg.get("env_key")
+                        if isinstance(ek, str) and ek.strip():
+                            env_keys.add(ek.strip())
+        except (OSError, ValueError, TypeError):
+            pass
+    for key in env_keys:
+        raw = os.environ.get(key)
+        if isinstance(raw, str):
+            val = raw.strip()
+            if len(val) >= 8:
+                values.add(val)
+    return tuple(sorted(values, key=len, reverse=True))
+
+
+def _redact_credentials_text(value: Any, *, extra_secrets: Sequence[str] = ()) -> str:
     if not isinstance(value, str):
         return ""
-    return _CREDENTIAL_REDACT_RE.sub("[redacted]", value)
+    scrubbed = _CREDENTIAL_REDACT_RE.sub("[redacted]", value)
+    for secret in extra_secrets:
+        if secret and len(secret) >= 8 and secret in scrubbed:
+            scrubbed = scrubbed.replace(secret, "[redacted]")
+    return scrubbed
 
 
 def _control_text(value: Any, limit: int = 512) -> str:
@@ -145,7 +185,7 @@ def _pending_question(value: Any) -> dict[str, Any] | None:
 
 
 _LOG = logging.getLogger(__name__)
-SERVER_VERSION = "1.7.6"
+SERVER_VERSION = "1.8.0"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 
@@ -313,30 +353,11 @@ def _usage_snapshot(usage: dict[str, Any]) -> dict[str, int]:
 
 
 def _normalize_broker_usage_dict(obj: Any) -> dict[str, int] | None:
-    if not isinstance(obj, dict):
+    parsed = codex_broker_telemetry.normalize_usage_dict(obj)
+    if not parsed:
         return None
-    mapping = (
-        ("input_tokens", ("input_tokens", "inputTokens")),
-        ("cached_input_tokens", ("cached_input_tokens", "cachedInputTokens")),
-        ("output_tokens", ("output_tokens", "outputTokens")),
-        ("reasoning_output_tokens", ("reasoning_output_tokens", "reasoningOutputTokens")),
-        ("total_tokens", ("total_tokens", "totalTokens")),
-    )
-    out: dict[str, int] = {}
-    found_any = False
-    for target, keys in mapping:
-        for key in keys:
-            val = obj.get(key)
-            if type(val) is int and val >= 0:
-                out[target] = val
-                found_any = True
-                break
-        if target not in out and target != "total_tokens":
-            out[target] = 0
-    if not found_any:
-        return None
-    if "total_tokens" not in out:
-        out["total_tokens"] = out["input_tokens"] + out["output_tokens"]
+    out = {key: parsed.get(key, 0) for key in _USAGE_KEYS}
+    out["total_tokens"] = parsed["total_tokens"] if "total_tokens" in parsed else (out["input_tokens"] + out["output_tokens"])
     return out
 
 
@@ -510,6 +531,10 @@ class RunState:
     runtime_codex_home: Path | None = field(default=None, repr=False)
     launch_event: threading.Event = field(default_factory=threading.Event, repr=False)
     backend: str = "exec"
+    ephemeral_broker: bool = False
+    live_phase: str | None = None
+    search: bool = False
+    add_dir: list[str] = field(default_factory=list)
     forked_from_run_id: str | None = None
     launch_confirmed: bool = False
     launch_failed: bool = False
@@ -741,7 +766,11 @@ class RunState:
             "scope_unknown": self.scope_unknown,
             "persist_fallback_reason": self.persist_fallback_reason,
             "codex_home_mode": self.codex_home_mode,
-            **({"backend": "broker"} if self.backend == "broker" else {}),
+            "backend": self.backend,
+            "ephemeral_broker": self.ephemeral_broker,
+            "live_phase": self.live_phase or codex_broker_telemetry.compute_live_phase(
+                self.status, in_flight_command=self.in_flight_command,
+                completed_commands=self.completed_commands, saw_any_event=bool(self.events)),
             **({"forked_from_run_id": self.forked_from_run_id} if self.forked_from_run_id else {}),
             "launch_confirmed": self.launch_confirmed,
             "launch_rolled_back": self.launch_rolled_back,
@@ -780,6 +809,7 @@ class RunState:
             "log_file": self.log_file,
             "output_file": self.output_file,
         }
+        summary["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(summary)
         return _apply_recovery(summary, retention_hours=self.retention_hours)
 
 
@@ -921,6 +951,18 @@ class RunManager:
     def _reconcile_broker_run(self, run_id: str) -> dict[str, Any]:
         """Reconcile a detached broker run by supplying fresh secret-free app-server launch context."""
         spec = self._read_launch_spec(run_id)
+        in_mem = self._runs.get(run_id)
+        if bool((spec or {}).get("ephemeral_broker")) or (in_mem is not None and bool(in_mem.ephemeral_broker)):
+            return {
+                "ok": False,
+                "reason_code": "ephemeral_not_reconcilable",
+                "status": "error",
+                "transport": "lost",
+                "ephemeral": True,
+                "diagnostic_output": "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。",
+                "finished_at": time.time(),
+                "recovery": {"can_steer_live": False, "next_action": "none"},
+            }
         if not spec or spec.get("backend") != "broker":
             return self._broker_call("reconcile_run", run_id)
         try:
@@ -976,15 +1018,30 @@ class RunManager:
             return data
         if view is None:
             view = self._broker_call("get_run", data["run_id"])
+            is_ephemeral = bool(data.get("ephemeral_broker") or view.get("ephemeral"))
             if (view.get("transport") == "lost" and view.get("thread_id")
                     and view.get("status") not in (None, *codex_recovery.TERMINAL_RUN_STATUSES)):
-                now_mono = time.monotonic()
-                rid = data["run_id"]
-                if now_mono - self._reconcile_attempts.get(rid, 0.0) >= 5.0:
-                    self._reconcile_attempts[rid] = now_mono
-                    reconciled = self._reconcile_broker_run(rid)
-                    if reconciled.get("status") is not None:
-                        view = reconciled
+                if is_ephemeral:
+                    view = {
+                        **view,
+                        "status": "error",
+                        "ephemeral": True,
+                        "reason_code": view.get("reason_code") or "ephemeral_transport_lost",
+                        "diagnostic_output": (
+                            view.get("diagnostic_output")
+                            or "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。"
+                        ),
+                        "finished_at": view.get("finished_at") or time.time(),
+                        "recovery": {"can_steer_live": False, "next_action": "none"},
+                    }
+                else:
+                    now_mono = time.monotonic()
+                    rid = data["run_id"]
+                    if now_mono - self._reconcile_attempts.get(rid, 0.0) >= 5.0:
+                        self._reconcile_attempts[rid] = now_mono
+                        reconciled = self._reconcile_broker_run(rid)
+                        if reconciled.get("status") is not None:
+                            view = reconciled
         broker_activity = view.get("last_activity_at")
         if type(broker_activity) in (int, float) and math.isfinite(broker_activity) and broker_activity > 0:
             data["last_activity_at"] = max(float(data.get("last_activity_at") or 0), float(broker_activity))
@@ -992,11 +1049,27 @@ class RunManager:
         if status is None:
             data.update(can_steer_live=False, active_turn_id=None, transport_state="lost", pending_question=None)
             if data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
-                data["next_action"] = "reconcile"
+                in_mem = self._runs.get(data.get("run_id") or "")
+                still_launching = bool(in_mem is not None and not in_mem.launch_confirmed)
+                if bool(data.get("ephemeral_broker")) and not still_launching:
+                    data.update(
+                        status="error",
+                        ok=False,
+                        error=data.get("error") or "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。",
+                        finished_at=data.get("finished_at") or time.time(),
+                        next_action="none",
+                        can_resume_next_turn=False,
+                    )
+                elif still_launching:
+                    data["next_action"] = "wait"
+                    data["transport_state"] = None
+                else:
+                    data["next_action"] = "reconcile"
             loop_reason = data.get("health_reason") if data.get("health") == "loop_warning" else None
             data.update(dict(zip(("health", "health_reason", "idle_sec"),
                                  _run_health(data.get("status", ""), data.get("last_activity_at") or 0,
                                              loop_reason, time.time()))))
+            data["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(data)
             return data
         active = status not in codex_recovery.TERMINAL_RUN_STATUSES
         telemetry = view.get("telemetry") or {}
@@ -1004,6 +1077,12 @@ class RunManager:
         pending = view.get("pending_questions") or []
         plan = (telemetry.get("turn/plan/updated") or {}).get("plan")
         data.update(status=status, ok=status == "done", session_id=view.get("thread_id"),
+                    live_phase=view.get("live_phase") or codex_broker_telemetry.compute_live_phase(
+                        status, in_flight_command=view.get("in_flight_command"),
+                        completed_commands=view.get("completed_commands") or 0,
+                        saw_any_event=bool((telemetry.get("activity_events") or telemetry.get("command_events")))),
+                    ephemeral_broker=bool(data.get("ephemeral_broker") or view.get("ephemeral")),
+                    observed=view.get("observed") if isinstance(view.get("observed"), dict) else data.get("observed"),
                     active_turn_id=view.get("turn_id") if active else None, transport_state=view.get("transport"),
                     control_seq=view.get("control_seq", 0), pending_question=_pending_question(pending[0]) if pending else None,
                     can_steer_live=recovery.get("can_steer_live", False),
@@ -1022,6 +1101,7 @@ class RunManager:
         loop_reason = data.get("health_reason") if data.get("health") == "loop_warning" else None
         data.update(dict(zip(("health", "health_reason", "idle_sec"),
                              _run_health(status, data.get("last_activity_at") or 0, loop_reason, time.time()))))
+        data["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(data)
         if active:
             data["next_action"] = recovery.get("next_action", "wait")
         else:
@@ -1034,6 +1114,9 @@ class RunManager:
                         handoff_failure_reason=view.get("handoff_failure_reason"))
             if isinstance(result, dict) and result.get("summary"):
                 data["work_digest"] = codex_run.truncate_text(result["summary"], 120)
+            if data.get("ephemeral_broker"):
+                data["next_action"] = "none"
+                data["can_resume_next_turn"] = False
         token_usage = (telemetry.get("thread/tokenUsage/updated") or {}).get("tokenUsage")
         obs_model = (data.get("observed") or {}).get("model") if isinstance(data.get("observed"), dict) else None
         eff_model = (data.get("effective") or {}).get("model") if isinstance(data.get("effective"), dict) else data.get("model")
@@ -1083,6 +1166,7 @@ class RunManager:
         self._with_recovery(data, **kwargs)
         if data.get("backend") == "broker" and data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
             data.update(restore)
+        data["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(data)
         return data
 
     def _storage_write_error(self, detail: str) -> ValueError:
@@ -1535,48 +1619,141 @@ class RunManager:
 
     @staticmethod
     def _clean_scope_title(value: Any, limit: int = 120) -> str | None:
-        cleaned = codex_catalog._clean_optional_str(value)
-        if not cleaned:
-            return None
-        cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 and ch != "\u00b7").strip()
-        return cleaned[:limit] if cleaned else None
+        return codex_scope.clean_scope_title(value, limit)
 
     def record_active_scope(
         self, conversation_id: str | None, conversation_title: str | None = None,
+        *, resolve_remote_title: bool = False,
     ) -> None:
         if self.storage_error is not None:
             return
-        # Keep the exact raw conversation_id so parent_session_id filtering round-trips verbatim.
-        cid = codex_catalog._clean_optional_str(conversation_id)
-        if not cid or cid == "default":
-            return
-        title = self._clean_scope_title(conversation_title)
-        path = self.data_dir / "active-scope.json"
+        path = self.data_dir / codex_scope.ACTIVE_SCOPE_FILENAME
         try:
             if _data_path_is_link(self.data_dir) or _data_path_is_link(path):
                 return
-            existing = codex_catalog._read_json_object(path, reject_symlink=True)
-            if not title and existing.get("conversation_id") == cid:
-                title = self._clean_scope_title(existing.get("conversation_title"))
-            payload = {"conversation_id": cid, "conversation_title": title, "updated_at": time.time()}
-            codex_catalog.atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         except (OSError, ValueError):
-            pass
+            return
+        codex_scope.record_active_scope(
+            self.data_dir, conversation_id, conversation_title,
+            resolve_remote_title=resolve_remote_title, env=os.environ,
+        )
 
     def read_active_scope(self) -> tuple[str | None, str | None]:
         if self.storage_error is not None:
             return None, None
-        path = self.data_dir / "active-scope.json"
+        path = self.data_dir / codex_scope.ACTIVE_SCOPE_FILENAME
         try:
             if _data_path_is_link(self.data_dir) or _data_path_is_link(path):
                 return None, None
-            data = codex_catalog._read_json_object(path, reject_symlink=True)
         except (OSError, ValueError):
             return None, None
-        cid = codex_catalog._clean_optional_str(data.get("conversation_id"))
-        if not cid or cid == "default":
-            return None, None
-        return cid, self._clean_scope_title(data.get("conversation_title"))
+        return codex_scope.read_active_scope(self.data_dir)
+
+    @classmethod
+    def summarize_attention_runs(cls, all_unclosed: list[dict[str, Any]], *, limit: int = 12) -> list[dict[str, Any]]:
+        priority = (
+            ("question_pending", lambda r: bool(r.get("pending_question"))),
+            ("error", lambda r: r.get("status") == "error"),
+            ("blocked", lambda r: r.get("status") == "blocked"),
+            ("transport_lost", lambda r: r.get("transport_state") == "lost" and r.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES),
+            ("stalled", lambda r: r.get("health") == "stalled"),
+            ("loop_warning", lambda r: r.get("health") == "loop_warning"),
+        )
+        labels = {
+            "question_pending": "需要回答",
+            "error": "执行失败",
+            "blocked": "待裁决",
+            "transport_lost": "连接中断",
+            "stalled": "长时间无进展",
+            "loop_warning": "可能循环",
+        }
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for kind, predicate in priority:
+            for run in all_unclosed:
+                rid = str(run.get("run_id") or "").strip()
+                if not rid or rid in seen_ids or not predicate(run):
+                    continue
+                seen_ids.add(rid)
+                def clean(v: Any, n: int = 256) -> str:
+                    return _redact_credentials_text(str(v or "")).replace("\u00b7", " ").strip()[:n]
+                if kind == "question_pending":
+                    pq = run.get("pending_question")
+                    detail_raw = (
+                        pq.get("question") or pq.get("prompt") or pq.get("header") or ""
+                        if isinstance(pq, dict) else pq
+                    )
+                else:
+                    detail_raw = run.get("health_reason") or run.get("error") or run.get("steer_unavailable_reason") or ""
+                out.append({
+                    "run_id": clean(rid, 128),
+                    "thread_group_id": clean(run.get("thread_group_id") or rid, 128),
+                    "parent_session_id": clean(run.get("parent_session_id") or "default", 128),
+                    "parent_session_title": clean(run.get("parent_session_title"), 140),
+                    "title": clean(run.get("title") or rid, 140),
+                    "role": clean(run.get("role"), 140),
+                    "kind": kind,
+                    "label": labels[kind],
+                    "detail": clean(detail_raw, 256) or None,
+                    "updated_at": run.get("updated_at"),
+                })
+                if len(out) >= limit:
+                    return out
+        return out
+
+    def get_run_diff_preview(self, run_id: str, *, max_bytes: int = 32768) -> dict[str, Any]:
+        rid = self._validate_run_id(str(run_id or "").strip())
+        max_bytes = max(1, min(int(max_bytes), 262144))
+        run_dir = self._state_path(rid).parent
+        artifacts = run_dir / "artifacts"
+        patch = artifacts / "diff.patch"
+        available = False
+        text, truncated, byte_length = "", False, 0
+        stat_counts: dict[str, int] = {"files": 0, "additions": 0, "deletions": 0}
+        observed_files: list[str] = []
+        try:
+            if _data_path_is_link(run_dir) or _data_path_is_link(artifacts) or _data_path_is_link(patch):
+                raise OSError("linked artifact")
+            info = patch.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("not regular")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(patch, flags), "rb") as fh:
+                if not os.path.samestat(info, os.fstat(fh.fileno())):
+                    raise OSError("artifact changed")
+                raw = fh.read(max_bytes + 1)
+            if b"\x00" in raw:
+                raise ValueError("binary patch omitted")
+            available = True
+            truncated = len(raw) > max_bytes
+            if truncated:
+                raw = raw[:max_bytes]
+            byte_length = info.st_size
+            extra_secrets = _collect_runtime_secret_values(codex_run.get_codex_home(self.codex_home))
+            decoded = codex_handoff._redact_patch_text(raw.decode("utf-8", "replace"))
+            text = _redact_credentials_text(decoded, extra_secrets=extra_secrets)
+            for line in text.splitlines():
+                if line.startswith("diff --git a/"):
+                    stat_counts["files"] += 1
+                elif line.startswith("+++ b/"):
+                    path = line[6:].strip()
+                    if path and path != "/dev/null" and path not in observed_files:
+                        observed_files.append(path[:240])
+                elif line.startswith("+") and not line.startswith("+++"):
+                    stat_counts["additions"] += 1
+                elif line.startswith("-") and not line.startswith("---"):
+                    stat_counts["deletions"] += 1
+        except (OSError, ValueError):
+            pass
+        stats_text = (
+            f"{stat_counts['files']} files, +{stat_counts['additions']}/-{stat_counts['deletions']}"
+            if available else None
+        )
+        return {
+            "ok": True, "run_id": rid, "available": available, "diff": text, "truncated": truncated,
+            "stats": stats_text, "stat_counts": stat_counts, "observed_files": observed_files[:128],
+            "byte_length": int(byte_length),
+        }
 
     @staticmethod
     def _run_parent_session_id(run: Mapping[str, Any]) -> str:
@@ -2006,6 +2183,25 @@ class RunManager:
         persist = persistence["persist_effective"]
         home_mode, runtime_home = persistence["codex_home_mode"], persistence["runtime_home"]
         home_id, persist_reason = persistence["home_id"], persistence["persist_fallback_reason"]
+        ephemeral_broker = False
+        broker_home_id = "default"
+        broker_runtime_home = codex_home
+        if (broker_compatible and home_mode == "temporary" and persistence.get("persist_requested") is False):
+            try:
+                eligible, _ = codex_catalog.can_use_private_codex_home(
+                    codex_home, self.data_dir, cfg=resolved, home_id="default", env=os.environ,
+                )
+            except (OSError, ValueError, TypeError):
+                eligible = False
+            if eligible:
+                broker_home_id = "default"
+                broker_runtime_home = codex_catalog.get_private_codex_home_by_id(self.data_dir, broker_home_id)
+                ephemeral_broker = True
+            elif resolved["effective"].get("provider") == "openai" and codex_oauth.get_private_oauth_status(self.data_dir, codex_home).get("ready"):
+                broker_home_id = codex_oauth.OAUTH_PRIVATE_HOME_ID
+                broker_runtime_home = codex_catalog.get_private_codex_home_by_id(self.data_dir, broker_home_id)
+                ephemeral_broker = True
+        broker_home_ready = home_mode == "private" or ephemeral_broker
         fork_session, fork_turn, broker_fork = None, None, False
         if fork_from:
             fork_session, fork_turn, broker_fork = self._fork_source(
@@ -2015,19 +2211,21 @@ class RunManager:
             if not persist:
                 raise ValueError("fork_from_run_id requires persistence.")
         require_broker = broker_fork or bool(transition and transition.get("backend") == "broker")
-        oauth = home_id == codex_oauth.OAUTH_PRIVATE_HOME_ID
+        oauth = (broker_home_id if ephemeral_broker else home_id) == codex_oauth.OAUTH_PRIVATE_HOME_ID
         codex_bin = codex_run.find_codex_bin()
         broker_capable = bool(self.broker is not None)
-        if not broker_capable and broker_compatible and home_mode == "private" and (require_broker or self.enable_broker or oauth):
+        if not broker_capable and broker_compatible and broker_home_ready and (require_broker or self.enable_broker or oauth):
             broker_capable = codex_run.supports_app_server(
                 codex_bin, env=codex_run.build_worker_env(codex_home, self.data_dir),
             )
-        managed = (broker_compatible and home_mode == "private" and (not fork_from or broker_fork)
+        managed = (broker_compatible and broker_home_ready and (not fork_from or broker_fork)
                    and (require_broker or self.broker is not None or ((self.enable_broker or oauth) and broker_capable))
                    and self._broker_client(start=True) is not None)
         if require_broker and not managed:
             raise ValueError("broker_unavailable: Cannot resume or fork the managed thread safely.")
-        if oauth and not managed:
+        if ephemeral_broker and not managed:
+            ephemeral_broker = False
+        if oauth and not managed and home_mode == "private":
             persistence = self._persistence(params, resolved, codex_home, origin)
             persist, home_mode, runtime_home = (persistence[k] for k in ("persist_effective", "codex_home_mode", "runtime_home"))
             home_id, persist_reason = persistence["home_id"], persistence["persist_fallback_reason"]
@@ -2080,15 +2278,16 @@ class RunManager:
                                 + "\n".join(context))
             effective_prompt = "\n\n".join([*sections, f"[TASK]\n{prompt}"]) if sections else prompt
             cmd, meta = build(cwd, check_git=not wants_worktree)
-            if home_mode == "private":
+            if home_mode == "private" or managed:
                 try:
                     runtime_home, home_id = codex_catalog.ensure_private_codex_home_with_receipt(
-                        self.data_dir, codex_home, home_id=home_id,
+                        self.data_dir, codex_home, home_id=(broker_home_id if ephemeral_broker else home_id),
                     )
                 except (OSError, ValueError) as exc:
                     if persistence["persist_requested"] is True or resume_sid_str or fork_from:
                         raise ValueError("Cannot initialize the required private CODEX_HOME.") from exc
                     managed = False
+                    ephemeral_broker = False
                     persist_reason = "Could not initialize the private CODEX_HOME."
                     persist, home_mode, runtime_home, home_id = False, "temporary", codex_home, None
                     cmd, meta = build(cwd, check_git=not wants_worktree)
@@ -2213,6 +2412,9 @@ class RunManager:
                 persist_fallback_reason=persist_reason,
                 codex_home_mode=home_mode,
                 runtime_codex_home=runtime_home,
+                ephemeral_broker=ephemeral_broker,
+                search=search,
+                add_dir=list(add_dir),
                 requested=meta.get("requested") or {},
                 effective=eff,
                 warnings=warnings,
@@ -2257,7 +2459,7 @@ class RunManager:
                 "images": state.images, "persist": persist, "codex_home_path": str(runtime_home), **persist_fields,
                 "handoff_batch_seq": batch_seq, "handoff_bytes_added": state.handoff_bytes_added,
                 "handoff_run_bytes": run_bytes, "review_target": state.review_target,
-                "backend": state.backend, "forked_from_run_id": fork_from,
+                "backend": state.backend, "ephemeral_broker": bool(state.ephemeral_broker), "forked_from_run_id": fork_from,
                 "git_head_oid": self._git_head(cwd) if state.mode == "read-only" else None,
                 "policy_fingerprint": self._policy_fingerprint(
                     resolved, meta, cwd=cwd, search=search, add_dir=add_dir, home_mode=home_mode, home=runtime_home,
@@ -2442,7 +2644,7 @@ class RunManager:
                     pool_key=(state.home_id, generation, policy_hash, cli.get("version", ""), state.thread_group_id),
                     thread_id=state.resume_session_id, fork_from_thread_id=fork_session, fork_last_turn_id=fork_turn,
                     input_items=AppServerClient.build_user_inputs(state.prompt, staged_images=images),
-                    thread_options={"sandbox": sandbox, "model": state.model, "approval_policy": "never"},
+                    thread_options={"sandbox": sandbox, "model": state.model, "approval_policy": "never", "ephemeral": bool(state.ephemeral_broker)},
                     turn_options={"output_schema": None if state.raw else json.loads(codex_run.DEFAULT_SCHEMA.read_text(encoding="utf-8")),
                                   "effort": state.effort, "model": state.model},
                     artifact_registry=self.artifact_registry, initial_handoff_batch_seq=state.handoff_batch_seq,
@@ -2481,8 +2683,10 @@ class RunManager:
         while not self._broker_stop.is_set():
             with state.lock:
                 restored = self._broker_merge(state.to_summary_dict(), view=view)
-                for field in ("status", "session_id", "result", "exit_code", "error", "finished_at", "reverse_handoff", "handoff_failure_reason", "diagnostic_output"):
+                for field in ("status", "session_id", "result", "exit_code", "error", "finished_at", "reverse_handoff", "handoff_failure_reason", "diagnostic_output", "live_phase", "ephemeral_broker"):
                     setattr(state, field, restored.get(field))
+                if isinstance(restored.get("observed"), dict):
+                    state.observed.update({k: restored["observed"].get(k) for k in ("model", "effort") if restored["observed"].get(k)})
                 if restored.get("context_window"):
                     state.context_window = restored["context_window"]
                 if isinstance(restored.get("last_turn_usage"), dict):
@@ -2496,8 +2700,8 @@ class RunManager:
                 restored_activity = restored.get("last_activity_at")
                 if type(restored_activity) in (int, float) and math.isfinite(restored_activity) and restored_activity > 0:
                     state.last_activity_at = max(state.last_activity_at, float(restored_activity))
-                broker_events = ((view.get("telemetry") or {}).get("command_events")
-                                 if isinstance(view, dict) else None)
+                broker_events = ((view.get("telemetry") or {}).get("activity_events")
+                                 or (view.get("telemetry") or {}).get("command_events") if isinstance(view, dict) else None)
                 if isinstance(broker_events, list):
                     for broker_event in broker_events:
                         if not isinstance(broker_event, dict):
@@ -2509,6 +2713,10 @@ class RunManager:
                         if event_key in seen_broker_cmds:
                             continue
                         seen_broker_cmds.add(event_key)
+                        kind = str(broker_event.get("kind") or "command")
+                        if kind in ("file_change", "commentary"):
+                            self._append_event(state, {k: v for k, v in broker_event.items() if k != "ts"} | {"kind": kind})
+                            continue
                         raw_command = _control_text(broker_event.get("command"), 4096)
                         display_command = _control_text(
                             broker_event.get("display_command") or codex_run.strip_shell_wrapper(raw_command), 240
@@ -2703,8 +2911,14 @@ class RunManager:
                             piped_exit_at = piped_exit_at or now
                             if now - piped_exit_at >= 1:
                                 break  # 子进程已退出，不无限等待继承管道的后代。
-                        elif idle_timeout:
-                            on_timeout(idle=True)
+                        else:
+                            with state.lock:
+                                if (not state._stdout_last_turn_usage and state.session_id
+                                        and state.codex_home_mode == "private"
+                                        and self._backfill_usage_from_private_rollout(state, force=False)):
+                                    self._persist_state(state)
+                            if idle_timeout:
+                                on_timeout(idle=True)
                         continue
                     piped_exit_at = None
                     if raw_line is None:
@@ -2983,6 +3197,9 @@ class RunManager:
                     force_write = True
             elif etype in ("item.started", "item.completed"):
                 item = evt.get("item")
+                state.live_phase = codex_broker_telemetry.compute_live_phase(
+                    state.status, in_flight_command=state.in_flight_command,
+                    completed_commands=state.completed_commands, saw_any_event=True)
                 if not isinstance(item, dict):
                     return
                 item_id = str(item.get("id") or "")
@@ -3009,6 +3226,9 @@ class RunManager:
                             "output": output,
                         },
                     )
+                    state.live_phase = codex_broker_telemetry.compute_live_phase(
+                        state.status, in_flight_command=state.in_flight_command,
+                        completed_commands=state.completed_commands, saw_any_event=True)
                 elif itype == "file_change":
                     changes = item.get("changes") or []
                     norm_changes = [
@@ -4894,6 +5114,12 @@ TOOLS_DEF: list[dict[str, Any]] = [
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
+        "name": "get_run_diff_preview", "title": "Get Run Diff Preview",
+        "description": "App-only: read a bounded, secret-redacted preview of artifacts/diff.patch for a run.",
+        "inputSchema": {"type": "object", "additionalProperties": False, "required": ["run_id"], "properties": {"run_id": {"type": "string"}}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
         "name": "get_run_events",
         "title": "Get Run Events",
         "description": "App-only: fetch incremental timeline events for a Codex run.",
@@ -5260,6 +5486,25 @@ class McpServer:
         chome = codex_run.get_codex_home(self.manager.codex_home)
         ddir = self.manager.data_dir
 
+        def refresh_scope(payload: Any, *, allow_payload_inference: bool = False) -> None:
+            trusted_sid = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+            explicit_sid = codex_catalog._clean_optional_str(arguments.get("conversation_id"))
+            title = codex_catalog._clean_optional_str(arguments.get("conversation_title"))
+            sid: str | None = None
+            if trusted_sid and trusted_sid.casefold() not in {"default", "unscoped", "user-direct"}:
+                sid = trusted_sid
+                if explicit_sid and explicit_sid != trusted_sid:
+                    title = None
+            elif explicit_sid and explicit_sid.casefold() not in {"default", "unscoped", "user-direct"}:
+                sid = explicit_sid
+            elif allow_payload_inference and isinstance(payload, dict) and payload.get("ok") is not False:
+                inferred = codex_catalog._clean_optional_str(payload.get("parent_session_id"))
+                if inferred and inferred.casefold() not in {"default", "unscoped", "user-direct"}:
+                    sid = inferred
+                    title = title or codex_catalog._clean_optional_str(payload.get("parent_session_title"))
+            if sid:
+                self.manager.record_active_scope(sid, title, resolve_remote_title=not bool(title))
+
         if name == "list_codex_models":
             payload = dict(
                 codex_catalog.discover_models_and_config(
@@ -5286,7 +5531,7 @@ class McpServer:
 
         if name in ("start_codex_task", "reply_codex_task", "send_followup", "show_codex_progress",
                     "get_progress_snapshot", "retry_run", "get_clone_draft", "pin_run", "destroy_run",
-                    "probe_model_connectivity", "start_cli_install", "get_cli_install_status"):
+                    "get_run_diff_preview", "probe_model_connectivity", "start_cli_install", "get_cli_install_status"):
             schema = next(tool["inputSchema"] for tool in TOOLS_DEF if tool["name"] == name)
             if unexpected := arguments.keys() - schema["properties"].keys():
                 raise ValueError(f"Unexpected argument(s): {', '.join(sorted(unexpected))}")
@@ -5299,9 +5544,11 @@ class McpServer:
             base = {key: arguments.get(key) for key in _STEER_SCHEMA["required"]}
             auth = {"actor": "agent" if name == "steer_codex_task" else "user", "reply_token": arguments.get("reply_token")}
             if has_answer:
-                return self._tool_ok(self.manager.answer_question(**base, **auth, answer=arguments["answer"]))
-            return self._tool_ok(self.manager.steer_run(**base, **auth, prompt=arguments["prompt"],
-                                                        images=arguments.get("images", ()), context_files=arguments.get("context_files", ())))
+                payload = self.manager.answer_question(**base, **auth, answer=arguments["answer"])
+                refresh_scope(payload, allow_payload_inference=True); return self._tool_ok(payload)
+            payload = self.manager.steer_run(**base, **auth, prompt=arguments["prompt"],
+                                             images=arguments.get("images", ()), context_files=arguments.get("context_files", ()))
+            refresh_scope(payload, allow_payload_inference=True); return self._tool_ok(payload)
         if name in _SIDECAR_PRIVATE_TOOLS:
             self.manager._require_writable_storage()
             if name == "start_private_oauth_login":
@@ -5324,6 +5571,7 @@ class McpServer:
                 context_files=arguments.get("context_files"),
                 reply_token=arguments.get("reply_token"),
             )
+            refresh_scope(payload, allow_payload_inference=True)
             if payload.get("ok") and payload.get("run_id"):
                 brief = format_start_brief(payload)
             else:
@@ -5394,6 +5642,7 @@ class McpServer:
                 payload, = self.manager.redact_model_recovery([payload], reply_token=token)
             if req_timeout > 120:
                 payload["wait_timeout_clamped_sec"] = 120
+            refresh_scope(payload)
             return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=True))
 
         if name == "get_codex_task_status":
@@ -5414,6 +5663,7 @@ class McpServer:
             payload["runs"] = self.manager.redact_model_recovery(
                 payload["runs"], reply_token=token, strict_projection=True,
             )
+            refresh_scope(payload)
             return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=False))
 
         if name == "stop_codex_task":
@@ -5436,6 +5686,7 @@ class McpServer:
             res = self.manager.close_runs(
                 run_ids, closed_by="agent", close_all_finished=close_all, parent_session_id=scope_sid
             )
+            refresh_scope(res)
             return self._tool_ok(res, text=format_stop_or_close_brief(res, action="close"))
 
         if name == "open_codex_panel":
@@ -5485,6 +5736,7 @@ class McpServer:
                 "view": "panel",
                 "tab": tab,
                 "runs": runs,
+                "attention_runs": self.manager.summarize_attention_runs(all_unclosed),
                 "groups": self.manager.group_summaries(runs, model_visible=True, reply_token=arguments.get("reply_token")),
                 "selected_run_id": selected,
                 "scope_session_id": scope_sid,
@@ -5586,6 +5838,9 @@ class McpServer:
                 })
             return self._tool_ok({**codex_updater.get_update_status(PLUGIN_ROOT, ddir), **_runtime_version_meta()})
 
+        if name == "get_run_diff_preview":
+            return self._tool_ok(self.manager.get_run_diff_preview(arguments.get("run_id")))
+
         if name == "get_run_events":
             run_id = str(arguments.get("run_id") or "").strip()
             if not run_id:
@@ -5625,6 +5880,7 @@ class McpServer:
                     **self.manager.persistence_meta(chome, wb_cfg),
                     **self._active_session_meta(all_unclosed, scope_sid=scope_sid),
                     "runs": runs,
+                    "attention_runs": self.manager.summarize_attention_runs(all_unclosed),
                     "groups": self.manager.group_summaries(runs),
                     "scope_session_id": scope_sid,
                     "total_unclosed_runs": total_unclosed,

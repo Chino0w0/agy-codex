@@ -2,6 +2,21 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.8.0
+
+- **M1 — Decoupled Live Broker Execution & Full Telemetry (`codex_broker_telemetry.py`, `runtime_broker.py`, `mcp_server.py`, `codex_app_server_client.py`)**:
+  - **Ephemeral Broker Threads (`ephemeral=True`)**: Decoupled Broker transport (`codex app-server --stdio`) from thread persistence (`persist=True`) so eligible `persist=False` / read-only tasks still run on Broker with `thread/start(ephemeral=True)` — unlocking live mid-flight `steer_codex_task`, live `thread/tokenUsage/updated` token/context metrics, and full step streams while still leaving no persisted rollout or cross-turn resume (`can_resume_next_turn=False`).
+  - **Modular Telemetry Normalization (`codex_broker_telemetry.py`)**: Extracted Broker item and token normalization into a dedicated module supporting `commandExecution`, `mcpToolCall` (e.g., `fastctx.run`), `fileChange`, `agentMessage` commentary, `reasoning` phase deltas (`starting` / `thinking` / `running_command`), both camelCase and snake_case token usage payloads (`thread/tokenUsage/updated` and `codex/event/token_count`), and human-readable `steer_unavailable_reason` explanations. Also added 3-second throttled private rollout backfill on legacy `exec` fallback runs and updated all three dispatch skills to keep `persist="auto"` by default for both `read-only` and `write` tasks.
+- **M2 — Instant T+0 `[Open Agy Codex]` Capsule on Dispatch (`routing_hook.py`, `rules/AGENTS.md`, `skills/*/SKILL.md`)**:
+  - `SessionStart` now probes `sidecar-ready.json` locally (zero subprocess cost) and injects `sidecar_ready=true` guidance so the parent agent emits `[Open Agy Codex](sidecar://agy-codex/workbench/)` right on every dispatch progress message (Scheme A) instead of waiting until task completion.
+- **M3 — Active Antigravity Conversation Auto-Follow & Real Title Sync (`codex_scope.py`, `hooks.json`, `routing_hook.py`, `mcp_server.py`, `ui-src/main.ts`)**:
+  - Extracted active conversation scope tracking into `codex_scope.py` with atomic `active-scope.json` writes, corrupt-JSON self-healing, and optional loopback-only (direct no-proxy, 256 KiB cap, 300ms timeout, 5-min TTL cache) `ConversationService/GetConversation` real title resolution.
+  - Added a lightweight `PreInvocation` hook in `hooks.json` and safe unambiguous scope refresh across `wait`/`status`/`reply`/`steer`/`close` MCP tools, and replaced the invisible `scopePinnedByUser` lock in Sidecar with an explicit **跟随 / 已固定** toggle in both narrow and wide scope bars.
+- **M4 & M5 — Parallel Fleet Rail, Cross-Session Attention Queue & Conservative Diff Preview (`ui-src/views/fleet.ts`, `ui-src/views/handoff_cards.ts`, `ui-src/views/trace.ts`, `sidecar_server.py`)**:
+  - Added modular `ui-src/views/fleet.ts` rendering a compact **Mini Fleet Rail** when 2+ thread groups are active in the current conversation and a prioritized cross-session **Attention Queue** (`summarize_attention_runs`) with 1-click jump.
+  - Added modular `ui-src/views/handoff_cards.ts` with template-stripping smart prompt headlines, structured `blocked`/`partial` **待裁决清单** cards with 1-click reply template prefill, strictly read-only app-only `get_run_diff_preview` inline diff rendering (with credential redaction and truncation; no destructive worktree cleanup tools), and 1-click copy prompts for merge review, worktree cleanup, and troubleshooting.
+  - Kept the model-visible tool budget strictly at 10 tools and `AGENTS.md` under 560 characters.
+
 ## v1.7.6
 
 - **Module A — Broker Real Observability & Zero-Restart Idle Hot Handoff (`runtime_broker.py`, `codex_app_server_client.py`, `mcp_server.py`, `sidecar_server.py`)**:

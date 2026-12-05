@@ -188,7 +188,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
     def test_protocol_and_visibility_separation(self) -> None:
         init = self.server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-codex")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.6")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.8.0")
 
         tools_resp = self.server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
@@ -3223,7 +3223,7 @@ class TestMcpServerAndRunner(unittest.TestCase):
             for name in ("open_codex_panel", "list_runs", "get_workbench_config", "get_update_status"):
                 with self.subTest(name=name):
                     payload = self._runtime_tool(name)
-                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.6", "a" * 40))
+                    self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.8.0", "a" * 40))
                     self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("2.0.0", "b" * 40))
 
     def test_actual_mcp_access_override_changes_frozen_policy_without_plaintext(self) -> None:
@@ -4252,6 +4252,158 @@ finally:
             self.assertFalse(self.manager._delete_broker_group_journal("20261203-120000-activegrp", strict=False))
         self.assertTrue(active_journal.exists())
         active_journal.unlink()
+
+    def test_v180_ephemeral_broker_attention_runs_and_diff_preview(self) -> None:
+        # 1. Model-visible tool count stays strictly 10; get_run_diff_preview is app-only and no destructive cleanup tool exists.
+        tools_resp = self.server.handle_request({"jsonrpc": "2.0", "id": 980, "method": "tools/list"})
+        tools = tools_resp["result"]["tools"]
+        model_visible = [t["name"] for t in tools if ((t.get("_meta") or {}).get("ui") or {}).get("visibility") != ["app"]]
+        self.assertEqual(len(model_visible), 10)
+        by_name = {t["name"]: t for t in tools}
+        self.assertIn("get_run_diff_preview", by_name)
+        self.assertEqual(by_name["get_run_diff_preview"]["_meta"]["ui"]["visibility"], ["app"])
+        self.assertNotIn("cleanup_worktree", by_name)
+
+        # 2. persist=False read-only task still launches via Broker (ephemeral=True, can_steer_live=True, can_resume_next_turn=False).
+        broker_calls: list[dict] = []
+        broker_done = threading.Event()
+        running_view_telemetry = {"thread/tokenUsage/updated": {"tokenUsage": {
+            "last": {"input_tokens": 4200, "cached_input_tokens": 2100, "output_tokens": 120},
+            "total": {"input_tokens": 8400, "cached_input_tokens": 4200, "output_tokens": 240, "total_tokens": 8640},
+            "model_context_window": 922000,
+        }}}
+
+        def fake_broker_call(method, *args, **kwargs):
+            if method == "start_managed_turn":
+                broker_calls.append({"method": method, "thread_options": dict(kwargs.get("thread_options") or {})})
+                return {
+                    "run_id": kwargs["run_id"], "group_id": args[0], "thread_id": "01960f50-5e72-7000-8000-000000000180",
+                    "turn_id": "turn-eph-live", "status": "running", "transport": "attached", "control_seq": 0,
+                    "ephemeral": True, "live_phase": "thinking",
+                    "recovery": {"can_steer_live": True, "next_action": "steer"},
+                    "telemetry": running_view_telemetry,
+                }
+            if method == "get_run":
+                if not broker_done.is_set():
+                    return {
+                        "run_id": args[0], "status": "running", "thread_id": "01960f50-5e72-7000-8000-000000000180",
+                        "turn_id": "turn-eph-live", "transport": "attached", "control_seq": 0, "ephemeral": True,
+                        "live_phase": "thinking",
+                        "recovery": {"can_steer_live": True, "next_action": "steer"},
+                        "telemetry": running_view_telemetry,
+                    }
+                return {
+                    "run_id": args[0], "status": "done", "thread_id": "01960f50-5e72-7000-8000-000000000180",
+                    "turn_id": "turn-eph-live", "transport": "attached", "control_seq": 0, "ephemeral": True,
+                    "live_phase": "completed", "finished_at": time.time(),
+                    "result": {"status": "done", "summary": "ok", "changed_files": [], "verification": [], "risks": [], "next_steps": []},
+                    "recovery": {"can_steer_live": False, "next_action": "none"},
+                    "telemetry": running_view_telemetry,
+                }
+            return {"ok": True}
+
+        self.manager.enable_broker = True
+        with (mock.patch.object(self.manager, "_broker_client", return_value=object()),
+              mock.patch.object(self.manager, "_broker_call", side_effect=fake_broker_call),
+              mock.patch.object(codex_run, "supports_app_server", return_value=True),
+              mock.patch.object(mcp_server.codex_catalog, "can_use_private_codex_home", return_value=(True, "private_isolated:api_key"))):
+            started = self._call_tool_raw(
+                981, "start_codex_task",
+                {"prompt": "Read-only ephemeral broker check", "cwd": str(self.workdir), "mode": "read-only", "persist": False},
+            )["result"]["structuredContent"]
+            self.assertEqual(len(broker_calls), 1)
+            self.assertTrue(broker_calls[0]["thread_options"]["ephemeral"])
+            self.assertTrue(started["ephemeral_broker"])
+            self.assertEqual(started["backend"], "broker")
+            self.assertTrue(started["can_steer_live"])
+            self.assertFalse(started["persist_effective"])
+            self.assertEqual(started["codex_home_mode"], "temporary")
+            self.assertEqual(started["context_tokens"], 4200)
+            self.assertEqual(started["tokens_used"], 8640)
+            broker_done.set()
+            self._call_tool_raw(982, "wait_codex_task", {"run_id": started["run_id"], "timeout": 10})
+            final_state = self.manager._get_summary(started["run_id"])
+            self.assertFalse(final_state["can_resume_next_turn"])
+            self.assertFalse(final_state["persist_effective"])
+
+        # 3. summarize_attention_runs prioritizes question_pending > error > blocked, deduplicates, and redacts credentials.
+        attn = self.manager.summarize_attention_runs([
+            {"run_id": "20261206-000001-aaaaaa", "status": "blocked", "title": "Blocked task", "health_reason": "need decision"},
+            {"run_id": "20261206-000002-bbbbbb", "status": "error", "health": "stalled", "title": "Err task", "error": "Bearer sk-secret1234567890 failed"},
+            {"run_id": "20261206-000003-cccccc", "status": "running", "title": "Ask task", "pending_question": {"question_id": "q1", "question": "Pick option A or B?"}},
+        ])
+        self.assertEqual([a["kind"] for a in attn], ["question_pending", "error", "blocked"])
+        self.assertEqual(attn[0]["detail"], "Pick option A or B?")
+        self.assertNotIn("sk-secret1234567890", attn[1]["detail"] or "")
+
+        # 4. get_run_diff_preview reads artifacts/diff.patch with redaction, truncation, and strict arg checking.
+        rid = started["run_id"]
+        art_dir = self.manager.runs_dir / rid / "artifacts"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        (art_dir / "diff.patch").write_text(
+            "diff --git a/demo.py b/demo.py\n+++ b/demo.py\n+token = 'sk-proj-secret1234567890'\n-old = 1\n",
+            encoding="utf-8",
+        )
+        preview = self._call_tool_raw(983, "get_run_diff_preview", {"run_id": rid})["result"]["structuredContent"]
+        self.assertTrue(preview["available"])
+        self.assertNotIn("sk-proj-secret1234567890", preview["diff"])
+        self.assertEqual(preview["observed_files"], ["demo.py"])
+        self.assertEqual(preview["stat_counts"], {"files": 1, "additions": 1, "deletions": 1})
+        bad_arg = self._call_tool_raw(984, "get_run_diff_preview", {"run_id": rid, "extra": 1})
+        self.assertIn("error", bad_arg)
+
+        # 5. Astra regressions: ephemeral launch-spec persistence + fail-closed reconcile on transport loss,
+        #    runtime env secret redaction & binary patch omission in diff preview, and passive refresh_scope isolation.
+        spec = self.manager._read_launch_spec(rid)
+        self.assertIsNotNone(spec)
+        self.assertTrue(spec["ephemeral_broker"])
+
+        reconcile_calls: list[tuple] = []
+
+        def fake_lost_broker(method, *args, **kwargs):
+            if method == "reconcile_run":
+                reconcile_calls.append((method, args, kwargs))
+            if method == "get_run":
+                return {
+                    "run_id": rid, "status": "running", "thread_id": "01960f50-5e72-7000-8000-000000000180",
+                    "transport": "lost", "ephemeral": True,
+                }
+            return {}
+
+        with mock.patch.object(self.manager, "_broker_call", side_effect=fake_lost_broker):
+            merged = self.manager._broker_merge({
+                "run_id": rid, "backend": "broker", "status": "running", "ephemeral_broker": True,
+                "persist": False, "codex_home_mode": "temporary",
+            })
+            self.assertEqual(reconcile_calls, [])
+            self.assertEqual(merged["status"], "error")
+            self.assertFalse(merged["can_steer_live"])
+            self.assertEqual(merged["next_action"], "none")
+            direct_rec = self.manager._reconcile_broker_run(rid)
+            self.assertEqual(reconcile_calls, [])
+            self.assertEqual(direct_rec["reason_code"], "ephemeral_not_reconcilable")
+
+        # Runtime env secret redaction & binary NUL fail-closed in get_run_diff_preview.
+        raw_secret = "r4nd0m_internal_987654321_xyz"
+        (art_dir / "diff.patch").write_text(
+            f"diff --git a/cfg.py b/cfg.py\n+++ b/cfg.py\n+RAW = '{raw_secret}'\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"CUSTOM_INTERNAL_TOKEN": raw_secret}):
+            redacted_preview = self._call_tool_raw(985, "get_run_diff_preview", {"run_id": rid})["result"]["structuredContent"]
+            self.assertTrue(redacted_preview["available"])
+            self.assertNotIn(raw_secret, redacted_preview["diff"])
+            self.assertIn("[redacted]", redacted_preview["diff"])
+
+        (art_dir / "diff.patch").write_bytes(b"diff --git a/bin b/bin\n\x00\x01\x02SECRET")
+        bin_preview = self._call_tool_raw(986, "get_run_diff_preview", {"run_id": rid})["result"]["structuredContent"]
+        self.assertFalse(bin_preview["available"])
+        self.assertEqual(bin_preview["diff"], "")
+
+        # Passive get_codex_task_status without conversation_id must NOT overwrite active-scope.json set by another session.
+        self.manager.record_active_scope("conv-active-owner", "当前主会话")
+        self._call_tool_raw(987, "get_codex_task_status", {"run_id": rid})
+        self.assertEqual(self.manager.read_active_scope(), ("conv-active-owner", "当前主会话"))
 
 
 if __name__ == "__main__":

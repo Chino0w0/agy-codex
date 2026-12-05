@@ -4,7 +4,7 @@
 
 # Agy Codex
 
-**让 Antigravity（Neon）来指挥本机 Codex CLI 中的 GPT 等模型协同开发（v1.7.6）**
+**让 Antigravity（Neon）来指挥本机 Codex CLI 中的 GPT 等模型协同开发（v1.8.0）**
 
 [简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
 
@@ -54,9 +54,27 @@ flowchart LR
 - **独立反方代码审查**：内置只读反方审查预设，专门让跨模型从挑刺视角找反证、并发竞争和隐藏缺陷。
 
 ### 4. 右侧完整交互工作台 & 个人 Codex 零污染
-- **点击胶囊即开右侧工作台**：对话内自带进度卡与右侧交互工作台入口，支持实时看执行步骤与命令日志、按会话回溯历史、查看 Token 与执行可靠率统计、管理模型与预设、一键检查在线更新。
-- **支持直连 Codex 单独聊**：即使暂停了自动委派，也可以直接在工作台点「+ 新建对话」和 Codex 多轮交流，不占用主对话上下文。
+- **派发即出胶囊，一键直达右侧工作台**：每次准备派发子 Agent 时当轮即刻输出 `[Open Agy Codex]` 胶囊入口；通过 `PreInvocation` 钩子自动跟随当前活跃 Antigravity 大会话并同步左侧真实标题，搭配显式「跟随 / 已固定」开关随时切换。
+- **并行编队总览与实时遥测**：同一会话并行运行 2 个以上子 Agent 时，顶部自动呈现紧凑编队总览条，跨会话异常/提问/待裁决统一置顶提醒；隔离 Broker 通道解耦了「实时能力」与「持久化」，即使临时无痕线程（`persist=false`）在运行中同样支持盘中实时插话、实时 Token / 缓存命中 / 上下文占用百分比、以及 shell 与 MCP（如 `fastctx`）全量步骤流。
+- **结构化裁决单与保守 Diff 预览**：子 Agent 遇到规则冲突返回编号裁决单时自动渲染为结构化卡片并支持一键预填续聊；任务结束后支持只读内联查看脱敏代码 Diff，以及一键复制验收/合并指令、清理命令或报错回主对话。
 - **默认私有目录，不弄乱个人记录**：子代理的持久会话默认保存在插件私有目录中，不复制个人登录凭据，也不会污染你的个人 Codex Desktop 历史列表。
+
+---
+
+## 项目架构与模块职责
+
+插件采用纯 Python 3.11+ 标准库后端与 esbuild 打包的单文件前端工作台，按职责清晰分层：
+
+| 层次 | 模块路径 | 核心职责 |
+| :--- | :--- | :--- |
+| **生命周期钩子** | `plugin/agy-codex/server/routing_hook.py` | 处理 `SessionStart` / `PreToolUse` / `PreInvocation`，负责默认路由接管、就绪检测与 `sidecar_ready` 提示 |
+| **会话作用域同步** | `plugin/agy-codex/server/codex_scope.py` | 原子维护 `active-scope.json` 与本机 loopback `ConversationService` 真实会话标题缓存 |
+| **常驻运行时 Broker** | `plugin/agy-codex/server/runtime_broker.py` + `codex_app_server_client.py` | OS-ACL 本机 IPC 常驻管理 `codex app-server --stdio` 进程池、盘中插话、盘中提问与临时/持久线程 |
+| **Broker 遥测归一化** | `plugin/agy-codex/server/codex_broker_telemetry.py` | 统一归一化命令、MCP 工具调用、文件变更、解说、思考阶段与双格式 Token/上下文用量事件 |
+| **MCP 编排与状态机** | `plugin/agy-codex/server/mcp_server.py` + `codex_run.py` + `codex_recovery.py` | 暴露 10 个精简模型工具与 app-only 管理工具，编排 Worktree、持久化策略、跨会话提醒与只读 Diff 预览 |
+| **交接、目录与鉴权** | `codex_handoff.py` / `codex_briefs.py` / `codex_catalog.py` / `codex_oauth.py` | 严格交接解码与凭据脱敏、精简文本简报、模型/预设白名单解析及隔离私有 OAuth 登录 |
+| **统计、自检与更新** | `codex_telemetry.py` / `codex_probe.py` / `codex_updater.py` | 账本统计、24h 自动销毁留存、连通性探测、CLI 体检安装与 GitHub 在线自更新 |
+| **Sidecar HTTP 与前端** | `sidecar_server.py` + `ui-src/views/`（`fleet.ts` / `handoff_cards.ts` / `monitor.ts` / `trace.ts` / `history.ts` / `stats.ts` / `models.ts`） | 带会话令牌与 Origin 校验的本机工作台服务，及编译为单文件 `assets/app.html` 的四标签响应式 UI |
 
 ---
 

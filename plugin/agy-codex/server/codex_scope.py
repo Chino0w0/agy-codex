@@ -1,19 +1,26 @@
 """Active Antigravity conversation scope and title synchronization helpers."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
+import socket
 import stat
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
 
 ACTIVE_SCOPE_FILENAME = "active-scope.json"
 TITLE_CACHE_FILENAME = "scope-title-cache.json"
+SCOPE_LOCK_FILENAME = ".scope.lock"
+_THREAD_LOCK = threading.RLock()
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
 _DEFAULT_TITLE_RE = re.compile(r"^(?:conversation|session|chat)(?:[-_ ]?(?:id|default))?$", re.I)
 
@@ -51,7 +58,14 @@ def _atomic_json(path: Path, value: Any) -> None:
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        for attempt in range(8):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
     finally:
         try:
             os.unlink(tmp_name)
@@ -74,21 +88,98 @@ def is_raw_session_id_title(title: str | None, conversation_id: str) -> bool:
     return cleaned == cid or bool(_UUID_RE.fullmatch(cleaned)) or bool(_DEFAULT_TITLE_RE.fullmatch(cleaned))
 
 
+@contextmanager
+def _scope_lock(data_dir: Path) -> Iterator[None]:
+    """Thread-safe and cross-process exclusive lock around scope metadata read-modify-write operations."""
+    root = Path(data_dir).expanduser()
+    lock_path = root / SCOPE_LOCK_FILENAME
+    if _is_link(root) or _is_link(lock_path):
+        raise OSError("refusing linked scope lock")
+    root.mkdir(parents=True, exist_ok=True)
+    with _THREAD_LOCK:
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        locked = False
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                locked = True
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
+
 def _loopback_address(value: str) -> str | None:
+    """Validate and canonicalize a loopback-only host[:port] into a literal loopback IP target."""
     value = value.strip()
-    if not value or "/" in value or "@" in value or "?" in value or "#" in value:
+    if not value or any(ch in value for ch in "/@?#\\") or any(ch.isspace() for ch in value):
         return None
+    port_str: str | None = None
     if value.startswith("["):
-        match = re.fullmatch(r"\[([0-9a-fA-F:]+)\](?::([0-9]{1,5}))?", value)
-        if not match or match.group(1) != "::1" or (match.group(2) and not 0 < int(match.group(2)) < 65536):
+        match = re.fullmatch(r"\[([0-9a-fA-F:]+)\](?::([1-9][0-9]{0,4}))?", value)
+        if not match:
             return None
-        return value
-    match = re.fullmatch(r"([^:]+)(?::([0-9]{1,5}))?", value)
-    if not match or match.group(1).lower() not in {"127.0.0.1", "localhost"}:
+        raw_host, port_str = match.group(1), match.group(2)
+    else:
+        match = re.fullmatch(r"([^:]+)(?::([1-9][0-9]{0,4}))?", value)
+        if not match:
+            return None
+        raw_host, port_str = match.group(1), match.group(2)
+    port: int | None = None
+    if port_str is not None:
+        port = int(port_str)
+        if not 0 < port < 65536:
+            return None
+    suffix = f":{port}" if port is not None else ""
+    try:
+        addr = ipaddress.ip_address(raw_host)
+    except ValueError:
+        if raw_host.lower() != "localhost":
+            return None
+        try:
+            infos = socket.getaddrinfo("localhost", port or 80, type=socket.SOCK_STREAM)
+        except OSError:
+            return None
+        if not infos:
+            return None
+        resolved_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+        for info in infos:
+            ip_text = str(info[4][0]).split("%", 1)[0]
+            try:
+                resolved = ipaddress.ip_address(ip_text)
+            except ValueError:
+                return None
+            if not resolved.is_loopback:
+                return None
+            resolved_ips.append(resolved)
+        chosen = next((ip for ip in resolved_ips if ip.version == 4), resolved_ips[0])
+        return (f"[{chosen}]{suffix}" if chosen.version == 6 else f"{chosen}{suffix}")
+    if not addr.is_loopback:
         return None
-    if match.group(2) and not 0 < int(match.group(2)) < 65536:
-        return None
-    return value
+    return f"[{addr}]{suffix}" if addr.version == 6 else f"{addr}{suffix}"
 
 
 def _title_from_response(data: Any) -> str | None:
@@ -140,17 +231,18 @@ def lookup_conversation_title(data_dir: Path, conversation_id: str, *, env: Mapp
             title = _title_from_response(json.loads(response.read(262144).decode("utf-8")))
         if not title:
             return None
-        records: dict[str, Any] = {}
-        try:
-            if not _is_link(cache_path) and cache_path.is_file():
-                loaded = json.loads(cache_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    records = loaded
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            records = {}
-        records[conversation_id] = {"title": title, "updated_at": now}
-        records = dict(sorted(records.items(), key=lambda item: float(item[1].get("updated_at", 0)) if isinstance(item[1], dict) else 0, reverse=True)[:64])
-        _atomic_json(cache_path, records)
+        with _scope_lock(Path(data_dir)):
+            records: dict[str, Any] = {}
+            try:
+                if not _is_link(cache_path) and cache_path.is_file():
+                    loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        records = loaded
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                records = {}
+            records[conversation_id] = {"title": title, "updated_at": now}
+            records = dict(sorted(records.items(), key=lambda item: float(item[1].get("updated_at", 0)) if isinstance(item[1], dict) else 0, reverse=True)[:64])
+            _atomic_json(cache_path, records)
         return title
     except Exception:
         return None
@@ -165,25 +257,36 @@ def record_active_scope(data_dir: Path, conversation_id: str | None, conversatio
         if not cid or cid.lower() == "default":
             return None
         path = Path(data_dir) / ACTIVE_SCOPE_FILENAME
-        old: dict[str, Any] = {}
-        try:
-            if not _is_link(path) and path.is_file():
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    old = loaded
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            old = {}
         title = clean_scope_title(conversation_title)
-        if not title and old.get("conversation_id") == cid:
-            title = clean_scope_title(old.get("conversation_title"))
         workspace = clean_scope_title(fallback_workspace)
+        remote_title: str | None = None
         if resolve_remote_title and (not title or is_raw_session_id_title(title, cid) or (workspace and title == workspace)):
-            title = lookup_conversation_title(Path(data_dir), cid, env=env) or title
-        if not title and workspace:
-            title = workspace
-        result = {"conversation_id": cid, "conversation_title": title, "updated_at": time.time()}
-        _atomic_json(path, result)
-        return result
+            remote_title = lookup_conversation_title(Path(data_dir), cid, env=env)
+        with _scope_lock(Path(data_dir)):
+            old: dict[str, Any] = {}
+            try:
+                if not _is_link(path) and path.is_file():
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        old = loaded
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                old = {}
+            old_title = clean_scope_title(old.get("conversation_title")) if old.get("conversation_id") == cid else None
+            resolved_title = remote_title or title
+            if old_title and (not resolved_title or (is_raw_session_id_title(resolved_title, cid) and not is_raw_session_id_title(old_title, cid))):
+                resolved_title = old_title
+            if not resolved_title and workspace:
+                resolved_title = workspace
+            old_seq = old.get("seq")
+            next_seq = (old_seq + 1) if type(old_seq) is int and old_seq >= 0 else 1
+            result = {
+                "conversation_id": cid,
+                "conversation_title": resolved_title,
+                "updated_at": time.time(),
+                "seq": next_seq,
+            }
+            _atomic_json(path, result)
+            return result
     except Exception:
         return None
 

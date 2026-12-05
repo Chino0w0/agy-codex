@@ -99,12 +99,18 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertIn('run.can_steer_live === true && Boolean(run.active_turn_id)', running)
         self.assertIn('data-steer-form=', running)
         self.assertNotIn('data-followup-form=', running)
-        self.assertIn('当前可执行（临时模式），暂不可实时插话', running)
+        self.assertIn('run.steer_unavailable_reason || "当前运行在回退通道，暂不可实时插话"', running)
+        self.assertIn('run.ephemeral_broker', running)
         self.assertIn('canFollowup(run, group)', terminal)
         self.assertIn('data-followup-form=', terminal)
         self.assertNotIn('data-steer-form=', terminal)
-        for marker in ('data-steer-form=', 'data-followup-form=', '开下一轮（同线程）', '盘中插话', 'btn-danger-ghost'):
+        for marker in (
+            'data-steer-form=', 'data-followup-form=', '开下一轮（同线程）', '盘中插话', 'btn-danger-ghost',
+            'data-toggle-auto-follow', 'fleet-rail', 'attention-queue-bar', 'data-toggle-diff-preview',
+            'data-prefill-decision',
+        ):
             self.assertIn(marker, self.app)
+        self.assertNotIn('cleanup_worktree', self.app)
 
     def test_steer_late_rejection_keeps_draft_and_requires_explicit_next_turn(self) -> None:
         steer = self.main.split('async function submitSteer(', 1)[1].split('async function submitFollowup(', 1)[0]
@@ -287,10 +293,10 @@ class TestSidecar(unittest.TestCase):
         asset.parent.mkdir()
         asset.write_text("<!doctype html><html><head><title>Fixture</title></head><body>FULL WORKBENCH</body></html>", encoding="utf-8")
         write_json(receipt, {"product": "agy-codex", "commitSha": "a" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.7.6"})
+        write_json(plugin / "plugin.json", {"version": "1.8.0"})
         self._launch(server=installed_server)
         write_json(receipt, {"product": "agy-codex", "commitSha": "b" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.8.0"})
+        write_json(plugin / "plugin.json", {"version": "1.9.0"})
         status, _, html = self._request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b'<meta name="agy-codex-surface" content="sidecar">\n</head>', html)
@@ -298,8 +304,8 @@ class TestSidecar(unittest.TestCase):
         status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
         self.assertEqual(status, 200)
         payload = json.loads(body)
-        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.6", "a" * 40))
-        self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.8.0", "b" * 40))
+        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.8.0", "a" * 40))
+        self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.9.0", "b" * 40))
 
     def test_authenticated_sidecar_can_pin_and_destroy_runs(self) -> None:
         run_dir = self.data / "runs" / "retained-run"
@@ -470,7 +476,7 @@ class TestSidecar(unittest.TestCase):
         code, panel = tool("open_codex_panel")
         self.assertEqual(code, 200)
         self.assertIs(panel["structuredContent"]["enabled"], False)
-        self.assertEqual(panel["structuredContent"]["server_version"], "1.7.6")
+        self.assertEqual(panel["structuredContent"]["server_version"], "1.8.0")
         out, err = self._stop(proc)
         self.assertEqual(proc.returncode, 0, err)
         self.assertNotIn(sid, out + err)
@@ -849,6 +855,58 @@ const [port,a,b,query,sidA,sidB]=process.argv.slice(1);
             self.assertEqual(self._request("GET", path, auth)[0], 404)
         for path, (content, mtime) in before.items():
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), (content, mtime))
+
+    def test_v180_sidecar_diff_preview_and_projection_fields(self) -> None:
+        run_dir = self.data / "runs" / "20261206-010000-v18001"
+        art_dir = run_dir / "artifacts"
+        art_dir.mkdir(parents=True)
+        (art_dir / "diff.patch").write_text("diff --git a/a.py b/a.py\n+++ b/a.py\n+x = 1\n", encoding="utf-8")
+        write_json(run_dir / "state.json", {
+            "run_id": run_dir.name, "status": "running", "started_at": time.time(),
+            "backend": "broker", "ephemeral_broker": True, "live_phase": "thinking",
+            "steer_unavailable_reason": "正在等待当前轮次就绪...",
+        })
+        run_dir_persisted = self.data / "runs" / "20261206-010001-v18002"
+        run_dir_persisted.mkdir(parents=True)
+        write_json(run_dir_persisted / "state.json", {
+            "run_id": run_dir_persisted.name, "status": "running", "started_at": time.time(),
+            "backend": "broker", "ephemeral_broker": False, "live_phase": "thinking",
+        })
+        self._launch()
+        status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
+        self.assertEqual(status, 200)
+        turns_by_id = {
+            t["run_id"]: t
+            for g in json.loads(body)["groups"]
+            for t in g["turns"]
+        }
+        eph_turn = turns_by_id[run_dir.name]
+        self.assertEqual(eph_turn["backend"], "broker")
+        self.assertTrue(eph_turn["ephemeral_broker"])
+        self.assertEqual(eph_turn["live_phase"], "thinking")
+        # Orphan ephemeral broker run fails closed to non-recoverable error when broker is gone.
+        self.assertEqual(eph_turn["status"], "error")
+        self.assertEqual(eph_turn["next_action"], "none")
+        persisted_turn = turns_by_id[run_dir_persisted.name]
+        self.assertEqual(persisted_turn["backend"], "broker")
+        self.assertFalse(persisted_turn["ephemeral_broker"])
+        self.assertEqual(persisted_turn["steer_unavailable_reason"], "实时通道已断开，暂不可实时插话")
+
+        headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",
+                   "Origin": f"http://127.0.0.1:{self.port}"}
+        code, _, body = self._request("POST", "/api/tool", headers, json.dumps({
+            "name": "get_run_diff_preview", "arguments": {"run_id": run_dir.name},
+        }).encode())
+        self.assertEqual(code, 200, body)
+        diff_res = json.loads(body)["structuredContent"]
+        self.assertTrue(diff_res["available"])
+        self.assertIn("+x = 1", diff_res["diff"])
+
+        code, _, body = self._request("POST", "/api/tool", headers, json.dumps({
+            "name": "cleanup_worktree", "arguments": {"run_id": run_dir.name},
+        }).encode())
+        self.assertEqual(code, 403)
+        self.assertIn(b"tool_not_allowed", body)
 
 
 if __name__ == "__main__":

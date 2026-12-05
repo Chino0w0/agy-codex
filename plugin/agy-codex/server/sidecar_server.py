@@ -39,7 +39,7 @@ import codex_catalog  # noqa: E402
 import codex_updater  # noqa: E402
 import mcp_server  # noqa: E402
 
-SERVER_VERSION = "1.7.6"
+SERVER_VERSION = "1.8.0"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 SIDECAR_ALLOWED_TOOLS = frozenset({
@@ -48,7 +48,7 @@ SIDECAR_ALLOWED_TOOLS = frozenset({
     "toggle_exclude_orchestrator", "toggle_intercept_native_subagents", "preview_resolved_command",
     "run_doctor", "probe_model_connectivity", "start_cli_install", "get_cli_install_status",
     "start_user_task", "send_followup", "retry_run", "get_clone_draft", "close_run",
-    "reopen_run", "pin_run", "destroy_run", "cancel_run", "check_for_updates", "start_plugin_update", "get_update_status",
+    "reopen_run", "pin_run", "destroy_run", "get_run_diff_preview", "cancel_run", "check_for_updates", "start_plugin_update", "get_update_status",
     "steer_run", "start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth",
 })
 MAX_TOOL_BODY_BYTES = 256 * 1024
@@ -63,7 +63,7 @@ TEXT_FIELDS = {
     "title": 140, "role": 140, "status": 32, "health": 32, "health_reason": 140,
     "model": 128, "effort": 32, "mode": 32, "parent_session_title": 140, "work_digest": 140,
     "active_turn_id": MAX_ID, "transport_state": 32, "forked_from_run_id": MAX_ID,
-    "next_action": 32, "codex_home_mode": 32, "persist_fallback_reason": 256,
+    "next_action": 32, "backend": 16, "live_phase": 32, "steer_unavailable_reason": 256, "codex_home_mode": 32, "persist_fallback_reason": 256,
 }
 
 
@@ -242,6 +242,7 @@ def _project(state: dict[str, Any], directory_name: str) -> dict[str, Any]:
     run["parent_session_id"] = run["parent_session_id"] or "default"
     run["status"] = run["status"] or "unknown"
     run["closed"] = state.get("closed") is True
+    run["ephemeral_broker"] = state.get("ephemeral_broker") is True
     for key in ("turn_index", "completed_commands", "control_seq"):
         value = state.get(key)
         run[key] = value if type(value) is int and value >= 0 else None

@@ -4,7 +4,7 @@
 
 # Agy Codex
 
-**Let Antigravity (Neon) orchestrate GPT and other models in your local Codex CLI (v1.7.6)**
+**Let Antigravity (Neon) orchestrate GPT and other models in your local Codex CLI (v1.8.0)**
 
 [简体中文](README.md) | [English](README.en.md) | [Changelog](CHANGELOG.md) | [Agent Install Guide](docs/INSTALL_AGENT.md)
 
@@ -54,9 +54,27 @@ flowchart LR
 - **Cross-model adversarial review**: Includes a strict read-only adversarial review preset to catch counterexamples, race conditions, and hidden bugs before merging.
 
 ### 4. Interactive Right-Side Workbench & Zero Personal Codex Pollution
-- **Full 4-tab workbench in one click**: Click the chat capsule to open the interactive right-side workbench with live step logs, session-grouped history, token and reliability stats, model/preset settings, and built-in GitHub update checks.
-- **Direct chat with Codex**: Start a standalone multi-turn chat directly with Codex from the workbench even while automatic delegation is paused, without spending main chat context.
+- **Instant chat capsule & auto-following scope**: Emits the `[Open Agy Codex]` capsule right on every dispatch turn (no waiting until completion), automatically follows your active Antigravity conversation via the `PreInvocation` hook with real title sync, and exposes an explicit **Follow / Pinned** toggle.
+- **Parallel Fleet Rail & decoupled live Broker telemetry**: Displays a compact multi-agent fleet rail when 2+ workers run in parallel, surfaces cross-session attention alerts (`question_pending`, `blocked`, `stalled`, `error`) at the top, and decouples live Broker execution from thread persistence so even ephemeral (`persist=false`) runs support live mid-flight steering, real-time token/context telemetry, and full shell + MCP (`fastctx`) step streams.
+- **Decision cards & conservative inline diff preview**: Renders numbered `blocked`/`partial` decision lists as structured cards with one-click reply prefill, plus read-only redacted `artifacts/diff.patch` inline preview and one-click copy prompts for review/merge, worktree cleanup, or troubleshooting.
 - **Private storage by default**: Persistent subagent sessions live in the plugin's own private directory without copying personal credentials or cluttering your personal Codex Desktop conversation history.
+
+---
+
+## Architecture & Module Map
+
+Agy Codex runs on a zero-dependency Python 3.11+ standard-library backend and a single-file esbuild workbench UI with clear single-responsibility modules:
+
+| Layer | Module Path | Responsibility |
+| :--- | :--- | :--- |
+| **Lifecycle Hooks** | `plugin/agy-codex/server/routing_hook.py` | Handles `SessionStart`, `PreToolUse`, and `PreInvocation` routing, readiness checks, and `sidecar_ready` hints |
+| **Conversation Scope** | `plugin/agy-codex/server/codex_scope.py` | Atomic `active-scope.json` persistence and loopback-only `ConversationService` title resolution with TTL cache |
+| **Runtime Broker** | `plugin/agy-codex/server/runtime_broker.py` + `codex_app_server_client.py` | OS-ACL local IPC daemon managing `codex app-server --stdio` pools, live steering, pending questions, and ephemeral/persistent threads |
+| **Broker Telemetry** | `plugin/agy-codex/server/codex_broker_telemetry.py` | Protocol normalization for shell, MCP tool calls, file changes, commentary, thinking phases, and camel/snake token usage |
+| **MCP Orchestration** | `plugin/agy-codex/server/mcp_server.py` + `codex_run.py` + `codex_recovery.py` | Serves the 10 compact model-visible tools and app-only workbench tools, worktree isolation, attention summaries, and read-only diff previews |
+| **Handoff, Catalog & OAuth** | `codex_handoff.py` / `codex_briefs.py` / `codex_catalog.py` / `codex_oauth.py` | Strict handoff decoding and secret redaction, concise text briefs, model/preset allowlist resolution, and isolated private OAuth |
+| **Stats, Probe & Updater** | `codex_telemetry.py` / `codex_probe.py` / `codex_updater.py` | Ledger metrics, 24h TTL cleanup, model connectivity probes, CLI onboarding/doctor, and GitHub self-updater |
+| **Sidecar & UI Views** | `sidecar_server.py` + `ui-src/views/` (`fleet.ts` / `handoff_cards.ts` / `monitor.ts` / `trace.ts` / `history.ts` / `stats.ts` / `models.ts`) | Authenticated loopback Sidecar HTTP server and responsive 4-tab UI bundled to `assets/app.html` |
 
 ---
 

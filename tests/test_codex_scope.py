@@ -91,6 +91,89 @@ class TestCodexScope(unittest.TestCase):
                 self.assertIn("sidecar_ready=true", msg)
                 self.assertIn("[Open Agy Codex](sidecar://agy-codex/workbench/)", msg)
 
+    def test_localhost_poisoning_rejected_and_verified_loopback_canonicalized(self) -> None:
+        with TemporaryDirectory(dir=Path.cwd()) as root:
+            data = Path(root)
+            # 1. Poisoned localhost resolving to non-loopback IP must be rejected fail-closed.
+            with mock.patch(
+                "codex_scope.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("192.0.2.10", 8080))],
+            ), mock.patch("codex_scope.urllib.request.build_opener") as mock_opener:
+                self.assertIsNone(
+                    codex_scope.lookup_conversation_title(
+                        data,
+                        "cid-poison",
+                        env={"ANTIGRAVITY_LS_ADDRESS": "localhost:8080", "ANTIGRAVITY_CSRF_TOKEN": "secret"},
+                    )
+                )
+                mock_opener.assert_not_called()
+
+            # 2. Valid localhost connects directly to literal 127.0.0.1 (no hostname in URL) and IPv6 literal works.
+            response = mock.Mock()
+            response.__enter__ = lambda self: self
+            response.__exit__ = lambda *args: None
+            response.read.return_value = json.dumps({"annotations": {"title": "本地回环标题"}}).encode()
+            fake_opener = mock.Mock()
+            fake_opener.open.return_value = response
+            with mock.patch(
+                "codex_scope.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("127.0.0.1", 8080))],
+            ), mock.patch("codex_scope.urllib.request.build_opener", return_value=fake_opener):
+                title = codex_scope.lookup_conversation_title(
+                    data,
+                    "cid-local",
+                    env={"ANTIGRAVITY_LS_ADDRESS": "localhost:8080", "ANTIGRAVITY_CSRF_TOKEN": "secret"},
+                )
+                self.assertEqual(title, "本地回环标题")
+                req_url = fake_opener.open.call_args[0][0].full_url
+                self.assertTrue(req_url.startswith("http://127.0.0.1:8080/"))
+
+            self.assertEqual(codex_scope._loopback_address("[::1]:9000"), "[::1]:9000")
+            self.assertIsNone(codex_scope._loopback_address("169.254.169.254:80"))
+            self.assertIsNone(codex_scope._loopback_address("0.0.0.0:8080"))
+            self.assertIsNone(codex_scope._loopback_address("127.0.0.1:0"))
+            self.assertIsNone(codex_scope._loopback_address("127.0.0.1:70000"))
+
+    def test_concurrent_scope_and_title_cache_writes_preserve_all_entries(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with TemporaryDirectory(dir=Path.cwd()) as root:
+            data = Path(root)
+
+            def fake_open(req, timeout=None):
+                payload = json.loads(req.data.decode("utf-8"))
+                cid = payload["conversationId"]
+                resp = mock.Mock()
+                resp.__enter__ = lambda self: self
+                resp.__exit__ = lambda *args: None
+                resp.read.return_value = json.dumps({"annotations": {"title": f"会话标题-{cid}"}}).encode()
+                return resp
+
+            opener = mock.Mock()
+            opener.open.side_effect = fake_open
+
+            def write_title(idx: int) -> str | None:
+                return codex_scope.lookup_conversation_title(
+                    data,
+                    f"cid-{idx:02d}",
+                    env={"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1234", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+                )
+
+            with mock.patch("codex_scope.urllib.request.build_opener", return_value=opener):
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    results = list(pool.map(write_title, range(24)))
+            self.assertEqual(len(results), 24)
+            cache = json.loads((data / codex_scope.TITLE_CACHE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(len(cache), 24)
+            for idx in range(24):
+                self.assertEqual(cache[f"cid-{idx:02d}"]["title"], f"会话标题-cid-{idx:02d}")
+
+            # Monotonic seq increments cleanly across sequential/concurrent record_active_scope writes.
+            r1 = codex_scope.record_active_scope(data, "conv-a", "A")
+            r2 = codex_scope.record_active_scope(data, "conv-b", "B")
+            self.assertEqual(r1["seq"], 1)
+            self.assertEqual(r2["seq"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

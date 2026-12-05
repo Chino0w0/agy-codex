@@ -1337,6 +1337,107 @@ class TestOptionalLiveModelSmoke(unittest.TestCase):
         self.assertTrue(proof_file.is_file(), f"Expected smoke_proof.txt inside {wt_path}")
         self.assertIn("LIVE_SMOKE_OK", proof_file.read_text(encoding="utf-8"))
         self.assertTrue((data_dir / "runs" / run_id / "artifacts" / "diff.patch").is_file())
+        diff_resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "get_run_diff_preview", "arguments": {"run_id": run_id}},
+            }
+        )
+        diff_sc = diff_resp["result"]["structuredContent"]
+        self.assertTrue(diff_sc["available"])
+        self.assertIn("smoke_proof.txt", diff_sc["diff"])
+
+    def test_live_ephemeral_readonly_broker_steer_and_telemetry(self) -> None:
+        model = os.environ.get("AGY_CODEX_LIVE_MODEL", "axon/deepseek-flash").strip() or "axon/deepseek-flash"
+        smoke_parent_raw = os.environ.get("AGY_CODEX_LIVE_SMOKE_DIR", "").strip()
+        smoke_parent = Path(smoke_parent_raw).resolve() if smoke_parent_raw else Path(tempfile.gettempdir()).resolve()
+        root = smoke_parent / f"agy-live-eph-{uuid.uuid4().hex[:8]}"
+        root.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        repo_dir = root / "repo"
+        data_dir = root / "plugin_data"
+        data_dir.mkdir()
+        _init_git_repo(repo_dir)
+
+        mgr = mcp_server.RunManager(data_dir=data_dir)
+        server = mcp_server.McpServer(mgr)
+        self.addCleanup(mgr.shutdown)
+
+        broker = runtime_broker.RuntimeBroker(data_dir)
+        broker_srv = runtime_broker.RuntimeBrokerServer(data_dir, broker=broker)
+        broker_srv.start()
+        self.addCleanup(broker_srv.close)
+
+        start_resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_codex_task",
+                    "arguments": {
+                        "prompt": "Read app.py in read-only mode, summarize its function in 1 sentence, and return JSON handoff status='done'.",
+                        "cwd": str(repo_dir),
+                        "model": model,
+                        "effort": "low",
+                        "mode": "read-only",
+                        "persist": False,
+                    },
+                },
+            }
+        )
+        self.assertIn("result", start_resp, start_resp)
+        sc = start_resp["result"]["structuredContent"]
+        self.assertEqual(sc.get("backend"), "broker", sc)
+        self.assertTrue(sc.get("ephemeral_broker"), sc)
+        self.assertTrue(sc.get("can_steer_live"), sc)
+        self.assertFalse(sc.get("persist_effective"), sc)
+        run_id = sc["run_id"]
+        token = sc.get("reply_token")
+        turn_id = sc.get("active_turn_id")
+        if turn_id:
+            steer_args: dict[str, object] = {
+                "run_id": run_id,
+                "expected_turn_id": turn_id,
+                "expected_control_seq": int(sc.get("control_seq") or 0),
+                "request_id": f"live-eph-steer-{uuid.uuid4().hex[:8]}",
+                "prompt": "Also mention the filename app.py in your summary.",
+            }
+            if token:
+                steer_args["reply_token"] = token
+            steer_resp = server.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {"name": "steer_codex_task", "arguments": steer_args},
+                }
+            )
+            steer_sc = steer_resp["result"]["structuredContent"]
+            self.assertIn(steer_sc.get("disposition"), ("accepted", "rejected"), steer_sc)
+            if steer_sc.get("disposition") == "rejected":
+                self.assertEqual(steer_sc.get("reason_code"), "turn_already_completed", steer_sc)
+
+        wait_args: dict[str, object] = {"run_id": run_id, "timeout": 90}
+        if token:
+            wait_args["reply_token"] = token
+        wait_resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "wait_codex_task", "arguments": wait_args},
+            }
+        )
+        self.assertIn("result", wait_resp, wait_resp)
+        wait_sc = wait_resp["result"]["structuredContent"]
+        run_summary = wait_sc["runs"][0] if isinstance(wait_sc.get("runs"), list) and wait_sc["runs"] else wait_sc
+        self.assertEqual(run_summary.get("status"), "done", wait_sc)
+        self.assertFalse(run_summary.get("can_resume_next_turn"), run_summary)
+        self.assertGreater(int(run_summary.get("tokens_used") or 0), 0, run_summary)
+        self.assertIsNotNone(run_summary.get("context_usage_pct"), run_summary)
 
 
 if __name__ == "__main__":

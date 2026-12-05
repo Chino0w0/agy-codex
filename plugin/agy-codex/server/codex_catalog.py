@@ -45,6 +45,7 @@ _LEGACY_DATA_ENTRIES = frozenset({
     _WORKBENCH_CONFIG_FILENAME, _WORKBENCH_LOCK_FILENAME, "stats-ledger.jsonl", "telemetry-cache.json",
     "runs", "worktrees", "update.lock", "update-lock.guard", "update-jobs", ".stats-ledger.lock",
     "model-probes.json", ".model-probes.lock", "cli-install-state.json", ".cli-install.lock",
+    "active-scope.json", "scope-title-cache.json", ".scope.lock",
 })
 _WORKBENCH_ENUMS = {
     "defaults": {"mode": ("write", "read-only"), "config_mode": ("isolated", "profile", "inherit")},

@@ -169,6 +169,10 @@ export interface PlanStepPreview {
 export interface RunSnapshot extends RunLifecycle, RunMetrics {
   run_id: string;
   source?: "mcp" | "cli";
+  backend?: "broker" | "exec" | null;
+  live_phase?: "starting" | "thinking" | "running_command" | "completed" | "idle" | null;
+  steer_unavailable_reason?: string | null;
+  ephemeral_broker?: boolean;
   origin?: "agent" | "user";
   raw?: boolean;
   status: "running" | "done" | "partial" | "error" | "cancelled" | "blocked";
@@ -342,6 +346,30 @@ export interface ActiveSessionSummary {
   latest_ts?: number;
 }
 
+export interface AttentionRunItem {
+  run_id: string;
+  thread_group_id: string;
+  parent_session_id: string;
+  parent_session_title: string;
+  title: string;
+  role: string;
+  kind: "question_pending" | "blocked" | "stalled" | "loop_warning" | "error" | "transport_lost";
+  label: string;
+  detail?: string | null;
+  updated_at?: number | null;
+}
+
+export interface DiffPreviewPayload {
+  ok: boolean;
+  run_id: string;
+  available: boolean;
+  diff: string;
+  truncated?: boolean;
+  stats?: string | null;
+  observed_files?: string[];
+  byte_length?: number;
+}
+
 export interface ListRunsPayload extends RuntimeVersion, PrivatePersistence {
   default_cwd?: string;
   runs: RunSnapshot[];
@@ -362,6 +390,7 @@ export interface ListRunsPayload extends RuntimeVersion, PrivatePersistence {
   exclude_orchestrator_models?: boolean;
   retention_hours?: number;
   groups?: ThreadGroupSummary[];
+  attention_runs?: AttentionRunItem[];
 }
 
 export interface CloseRunPayload {
@@ -741,4 +770,5 @@ export type ServerToolName =
   | "toggle_exclude_orchestrator"
   | "toggle_intercept_native_subagents"
   | "run_doctor"
-  | "preview_resolved_command";
+  | "preview_resolved_command"
+  | "get_run_diff_preview";

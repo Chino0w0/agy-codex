@@ -1,4 +1,5 @@
-import type { CommandEvent, ErrorEvent, FileChangeEvent, RunSnapshot, ThreadGroupSummary, TimelineEvent } from "../types";
+import type { CommandEvent, DiffPreviewPayload, ErrorEvent, FileChangeEvent, RunSnapshot, ThreadGroupSummary, TimelineEvent } from "../types";
+import { buildMainAgentCopyPrompt, extractSmartPromptSummary, renderDecisionCard, renderDiffPreviewPanel } from "./handoff_cards";
 import {
   ICONS,
   buildTimelineBlocks,
@@ -57,6 +58,7 @@ export interface TraceViewState {
   canSendMessage: boolean;
   retentionHours: number;
   actionFeedback: string | null;
+  diffPreviewByRunId?: Map<string, { loading: boolean; error: string | null; payload: DiffPreviewPayload | null; expanded: boolean }>;
 }
 
 export interface TraceRenderOptions {
@@ -210,6 +212,9 @@ function persistenceMeta(run: RunSnapshot, group: ThreadGroupSummary | null | un
   if (run.codex_home_mode === "shared") {
     return { label: "个人存储 (不受插件 TTL 管理)", badgeClass: "badge-info" };
   }
+  if (run.ephemeral_broker === true || (run.backend === "broker" && run.persist_effective === false)) {
+    return { label: "临时（可插话）", badgeClass: "badge-info" };
+  }
   if (run.codex_home_mode === "temporary" || run.persist_effective === false) {
     return { label: "临时", badgeClass: "badge-warn", title: run.persist_fallback_reason };
   }
@@ -343,7 +348,7 @@ export function renderMetricStrip(run: RunSnapshot, group?: ThreadGroupSummary |
   const tokens = run.total_tokens ?? run.tokens_used ?? (usage && hasIn && hasOut ? uIn + uOut : null);
   const multi = (group?.turn_count ?? 1) > 1;
   const groupTokens = multi && (group?.total_tokens || tokens != null) ? group?.total_tokens : null;
-  const cache = usage && hasIn && hasCached && uIn > 0 ? `缓存命中 ${Math.round(uCached / uIn * 100)}%` : "缓存未知";
+  const cache = usage && hasIn && hasCached && uIn > 0 ? `缓存命中 ${Math.round(uCached / uIn * 100)}%` : (run.status === "running" && tokens == null && run.backend !== "broker" && run.codex_home_mode === "temporary" ? "临时 CLI 结束后汇总" : "缓存未知");
   const usageParts = [
     hasIn && `输入 ${uIn.toLocaleString()}`,
     hasCached && `缓存 ${uCached.toLocaleString()}`,
@@ -573,6 +578,7 @@ export function renderTraceView(
       : "";
 
   const promptBodyText = cleanTaskPrompt(run);
+  const promptSummary = promptBodyText ? extractSmartPromptSummary(promptBodyText) : null;
   const contextFilesHtml = Array.isArray(run.context_files) && run.context_files.length > 0
     ? `<div class="prompt-context-files"><span>参考文件 (${run.context_files.length}):</span>${run.context_files.map((file) => file.startsWith("artifact:") ? `<span class="context-file-chip is-artifact">${escapeHtml(file)}</span>` : `<button type="button" class="file-link context-file-chip" data-open-file="${escapeHtml(file)}">${escapeHtml(shortFileName(file, run.cwd || "."))}</button>`).join("")}</div>` : "";
   const promptCardHtml = promptBodyText
@@ -581,7 +587,7 @@ export function renderTraceView(
           <span class="prompt-card-title">${run.origin === "user" ? "用户消息" : "派发任务指令"}</span>
           <button type="button" class="link-btn" data-toggle-prompt="${escapeHtml(run.run_id)}">${promptOpen ? "收起" : "展开全文"}</button>
         </div>
-        <div class="prompt-card-body${promptOpen ? " is-expanded" : ""}">${escapeHtml(promptBodyText)}</div>${contextFilesHtml}
+        <div class="prompt-card-body${promptOpen ? " is-expanded" : ""}">${escapeHtml(promptOpen ? promptBodyText : (promptSummary?.headline ?? promptBodyText))}</div>${contextFilesHtml}
       </div>`
     : "";
 
@@ -609,7 +615,13 @@ export function renderTraceView(
     blocks.length === 0
       ? `<div class="empty-hint">${
           run.status === "running"
-              ? "正在等待 Codex 输出..."
+              ? run.live_phase === "starting"
+                ? "正在启动 Codex 运行时..."
+                : run.live_phase === "thinking"
+                  ? `模型推理中（已运行 ${formatDuration(elapsedSec)}）`
+                  : run.live_phase === "running_command" && run.in_flight_command
+                    ? `正在执行: ${run.in_flight_command}`
+                    : "正在等待 Codex 输出..."
               : run.error
                 ? escapeHtml(run.error)
                 : "暂无中间步骤记录。"
@@ -696,14 +708,20 @@ export function renderTraceView(
   } else if (run.status === "running") {
     const draft = st.followupDrafts.get(runThreadId(run));
     const canSteer = run.can_steer_live === true && Boolean(run.active_turn_id);
+    const steerPlaceholder = run.ephemeral_broker
+      ? "盘中插话：补充线索或纠偏（临时线程，结束后不保留续聊）..."
+      : "盘中插话：补充线索或纠偏（不中断当前轮）...";
     const steerForm = !opts.inline && canSteer ? `<form class="trace-footer-form steer-form" data-steer-form="${runId}">
-      <input id="steer-prompt" type="text" maxlength="4096" data-steer-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="盘中插话" placeholder="盘中插话：补充线索或纠偏（不中断当前轮）..."${st.steerSending ? " disabled" : ""} />
+      <input id="steer-prompt" type="text" maxlength="4096" data-steer-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="盘中插话" placeholder="${steerPlaceholder}"${st.steerSending ? " disabled" : ""} />
       <button type="submit" class="btn btn-steer btn-sm"${st.steerSending || st.followupSending || lateTurn ? " disabled" : ""}>${st.steerSending ? "发送中..." : "盘中插话"}</button>
-    </form>` : !opts.inline && run.can_steer_live !== true ? `<div class="trace-muted live-steer-unavailable">当前可执行（临时模式），暂不可实时插话</div>` : "";
+    </form>` : !opts.inline && run.can_steer_live !== true ? `<div class="trace-muted live-steer-unavailable">${escapeHtml(run.steer_unavailable_reason || "当前运行在回退通道，暂不可实时插话")}</div>` : "";
+    const runningTroubleshootBtn = run.health && run.health !== "healthy"
+      ? `<button type="button" class="btn btn-sm" data-copy="${escapeHtml(buildMainAgentCopyPrompt(run, "troubleshoot"))}">复制回主对话</button>`
+      : "";
     footerHtml = `<div class="trace-footer">
       ${steerForm}
       <div class="trace-footer-status"><span class="status-dot is-running" aria-hidden="true"></span><span id="running-footer-elapsed">已运行 ${escapeHtml(formatDuration(elapsedSec))}</span></div>
-      <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${pinAction}</div><div class="trace-footer-danger"><button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}">停止</button></div></div>
+      <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${pinAction}${runningTroubleshootBtn}</div><div class="trace-footer-danger"><button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}">停止</button></div></div>
       ${failureHtml}
     </div>`;
   } else {
@@ -727,8 +745,11 @@ export function renderTraceView(
     const canArchive = !run.closed && !run.expired && (!group || !groupRunning(group));
     const statusDesc = !followupForm && !headHint
       ? `<span class="trace-muted">${run.persist ? "此轮不可续聊" : "会话不可续聊"}</span>` : "";
+    const troubleshootBtn = (run.status === "error" || run.status === "blocked" || run.status === "partial")
+      ? `<button type="button" class="btn btn-sm" data-copy="${escapeHtml(buildMainAgentCopyPrompt(run, "troubleshoot"))}">复制回主对话</button>`
+      : "";
     footerHtml = `<div class="trace-footer">${followupForm}${headHint}${destroyAction.confirm}${confirmationHtml}${failureHtml}${statusDesc}
-      <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${retryButton}${pinAction}${reviewButton}
+      <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${retryButton}${pinAction}${reviewButton}${troubleshootBtn}
         ${canArchive ? `<button type="button" class="btn btn-sm" data-close-run="${escapeHtml(head.run_id)}">关闭标签</button>` : ""}
       </div>${destroyAction.button ? `<div class="trace-footer-danger">${destroyAction.button}</div>` : ""}</div>
     </div>`;
@@ -750,6 +771,8 @@ export function renderTraceView(
         ${execRailHtml}
         ${errorBannerHtml}
         ${renderReverseHandoff(run)}
+        ${renderDecisionCard(run, { readOnly })}
+        ${renderDiffPreviewPanel(run, st.diffPreviewByRunId?.get(run.run_id) ?? { loading: false, error: null, payload: null, expanded: false })}
         ${resultHtml}
       </div>
       ${
