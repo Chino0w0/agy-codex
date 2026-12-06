@@ -348,6 +348,8 @@ class TestUpdater(unittest.TestCase):
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name in (
                 "install.py", "profiles/worker.config.toml", "plugin/agy-codex/mcp_config.json",
+                "plugin/agy-codex/server/codex_storage.py",
+                "plugin/agy-codex/server/codex_workbench_config.py",
                 "plugin/agy-codex/server/codex_catalog.py",
             ):
                 archive.write(REPO_ROOT / name, f"fixture/{name}")

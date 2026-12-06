@@ -27,12 +27,12 @@ _DEFAULT_TITLE_RE = re.compile(r"^(?:conversation|session|chat)(?:[-_ ]?(?:id|de
 
 def _is_link(path: Path) -> bool:
     try:
-        if path.is_symlink():
-            return True
         st = path.lstat()
-        return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return stat.S_ISLNK(st.st_mode) or bool(
+            getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
     except FileNotFoundError:
-        return os.path.lexists(path)
+        return False
     except (OSError, ValueError):
         return True
 
@@ -93,10 +93,10 @@ def _scope_lock(data_dir: Path) -> Iterator[None]:
     """Thread-safe and cross-process exclusive lock around scope metadata read-modify-write operations."""
     root = Path(data_dir).expanduser()
     lock_path = root / SCOPE_LOCK_FILENAME
-    if _is_link(root) or _is_link(lock_path):
-        raise OSError("refusing linked scope lock")
-    root.mkdir(parents=True, exist_ok=True)
     with _THREAD_LOCK:
+        if _is_link(root) or _is_link(lock_path):
+            raise OSError("refusing linked scope lock")
+        root.mkdir(parents=True, exist_ok=True)
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         fd = os.open(lock_path, flags, 0o600)
         locked = False
@@ -205,13 +205,14 @@ def lookup_conversation_title(data_dir: Path, conversation_id: str, *, env: Mapp
     cache_path = Path(data_dir) / TITLE_CACHE_FILENAME
     now = time.time()
     try:
-        if not _is_link(cache_path) and cache_path.is_file():
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            entry = cached.get(conversation_id) if isinstance(cached, dict) else None
-            if isinstance(entry, dict) and now - float(entry.get("updated_at", 0)) <= cache_ttl_sec:
-                title = clean_scope_title(entry.get("title"))
-                if title:
-                    return title
+        with _THREAD_LOCK:
+            if not _is_link(cache_path) and cache_path.is_file():
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                entry = cached.get(conversation_id) if isinstance(cached, dict) else None
+                if isinstance(entry, dict) and now - float(entry.get("updated_at", 0)) <= cache_ttl_sec:
+                    title = clean_scope_title(entry.get("title"))
+                    if title:
+                        return title
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         pass
     environment = os.environ if env is None else env
@@ -296,9 +297,10 @@ def read_active_scope(data_dir: Path) -> tuple[str | None, str | None]:
         if not _safe_root(data_dir):
             return None, None
         path = Path(data_dir) / ACTIVE_SCOPE_FILENAME
-        if _is_link(path) or not path.is_file():
-            return None, None
-        value = json.loads(path.read_text(encoding="utf-8"))
+        with _THREAD_LOCK:
+            if _is_link(path) or not path.is_file():
+                return None, None
+            value = json.loads(path.read_text(encoding="utf-8"))
         cid = str(value.get("conversation_id") or "").strip() if isinstance(value, dict) else ""
         if not cid or cid.lower() == "default":
             return None, None

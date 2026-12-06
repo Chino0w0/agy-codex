@@ -1,3 +1,5 @@
+"""Tests for Codex scope markers and isolation behavior."""
+
 from __future__ import annotations
 
 import json

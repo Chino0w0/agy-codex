@@ -1,5 +1,4 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import { z } from "zod";
 import type {
   ActiveSessionSummary,
   CatalogModel,
@@ -35,91 +34,21 @@ import { renderAttentionQueue, renderFleetRail } from "./views/fleet";
 import { renderStatsView } from "./views/stats";
 import { canFollowup, canRetry, renderTraceView, type FollowupDraft, type TraceViewState, type TransitionFeedback } from "./views/trace";
 import { UI_VERSION } from "./version";
-
-const AuxPaneResponseSchema = z.object({ isError: z.boolean().optional() }).passthrough();
+import { createWorkbenchTransport, createRefreshQueue } from "./transport";
+import { createPopoverController, cleanupPopoverResources } from "./popover";
+import { createUpdaterController } from "./controllers/updater";
+import { createRunActionsController } from "./controllers/run_actions";
+import { createSettingsController } from "./controllers/settings";
 
 const isSidecarSurface = document.querySelector('meta[name="agy-codex-surface"]')?.getAttribute("content") === "sidecar";
 const app = new App({ name: "Agy Codex", version: UI_VERSION }, {}, { autoResize: false });
-const SID_STORAGE_KEY = "agy_codex_sidecar_sid";
-const SID_PATTERN = /^[a-f0-9]{64}$/;
-const SIDECAR_AUTH_NOTICE = "认证已失效，请关闭并在 Antigravity 中重新点击「打开 Agy Codex」胶囊。";
-let sidecarSid: string | null = null;
-let sidecarAuthLost = false;
-let versionMismatchReason: string | null = null;
-
-type WorkbenchTransport = {
-  callTool(name: ServerToolName | "open_codex_panel", args: Record<string, unknown>): ReturnType<App["callServerTool"]>;
-};
-
-const transport: WorkbenchTransport = isSidecarSurface ? {
-  async callTool(name, args) {
-    if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
-    const response = await fetch("/api/tool", {
-      method: "POST",
-      cache: "no-store",
-      credentials: "omit",
-      headers: { "Content-Type": "application/json", ...(sidecarSid ? { Authorization: `Bearer ${sidecarSid}` } : {}) },
-      body: JSON.stringify({ name, arguments: args }),
-    });
-    if (response.status === 401) handleSidecarAuthLoss();
-    if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
-    if (!response.ok) {
-      const detail = (await response.text().catch(() => "")).trim().replace(/\s+/g, " ").slice(0, 100);
-      throw new Error(`工作台请求失败（${name}，HTTP ${response.status}${detail ? ` - ${detail}` : ""}）`);
-    }
-    const result = await response.json();
-    if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
-    return result;
-  },
-} : {
-  callTool(name, args) { return app.callServerTool({ name, arguments: args }); },
-};
-
-function callTool(name: ServerToolName | "open_codex_panel", args: Record<string, unknown>) {
-  return transport.callTool(name, args);
-}
-
-function loadSidecarSid(): string | null {
-  const fromHash = /^#sid=([a-f0-9]{64})$/.exec(location.hash)?.[1];
-  if (fromHash) {
-    history.replaceState(null, "", "/");
-    try { sessionStorage.setItem(SID_STORAGE_KEY, fromHash); } catch { /* 内存中仍可使用本次凭据。 */ }
-    return fromHash;
-  }
-  try {
-    const saved = sessionStorage.getItem(SID_STORAGE_KEY);
-    return saved && SID_PATTERN.test(saved) ? saved : sidecarSid;
-  } catch {
-    return sidecarSid;
-  }
-}
-
-function handleSidecarAuthLoss(): void {
-  if (sidecarAuthLost) return;
-  sidecarAuthLost = true;
-  sidecarSid = null;
-  try { sessionStorage.removeItem(SID_STORAGE_KEY); } catch { /* 受限存储。 */ }
-  cleanupUiResources();
-  const root = document.getElementById("root");
-  if (root) root.innerHTML = `<div class="load-error-card sidecar-auth-notice" role="alert">${SIDECAR_AUTH_NOTICE}</div>`;
-}
-
-function openExternalUrl(url: string): Promise<void> {
-  if (isSidecarSurface) {
-    window.open(url, "_blank", "noopener,noreferrer");
-    return Promise.resolve();
-  }
-  return app.openLink({ url }).then((result) => {
-    if (result?.isError) throw new Error("主机未能打开链接");
-  });
-}
-
 if (typeof HTMLInputElement !== "undefined" && !("switch" in HTMLInputElement.prototype)) {
   document.documentElement.classList.add("no-native-switch");
 }
 
 type PanelTab = "subagents" | "history" | "stats" | "models";
 
+let versionMismatchReason: string | null = null;
 let viewMode: "inline" | "panel" = "inline";
 let activeTab: PanelTab = "subagents";
 let codexEnabled = true;
@@ -272,45 +201,7 @@ let updateStartError: string | null = null;
 
 // Toast, Toggletip & Observer cleanup state
 let toastTimer: number | null = null;
-let popoverHintFallbackBound = false;
-let interestPolyfillActiveTip: HTMLElement | null = null;
-let interestCloseTimer: number | null = null;
-let interestOpenTimer: number | null = null;
-const tablistObservers = new Map<string, IntersectionObserver>();
-
 // 后台调用可跳过或复用在途请求；强制刷新排在其后，并等待新请求真正结束。
-function createRefreshQueue() {
-  type Job = () => Promise<void>;
-  let active: Promise<void> | null = null;
-  let queued: { job: Job; result: Promise<void> } | null = null;
-  function run(job: Job, whenBusy: "skip" | "join" | "queue" = "skip"): Promise<void> {
-    if (active) {
-      if (whenBusy === "skip") return Promise.resolve();
-      if (whenBusy === "join") return active;
-      if (queued) {
-        queued.job = job;
-        return queued.result;
-      }
-      const next = { job, result: Promise.resolve() };
-      const flush = () => {
-        if (queued !== next) return;
-        queued = null;
-        return run(next.job, "queue");
-      };
-      next.result = active.then(flush, flush);
-      queued = next;
-      return next.result;
-    }
-    active = Promise.resolve().then(job).finally(() => { active = null; });
-    return active;
-  }
-  return { run, cancelPending: () => { queued = null; } };
-}
-
-function errorText(err: unknown): string {
-  return (err instanceof Error ? err.message : String(err)) || "未知错误";
-}
-
 function updateVersionBanner(): void {
   const banner = document.getElementById("version-mismatch-banner");
   if (!banner) return;
@@ -344,49 +235,6 @@ function canSendMessage(): boolean {
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
   return Boolean(caps && caps.message);
 }
-
-function cloneConfig(cfg: WorkbenchConfig): WorkbenchConfig {
-  return JSON.parse(JSON.stringify(cfg)) as WorkbenchConfig;
-}
-
-function comparableWorkbenchConfig(config: WorkbenchConfig): string {
-  const { defaults, mapping } = config;
-  const text = (value?: string | null) => value?.trim() || null;
-  const set = (items: string[] = []) => [...new Set(items.map((item) => item.trim()).filter(Boolean))].sort();
-  // Immediate toggles are saved separately, not part of the editable draft.
-  return JSON.stringify({
-    defaults: [text(defaults.model), text(defaults.provider), text(defaults.effort), defaults.config_mode],
-    mapping: [
-      mapping.catalog_mode, text(mapping.catalog_path_override), mapping.include_models_cache === true,
-      mapping.effort_policy, mapping.context_window_policy, set(mapping.extra_whitelist_keys),
-      set(mapping.forwarded_mcp_servers), set(mapping.native_passthrough_subagents ?? ["browser", "image-generator"]),
-      Boolean(mapping.allow_nested_subagents), mapping.max_concurrent_runs,
-      mapping.retention_hours ?? config.retention_hours ?? 24, mapping.worker_timeout_sec ?? 0,
-      mapping.idle_timeout_sec ?? 0, mapping.auto_check_updates !== false, mapping.subagent_storage_mode ?? "private",
-    ],
-    excluded: set(config.excluded_models),
-    disabled: set(config.disabled_presets),
-    presets: Object.keys(config.presets).sort().map((name) => {
-      const p = config.presets[name];
-      return [name, text(p.model), text(p.provider), text(p.effort), p.mode, p.label, text(p.when_to_use)];
-    }),
-    custom: [...config.custom_models].sort((a, b) => a.slug.localeCompare(b.slug)).map((model) => [
-      model.slug, model.display_name, text(model.provider), text(model.default_reasoning_level),
-      model.supported_reasoning_levels, model.context_window ?? null,
-    ]),
-  });
-}
-
-function isWorkbenchDirty(): boolean {
-  return Boolean(workbenchDraft && workbenchData &&
-    comparableWorkbenchConfig(workbenchDraft) !== comparableWorkbenchConfig(workbenchData.workbench_config));
-}
-
-function updateDirtySaveBar(): void {
-  const bar = document.querySelector<HTMLElement>(".dirty-save-bar");
-  if (bar) bar.hidden = activeTab !== "models" || !isWorkbenchDirty();
-}
-
 function showToast(msg: string, actionLabel?: string, actionCb?: () => void): void {
   if (!resourcesActive) return;
   const bar = document.getElementById("toast-bar");
@@ -414,351 +262,7 @@ function showToast(msg: string, actionLabel?: string, actionCb?: () => void): vo
   }, 4200);
 }
 
-function updateLocalTiming(run: RunSnapshot): void {
-  if (typeof run.started_at === "number" && run.started_at > 0) {
-    localStartedMs = run.started_at * 1000;
-  } else if (typeof run.elapsed_sec === "number" && run.elapsed_sec >= 0) {
-    localStartedMs = Date.now() - run.elapsed_sec * 1000;
-  } else {
-    localStartedMs = Date.now();
-  }
-  if (run.status === "running" && typeof run.timeout_sec === "number" && run.timeout_sec > 0) {
-    if (typeof run.remaining_timeout_sec === "number") {
-      localTimeoutDeadlineMs = Date.now() + Math.max(0, run.remaining_timeout_sec) * 1000;
-    } else {
-      localTimeoutDeadlineMs = localStartedMs + run.timeout_sec * 1000;
-    }
-  } else {
-    localTimeoutDeadlineMs = null;
-  }
-}
-
-function resetMonitorTimelineState(): void {
-  monitorTimeline = [];
-  monitorItemIndexById = new Map();
-  monitorExpandedCmdIds = new Set();
-  monitorGroupOpenOverrides = new Map();
-  latestSeq = 0;
-  monitorUserPinnedToBottom = true;
-  monitorSavedScrollTop = 0;
-  localTimeoutDeadlineMs = null;
-}
-
-function applyIncomingEvents(events: TimelineEvent[]): void {
-  for (const ev of events) {
-    if (ev.kind === "session" || ev.kind === "turn_done") continue;
-    const itemId = "item_id" in ev && typeof ev.item_id === "string" && ev.item_id ? ev.item_id : null;
-    if (itemId && monitorItemIndexById.has(itemId)) {
-      const idx = monitorItemIndexById.get(itemId)!;
-      monitorTimeline[idx] = ev;
-      if (ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
-        monitorExpandedCmdIds.add(itemId);
-      }
-    } else {
-      const idx = monitorTimeline.length;
-      monitorTimeline.push(ev);
-      if (itemId) {
-        monitorItemIndexById.set(itemId, idx);
-        if (ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
-          monitorExpandedCmdIds.add(itemId);
-        }
-      }
-    }
-  }
-}
-
 // 每次替换监控目标都使上一代请求失效，即使后来又切回同一任务。
-function resetMonitorSelection(runId: string | null, summary: RunSnapshot | null): number {
-  const token = ++selectRunSeq;
-  if (activeRunId !== runId) {
-    pendingWriteRetryRunId = null;
-    if (activeTab === "subagents") pendingDestroyRunId = null;
-  }
-  monitorSelectionPending = false;
-  activeRunId = runId;
-  currentRun = summary;
-  actionFeedback = null;
-  resetMonitorTimelineState();
-  if (summary) updateLocalTiming(summary);
-  return token;
-}
-
-function resetRunTimeline(run: RunSnapshot): void {
-  currentRun = run;
-  activeRunId = run.run_id;
-  resetMonitorTimelineState();
-  updateLocalTiming(run);
-  if (Array.isArray(run.events)) {
-    applyIncomingEvents(run.events);
-    latestSeq = typeof run.latest_seq === "number" ? run.latest_seq : latestSeq;
-  }
-}
-
-function canPollActiveRun(): boolean {
-  return (
-    resourcesActive && !document.hidden && !monitorSelectionPending &&
-    (viewMode === "inline" || (viewMode === "panel" && activeTab === "subagents")) &&
-    Boolean(activeRunId) &&
-    currentRun?.status === "running"
-  );
-}
-
-function canPollMonitorList(): boolean {
-  return resourcesActive && !document.hidden && viewMode === "panel" && activeTab === "subagents";
-}
-
-function stopPolling(): void {
-  if (pollTimer !== null) {
-    window.clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-  if (tickTimer !== null) {
-    window.clearInterval(tickTimer);
-    tickTimer = null;
-  }
-}
-
-function stopPanelRefresh(): void {
-  if (panelRefreshTimer !== null) {
-    window.clearTimeout(panelRefreshTimer);
-    panelRefreshTimer = null;
-  }
-}
-
-function canPollHistoryRun(): boolean {
-  return resourcesActive && !document.hidden && viewMode === "panel" && activeTab === "history" &&
-    !historyLoading && historySelectedRunDetail?.status === "running" &&
-    historyTimelineRunId === historySelectedRunId;
-}
-
-function syncTickTimer(): void {
-  if (canPollActiveRun() || canPollHistoryRun()) {
-    if (tickTimer === null) {
-      tickTimer = window.setInterval(() => {
-        if (!resourcesActive || document.hidden) return;
-        const metric = document.querySelector<HTMLElement>("#metric-elapsed-timer");
-        if (metric) {
-          const live = Math.max(0, Date.now() / 1000 - Number(metric.dataset.startedAt));
-          metric.textContent = formatDuration(live);
-          const total = metric.parentElement?.querySelector<HTMLElement>("[data-metric-duration-base]");
-          if (total) total.textContent = `累计 ${formatDuration(Number(total.dataset.metricDurationBase) + live)}`;
-        }
-        if (!canPollActiveRun()) return;
-        const sec = Math.max(0, (Date.now() - localStartedMs) / 1000);
-        const durText = formatDuration(sec);
-        const footerTimer = document.getElementById("running-footer-elapsed");
-        if (footerTimer) footerTimer.textContent = `已运行 ${durText}`;
-        const remEl = document.getElementById("timeout-remaining-hint");
-        if (remEl && localTimeoutDeadlineMs !== null) {
-          const remSec = Math.max(0, (localTimeoutDeadlineMs - Date.now()) / 1000);
-          remEl.textContent = `超时剩余 ${formatDuration(remSec)}`;
-        }
-      }, 1000);
-    }
-  } else if (tickTimer !== null) {
-    window.clearInterval(tickTimer);
-    tickTimer = null;
-  }
-}
-
-function scheduleNextEventPoll(): void {
-  if (pollTimer !== null) {
-    window.clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-  const monitor = canPollActiveRun();
-  if (monitor ? pollInFlight : !canPollHistoryRun() || historyMetricPollInFlight) return;
-  pollTimer = window.setTimeout(() => {
-    pollTimer = null;
-    if (monitor) void fetchIncrementalEvents();
-    else void fetchHistoryLiveMetrics();
-  }, monitor ? 1000 : 2500);
-}
-
-function scheduleNextMonitorListRefresh(): void {
-  if (panelRefreshTimer !== null) {
-    window.clearTimeout(panelRefreshTimer);
-    panelRefreshTimer = null;
-  }
-  if (!canPollMonitorList() || listInFlight) return;
-  const delayMs = activeRunsCount > 0 || globalActiveRuns > 0 ? 2500 : (autoFollowScope && isSidecarSurface ? 3000 : 8000);
-  panelRefreshTimer = window.setTimeout(() => {
-    panelRefreshTimer = null;
-    void refreshMonitorRuns();
-  }, delayMs);
-}
-
-function syncPollingTimers(): void {
-  syncTickTimer();
-  scheduleNextEventPoll();
-  scheduleNextMonitorListRefresh();
-}
-
-function runAlertSignature(run: RunSnapshot | null): string {
-  return JSON.stringify([run?.health, run?.health_reason, run?.in_flight_command, run?.recent_errors]);
-}
-
-function runMetricSignature(run: RunSnapshot | null): string {
-  return JSON.stringify([run?.context_usage_pct, run?.context_tokens, run?.context_window, run?.last_turn_usage, run?.usage, run?.pinned, run?.steer_count, run?.completed_commands, run?.in_flight_command, run?.task_prompt, run?.context_files]);
-}
-
-function runRecoverySignature(run: RunSnapshot | null): string {
-  return JSON.stringify([run?.can_resume_next_turn, run?.resumable, run?.persist, run?.session_id,
-    run?.active_turn_id, run?.can_steer_live, run?.control_seq, run?.control_events, run?.transport_state,
-    run?.pending_question, run?.live_diff_preview, run?.live_plan_preview, run?.forked_from_run_id, run?.steer_count, run?.completed_commands, run?.in_flight_command, run?.task_prompt, run?.context_files,
-    run?.closed, run?.expired, run?.codex_home_mode, run?.persist_effective, run?.persist_fallback_reason, run?.expires_at]);
-}
-
-function runNativeResultSignature(run: RunSnapshot | null): string {
-  const result = run?.result;
-  return JSON.stringify([run?.reverse_handoff, run?.review_result, typeof result === "object" && result?.kind === "review" ? result : null]);
-}
-
-function activeScopeParentSessionId(): string | undefined {
-  return scopeMode === "session" && scopeSessionId ? scopeSessionId : undefined;
-}
-
-function getMonitorScopeInfo() {
-  const matched = scopeSessionId ? activeSessions.find((s) => s.session_id === scopeSessionId) : undefined;
-  return {
-    sessionId: scopeSessionId,
-    sessionTitle: matched?.title || scopeSessionTitle || (scopeSessionId && scopeSessionId === latestSessionId ? latestSessionTitle : null),
-    mode: scopeMode,
-    otherSessionsRuns,
-    totalUnclosedRuns,
-    sessions: activeSessions,
-    latestSessionId,
-  };
-}
-
-function getMonitorGroups(): ThreadGroupSummary[] {
-  return buildThreadGroups(panelRuns, monitorServerGroups);
-}
-
-function computeMonitorSnapshotSig(): string {
-  const runsSig = panelRuns
-    .map((r) => {
-      const seqOrBucket =
-        typeof r.latest_seq === "number"
-          ? `s${r.latest_seq}`
-          : `e${Math.floor((r.duration_sec ?? r.elapsed_sec ?? 0) / 5)}`;
-      return `${r.run_id}:${r.status}:${r.closed ? 1 : 0}:${r.tokens_used ?? 0}:${seqOrBucket}:${runAlertSignature(r)}:${runMetricSignature(r)}:${runRecoverySignature(r)}`;
-    })
-    .join(",");
-  const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}:${g.pinned}:${g.total_tokens}:${g.total_duration_sec}`).join(",");
-  const sessSig = activeSessions.map((s) => `${s.session_id}:${s.group_count}:${s.running_count}:${s.title}`).join(",");
-  return `${runsSig}|att=${attentionRuns.map((item) => `${item.run_id}:${item.kind}:${item.updated_at ?? 0}`).join(",")}|g=${groupSig}|sess=${sessSig}|ls=${latestSessionId ?? ""}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
-}
-
-function preserveControlCursor(data: RunSnapshot, previous: RunSnapshot | null): RunSnapshot {
-  if (!previous || previous.run_id !== data.run_id) return data;
-  const incomingSeq = data.control_seq ?? 0;
-  const previousSeq = previous.control_seq ?? 0;
-  if (previous.control_seq != null && incomingSeq < previous.control_seq) {
-    return { ...data, control_seq: previous.control_seq, control_events: previous.control_events, steer_count: previous.steer_count };
-  }
-  if (incomingSeq === previousSeq && (!Array.isArray(data.control_events) || data.control_events.length === 0) && Array.isArray(previous.control_events) && previous.control_events.length > 0) {
-    return { ...data, control_events: previous.control_events, steer_count: data.steer_count == null ? previous.steer_count : data.steer_count };
-  }
-  return data;
-}
-
-async function fetchIncrementalEvents(): Promise<void> {
-  if (!activeRunId || pollInFlight || !canPollActiveRun()) return;
-  const targetRunId = activeRunId;
-  const pollToken = selectRunSeq;
-  pollInFlight = true;
-  try {
-    const res = await callTool("get_run_events", { run_id: targetRunId, since_seq: latestSeq });
-    const incoming = res?.structuredContent as RunSnapshot | undefined;
-    if (pollToken !== selectRunSeq || activeRunId !== targetRunId || incoming?.run_id !== targetRunId) return;
-    const data = preserveControlCursor(incoming, currentRun);
-
-    const idx = panelRuns.findIndex((r) => r.run_id === targetRunId);
-    if (idx >= 0) {
-      panelRuns[idx] = { ...panelRuns[idx], ...data };
-    }
-    const prevStatus = currentRun?.status;
-    const prevTokens = currentRun?.tokens_used ?? null;
-    const prevError = currentRun?.error ?? null;
-    const prevAlerts = runAlertSignature(currentRun);
-    const prevMetrics = runMetricSignature(currentRun);
-    const prevRecovery = runRecoverySignature(currentRun);
-    const prevNativeResult = runNativeResultSignature(currentRun);
-    const prevSeq = latestSeq;
-    const incomingEvents = Array.isArray(data.events) ? data.events : [];
-
-    currentRun = { ...currentRun, ...data };
-    updateLocalTiming(data);
-    if (incomingEvents.length > 0) applyIncomingEvents(incomingEvents);
-    if (typeof data.latest_seq === "number") latestSeq = Math.max(latestSeq, data.latest_seq);
-
-    const changed =
-      incomingEvents.length > 0 ||
-      data.status !== prevStatus ||
-      (data.tokens_used ?? null) !== prevTokens ||
-      (data.error ?? null) !== prevError ||
-      runAlertSignature(data) !== prevAlerts ||
-      runMetricSignature(data) !== prevMetrics ||
-      runRecoverySignature(currentRun) !== prevRecovery ||
-      runNativeResultSignature(currentRun) !== prevNativeResult ||
-      latestSeq !== prevSeq;
-
-    if (data.status !== "running" && viewMode === "panel" && prevStatus === "running") {
-      void refreshMonitorRuns();
-    }
-    if (changed && (viewMode === "inline" || activeTab === "subagents")) {
-      render();
-    }
-  } catch {
-    // Ignore transient reload errors
-  } finally {
-    pollInFlight = false;
-    syncTickTimer();
-    scheduleNextEventPoll();
-  }
-}
-
-async function fetchHistoryLiveMetrics(): Promise<void> {
-  const previous = historySelectedRunDetail;
-  if (!canPollHistoryRun() || historyMetricPollInFlight || !previous) return;
-  const sequence = historyDetailSeq;
-  historyMetricPollInFlight = true;
-  try {
-    const res = await callTool("get_run_events", { run_id: previous.run_id, since_seq: previous.latest_seq ?? 0 });
-    const data = res?.structuredContent as RunSnapshot | undefined;
-    if (!canPollHistoryRun() || historyDetailSeq !== sequence || res?.isError || data?.run_id !== previous.run_id) return;
-    historySelectedRunDetail = { ...previous, ...data };
-    const getItemId = (event: TimelineEvent) => "item_id" in event && typeof event.item_id === "string" ? event.item_id : "";
-    const byItem = new Map(historyTimeline.map((event, index) => [getItemId(event), index] as const));
-    for (const event of data.events ?? []) {
-      if (event.kind === "session" || event.kind === "turn_done") continue;
-      const id = getItemId(event);
-      const index = id ? byItem.get(id) : undefined;
-      if (index === undefined) {
-        if (id) byItem.set(id, historyTimeline.length);
-        historyTimeline.push(event);
-      } else historyTimeline[index] = event;
-    }
-    if (data.status !== "running") void refreshHistory(historyInspecting ? previous.run_id : undefined, true);
-    render();
-  } catch {
-    // Keep the existing trace visible if a background refresh fails.
-  } finally {
-    historyMetricPollInFlight = false;
-    syncPollingTimers();
-  }
-}
-
-function clearMonitorForScopeSwitch(): void {
-  narrowPickerOpen = false;
-  monitorRunMutationSeq++;
-  panelRuns = [];
-  monitorServerGroups = undefined;
-  activeRunsCount = 0;
-  otherSessionsRuns = 0;
-  resetMonitorSelection(null, null);
-}
 
 function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configReadSeq?: number): boolean {
   if (Array.isArray(data.active_sessions)) {
@@ -956,167 +460,6 @@ function applyArchiveResult(data: CloseRunPayload, closedIds: string[]): boolean
   if (panelRuns.length === 0) narrowPickerOpen = false;
   return switched;
 }
-
-async function handleCloseRun(runId: string): Promise<void> {
-  const closingRun = panelRuns.find((r) => r.run_id === runId);
-  const parentSid = activeScopeParentSessionId();
-  try {
-    const res = await callTool("close_run", { run_id: runId, ...(parentSid ? { parent_session_id: parentSid } : {}) });
-    const data = res?.structuredContent as CloseRunPayload | undefined;
-    if (res?.isError || !Array.isArray(data?.closed_ids) || !data.closed_ids.includes(runId)) {
-      throw new Error(extractToolErrorMessage(res, "服务端未确认关闭任务"));
-    }
-    if (parentSid !== activeScopeParentSessionId()) {
-      if (Array.isArray(data.active_sessions)) activeSessions = data.active_sessions;
-      if (typeof data.closed_24h_count === "number") closed24hCount = data.closed_24h_count;
-      newArchiveBadge = true;
-      void refreshMonitorRuns(true);
-    } else if (applyArchiveResult(data, data.closed_ids)) {
-      syncPollingTimers();
-      render();
-      void refreshMonitorRuns(true);
-    } else if (!panelRuns.some((r) => r.run_id === activeRunId)) {
-      if (panelRuns.length > 0) {
-        await selectRun(groupHead(getMonitorGroups()[0]).run_id);
-      } else {
-        resetMonitorSelection(null, null);
-        syncPollingTimers();
-        render();
-      }
-    } else {
-      syncPollingTimers();
-      render();
-    }
-    const label = closingRun ? getRunShortTitle(closingRun) : runId;
-    showToast(`已关闭「${label}」`, "去历史对话", () => {
-      switchTab("history", runId);
-    });
-  } catch (err) {
-    showToast(`关闭标签失败: ${String(err)}`);
-  }
-}
-
-async function handleCloseAllFinished(): Promise<void> {
-  const finishedCount = getMonitorGroups().filter((group) => !groupRunning(group)).length;
-  if (finishedCount === 0) {
-    showToast("当前没有已完成的子 Agent 需要关闭");
-    return;
-  }
-  const parentSid = activeScopeParentSessionId();
-  try {
-    const res = await callTool("close_run", { close_all_finished: true, ...(parentSid ? { parent_session_id: parentSid } : {}) });
-    const data = res?.structuredContent as CloseRunPayload | undefined;
-    if (res?.isError || !Array.isArray(data?.closed_ids) || data.closed_ids.length === 0) {
-      throw new Error(extractToolErrorMessage(res, "服务端未确认关闭任何任务"));
-    }
-    const closedCount = data.closed_ids.length;
-    if (parentSid !== activeScopeParentSessionId()) {
-      if (Array.isArray(data.active_sessions)) activeSessions = data.active_sessions;
-      if (typeof data.closed_24h_count === "number") closed24hCount = data.closed_24h_count;
-      newArchiveBadge = true;
-      void refreshMonitorRuns(true);
-    } else if (applyArchiveResult(data, data.closed_ids)) {
-      syncPollingTimers();
-      render();
-      void refreshMonitorRuns(true);
-    } else if (!panelRuns.some((r) => r.run_id === activeRunId)) {
-      if (panelRuns.length > 0) {
-        await selectRun(groupHead(getMonitorGroups()[0]).run_id);
-      } else {
-        resetMonitorSelection(null, null);
-        syncPollingTimers();
-        render();
-      }
-    } else {
-      syncPollingTimers();
-      render();
-    }
-    showToast(`已关闭 ${closedCount} 个已完成任务，仍可查看历史`, "去历史对话", () => {
-      switchTab("history");
-    });
-  } catch (err) {
-    showToast(`批量关闭失败: ${String(err)}`);
-  }
-}
-
-async function handleReopenRun(runId: string): Promise<void> {
-  try {
-    const res = await callTool("reopen_run", { run_id: runId });
-    const run = res?.structuredContent as RunSnapshot | undefined;
-    if (res?.isError) throw new Error(extractToolErrorMessage(res, "服务端未确认恢复"));
-    activeTab = "subagents";
-    if (run?.run_id) {
-      monitorRunMutationSeq++;
-      revealMonitorRunScope(run);
-      panelRuns = [run, ...panelRuns.filter((r) => r.run_id !== run.run_id)];
-      activeRunsCount = panelRuns.filter((r) => r.status === "running").length;
-      await selectRun(run.run_id);
-      showToast(`已将「${getRunShortTitle(run)}」恢复到活跃监控标签栏`);
-      void refreshMonitorRuns();
-    } else {
-      await refreshMonitorRuns();
-      await selectRun(runId);
-    }
-  } catch (err) {
-    showToast(`恢复失败: ${String(err)}`);
-  }
-}
-
-type ConfigFlags = Pick<WorkbenchConfig, "enabled" | "intercept_native_subagents" | "exclude_orchestrator_models">;
-
-function currentConfigFlags(): Required<ConfigFlags> {
-  return { enabled: codexEnabled, intercept_native_subagents: interceptNativeSubagents, exclude_orchestrator_models: excludeOrchestratorModels };
-}
-
-function applyConfigFlags(flags: ConfigFlags): void {
-  codexEnabled = flags.enabled ?? codexEnabled;
-  interceptNativeSubagents = flags.intercept_native_subagents ?? interceptNativeSubagents;
-  excludeOrchestratorModels = flags.exclude_orchestrator_models ?? excludeOrchestratorModels;
-  if (workbenchDraft) Object.assign(workbenchDraft, currentConfigFlags());
-}
-
-function beginConfigWrite(): boolean {
-  if (!resourcesActive || configWritePending) return false;
-  configMutationSeq++;
-  batchProbeAbort?.abort();
-  if (batchProbeProgress) batchProbeProgress.stopping = true;
-  configWritePending = true;
-  if (activeTab === "models") syncDraftFromDom();
-  return true;
-}
-
-function endConfigWrite(): void {
-  configWritePending = false;
-  // 写入过程中启动的读取也可能观察到旧数据。
-  configMutationSeq++;
-  render();
-}
-
-async function toggleConfigFlag(
-  key: keyof ConfigFlags,
-  nextVal: boolean,
-  tool: "toggle_codex_enabled" | "toggle_exclude_orchestrator" | "toggle_intercept_native_subagents",
-  successMessages: [string, string],
-): Promise<void> {
-  if (!beginConfigWrite()) return;
-  const previous = currentConfigFlags()[key];
-  applyConfigFlags({ [key]: nextVal });
-  render();
-  try {
-    const res = await callTool(tool, { enabled: nextVal });
-    const data = res?.structuredContent as (ConfigFlags & { saved?: WorkbenchConfig }) | undefined;
-    if (res?.isError || !data) throw new Error(extractToolErrorMessage(res, "开关服务未返回配置"));
-    applyConfigFlags({ [key]: data[key] ?? data.saved?.[key] ?? data.enabled ?? nextVal });
-    showToast(successMessages[currentConfigFlags()[key] ? 0 : 1]);
-  } catch (err) {
-    applyConfigFlags({ [key]: previous });
-    showToast(`切换失败: ${String(err)}`);
-  } finally {
-    if (activeTab === "models") syncDraftFromDom();
-    endConfigWrite();
-  }
-}
-
 function populateHistoryTimelineFromRun(run: RunSnapshot | null): void {
   historyTimelineRunId = run?.run_id ?? null;
   historyTimeline = Array.isArray(run?.events)
@@ -1136,14 +479,6 @@ function populateHistoryTimelineFromRun(run: RunSnapshot | null): void {
   historyGroupOpenOverrides = new Map();
   historySavedScrollTop = 0;
 }
-
-function extractToolErrorMessage(res: unknown, fallback: string): string {
-  const r = res as { structuredContent?: { error?: unknown }; content?: Array<{ text?: string }> } | undefined;
-  const detail = r?.structuredContent?.error;
-  if (typeof detail === "string" && detail.trim()) return detail.trim();
-  return r?.content?.find((item) => typeof item.text === "string" && item.text.trim())?.text?.trim() || fallback;
-}
-
 function refreshHistory(focusRunId?: string, queueIfBusy = false): Promise<void> {
   return historyRefresh.run(() => loadHistory(focusRunId), queueIfBusy ? "queue" : "skip");
 }
@@ -1281,222 +616,6 @@ async function loadStats(): Promise<void> {
     }
   }
 }
-
-function refreshWorkbenchConfig(keepDraft = false): Promise<void> {
-  return configRefresh.run(loadWorkbenchConfig, keepDraft ? "queue" : "join");
-}
-
-async function loadWorkbenchConfig(): Promise<void> {
-  if (!resourcesActive) return;
-  const configReadSeq = configMutationSeq;
-  const installReadRevision = cliInstallRevision;
-  const oauthReadRevision = privateOAuthRevision;
-  const previousOnboarding = workbenchData?.doctor?.onboarding;
-  modelsLoading = true;
-  modelsLoadError = null;
-  if (!workbenchData && activeTab === "models" && viewMode === "panel") {
-    render();
-  }
-  try {
-    const res = await callTool("get_workbench_config", { include_hidden: false });
-    const data = res?.structuredContent as WorkbenchPayload | undefined;
-    if ((res as { isError?: boolean } | undefined)?.isError || !data || !data.workbench_config) {
-      modelsLoadError = extractToolErrorMessage(res, "配置服务返回空数据");
-    } else {
-      if (!resourcesActive) return;
-      checkVersionMismatch(data);
-      const freshConfig = configReadSeq === configMutationSeq && !configWritePending;
-      if (freshConfig || !workbenchData) {
-        if (activeTab === "models") syncDraftFromDom();
-        const keepDraft = isWorkbenchDirty();
-        if (installReadRevision !== cliInstallRevision && workbenchData?.doctor) data.doctor = workbenchData.doctor;
-        if (installReadRevision === cliInstallRevision && !cliStarting && data.cli_install) cliInstall = data.cli_install;
-        data.models = data.models.map((model) => {
-          const cached = workbenchData?.models.find((current) => current.slug === model.slug)?.probe;
-          return cached && cached.fingerprint === model.probe?.fingerprint && (cached.checked_at ?? 0) > (model.probe.checked_at ?? 0)
-            ? { ...model, probe: cached } : model;
-        });
-        if (oauthReadRevision !== privateOAuthRevision && workbenchData) data.private_oauth = workbenchData.private_oauth;
-        workbenchData = data;
-        if (!keepDraft) workbenchDraft = cloneConfig(data.workbench_config);
-      }
-      if (freshConfig) {
-        maxConcurrentRuns = data.max_concurrent_runs || maxConcurrentRuns;
-        if (typeof data.retention_hours === "number") retentionHours = data.retention_hours;
-      }
-      applyConfigFlags(freshConfig ? data : {});
-    }
-  } catch (err) {
-    modelsLoadError = err instanceof Error ? err.message : String(err);
-  } finally {
-    modelsLoading = false;
-    scheduleCliInstallPolling();
-    if (viewMode === "panel" && (activeTab === "models" || (activeTab === "subagents" &&
-        JSON.stringify(previousOnboarding) !== JSON.stringify(workbenchData?.doctor?.onboarding)))) render();
-  }
-}
-
-function canUseSettings(): boolean {
-  return resourcesActive && !document.hidden && navigator.onLine !== false && viewMode === "panel" && activeTab === "models";
-}
-
-function stopCliInstallPolling(): void {
-  if (cliInstallPollTimer !== null) window.clearTimeout(cliInstallPollTimer);
-  cliInstallPollTimer = null;
-}
-
-function suspendSettingsWork(): void {
-  settingsSession++;
-  cliConfirmOpen = false;
-  stopCliInstallPolling();
-  if (batchProbeProgress) batchProbeProgress.stopping = true;
-  batchProbeAbort?.abort();
-}
-
-function scheduleCliInstallPolling(): void {
-  stopCliInstallPolling();
-  if (!canUseSettings() || cliStarting || cliStatusRequestPending || cliInstall?.status !== "running") return;
-  cliInstallPollTimer = window.setTimeout(() => {
-    cliInstallPollTimer = null;
-    void pollCliInstall();
-  }, 1100);
-}
-
-function acceptCliInstall(status: CliInstallStatus): void {
-  cliInstallRevision++;
-  cliInstall = status;
-  if (workbenchData) {
-    workbenchData.cli_install = status;
-    if (status.doctor) workbenchData.doctor = status.doctor;
-  }
-}
-
-async function pollCliInstall(): Promise<void> {
-  if (!canUseSettings() || cliStatusRequestPending || cliStarting) return;
-  const session = settingsSession;
-  cliStatusRequestPending = true;
-  let retry = true;
-  try {
-    const res = await callTool("get_cli_install_status", {});
-    if (!canUseSettings() || session !== settingsSession) return;
-    const status = res?.structuredContent as CliInstallStatus | undefined;
-    if (res?.isError || !status?.status) throw new Error(extractToolErrorMessage(res, "未收到 CLI 安装状态"));
-    acceptCliInstall(status);
-    if (status.status === "completed") void refreshWorkbenchConfig(true);
-  } catch (err) {
-    if (session === settingsSession) {
-      retry = false;
-      suspendSettingsWork();
-      showToast(`无法刷新 CLI 安装状态：${errorText(err)}。请手动刷新。`);
-    }
-  } finally {
-    cliStatusRequestPending = false;
-    if (retry) scheduleCliInstallPolling();
-    if (canUseSettings()) render();
-  }
-}
-
-async function installCli(): Promise<void> {
-  const onboarding = workbenchData?.doctor?.onboarding;
-  if (!canUseSettings() || cliStarting || doctorBusy || cliInstall?.status === "running" || !onboarding?.npm_available ||
-      (onboarding.status !== "missing_cli" && onboarding.status !== "outdated_cli")) return;
-  if (!cliConfirmOpen) return;
-  cliConfirmOpen = false;
-  cliStarting = true;
-  cliInstallRevision++;
-  stopCliInstallPolling();
-  render();
-  try {
-    const res = await callTool("start_cli_install", { confirm: true });
-    if (!resourcesActive) return;
-    const status = res?.structuredContent as CliInstallStatus | undefined;
-    if (res?.isError || !status?.status) throw new Error(extractToolErrorMessage(res, "未收到 CLI 安装状态"));
-    acceptCliInstall(status);
-    if (status.status === "completed") void refreshWorkbenchConfig(true);
-  } catch (err) {
-    showToast(`启动 CLI 安装失败：${errorText(err)}`);
-  } finally {
-    cliStarting = false;
-    scheduleCliInstallPolling();
-    if (canUseSettings() || (resourcesActive && activeTab === "subagents")) render();
-  }
-}
-
-async function runDoctorCheck(): Promise<void> {
-  if (!canUseSettings() || doctorBusy || cliStarting || cliInstall?.status === "running") return;
-  doctorBusy = true;
-  render();
-  try {
-    const res = await callTool("run_doctor", {});
-    if (!resourcesActive) return;
-    const doctor = res?.structuredContent as DoctorReport | undefined;
-    if (res?.isError || !doctor?.checks) throw new Error(extractToolErrorMessage(res, "未收到环境体检结果"));
-    if (workbenchData) workbenchData.doctor = doctor;
-    showToast(doctor.onboarding?.title ?? "已完成环境体检");
-    await refreshWorkbenchConfig(true);
-  } catch (err) {
-    showToast(`环境体检失败：${errorText(err)}`);
-  } finally {
-    doctorBusy = false;
-    if (resourcesActive && (activeTab === "models" || activeTab === "subagents")) render();
-  }
-}
-
-async function probeModel(model: CatalogModel): Promise<void> {
-  const configReadSeq = configMutationSeq;
-  probingModel = model.slug;
-  render();
-  try {
-    const res = await callTool("probe_model_connectivity", {
-      model: model.slug, timeout: 25,
-    });
-    const result = res?.structuredContent as ModelProbeState | undefined;
-    if (res?.isError || (result?.status !== "verified" && result?.status !== "failed")) {
-      throw new Error(extractToolErrorMessage(res, "未收到有效探测结果"));
-    }
-    if (!resourcesActive || configReadSeq !== configMutationSeq) return;
-    const row = workbenchData?.models.find((item) => item.slug === model.slug);
-    if (row && (!row.probe || row.probe.fingerprint === result.fingerprint)) row.probe = result;
-    else if (row) void refreshWorkbenchConfig(true);
-  } catch (err) {
-    // An interrupted request must not cause the rest of the queued probes to fire.
-    batchProbeAbort?.abort();
-    showToast(`${model.slug} 测试失败：${errorText(err)}`);
-  } finally {
-    probingModel = null;
-    if (canUseSettings()) render();
-  }
-}
-
-async function toggleBatchProbe(): Promise<void> {
-  if (batchProbeAbort) {
-    batchProbeAbort.abort();
-    if (batchProbeProgress) batchProbeProgress.stopping = true;
-    render();
-    return;
-  }
-  if (!canUseSettings() || probingModel || configWritePending || !workbenchData || !workbenchDraft) return;
-  const queue = visibleCatalogModels(workbenchData.models, modelSearchQuery).filter((model) =>
-    !workbenchDraft!.excluded_models.includes(model.slug) && !(excludeOrchestratorModels && model.orchestrator_excluded));
-  if (!queue.length) return;
-  const batch = new AbortController();
-  batchProbeAbort = batch;
-  batchProbeProgress = { done: 0, total: queue.length, stopping: false };
-  try {
-    for (const model of queue) {
-      if (batch.signal.aborted || !canUseSettings()) break;
-      if (workbenchDraft?.excluded_models.includes(model.slug)) continue;
-      await probeModel(model);
-      batchProbeProgress.done++;
-      if (canUseSettings()) render();
-    }
-  } finally {
-    batchProbeAbort = null;
-    batchProbeProgress = null;
-    if (canUseSettings()) render();
-  }
-}
-
 function paintManualRefreshButton(): void {
   const button = document.querySelector<HTMLButtonElement>("#panel-refresh-btn");
   if (!button) return;
@@ -1542,15 +661,6 @@ async function handleManualRefresh(): Promise<void> {
   }
   showToast(message);
 }
-
-function addRunImage(images: string[], value: string): string[] {
-  const path = value.trim();
-  if (!path || /^(?:https?:|data:|file:)/i.test(path)) throw new Error("请输入本地图片路径，而不是 URL。");
-  if (images.length >= MAX_RUN_IMAGES) throw new Error(`最多只能添加 ${MAX_RUN_IMAGES} 张图片。`);
-  if (images.includes(path)) throw new Error("此图片路径已添加。");
-  return [...images, path];
-}
-
 function revealMonitorRunScope(run: RunSnapshot): void {
   if (activeScopeParentSessionId() && activeScopeParentSessionId() !== run.parent_session_id) {
     scopeMode = "all";
@@ -1576,79 +686,6 @@ function focusTransitionRun(run: RunSnapshot): void {
   syncPollingTimers();
   void refreshMonitorRuns(true).catch((err) => showToast(`新轮次已启动，刷新失败: ${errorText(err)}`));
 }
-
-async function mutateRunLifecycle(runId: string, pinned?: boolean): Promise<void> {
-  const destroy = pinned === undefined;
-  if (!resourcesActive || lifecycleBusy || (destroy && pendingDestroyRunId !== runId)) return;
-  const scopeAtRequest = activeScopeParentSessionId();
-  lifecycleBusy = true;
-  render();
-  try {
-    const res = destroy
-      ? await callTool("destroy_run", { run_id: runId, ...(scopeAtRequest ? { parent_session_id: scopeAtRequest } : {}) })
-      : await callTool("pin_run", { run_id: runId, pinned });
-    const result = res?.structuredContent as (CloseRunPayload & {
-      ok: boolean;
-      destroyed_ids?: string[];
-      group?: ThreadGroupSummary | null;
-    }) | undefined;
-    if (res?.isError || !result?.ok) throw new Error(extractToolErrorMessage(res, "未能更新会话状态"));
-    if (!resourcesActive || viewMode !== "panel") return;
-    monitorRunMutationSeq++;
-    historyMutationSeq++;
-    if (destroy) {
-      const removed = new Set(result.destroyed_ids ?? [runId]);
-      if (scopeAtRequest === activeScopeParentSessionId()) applyRunListMetadata(result);
-      panelRuns = panelRuns.filter((run) => !removed.has(run.run_id));
-      if (activeRunId && removed.has(activeRunId)) resetMonitorSelection(null, null);
-      if (historyPayload) {
-        historyPayload = { ...historyPayload, sessions: historyPayload.sessions.map((session) => ({
-          ...session, runs: session.runs.filter((run) => !removed.has(run.run_id)),
-        })), total_runs: Math.max(0, historyPayload.total_runs - removed.size) };
-      }
-      if (historySelectedRunId && removed.has(historySelectedRunId)) {
-        historyDetailSeq++;
-        historySelectedRunId = historySelectedRunDetail = null;
-        historyInspecting = false;
-        populateHistoryTimelineFromRun(null);
-      }
-      pendingDestroyRunId = null;
-    }
-    const historyFocus = historySelectedRunId ?? undefined;
-    render();
-    const [monitorResult] = await Promise.allSettled([
-      refreshMonitorRuns(true), refreshHistory(historyInspecting ? historyFocus : undefined, true),
-    ]);
-    const message = destroy ? "会话已销毁，统计数据已保留" : pinned ? "会话已归档保留" : "已取消归档，恢复自动销毁";
-    showToast(monitorResult.status === "rejected" || historyLoadError ? `${message}；列表刷新失败，请手动刷新。` : message);
-  } catch (err) {
-    showToast(`${destroy ? "销毁失败" : "更新归档状态失败"}：${errorText(err)}`);
-  } finally {
-    lifecycleBusy = false;
-    if (activeTab === "history" || activeTab === "subagents") render();
-  }
-}
-
-function bindRunLifecycle(): void {
-  document.querySelectorAll<HTMLButtonElement>("[data-pin-run], [data-destroy-run], [data-confirm-destroy-run], [data-cancel-destroy-run]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const { pinRun, pinNext, destroyRun, confirmDestroyRun, cancelDestroyRun } = button.dataset;
-      if (lifecycleBusy) return;
-      if (pinRun) void mutateRunLifecycle(pinRun, pinNext === "1");
-      else if (confirmDestroyRun) void mutateRunLifecycle(confirmDestroyRun);
-      else {
-        pendingDestroyRunId = destroyRun ?? null;
-        destroyFromList = button.dataset.destroyFromList === "true";
-        render();
-        const action = destroyRun ? "confirm-destroy-run" : "destroy-run";
-        const id = destroyRun ?? cancelDestroyRun;
-        const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>(`[data-${action}]`));
-        buttons.find((candidate) => candidate.getAttribute(`data-${action}`) === id && candidate.getClientRects().length)?.focus();
-      }
-    });
-  });
-}
-
 function findActionRun(runId: string): RunSnapshot | undefined {
   if (activeTab === "history") {
     if (historySelectedRunDetail?.run_id === runId) return historySelectedRunDetail;
@@ -1657,568 +694,7 @@ function findActionRun(runId: string): RunSnapshot | undefined {
   }
   return currentRun?.run_id === runId ? currentRun : panelRuns.find((run) => run.run_id === runId);
 }
-
-async function submitSteer(run: RunSnapshot, draft: FollowupDraft): Promise<void> {
-  const prompt = draft.prompt.trim();
-  if (steerSending || followupSending || !prompt || activeRunId !== run.run_id || run.status !== "running" || run.can_steer_live !== true || !run.active_turn_id ||
-      (transitionFeedback?.runId === run.run_id && transitionFeedback.reasonCode === "turn_already_completed")) return;
-  const sig = JSON.stringify([run.active_turn_id, prompt]);
-  const pending = pendingSteerRequestIds.get(run.run_id);
-  const reuse = pending?.sig === sig ? pending : null;
-  const requestId = reuse ? reuse.requestId : createClientRequestId();
-  const expectedControlSeq = reuse ? reuse.expectedControlSeq : (run.control_seq ?? 0);
-  pendingSteerRequestIds.set(run.run_id, { sig, requestId, expectedControlSeq });
-  steerSending = true;
-  transitionFeedback = null;
-  render();
-  try {
-    const res = await callTool("steer_run", {
-      run_id: run.run_id, expected_turn_id: run.active_turn_id, prompt,
-      request_id: requestId, expected_control_seq: expectedControlSeq,
-    });
-    const result = res?.structuredContent as SteerRunReceipt | undefined;
-    const reason = result?.reason_code;
-    const updateControl = (snapshot: RunSnapshot): RunSnapshot => {
-      const seq = result?.control_seq;
-      const nextEvents = Array.isArray(result?.control_events) ? { control_events: result.control_events } : {};
-      if (typeof seq !== "number" || seq < (snapshot.control_seq ?? 0)) return { ...snapshot, ...nextEvents };
-      return { ...snapshot, control_seq: seq, ...nextEvents };
-    };
-    if (result) {
-      panelRuns = panelRuns.map((snapshot) => snapshot.run_id === run.run_id ? updateControl(snapshot) : snapshot);
-      if (currentRun?.run_id === run.run_id) currentRun = updateControl(currentRun);
-    }
-    if (result?.disposition === "unknown" || reason === "delivery_unknown") {
-      transitionFeedback = { runId: run.run_id, error: "投递状态未知", disposition: "unknown" };
-    } else if (reason === "turn_already_completed") {
-      pendingSteerRequestIds.delete(run.run_id);
-      transitionFeedback = { runId: run.run_id, error: "已拒绝 (本轮已结束)", disposition: "rejected", reasonCode: reason };
-    } else if (reason === "control_conflict") {
-      pendingSteerRequestIds.delete(run.run_id);
-      transitionFeedback = { runId: run.run_id, error: "已拒绝：控制序号已更新，请核对最新事件后重试", disposition: "rejected", reasonCode: reason };
-    } else if (result?.disposition === "rejected") {
-      pendingSteerRequestIds.delete(run.run_id);
-      transitionFeedback = { runId: run.run_id, error: result.error ? `已拒绝：${result.error}` : "已拒绝", disposition: "rejected" };
-    } else if (!res?.isError && result?.disposition === "accepted" && result.ok !== false) {
-      pendingSteerRequestIds.delete(run.run_id);
-      const key = runThreadId(run);
-      const stored = followupDrafts.get(key);
-      if (stored?.images.length || stored?.imageInput) followupDrafts.set(key, { ...stored, prompt: "" });
-      else followupDrafts.delete(key);
-      transitionFeedback = { runId: run.run_id, error: "已送达", disposition: "accepted" };
-    } else {
-      transitionFeedback = { runId: run.run_id, error: "投递状态未知", disposition: "unknown" };
-    }
-  } catch {
-    transitionFeedback = { runId: run.run_id, error: "投递状态未知", disposition: "unknown" };
-  } finally {
-    steerSending = false;
-    render();
-    if (activeRunId === run.run_id) void selectRun(run.run_id, true).catch(() => { /* 保留本地回执，等待轮询核对。 */ });
-  }
-}
-
-async function submitFollowup(run: RunSnapshot, draft: FollowupDraft, fromLateSteer = false): Promise<void> {
-  const group = getMonitorGroups().find((item) => item.runs.some((turn) => turn.run_id === run.run_id));
-  const prompt = draft.prompt.trim();
-  const lateReceipt = transitionFeedback?.runId === run.run_id && transitionFeedback.reasonCode === "turn_already_completed";
-  if (followupSending || steerSending || !prompt || activeRunId !== run.run_id ||
-      (fromLateSteer ? !lateReceipt : !canFollowup(run, group))) return;
-  const images = fromLateSteer ? [] : draft.images;
-  const sig = JSON.stringify([prompt, images]);
-  const pending = pendingFollowupRequestIds.get(run.run_id);
-  const requestId = pending?.sig === sig ? pending.requestId : createClientRequestId();
-  pendingFollowupRequestIds.set(run.run_id, { sig, requestId });
-  followupSending = true;
-  if (!fromLateSteer) transitionFeedback = null;
-  render();
-  try {
-    const res = await callTool("send_followup", {
-      run_id: run.run_id, prompt, request_id: requestId,
-      ...(images.length ? { images } : {}),
-    });
-    if (fromLateSteer && activeRunId === run.run_id) await selectRun(run.run_id, true).catch(() => { /* The follow-up receipt is authoritative. */ });
-    const result = res?.structuredContent as SendFollowupPayload | undefined;
-    if (typeof result?.ok === "boolean") pendingFollowupRequestIds.delete(run.run_id);
-    if (result?.ok === false && result.reason_code === "idempotency_conflict") {
-      throw new Error(`${result.error} 请再次点击「同线程继续」。`);
-    }
-    if (res?.isError || result?.ok !== true || !result.run_id) {
-      throw new Error(extractToolErrorMessage(res, "服务端未返回新轮次"));
-    }
-    if (!resourcesActive || viewMode !== "panel") return;
-    const { ok: _ok, active_runs, max_concurrent_runs, ...snapshot } = result;
-    if (typeof active_runs === "number") globalActiveRuns = active_runs;
-    if (typeof max_concurrent_runs === "number") maxConcurrentRuns = max_concurrent_runs;
-    followupDrafts.delete(runThreadId(run));
-    transitionFeedback = null;
-    focusTransitionRun({ origin: run.origin, raw: run.raw, ...snapshot });
-    showToast("已在原 Codex 线程发起新轮次");
-  } catch (err) {
-    transitionFeedback = { runId: run.run_id, error: `同线程继续失败: ${errorText(err)}`, reasonCode: fromLateSteer ? "turn_already_completed" : undefined };
-  } finally {
-    followupSending = false;
-    render();
-  }
-}
-
-async function submitRetry(runId: string, confirmed: boolean): Promise<void> {
-  const run = findActionRun(runId);
-  if (retrySending || !run) return;
-  const groups = activeTab === "history"
-    ? visibleHistorySessions(historyPayload, historyFilter).flatMap((session) => session.groups)
-    : getMonitorGroups();
-  const group = groups.find((item) => item.runs.some((turn) => turn.run_id === runId));
-  if (!canRetry(run, group)) return;
-  if (run.mode !== "read-only" && (!confirmed || pendingWriteRetryRunId !== runId)) {
-    pendingWriteRetryRunId = runId;
-    transitionFeedback = null;
-    render();
-    return;
-  }
-  const requestId = pendingRetryRequestIds.get(runId) ?? createClientRequestId();
-  pendingRetryRequestIds.set(runId, requestId);
-  pendingWriteRetryRunId = null;
-  transitionFeedback = null;
-  retrySending = true;
-  render();
-  try {
-    const res = await callTool("retry_run", { run_id: runId, request_id: requestId });
-    const result = res?.structuredContent as RetryRunPayload | undefined;
-    if (typeof result?.ok === "boolean") pendingRetryRequestIds.delete(runId);
-    if (result?.ok === false && result.reason_code === "idempotency_conflict") {
-      throw new Error(`${result.error} 请再次点击「新任务重试」。`);
-    }
-    if (res?.isError || result?.ok !== true || !result.run_id) throw new Error(extractToolErrorMessage(res, "服务端未返回重试轮次"));
-    if (!resourcesActive || viewMode !== "panel") return;
-    focusTransitionRun(result);
-    showToast("已发起新任务重试");
-  } catch (err) {
-    transitionFeedback = { runId, error: `新任务重试失败: ${errorText(err)}` };
-  } finally {
-    retrySending = false;
-    render();
-  }
-}
-
-function bindSteer(): void {
-  const form = document.querySelector<HTMLFormElement>("[data-steer-form]");
-  const runId = form?.dataset.steerForm;
-  const run = runId ? findActionRun(runId) : undefined;
-  if (!form || !run) return;
-  const key = runThreadId(run);
-  const prompt = form.querySelector<HTMLInputElement>("[data-steer-input]");
-  if (!prompt) return;
-  prompt.addEventListener("input", () => {
-    const draft = followupDrafts.get(key) ?? { prompt: "", images: [] };
-    followupDrafts.set(key, { ...draft, prompt: prompt.value });
-  });
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const draft = followupDrafts.get(key) ?? { prompt: prompt.value, images: [] };
-    const next = { ...draft, prompt: prompt.value };
-    followupDrafts.set(key, next);
-    void submitSteer(run, next);
-  });
-}
-
-function bindFollowup(): void {
-  const form = document.querySelector<HTMLFormElement>("[data-followup-form]");
-  const runId = form?.dataset.followupForm;
-  const run = runId ? findActionRun(runId) : undefined;
-  if (!form || !run) return;
-  const key = runThreadId(run);
-  const saveDraft = (update: Partial<FollowupDraft>) => {
-    const draft = followupDrafts.get(key) ?? { prompt: "", images: [] };
-    const next = { ...draft, ...update };
-    followupDrafts.set(key, next);
-    return next;
-  };
-  const prompt = form.querySelector<HTMLInputElement>("[data-followup-input]")!;
-  prompt.addEventListener("input", () => saveDraft({ prompt: prompt.value }));
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void submitFollowup(run, saveDraft({ prompt: prompt.value }));
-  });
-  const imageInput = form.querySelector<HTMLInputElement>("#followup-image-input");
-  imageInput?.addEventListener("input", () => saveDraft({ imageInput: imageInput.value }));
-  document.getElementById("followup-toggle-images")?.addEventListener("click", () => {
-    const draft = saveDraft({ imagesOpen: !followupDrafts.get(key)?.imagesOpen });
-    render();
-    if (draft.imagesOpen) document.getElementById("followup-image-input")?.focus();
-  });
-  const addImage = () => {
-    if (followupSending || !imageInput?.value.trim()) return;
-    try {
-      saveDraft({ images: addRunImage(followupDrafts.get(key)?.images ?? [], imageInput.value), imageInput: "" });
-      transitionFeedback = null;
-    } catch (err) {
-      transitionFeedback = { runId: run.run_id, error: errorText(err) };
-    }
-    render();
-    document.getElementById("followup-image-input")?.focus();
-  };
-  document.getElementById("followup-add-image")?.addEventListener("click", addImage);
-  imageInput?.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || event.isComposing) return;
-    event.preventDefault();
-    addImage();
-  });
-  form.querySelectorAll<HTMLElement>("[data-followup-del-image]").forEach((button) => {
-    button.addEventListener("click", () => {
-      saveDraft({ images: (followupDrafts.get(key)?.images ?? []).filter((_, index) => index !== Number(button.dataset.followupDelImage)) });
-      render();
-      document.getElementById("followup-image-input")?.focus();
-    });
-  });
-}
-
-type UpdateCheckArgs = {
-  force?: boolean;
-  channel?: "auto" | "release" | "main";
-  dismiss_version?: string;
-};
-
-function getUpdateViewState() {
-  return {
-    check: updateCheck,
-    status: updateStatus,
-    pluginVersion: workbenchData?.plugin_version ?? UI_VERSION,
-    pluginCommit: workbenchData?.disk_commit,
-    checking: updateChecking,
-    starting: updateStarting,
-    error: updateStartError || updateCheckError || updateStatusError,
-  };
-}
-
-async function checkForUpdates(args: UpdateCheckArgs, announce = false): Promise<void> {
-  if (!resourcesActive || viewMode !== "panel") return;
-  const seq = ++updateCheckSeq;
-  updateChecking = true;
-  updateCheckError = null;
-  renderUpdateUi();
-  try {
-    const res = await callTool("check_for_updates", { ...args, respect_auto_check: args.force === false });
-    if (seq !== updateCheckSeq || !resourcesActive || viewMode !== "panel") return;
-    const data = res?.structuredContent as UpdateCheckPayload | undefined;
-    if (res?.isError || !data?.ok) throw new Error(data?.error || extractToolErrorMessage(res, "更新检查未返回有效结果"));
-    updateCheck = data;
-    if (announce) {
-      const label = remoteUpdateLabel(data);
-      showToast(updateComparisonWarning(data) ?? (args.dismiss_version ? "已忽略此版本" : data.update_available
-        ? `发现更新${label ? `: ${label}` : ""}` : "当前已是最新版本"));
-    }
-  } catch (err) {
-    if (seq !== updateCheckSeq || !resourcesActive || viewMode !== "panel") return;
-    updateCheckError = `${args.dismiss_version ? "忽略版本失败" : "检查更新失败"}: ${errorText(err)}`;
-    if (announce) showToast(updateCheckError);
-  } finally {
-    if (seq === updateCheckSeq) {
-      updateChecking = false;
-      renderUpdateUi();
-    }
-  }
-}
-
-function stopUpdatePolling(): void {
-  if (updatePollTimer !== null) window.clearTimeout(updatePollTimer);
-  updatePollTimer = null;
-}
-
-function scheduleUpdatePolling(): void {
-  if (!resourcesActive || viewMode !== "panel" || document.hidden || !isUpdateRunning(updateStatus)) {
-    stopUpdatePolling();
-    return;
-  }
-  if (updatePollTimer !== null || updateStarting || updateStatusRequest) return;
-  updatePollTimer = window.setTimeout(() => {
-    updatePollTimer = null;
-    if (!resourcesActive || viewMode !== "panel" || document.hidden || !isUpdateRunning(updateStatus)) return;
-    void refreshUpdateStatus().catch(() => { /* 状态卡显示错误，下一次轮询重试。 */ });
-  }, 1500);
-}
-
-function applyUpdateStatus(status: UpdateStatusPayload, fromStart = false): void {
-  const wasRunning = isUpdateRunning(updateStatus);
-  updateStatus = status;
-  if (status.check?.ok && (fromStart || !updateCheck)) updateCheck = status.check;
-  if (!isUpdateRunning(status)) stopUpdatePolling();
-  if ((wasRunning || fromStart) && (status.status === "completed" || status.status === "failed")) {
-    showToast(status.status === "completed"
-      ? `插件更新完成。${MCP_REFRESH_GUIDANCE}`
-      : `插件更新失败: ${status.error || status.message || status.phase_label}`);
-    void checkForUpdates({ force: true, channel: status.channel ?? updateCheck?.channel ?? "auto" });
-  }
-  renderUpdateUi();
-}
-
-function refreshUpdateStatus(): Promise<void> {
-  if (!resourcesActive || viewMode !== "panel") return Promise.resolve();
-  if (updateStatusRequest) return updateStatusRequest;
-  const seq = updateStatusSeq;
-  const request = Promise.resolve().then(async () => {
-    const res = await callTool("get_update_status", {});
-    const data = res?.structuredContent as UpdateStatusPayload | undefined;
-    if (res?.isError || !data?.status) throw new Error(extractToolErrorMessage(res, "更新状态接口返回空数据"));
-    if (seq !== updateStatusSeq || !resourcesActive || viewMode !== "panel" || updateStarting) return;
-    checkVersionMismatch(data);
-    updateStatusError = null;
-    applyUpdateStatus(data);
-  }).catch((err) => {
-    if (seq === updateStatusSeq && resourcesActive && viewMode === "panel" && !updateStarting) {
-      updateStatusError = `获取更新状态失败: ${errorText(err)}`;
-      renderUpdateUi();
-    }
-    throw err;
-  }).finally(() => {
-    if (updateStatusRequest === request) updateStatusRequest = null;
-    scheduleUpdatePolling();
-  });
-  updateStatusRequest = request;
-  return request;
-}
-
-async function startPluginUpdate(): Promise<void> {
-  if (!resourcesActive || updateStarting || updateChecking || isUpdateRunning(updateStatus) || updateBlockReason(getUpdateViewState())) return;
-  const lifecycle = updateLifecycleSeq;
-  updateStarting = true;
-  updateStatusSeq++;
-  stopUpdatePolling();
-  updateStartError = updateStatusError = null;
-  renderUpdateUi();
-  try {
-    const channel = updateCheck?.channel ?? "auto";
-    const expectedVersion = updateCheck?.latest_id || updateCheck?.remote_version;
-    const res = await callTool("start_plugin_update", { channel, ...(expectedVersion ? { expected_version: expectedVersion } : {}) });
-    if (lifecycle !== updateLifecycleSeq || !resourcesActive || viewMode !== "panel") return;
-    const data = res?.structuredContent as UpdateStatusPayload | undefined;
-    if (res?.isError || !data?.status) throw new Error(data?.error || extractToolErrorMessage(res, "服务端未返回更新阶段"));
-    applyUpdateStatus(data, true);
-  } catch (err) {
-    if (lifecycle !== updateLifecycleSeq || !resourcesActive || viewMode !== "panel") return;
-    updateStartError = `启动更新失败: ${errorText(err)}`;
-    showToast(updateStartError);
-  } finally {
-    if (lifecycle === updateLifecycleSeq) {
-      updateStarting = false;
-      updateStatusSeq++;
-      renderUpdateUi();
-      scheduleUpdatePolling();
-    }
-  }
-}
-
-function hasUpdateNotice(): boolean {
-  return Boolean(updateCheck?.update_available && !updateCheck.is_dismissed && updateStatus?.status !== "completed");
-}
-
-function renderUpdateBanner(): string {
-  if (!hasUpdateNotice() || !updateCheck) return "";
-  const label = remoteUpdateLabel(updateCheck);
-  const blocked = updateBlockReason(getUpdateViewState());
-  const busy = updateChecking || updateStarting || isUpdateRunning(updateStatus);
-  return `<div class="update-banner">
-    <span>发现新版本${label ? ` ${escapeHtml(label)}` : ""}</span>
-    <div class="update-banner-actions">
-      <button type="button" id="banner-update-now-btn" class="btn btn-primary btn-sm"${busy || blocked ? " disabled" : ""}${blocked ? ` title="${escapeHtml(blocked)}"` : ""}>立即更新</button>
-      <button type="button" id="banner-update-detail-btn" class="btn btn-sm">查看详情</button>
-      <button type="button" id="banner-update-dismiss-btn" class="link-btn"${!updateCheck.latest_id || busy ? " disabled" : ""}>忽略</button>
-    </div>
-  </div>`;
-}
-
-function bindUpdateActions(container: ParentNode): void {
-  container.querySelectorAll<HTMLAnchorElement>("#plugin-update-release-link").forEach((link) => {
-    link.addEventListener("click", (event) => {
-      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-        event.preventDefault();
-      void openExternalUrl(link.href).catch((err) => showToast(`打开 GitHub 链接失败: ${errorText(err)}`));
-    });
-  });
-  container.querySelector("#check-updates-btn")?.addEventListener("click", () => {
-    void checkForUpdates({ force: true, channel: "auto" }, true);
-  });
-  container.querySelector("#check-main-updates-btn")?.addEventListener("click", () => {
-    void checkForUpdates({ force: true, channel: "main" }, true);
-  });
-  for (const button of container.querySelectorAll("#start-update-btn, #banner-update-now-btn")) {
-    button.addEventListener("click", () => void startPluginUpdate());
-  }
-  container.querySelector("#banner-update-detail-btn")?.addEventListener("click", () => {
-    if (activeTab !== "models") switchTab("models");
-    document.getElementById("plugin-update-card")?.scrollIntoView({ block: "nearest" });
-  });
-  container.querySelector("#banner-update-dismiss-btn")?.addEventListener("click", () => {
-    const latestId = updateCheck?.latest_id;
-    if (latestId) void checkForUpdates({ dismiss_version: latestId }, true);
-  });
-}
-
 const updateMarkup = new WeakMap<Element, string>();
-
-function renderUpdateUi(): void {
-  if (!resourcesActive || viewMode !== "panel") return;
-  // 仅替换更新区域，不打断正在编辑的配置或对话草稿。
-  const focused = document.activeElement as HTMLElement | null;
-  const notice = hasUpdateNotice();
-  document.querySelectorAll<HTMLElement>(".badge-dot.is-update").forEach((dot) => { dot.hidden = !notice; });
-  const bannerRegion = document.getElementById("panel-update-region");
-  if (bannerRegion) {
-    const html = renderUpdateBanner();
-    if (html !== updateMarkup.get(bannerRegion)) {
-      bannerRegion.innerHTML = html;
-      updateMarkup.set(bannerRegion, html);
-      bindUpdateActions(bannerRegion);
-    }
-  }
-  const card = document.getElementById("plugin-update-card");
-  if (card) {
-    const autoCheckUpdates = workbenchDraft ? workbenchDraft.mapping.auto_check_updates !== false : undefined;
-    const html = renderUpdateCard(getUpdateViewState(), autoCheckUpdates);
-    if (html !== updateMarkup.get(card)) {
-      const previousOptions = card.querySelector<HTMLDetailsElement>("#plugin-update-options");
-      const optionsOpen = Boolean(previousOptions?.open);
-      card.outerHTML = html;
-      const newCard = document.getElementById("plugin-update-card");
-      if (newCard) {
-        updateMarkup.set(newCard, html);
-        bindUpdateActions(newCard);
-        const options = newCard.querySelector<HTMLDetailsElement>("#plugin-update-options");
-        if (options) options.open = optionsOpen;
-      }
-    }
-  }
-  if (focused?.id && !focused.isConnected) document.getElementById(focused.id)?.focus({ preventScroll: true });
-}
-
-function syncDraftFromDom(): void {
-  if (!workbenchDraft) return;
-  const val = (id: string) =>
-    (document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null)?.value ?? "";
-  const checked = (id: string) =>
-    Boolean((document.getElementById(id) as HTMLInputElement | null)?.checked);
-
-  if (document.getElementById("cfg-auto-check-updates")) {
-    workbenchDraft.mapping.auto_check_updates = checked("cfg-auto-check-updates");
-  }
-
-  if (document.getElementById("cfg-def-model")) {
-    workbenchDraft.defaults.provider = val("cfg-def-provider").trim() || null;
-    workbenchDraft.defaults.model = val("cfg-def-model").trim() || null;
-    workbenchDraft.defaults.effort = val("cfg-def-effort").trim() || null;
-    const cm = val("cfg-def-config-mode");
-    if (cm === "isolated" || cm === "profile" || cm === "inherit") {
-      workbenchDraft.defaults.config_mode = cm;
-    }
-
-    const storageMode = val("cfg-map-storage-mode");
-    workbenchDraft.mapping.subagent_storage_mode = storageMode === "shared" ? "shared" : "private";
-
-    const catMode = val("cfg-map-catalog-mode");
-    if (catMode === "auto" || catMode === "custom" || catMode === "off") {
-      workbenchDraft.mapping.catalog_mode = catMode;
-    }
-    workbenchDraft.mapping.catalog_path_override = val("cfg-map-catalog-path").trim() || null;
-    if (document.getElementById("cfg-map-include-cache")) {
-      workbenchDraft.mapping.include_models_cache = checked("cfg-map-include-cache");
-    }
-    const ep = val("cfg-map-effort-policy");
-    if (ep === "clamp_with_warning" || ep === "passthrough") {
-      workbenchDraft.mapping.effort_policy = ep;
-    }
-    const cwp = val("cfg-map-cw-policy");
-    if (cwp === "same_model_only" || cwp === "always_forward" || cwp === "never_forward") {
-      workbenchDraft.mapping.context_window_policy = cwp;
-    }
-    workbenchDraft.mapping.extra_whitelist_keys = val("cfg-map-extra-keys")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    workbenchDraft.mapping.native_passthrough_subagents = val("cfg-map-passthrough-subagents")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    const forwarded = new Set(workbenchDraft.mapping.forwarded_mcp_servers);
-    document.querySelectorAll<HTMLInputElement>("[data-forward-mcp]").forEach((cb) => {
-      const id = cb.dataset.forwardMcp;
-      if (!id) return;
-      if (cb.checked) forwarded.add(id);
-      else forwarded.delete(id);
-    });
-    workbenchDraft.mapping.forwarded_mcp_servers = [...forwarded];
-
-    const mc = parseInt(val("cfg-map-max-conc"), 10);
-    if (!Number.isNaN(mc) && mc >= 1 && mc <= 20) {
-      workbenchDraft.mapping.max_concurrent_runs = mc;
-    }
-    const rh = parseInt(val("cfg-map-retention-hours"), 10);
-    if (!Number.isNaN(rh)) {
-      workbenchDraft.mapping.retention_hours = Math.max(1, Math.min(168, rh));
-    }
-    const timeout = (id: string) => Math.min(86400, Math.max(0, Number.parseInt(val(id), 10) || 0));
-    workbenchDraft.mapping.worker_timeout_sec = timeout("cfg-map-worker-timeout");
-    workbenchDraft.mapping.idle_timeout_sec = timeout("cfg-map-idle-timeout");
-    workbenchDraft.mapping.allow_nested_subagents = checked("cfg-map-allow-nested");
-  }
-
-  document.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-preset-field]").forEach((el) => {
-    const pname = el.getAttribute("data-preset-name");
-    const field = el.getAttribute("data-preset-field");
-    if (el.disabled || !pname || !field || !workbenchDraft?.presets[pname]) return;
-    const v = el.value.trim();
-    if (field === "model") workbenchDraft.presets[pname].model = v || null;
-    else if (field === "provider") workbenchDraft.presets[pname].provider = v || null;
-    else if (field === "effort") workbenchDraft.presets[pname].effort = v || null;
-    else if (field === "mode" && (v === "write" || v === "read-only")) {
-      workbenchDraft.presets[pname].mode = v;
-    }
-  });
-}
-
-function buildFileUri(filePath: string, cwd: string): string {
-  const normalizeWindows = (path: string) => path.replace(/\\/g, "/")
-    .replace(/^\/\/\?\/UNC\//i, "//")
-    .replace(/^\/\/\?\/(?=[A-Za-z]:\/)/, "");
-  const isPosix = (path: string) => path.startsWith("/") && !path.startsWith("//");
-  const absolute = (path: string) => path.startsWith("/") || /^[A-Za-z]:\//.test(path);
-  let path = isPosix(filePath) ? filePath : normalizeWindows(filePath);
-  if (!absolute(path)) {
-    const base = isPosix(cwd) ? cwd : normalizeWindows(cwd);
-    const relative = isPosix(cwd) ? filePath : path;
-    path = `${base.replace(/\/+$/, "")}/${relative}`;
-  }
-
-  // UNC 的服务名是 URI authority；其余路径按段编码，不编码分隔符。
-  const encodePath = (part: string) => part.split("/").map(encodeURIComponent).join("/");
-  const unc = /^\/\/([^/]+)(\/[^/]+.*)$/.exec(path);
-  if (unc) return `file://${encodeURIComponent(unc[1])}${encodePath(unc[2])}`;
-  const drive = /^([A-Za-z]:)(\/.*)$/.exec(path);
-  if (drive) return `file:///${drive[1]}${encodePath(drive[2])}`;
-  return `file://${path.startsWith("/") ? "" : "/"}${encodePath(path)}`;
-}
-
-async function openFileInAuxPane(filePath: string): Promise<void> {
-  const cwd = (activeTab === "history" ? historySelectedRunDetail?.cwd : currentRun?.cwd) || ".";
-  try {
-    if (!isSidecarSurface) {
-      const uri = buildFileUri(filePath, cwd);
-      // Antigravity 的宿主扩展不在 SDK 的标准请求联合类型内。
-      const request = { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri } };
-      const result = await app.request(request as unknown as Parameters<typeof app.request>[0], AuxPaneResponseSchema);
-      if (!result?.isError) return;
-    }
-  } catch {
-    // 宿主不支持文件面板时，降级为复制原始路径。
-  }
-  try {
-    await navigator.clipboard.writeText(filePath);
-    showToast(`已复制路径: ${filePath}`);
-  } catch {
-    showToast(`复制路径失败: ${filePath}`);
-  }
-}
-
 function switchTab(tab: PanelTab, focusHistoryRunId?: string): void {
   if (activeTab === "models") {
     syncDraftFromDom();
@@ -2301,193 +777,6 @@ function getHistoryTraceViewState(): TraceViewState {
     diffPreviewByRunId,
   };
 }
-
-function setupPopoverAndInterestSupport(): void {
-  if (popoverHintFallbackBound) return;
-  popoverHintFallbackBound = true;
-  const probe = document.createElement("div");
-  probe.popover = "hint";
-  if (probe.popover !== "hint") {
-    document.addEventListener(
-      "beforetoggle",
-      (ev) => {
-        const target = ev.target as HTMLElement | null;
-        if (!target || !target.getAttribute) return;
-        const isToggletip =
-          target.getAttribute("popover") === "hint" &&
-          document.querySelector(`[popovertarget="${CSS.escape(target.id)}"]`);
-        if ((ev as ToggleEvent).newState === "open" && isToggletip) {
-          target.popover = "auto";
-        }
-      },
-      true,
-    );
-  }
-
-  document.addEventListener(
-    "toggle",
-    (ev) => {
-      const pop = ev.target as HTMLElement | null;
-      if (!pop || !pop.id) return;
-      const triggers = document.querySelectorAll(
-        `[interestfor="${CSS.escape(pop.id)}"][popovertarget]`,
-      );
-      const isOpen = (ev as ToggleEvent).newState === "open";
-      triggers.forEach((btn) => {
-        btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-      });
-    },
-    true,
-  );
-}
-
-function positionTipFallback(trigger: HTMLElement, tip: HTMLElement): void {
-  if (typeof CSS !== "undefined" && CSS.supports && CSS.supports("position-area: block-end")) {
-    return;
-  }
-  const rect = trigger.getBoundingClientRect();
-  const tipW = Math.min(280, window.innerWidth - 24);
-  tip.style.position = "fixed";
-  tip.style.margin = "0";
-  tip.style.inset = "auto";
-  tip.style.maxWidth = `${tipW}px`;
-  const left = Math.min(Math.max(12, rect.left - 8), window.innerWidth - tipW - 12);
-  let top = rect.bottom + 6;
-  if (top + 120 > window.innerHeight) {
-    top = Math.max(12, rect.top - 116);
-  }
-  tip.style.left = `${left}px`;
-  tip.style.top = `${top}px`;
-}
-
-function wireHelpTips(container: HTMLElement): void {
-  const supportsInterest = "interestForElement" in HTMLButtonElement.prototype;
-  container.querySelectorAll<HTMLElement>("[interestfor]").forEach((trigger) => {
-    const tipId = trigger.getAttribute("interestfor");
-    if (!tipId) return;
-    const tip = document.getElementById(tipId) as (HTMLElement & {
-      showPopover?: () => void;
-      hidePopover?: () => void;
-      _hoverWired?: boolean;
-    }) | null;
-    if (!tip) return;
-    if (!trigger.hasAttribute("aria-expanded")) {
-      trigger.setAttribute("aria-expanded", "false");
-    }
-    if (supportsInterest) return;
-
-    const openTip = () => {
-      if (!resourcesActive) return;
-      if (interestCloseTimer !== null) {
-        window.clearTimeout(interestCloseTimer);
-        interestCloseTimer = null;
-      }
-      if (interestOpenTimer !== null) window.clearTimeout(interestOpenTimer);
-      const delay = interestPolyfillActiveTip ? 0 : 120;
-      interestOpenTimer = window.setTimeout(() => {
-        if (interestPolyfillActiveTip && interestPolyfillActiveTip !== tip) {
-          try {
-            (interestPolyfillActiveTip as { hidePopover?: () => void }).hidePopover?.();
-          } catch {
-            // Ignore
-          }
-        }
-        positionTipFallback(trigger, tip);
-        try {
-          if (typeof tip.showPopover === "function") tip.showPopover();
-          else tip.classList.add(":popover-open");
-        } catch {
-          // Ignore
-        }
-        trigger.classList.add("interest-source");
-        tip.classList.add("interest-target");
-        interestPolyfillActiveTip = tip;
-      }, delay);
-    };
-
-    const scheduleClose = () => {
-      if (!resourcesActive) return;
-      if (interestOpenTimer !== null) {
-        window.clearTimeout(interestOpenTimer);
-        interestOpenTimer = null;
-      }
-      if (interestCloseTimer !== null) window.clearTimeout(interestCloseTimer);
-      interestCloseTimer = window.setTimeout(() => {
-        try {
-          if (typeof tip.hidePopover === "function") tip.hidePopover();
-          else tip.classList.remove(":popover-open");
-        } catch {
-          // Ignore
-        }
-        trigger.classList.remove("interest-source");
-        tip.classList.remove("interest-target");
-        if (interestPolyfillActiveTip === tip) interestPolyfillActiveTip = null;
-      }, 160);
-    };
-
-    trigger.addEventListener("mouseenter", openTip);
-    trigger.addEventListener("focus", openTip);
-    trigger.addEventListener("mouseleave", scheduleClose);
-    trigger.addEventListener("blur", scheduleClose);
-    trigger.addEventListener("click", () => {
-      positionTipFallback(trigger, tip);
-    });
-
-    if (!tip._hoverWired) {
-      tip._hoverWired = true;
-      tip.addEventListener("mouseenter", () => {
-        if (interestCloseTimer !== null) {
-          window.clearTimeout(interestCloseTimer);
-          interestCloseTimer = null;
-        }
-      });
-      tip.addEventListener("mouseleave", scheduleClose);
-    }
-  });
-}
-
-function disconnectAllTablistObservers(): void {
-  for (const obs of tablistObservers.values()) {
-    obs.disconnect();
-  }
-  tablistObservers.clear();
-}
-
-function attachTablistOverflowHints(tablist: HTMLElement | null): void {
-  if (!tablist) return;
-  const key = tablist.id || "__default__";
-  const prev = tablistObservers.get(key);
-  if (prev) {
-    prev.disconnect();
-    tablistObservers.delete(key);
-  }
-  if (typeof CSS !== "undefined" && CSS.supports && CSS.supports("animation-timeline", "scroll()")) {
-    return;
-  }
-  const first = tablist.firstElementChild;
-  const last = tablist.lastElementChild;
-  if (!first || !last) {
-    tablist.classList.remove("more-start", "more-end");
-    return;
-  }
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (entry.target === first) {
-          tablist.classList.toggle("more-start", entry.intersectionRatio < 1);
-        }
-        if (entry.target === last) {
-          tablist.classList.toggle("more-end", entry.intersectionRatio < 1);
-        }
-      }
-    },
-    { root: tablist, threshold: 1, rootMargin: "1px" },
-  );
-  observer.observe(first);
-  observer.observe(last);
-  tablistObservers.set(key, observer);
-}
-
 function setNarrowPickerOpen(open: boolean, restoreFocus = false): void {
   const picker = document.getElementById("narrow-agent-picker-btn");
   const popover = document.getElementById("narrow-agent-popover");
@@ -2827,32 +1116,6 @@ function updateJumpButtonVisibility(box: HTMLElement): void {
   const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 36;
   jumpBtnEl.style.display = canScroll && !pinned ? "inline-flex" : "none";
 }
-
-async function handlePrivateOAuthAction(action: string): Promise<void> {
-  if (!canUseSettings() || privateOAuthBusy || !workbenchData || !["start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth"].includes(action)) return;
-  privateOAuthBusy = true;
-  render();
-  try {
-    const res = await callTool(action as ServerToolName, {});
-    const payload = res?.structuredContent as (PrivateOAuthState & { ok?: boolean; private_oauth?: PrivateOAuthState }) | undefined;
-    const state = payload?.private_oauth ?? payload;
-    if (!resourcesActive || !workbenchData) return;
-    if (state?.state && ["idle", "running", "ready", "error", "cancelled"].includes(state.state)) {
-      privateOAuthRevision++;
-      workbenchData = { ...workbenchData, private_oauth: state };
-    } else {
-      throw new Error("服务未返回私有登录状态");
-    }
-    if (res?.isError || payload?.ok === false) showToast("私有登录操作未完成，请查看登录状态。");
-    if (state.state === "ready" || action === "logout_private_oauth") void refreshWorkbenchConfig(true);
-  } catch {
-    showToast("私有登录操作失败，请重试。");
-  } finally {
-    privateOAuthBusy = false;
-    if (canUseSettings()) render();
-  }
-}
-
 function bindInteractions(): void {
   document.querySelectorAll<HTMLElement>("[data-private-oauth-action]").forEach((button) => button.addEventListener("click", () => void handlePrivateOAuthAction(button.dataset.privateOauthAction || "")));
   setupPopoverAndInterestSupport();
@@ -3658,71 +1921,489 @@ function bindInteractions(): void {
   });
 }
 
-async function saveWorkbenchConfig(): Promise<void> {
-  if (!workbenchDraft || !beginConfigWrite()) return;
-  savingConfig = true;
-  configStatusMsg = null;
-  configErrorMsg = null;
-  render();
-  try {
-    const res = await callTool("save_workbench_config", {
-      defaults: workbenchDraft.defaults,
-      mapping: workbenchDraft.mapping,
-      custom_models: workbenchDraft.custom_models,
-      excluded_models: workbenchDraft.excluded_models,
-      presets: workbenchDraft.presets,
-      disabled_presets: workbenchDraft.disabled_presets ?? [],
-    });
-    const data = res?.structuredContent as (WorkbenchPayload & { saved?: WorkbenchConfig }) | undefined;
-    if (res?.isError || !data?.saved) throw new Error(extractToolErrorMessage(res, "服务端未确认配置已保存"));
-    workbenchData = { ...workbenchData, ...data, workbench_config: data.workbench_config ?? data.saved };
-    workbenchDraft = cloneConfig(data.saved);
-    maxConcurrentRuns = data.max_concurrent_runs || maxConcurrentRuns;
-    if (typeof data.retention_hours === "number") retentionHours = data.retention_hours;
-    applyConfigFlags({ ...data.saved, ...data });
-    configStatusMsg = "配置已保存并立即生效";
-    showToast(configStatusMsg);
-  } catch (err) {
-    configErrorMsg = errorText(err);
-    showToast(`保存配置失败: ${configErrorMsg}`);
-  } finally {
-    savingConfig = false;
-    endConfigWrite();
+function updateLocalTiming(run: RunSnapshot): void {
+  if (typeof run.started_at === "number" && run.started_at > 0) {
+    localStartedMs = run.started_at * 1000;
+  } else if (typeof run.elapsed_sec === "number" && run.elapsed_sec >= 0) {
+    localStartedMs = Date.now() - run.elapsed_sec * 1000;
+  } else {
+    localStartedMs = Date.now();
+  }
+  if (run.status === "running" && typeof run.timeout_sec === "number" && run.timeout_sec > 0) {
+    if (typeof run.remaining_timeout_sec === "number") {
+      localTimeoutDeadlineMs = Date.now() + Math.max(0, run.remaining_timeout_sec) * 1000;
+    } else {
+      localTimeoutDeadlineMs = localStartedMs + run.timeout_sec * 1000;
+    }
+  } else {
+    localTimeoutDeadlineMs = null;
   }
 }
 
-async function previewWorkbenchCommand(): Promise<void> {
-  if (previewLoading || !workbenchDraft) return;
-  syncDraftFromDom();
-  const { model, provider, effort, config_mode } = workbenchDraft.defaults;
-  const seq = ++previewRequestSeq;
-  previewLoading = true;
-  previewPayload = null;
-  previewError = null;
-  const button = document.querySelector<HTMLButtonElement>("#preview-cmd-btn");
-  if (button) {
-    button.disabled = true;
-    button.textContent = "生成中...";
-    button.setAttribute("aria-busy", "true");
-  }
-  try {
-    const res = await callTool("preview_resolved_command", {
-      model: model || undefined, provider: provider || undefined, effort: effort || undefined, config_mode,
-    });
-    const preview = res?.structuredContent as CommandPreviewPayload | undefined;
-    if (res?.isError || typeof preview?.command_line !== "string") {
-      throw new Error(extractToolErrorMessage(res, "服务端未返回命令预览"));
-    }
-    if (seq === previewRequestSeq) previewPayload = preview;
-  } catch (err) {
-    if (seq === previewRequestSeq) previewError = `生成命令预览失败: ${errorText(err)}`;
-  } finally {
-    if (seq === previewRequestSeq) {
-      previewLoading = false;
-      if (activeTab === "models") render();
+function resetMonitorTimelineState(): void {
+  monitorTimeline = [];
+  monitorItemIndexById = new Map();
+  monitorExpandedCmdIds = new Set();
+  monitorGroupOpenOverrides = new Map();
+  latestSeq = 0;
+  monitorUserPinnedToBottom = true;
+  monitorSavedScrollTop = 0;
+  localTimeoutDeadlineMs = null;
+}
+
+function applyIncomingEvents(events: TimelineEvent[]): void {
+  for (const ev of events) {
+    if (ev.kind === "session" || ev.kind === "turn_done") continue;
+    const itemId = "item_id" in ev && typeof ev.item_id === "string" && ev.item_id ? ev.item_id : null;
+    if (itemId && monitorItemIndexById.has(itemId)) {
+      const idx = monitorItemIndexById.get(itemId)!;
+      monitorTimeline[idx] = ev;
+      if (ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
+        monitorExpandedCmdIds.add(itemId);
+      }
+    } else {
+      const idx = monitorTimeline.length;
+      monitorTimeline.push(ev);
+      if (itemId) {
+        monitorItemIndexById.set(itemId, idx);
+        if (ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
+          monitorExpandedCmdIds.add(itemId);
+        }
+      }
     }
   }
 }
+function resetMonitorSelection(runId: string | null, summary: RunSnapshot | null): number {
+  const token = ++selectRunSeq;
+  if (activeRunId !== runId) {
+    pendingWriteRetryRunId = null;
+    if (activeTab === "subagents") pendingDestroyRunId = null;
+  }
+  monitorSelectionPending = false;
+  activeRunId = runId;
+  currentRun = summary;
+  actionFeedback = null;
+  resetMonitorTimelineState();
+  if (summary) updateLocalTiming(summary);
+  return token;
+}
+
+function resetRunTimeline(run: RunSnapshot): void {
+  currentRun = run;
+  activeRunId = run.run_id;
+  resetMonitorTimelineState();
+  updateLocalTiming(run);
+  if (Array.isArray(run.events)) {
+    applyIncomingEvents(run.events);
+    latestSeq = typeof run.latest_seq === "number" ? run.latest_seq : latestSeq;
+  }
+}
+
+function canPollActiveRun(): boolean {
+  return (
+    resourcesActive && !document.hidden && !monitorSelectionPending &&
+    (viewMode === "inline" || (viewMode === "panel" && activeTab === "subagents")) &&
+    Boolean(activeRunId) &&
+    currentRun?.status === "running"
+  );
+}
+
+function canPollMonitorList(): boolean {
+  return resourcesActive && !document.hidden && viewMode === "panel" && activeTab === "subagents";
+}
+
+function stopPolling(): void {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (tickTimer !== null) {
+    window.clearInterval(tickTimer);
+    tickTimer = null;
+  }
+}
+
+function stopPanelRefresh(): void {
+  if (panelRefreshTimer !== null) {
+    window.clearTimeout(panelRefreshTimer);
+    panelRefreshTimer = null;
+  }
+}
+
+function canPollHistoryRun(): boolean {
+  return resourcesActive && !document.hidden && viewMode === "panel" && activeTab === "history" &&
+    !historyLoading && historySelectedRunDetail?.status === "running" &&
+    historyTimelineRunId === historySelectedRunId;
+}
+
+function syncTickTimer(): void {
+  if (canPollActiveRun() || canPollHistoryRun()) {
+    if (tickTimer === null) {
+      tickTimer = window.setInterval(() => {
+        if (!resourcesActive || document.hidden) return;
+        const metric = document.querySelector<HTMLElement>("#metric-elapsed-timer");
+        if (metric) {
+          const live = Math.max(0, Date.now() / 1000 - Number(metric.dataset.startedAt));
+          metric.textContent = formatDuration(live);
+          const total = metric.parentElement?.querySelector<HTMLElement>("[data-metric-duration-base]");
+          if (total) total.textContent = `累计 ${formatDuration(Number(total.dataset.metricDurationBase) + live)}`;
+        }
+        if (!canPollActiveRun()) return;
+        const sec = Math.max(0, (Date.now() - localStartedMs) / 1000);
+        const durText = formatDuration(sec);
+        const footerTimer = document.getElementById("running-footer-elapsed");
+        if (footerTimer) footerTimer.textContent = `已运行 ${durText}`;
+        const remEl = document.getElementById("timeout-remaining-hint");
+        if (remEl && localTimeoutDeadlineMs !== null) {
+          const remSec = Math.max(0, (localTimeoutDeadlineMs - Date.now()) / 1000);
+          remEl.textContent = `超时剩余 ${formatDuration(remSec)}`;
+        }
+      }, 1000);
+    }
+  } else if (tickTimer !== null) {
+    window.clearInterval(tickTimer);
+    tickTimer = null;
+  }
+}
+
+function scheduleNextEventPoll(): void {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  const monitor = canPollActiveRun();
+  if (monitor ? pollInFlight : !canPollHistoryRun() || historyMetricPollInFlight) return;
+  pollTimer = window.setTimeout(() => {
+    pollTimer = null;
+    if (monitor) void fetchIncrementalEvents();
+    else void fetchHistoryLiveMetrics();
+  }, monitor ? 1000 : 2500);
+}
+
+function scheduleNextMonitorListRefresh(): void {
+  if (panelRefreshTimer !== null) {
+    window.clearTimeout(panelRefreshTimer);
+    panelRefreshTimer = null;
+  }
+  if (!canPollMonitorList() || listInFlight) return;
+  const delayMs = activeRunsCount > 0 || globalActiveRuns > 0 ? 2500 : (autoFollowScope && isSidecarSurface ? 3000 : 8000);
+  panelRefreshTimer = window.setTimeout(() => {
+    panelRefreshTimer = null;
+    void refreshMonitorRuns();
+  }, delayMs);
+}
+
+function syncPollingTimers(): void {
+  syncTickTimer();
+  scheduleNextEventPoll();
+  scheduleNextMonitorListRefresh();
+}
+
+function runAlertSignature(run: RunSnapshot | null): string {
+  return JSON.stringify([run?.health, run?.health_reason, run?.in_flight_command, run?.recent_errors]);
+}
+
+function runMetricSignature(run: RunSnapshot | null): string {
+  return JSON.stringify([run?.context_usage_pct, run?.context_tokens, run?.context_window, run?.last_turn_usage, run?.usage, run?.pinned, run?.steer_count, run?.completed_commands, run?.in_flight_command, run?.task_prompt, run?.context_files]);
+}
+
+function runRecoverySignature(run: RunSnapshot | null): string {
+  return JSON.stringify([run?.can_resume_next_turn, run?.resumable, run?.persist, run?.session_id,
+    run?.active_turn_id, run?.can_steer_live, run?.control_seq, run?.control_events, run?.transport_state,
+    run?.pending_question, run?.live_diff_preview, run?.live_plan_preview, run?.forked_from_run_id, run?.steer_count, run?.completed_commands, run?.in_flight_command, run?.task_prompt, run?.context_files,
+    run?.closed, run?.expired, run?.codex_home_mode, run?.persist_effective, run?.persist_fallback_reason, run?.expires_at]);
+}
+
+function runNativeResultSignature(run: RunSnapshot | null): string {
+  const result = run?.result;
+  return JSON.stringify([run?.reverse_handoff, run?.review_result, typeof result === "object" && result?.kind === "review" ? result : null]);
+}
+
+function activeScopeParentSessionId(): string | undefined {
+  return scopeMode === "session" && scopeSessionId ? scopeSessionId : undefined;
+}
+
+function getMonitorScopeInfo() {
+  const matched = scopeSessionId ? activeSessions.find((s) => s.session_id === scopeSessionId) : undefined;
+  return {
+    sessionId: scopeSessionId,
+    sessionTitle: matched?.title || scopeSessionTitle || (scopeSessionId && scopeSessionId === latestSessionId ? latestSessionTitle : null),
+    mode: scopeMode,
+    otherSessionsRuns,
+    totalUnclosedRuns,
+    sessions: activeSessions,
+    latestSessionId,
+  };
+}
+
+function getMonitorGroups(): ThreadGroupSummary[] {
+  return buildThreadGroups(panelRuns, monitorServerGroups);
+}
+
+function computeMonitorSnapshotSig(): string {
+  const runsSig = panelRuns
+    .map((r) => {
+      const seqOrBucket =
+        typeof r.latest_seq === "number"
+          ? `s${r.latest_seq}`
+          : `e${Math.floor((r.duration_sec ?? r.elapsed_sec ?? 0) / 5)}`;
+      return `${r.run_id}:${r.status}:${r.closed ? 1 : 0}:${r.tokens_used ?? 0}:${seqOrBucket}:${runAlertSignature(r)}:${runMetricSignature(r)}:${runRecoverySignature(r)}`;
+    })
+    .join(",");
+  const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}:${g.pinned}:${g.total_tokens}:${g.total_duration_sec}`).join(",");
+  const sessSig = activeSessions.map((s) => `${s.session_id}:${s.group_count}:${s.running_count}:${s.title}`).join(",");
+  return `${runsSig}|att=${attentionRuns.map((item) => `${item.run_id}:${item.kind}:${item.updated_at ?? 0}`).join(",")}|g=${groupSig}|sess=${sessSig}|ls=${latestSessionId ?? ""}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
+}
+
+function preserveControlCursor(data: RunSnapshot, previous: RunSnapshot | null): RunSnapshot {
+  if (!previous || previous.run_id !== data.run_id) return data;
+  const incomingSeq = data.control_seq ?? 0;
+  const previousSeq = previous.control_seq ?? 0;
+  if (previous.control_seq != null && incomingSeq < previous.control_seq) {
+    return { ...data, control_seq: previous.control_seq, control_events: previous.control_events, steer_count: previous.steer_count };
+  }
+  if (incomingSeq === previousSeq && (!Array.isArray(data.control_events) || data.control_events.length === 0) && Array.isArray(previous.control_events) && previous.control_events.length > 0) {
+    return { ...data, control_events: previous.control_events, steer_count: data.steer_count == null ? previous.steer_count : data.steer_count };
+  }
+  return data;
+}
+
+async function fetchIncrementalEvents(): Promise<void> {
+  if (!activeRunId || pollInFlight || !canPollActiveRun()) return;
+  const targetRunId = activeRunId;
+  const pollToken = selectRunSeq;
+  pollInFlight = true;
+  try {
+    const res = await callTool("get_run_events", { run_id: targetRunId, since_seq: latestSeq });
+    const incoming = res?.structuredContent as RunSnapshot | undefined;
+    if (pollToken !== selectRunSeq || activeRunId !== targetRunId || incoming?.run_id !== targetRunId) return;
+    const data = preserveControlCursor(incoming, currentRun);
+
+    const idx = panelRuns.findIndex((r) => r.run_id === targetRunId);
+    if (idx >= 0) {
+      panelRuns[idx] = { ...panelRuns[idx], ...data };
+    }
+    const prevStatus = currentRun?.status;
+    const prevTokens = currentRun?.tokens_used ?? null;
+    const prevError = currentRun?.error ?? null;
+    const prevAlerts = runAlertSignature(currentRun);
+    const prevMetrics = runMetricSignature(currentRun);
+    const prevRecovery = runRecoverySignature(currentRun);
+    const prevNativeResult = runNativeResultSignature(currentRun);
+    const prevSeq = latestSeq;
+    const incomingEvents = Array.isArray(data.events) ? data.events : [];
+
+    currentRun = { ...currentRun, ...data };
+    updateLocalTiming(data);
+    if (incomingEvents.length > 0) applyIncomingEvents(incomingEvents);
+    if (typeof data.latest_seq === "number") latestSeq = Math.max(latestSeq, data.latest_seq);
+
+    const changed =
+      incomingEvents.length > 0 ||
+      data.status !== prevStatus ||
+      (data.tokens_used ?? null) !== prevTokens ||
+      (data.error ?? null) !== prevError ||
+      runAlertSignature(data) !== prevAlerts ||
+      runMetricSignature(data) !== prevMetrics ||
+      runRecoverySignature(currentRun) !== prevRecovery ||
+      runNativeResultSignature(currentRun) !== prevNativeResult ||
+      latestSeq !== prevSeq;
+
+    if (data.status !== "running" && viewMode === "panel" && prevStatus === "running") {
+      void refreshMonitorRuns();
+    }
+    if (changed && (viewMode === "inline" || activeTab === "subagents")) {
+      render();
+    }
+  } catch {
+    // Ignore transient reload errors
+  } finally {
+    pollInFlight = false;
+    syncTickTimer();
+    scheduleNextEventPoll();
+  }
+}
+
+async function fetchHistoryLiveMetrics(): Promise<void> {
+  const previous = historySelectedRunDetail;
+  if (!canPollHistoryRun() || historyMetricPollInFlight || !previous) return;
+  const sequence = historyDetailSeq;
+  historyMetricPollInFlight = true;
+  try {
+    const res = await callTool("get_run_events", { run_id: previous.run_id, since_seq: previous.latest_seq ?? 0 });
+    const data = res?.structuredContent as RunSnapshot | undefined;
+    if (!canPollHistoryRun() || historyDetailSeq !== sequence || res?.isError || data?.run_id !== previous.run_id) return;
+    historySelectedRunDetail = { ...previous, ...data };
+    const getItemId = (event: TimelineEvent) => "item_id" in event && typeof event.item_id === "string" ? event.item_id : "";
+    const byItem = new Map(historyTimeline.map((event, index) => [getItemId(event), index] as const));
+    for (const event of data.events ?? []) {
+      if (event.kind === "session" || event.kind === "turn_done") continue;
+      const id = getItemId(event);
+      const index = id ? byItem.get(id) : undefined;
+      if (index === undefined) {
+        if (id) byItem.set(id, historyTimeline.length);
+        historyTimeline.push(event);
+      } else historyTimeline[index] = event;
+    }
+    if (data.status !== "running") void refreshHistory(historyInspecting ? previous.run_id : undefined, true);
+    render();
+  } catch {
+    // Keep the existing trace visible if a background refresh fails.
+  } finally {
+    historyMetricPollInFlight = false;
+    syncPollingTimers();
+  }
+}
+
+function clearMonitorForScopeSwitch(): void {
+  narrowPickerOpen = false;
+  monitorRunMutationSeq++;
+  panelRuns = [];
+  monitorServerGroups = undefined;
+  activeRunsCount = 0;
+  otherSessionsRuns = 0;
+  resetMonitorSelection(null, null);
+}
+
+// Extracted controllers are wired with live state accessors.
+const transportController = createWorkbenchTransport({
+  app,
+  isSidecarSurface,
+  cleanupUiResources,
+  showToast,
+  getActiveTab: () => activeTab,
+  getHistorySelectedRunDetail: () => historySelectedRunDetail,
+  getCurrentRun: () => currentRun,
+});
+const callTool = transportController.callTool;
+const errorText = transportController.errorText;
+const extractToolErrorMessage = transportController.extractToolErrorMessage;
+const openExternalUrl = transportController.openExternalUrl;
+const controllerContext: Record<string, any> = {};
+Object.defineProperties(controllerContext, {
+  activeRunId: { enumerable: true, get: () => activeRunId, set: (value: any) => { activeRunId = value; } },
+  activeRunsCount: { enumerable: true, get: () => activeRunsCount, set: (value: any) => { activeRunsCount = value; } },
+  activeScopeParentSessionId: { enumerable: true, get: () => activeScopeParentSessionId },
+  activeSessions: { enumerable: true, get: () => activeSessions, set: (value: any) => { activeSessions = value; } },
+  activeTab: { enumerable: true, get: () => activeTab, set: (value: any) => { activeTab = value; } },
+  applyArchiveResult: { enumerable: true, get: () => applyArchiveResult },
+  applyRunListMetadata: { enumerable: true, get: () => applyRunListMetadata },
+  batchProbeAbort: { enumerable: true, get: () => batchProbeAbort, set: (value: any) => { batchProbeAbort = value; } },
+  batchProbeProgress: { enumerable: true, get: () => batchProbeProgress, set: (value: any) => { batchProbeProgress = value; } },
+  callTool: { enumerable: true, get: () => callTool },
+  checkVersionMismatch: { enumerable: true, get: () => checkVersionMismatch },
+  cliConfirmOpen: { enumerable: true, get: () => cliConfirmOpen, set: (value: any) => { cliConfirmOpen = value; } },
+  cliInstall: { enumerable: true, get: () => cliInstall, set: (value: any) => { cliInstall = value; } },
+  cliInstallPollTimer: { enumerable: true, get: () => cliInstallPollTimer, set: (value: any) => { cliInstallPollTimer = value; } },
+  cliInstallRevision: { enumerable: true, get: () => cliInstallRevision, set: (value: any) => { cliInstallRevision = value; } },
+  cliStarting: { enumerable: true, get: () => cliStarting, set: (value: any) => { cliStarting = value; } },
+  cliStatusRequestPending: { enumerable: true, get: () => cliStatusRequestPending, set: (value: any) => { cliStatusRequestPending = value; } },
+  codexEnabled: { enumerable: true, get: () => codexEnabled, set: (value: any) => { codexEnabled = value; } },
+  configErrorMsg: { enumerable: true, get: () => configErrorMsg, set: (value: any) => { configErrorMsg = value; } },
+  configMutationSeq: { enumerable: true, get: () => configMutationSeq, set: (value: any) => { configMutationSeq = value; } },
+  configRefresh: { enumerable: true, get: () => configRefresh },
+  configStatusMsg: { enumerable: true, get: () => configStatusMsg, set: (value: any) => { configStatusMsg = value; } },
+  configWritePending: { enumerable: true, get: () => configWritePending, set: (value: any) => { configWritePending = value; } },
+  currentRun: { enumerable: true, get: () => currentRun, set: (value: any) => { currentRun = value; } },
+  destroyFromList: { enumerable: true, get: () => destroyFromList, set: (value: any) => { destroyFromList = value; } },
+  doctorBusy: { enumerable: true, get: () => doctorBusy, set: (value: any) => { doctorBusy = value; } },
+  errorText: { enumerable: true, get: () => errorText },
+  excludeOrchestratorModels: { enumerable: true, get: () => excludeOrchestratorModels, set: (value: any) => { excludeOrchestratorModels = value; } },
+  extractToolErrorMessage: { enumerable: true, get: () => extractToolErrorMessage },
+  findActionRun: { enumerable: true, get: () => findActionRun },
+  focusTransitionRun: { enumerable: true, get: () => focusTransitionRun },
+  followupDrafts: { enumerable: true, get: () => followupDrafts },
+  followupSending: { enumerable: true, get: () => followupSending, set: (value: any) => { followupSending = value; } },
+  getMonitorGroups: { enumerable: true, get: () => getMonitorGroups },
+  globalActiveRuns: { enumerable: true, get: () => globalActiveRuns, set: (value: any) => { globalActiveRuns = value; } },
+  historyDetailSeq: { enumerable: true, get: () => historyDetailSeq, set: (value: any) => { historyDetailSeq = value; } },
+  historyFilter: { enumerable: true, get: () => historyFilter, set: (value: any) => { historyFilter = value; } },
+  historyInspecting: { enumerable: true, get: () => historyInspecting, set: (value: any) => { historyInspecting = value; } },
+  historyLoadError: { enumerable: true, get: () => historyLoadError, set: (value: any) => { historyLoadError = value; } },
+  historyMutationSeq: { enumerable: true, get: () => historyMutationSeq, set: (value: any) => { historyMutationSeq = value; } },
+  historyPayload: { enumerable: true, get: () => historyPayload, set: (value: any) => { historyPayload = value; } },
+  historySelectedRunDetail: { enumerable: true, get: () => historySelectedRunDetail, set: (value: any) => { historySelectedRunDetail = value; } },
+  historySelectedRunId: { enumerable: true, get: () => historySelectedRunId, set: (value: any) => { historySelectedRunId = value; } },
+  interceptNativeSubagents: { enumerable: true, get: () => interceptNativeSubagents, set: (value: any) => { interceptNativeSubagents = value; } },
+  lifecycleBusy: { enumerable: true, get: () => lifecycleBusy, set: (value: any) => { lifecycleBusy = value; } },
+  maxConcurrentRuns: { enumerable: true, get: () => maxConcurrentRuns, set: (value: any) => { maxConcurrentRuns = value; } },
+  modelSearchQuery: { enumerable: true, get: () => modelSearchQuery, set: (value: any) => { modelSearchQuery = value; } },
+  modelsLoadError: { enumerable: true, get: () => modelsLoadError, set: (value: any) => { modelsLoadError = value; } },
+  modelsLoading: { enumerable: true, get: () => modelsLoading, set: (value: any) => { modelsLoading = value; } },
+  monitorRunMutationSeq: { enumerable: true, get: () => monitorRunMutationSeq, set: (value: any) => { monitorRunMutationSeq = value; } },
+  monitorServerGroups: { enumerable: true, get: () => monitorServerGroups, set: (value: any) => { monitorServerGroups = value; } },
+  narrowPickerOpen: { enumerable: true, get: () => narrowPickerOpen, set: (value: any) => { narrowPickerOpen = value; } },
+  newArchiveBadge: { enumerable: true, get: () => newArchiveBadge, set: (value: any) => { newArchiveBadge = value; } },
+  openExternalUrl: { enumerable: true, get: () => openExternalUrl },
+  panelRuns: { enumerable: true, get: () => panelRuns, set: (value: any) => { panelRuns = value; } },
+  pendingDestroyRunId: { enumerable: true, get: () => pendingDestroyRunId, set: (value: any) => { pendingDestroyRunId = value; } },
+  pendingFollowupRequestIds: { enumerable: true, get: () => pendingFollowupRequestIds },
+  pendingRetryRequestIds: { enumerable: true, get: () => pendingRetryRequestIds },
+  pendingSteerRequestIds: { enumerable: true, get: () => pendingSteerRequestIds },
+  pendingWriteRetryRunId: { enumerable: true, get: () => pendingWriteRetryRunId, set: (value: any) => { pendingWriteRetryRunId = value; } },
+  populateHistoryTimelineFromRun: { enumerable: true, get: () => populateHistoryTimelineFromRun },
+  previewError: { enumerable: true, get: () => previewError, set: (value: any) => { previewError = value; } },
+  previewLoading: { enumerable: true, get: () => previewLoading, set: (value: any) => { previewLoading = value; } },
+  previewPayload: { enumerable: true, get: () => previewPayload, set: (value: any) => { previewPayload = value; } },
+  previewRequestSeq: { enumerable: true, get: () => previewRequestSeq, set: (value: any) => { previewRequestSeq = value; } },
+  privateOAuthBusy: { enumerable: true, get: () => privateOAuthBusy, set: (value: any) => { privateOAuthBusy = value; } },
+  privateOAuthRevision: { enumerable: true, get: () => privateOAuthRevision, set: (value: any) => { privateOAuthRevision = value; } },
+  probingModel: { enumerable: true, get: () => probingModel, set: (value: any) => { probingModel = value; } },
+  refreshHistory: { enumerable: true, get: () => refreshHistory },
+  refreshMonitorRuns: { enumerable: true, get: () => refreshMonitorRuns },
+  render: { enumerable: true, get: () => render },
+  resetMonitorSelection: { enumerable: true, get: () => resetMonitorSelection },
+  resetRunTimeline: { enumerable: true, get: () => resetRunTimeline },
+  resourcesActive: { enumerable: true, get: () => resourcesActive, set: (value: any) => { resourcesActive = value; } },
+  retentionHours: { enumerable: true, get: () => retentionHours, set: (value: any) => { retentionHours = value; } },
+  retrySending: { enumerable: true, get: () => retrySending, set: (value: any) => { retrySending = value; } },
+  revealMonitorRunScope: { enumerable: true, get: () => revealMonitorRunScope },
+  scopeMode: { enumerable: true, get: () => scopeMode, set: (value: any) => { scopeMode = value; } },
+  selectRun: { enumerable: true, get: () => selectRun },
+  settingsSession: { enumerable: true, get: () => settingsSession, set: (value: any) => { settingsSession = value; } },
+  showToast: { enumerable: true, get: () => showToast },
+  steerSending: { enumerable: true, get: () => steerSending, set: (value: any) => { steerSending = value; } },
+  switchTab: { enumerable: true, get: () => switchTab },
+  syncPollingTimers: { enumerable: true, get: () => syncPollingTimers },
+  transitionFeedback: { enumerable: true, get: () => transitionFeedback, set: (value: any) => { transitionFeedback = value; } },
+  updateCheck: { enumerable: true, get: () => updateCheck, set: (value: any) => { updateCheck = value; } },
+  updateCheckError: { enumerable: true, get: () => updateCheckError, set: (value: any) => { updateCheckError = value; } },
+  updateCheckSeq: { enumerable: true, get: () => updateCheckSeq, set: (value: any) => { updateCheckSeq = value; } },
+  updateChecking: { enumerable: true, get: () => updateChecking, set: (value: any) => { updateChecking = value; } },
+  updateLifecycleSeq: { enumerable: true, get: () => updateLifecycleSeq, set: (value: any) => { updateLifecycleSeq = value; } },
+  updatePollTimer: { enumerable: true, get: () => updatePollTimer, set: (value: any) => { updatePollTimer = value; } },
+  updateStartError: { enumerable: true, get: () => updateStartError, set: (value: any) => { updateStartError = value; } },
+  updateStarting: { enumerable: true, get: () => updateStarting, set: (value: any) => { updateStarting = value; } },
+  updateStatus: { enumerable: true, get: () => updateStatus, set: (value: any) => { updateStatus = value; } },
+  updateStatusError: { enumerable: true, get: () => updateStatusError, set: (value: any) => { updateStatusError = value; } },
+  updateStatusRequest: { enumerable: true, get: () => updateStatusRequest, set: (value: any) => { updateStatusRequest = value; } },
+  updateStatusSeq: { enumerable: true, get: () => updateStatusSeq, set: (value: any) => { updateStatusSeq = value; } },
+  viewMode: { enumerable: true, get: () => viewMode, set: (value: any) => { viewMode = value; } },
+  workbenchData: { enumerable: true, get: () => workbenchData, set: (value: any) => { workbenchData = value; } },
+  workbenchDraft: { enumerable: true, get: () => workbenchDraft, set: (value: any) => { workbenchDraft = value; } },
+  a: { enumerable: true, get: () => a },
+  closed24hCount: { enumerable: true, get: () => closed24hCount, set: (value: any) => { closed24hCount = value; } },
+  ctx: { enumerable: true, get: () => ctx },
+  id: { enumerable: true, get: () => id },
+  idx: { enumerable: true, get: () => idx },
+  savingConfig: { enumerable: true, get: () => savingConfig, set: (value: any) => { savingConfig = value; } },
+});
+const popoverController = createPopoverController({ get resourcesActive() { return resourcesActive; } });
+const runActionsController = createRunActionsController(controllerContext);
+const settingsController = createSettingsController(controllerContext);
+const updaterController = createUpdaterController(controllerContext);
+const { handleCloseRun, handleCloseAllFinished, handleReopenRun, addRunImage, mutateRunLifecycle,
+  bindRunLifecycle, submitSteer, submitFollowup, submitRetry, bindSteer, bindFollowup } = runActionsController;
+const { cloneConfig, comparableWorkbenchConfig, isWorkbenchDirty, updateDirtySaveBar, currentConfigFlags,
+  applyConfigFlags, beginConfigWrite, endConfigWrite, toggleConfigFlag, refreshWorkbenchConfig,
+  loadWorkbenchConfig, canUseSettings, stopCliInstallPolling, suspendSettingsWork, scheduleCliInstallPolling,
+  acceptCliInstall, pollCliInstall, installCli, runDoctorCheck, probeModel, toggleBatchProbe,
+  handlePrivateOAuthAction, syncDraftFromDom, saveWorkbenchConfig, previewWorkbenchCommand } = settingsController;
+const { getUpdateViewState, checkForUpdates, stopUpdatePolling, scheduleUpdatePolling, applyUpdateStatus,
+  refreshUpdateStatus, startPluginUpdate, hasUpdateNotice, renderUpdateBanner, bindUpdateActions,
+  renderUpdateUi } = updaterController;
+const { setupPopoverAndInterestSupport, positionTipFallback, wireHelpTips, disconnectAllTablistObservers,
+  attachTablistOverflowHints } = popoverController;
 
 function activateUiResources(): void {
   resourcesActive = true;
@@ -3923,21 +2604,15 @@ function cleanupUiResources(): void {
   for (const queue of [monitorRefresh, historyRefresh, statsRefresh, configRefresh]) queue.cancelPending();
   stopPolling();
   stopPanelRefresh();
-  for (const timer of [historySearchTimer, toastTimer, interestOpenTimer, interestCloseTimer]) {
+  for (const timer of [historySearchTimer, toastTimer]) {
     if (timer !== null) window.clearTimeout(timer);
   }
-  historySearchTimer = toastTimer = interestOpenTimer = interestCloseTimer = null;
-  try {
-    interestPolyfillActiveTip?.hidePopover?.();
-  } catch {
-    // 提示节点可能已经被重绘移除。
-  }
-  interestPolyfillActiveTip = null;
+  historySearchTimer = toastTimer = null;
+  cleanupPopoverResources();
   disconnectSizeObserver?.();
   disconnectSizeObserver = null;
   document.getElementById("toast-bar")?.classList.add("is-hidden");
   setNarrowPickerOpen(false);
-  disconnectAllTablistObservers();
 }
 
 app.onclose = cleanupUiResources;
@@ -4019,7 +2694,7 @@ document.addEventListener("keydown", (event) => {
 async function init(): Promise<void> {
   try {
     if (isSidecarSurface) {
-      sidecarSid = loadSidecarSid();
+      transportController.loadSidecarSid();
       applyDocumentTheme("dark");
       const result = await callTool("open_codex_panel", { tab: "subagents" });
       const payload = result?.structuredContent;
@@ -4036,7 +2711,7 @@ async function init(): Promise<void> {
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   } catch (err) {
-    if (sidecarAuthLost) return;
+    if (transportController.isAuthLost()) return;
     const root = document.getElementById("root");
     if (!root) return;
     const target = isSidecarSurface ? "Agy Codex 工作台" : "Agy Codex MCP 主机";

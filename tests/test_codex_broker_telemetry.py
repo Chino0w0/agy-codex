@@ -1,3 +1,5 @@
+"""Tests for Codex broker telemetry collection and reporting."""
+
 from __future__ import annotations
 
 import json

@@ -100,8 +100,8 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def copy_tree_clean(src: Path, dst: Path) -> list[dict[str, str]]:
-    """Copy a directory tree (skipping __pycache__) and return file receipt entries."""
+def copy_tree_clean(src: Path, dst: Path, *, skip_files: frozenset[str] = frozenset()) -> list[dict[str, str]]:
+    """Copy a directory tree (skipping __pycache__ and optional dev-only filenames) and return receipt entries."""
     receipt_files: list[dict[str, str]] = []
     for root, dirs, files in os.walk(src):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
@@ -109,7 +109,7 @@ def copy_tree_clean(src: Path, dst: Path) -> list[dict[str, str]]:
         target_root = dst / rel_root
         target_root.mkdir(parents=True, exist_ok=True)
         for fname in files:
-            if fname.endswith((".pyc", ".pyo")):
+            if fname.endswith((".pyc", ".pyo")) or fname in skip_files:
                 continue
             src_file = Path(root) / fname
             dst_file = target_root / fname
@@ -255,7 +255,8 @@ def _build_plugin(
     for sub in subdirs:
         src_sub = src_plugin / sub
         if src_sub.is_dir():
-            for entry in copy_tree_clean(src_sub, stage / sub):
+            skip = frozenset({"README.md"}) if sub == "server" else frozenset()
+            for entry in copy_tree_clean(src_sub, stage / sub, skip_files=skip):
                 receipt_files.append({"path": f"{sub}/{entry['path']}", "sha256": entry["sha256"]})
 
     if ui_layout == "sidecar-capsule":
@@ -618,8 +619,10 @@ def _default_data_dir() -> Path:
 
 def _ensure_data_receipt(path: Path, src_plugin: Path) -> None:
     # 使用同一份运行时策略；仅加载本次安装的可信源码，不加载目标目录内的模块。
-    catalog = runpy.run_path(str(src_plugin / "server" / "codex_catalog.py"))
-    catalog["ensure_data_receipt"](path)
+    storage_file = src_plugin / "server" / "codex_storage.py"
+    target = storage_file if storage_file.is_file() else (src_plugin / "server" / "codex_catalog.py")
+    storage = runpy.run_path(str(target))
+    storage["ensure_data_receipt"](path)
 
 
 def _rebind_python(target: Path, source: Path, py_cmd: str) -> None:

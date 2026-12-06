@@ -1,3 +1,5 @@
+"""Tests for the app-server client transport, pooling, and diagnostics."""
+
 import json
 import os
 import subprocess

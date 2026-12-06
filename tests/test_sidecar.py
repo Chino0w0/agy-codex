@@ -53,6 +53,8 @@ class TestWorkbenchUiContract(unittest.TestCase):
         cls.source = cls.plugin / "ui-src"
         cls.trace = (cls.source / "views" / "trace.ts").read_text(encoding="utf-8")
         cls.main = (cls.source / "main.ts").read_text(encoding="utf-8")
+        cls.run_actions = (cls.source / "controllers" / "run_actions.ts").read_text(encoding="utf-8")
+        cls.settings = (cls.source / "controllers" / "settings.ts").read_text(encoding="utf-8")
         cls.models = (cls.source / "views" / "models.ts").read_text(encoding="utf-8")
         cls.app = re.sub(r"\\u([0-9A-Fa-f]{4})", lambda match: chr(int(match[1], 16)), asset)
 
@@ -113,7 +115,7 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertNotIn('cleanup_worktree', self.app)
 
     def test_steer_late_rejection_keeps_draft_and_requires_explicit_next_turn(self) -> None:
-        steer = self.main.split('async function submitSteer(', 1)[1].split('async function submitFollowup(', 1)[0]
+        steer = self.run_actions.split('async function submitSteer(', 1)[1].split('async function submitFollowup(', 1)[0]
         for marker in ('callTool("steer_run"', 'expected_turn_id: run.active_turn_id',
                        'const expectedControlSeq = reuse ? reuse.expectedControlSeq : (run.control_seq ?? 0)',
                        'expected_control_seq: expectedControlSeq', 'control_seq: seq', '投递状态未知'):
@@ -129,8 +131,8 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertIn('data-send-next-turn=', self.trace)
         self.assertIn('作为下一轮发送', self.app)
         self.assertIn('void submitFollowup(run, draft, true)', self.main)
-        self.assertIn('fromLateSteer ? !lateReceipt : !canFollowup(run, group)', self.main)
-        self.assertIn('const images = fromLateSteer ? [] : draft.images;', self.main)
+        self.assertIn('fromLateSteer ? !lateReceipt : !canFollowup(run, group)', self.run_actions)
+        self.assertIn('const images = fromLateSteer ? [] : draft.images;', self.run_actions)
 
     def test_broker_attention_and_control_receipts_are_visible(self) -> None:
         for marker in ('pending-question-strip', '等待主 Agent 回答盘中提问', '正在重连核对', '连接已断开',
@@ -153,12 +155,12 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertIn('!personalOnly && state !== "running" && state !== "ready" && state !== "error"', self.models)
         self.assertIn('url.protocol === "https:" && !url.username && !url.password', self.models)
         self.assertIn('rel="noopener noreferrer"', self.models)
-        self.assertIn('payload?.private_oauth ?? payload', self.main)
+        self.assertIn('payload?.private_oauth ?? payload', self.settings)
 
     def test_no_unicode_middle_dot_in_workbench(self) -> None:
         source = self.plugin / "ui-src"
         assets = self.plugin / "assets"
-        for path in (*source.glob("*.ts"), *source.glob("views/*.ts"), *source.glob("*.html"),
+        for path in (*source.glob("*.ts"), *source.glob("controllers/*.ts"), *source.glob("views/*.ts"), *source.glob("*.css"), *source.glob("*.html"),
                      assets / "app.html", assets / "progress.html", Path(__file__)):
             with self.subTest(path=path.name):
                 self.assertNotIn(chr(0xB7), path.read_text(encoding="utf-8"))
