@@ -9,6 +9,76 @@ except ImportError:  # pragma: no cover - supports direct test-file execution
 
 
 class TestMcpLifecycle(McpServerTestBase):
+    def test_list_runs_tool_uses_one_disk_scan(self) -> None:
+        with mock.patch.object(self.manager, "list_runs", wraps=self.manager.list_runs) as listed:
+            payload = self._call_tool_raw(1, "list_runs", {})["result"]["structuredContent"]
+        self.assertIn("runs", payload)
+        self.assertEqual(listed.call_count, 1)
+
+    def test_run_path_validation_does_not_resolve_hot_path(self) -> None:
+        with mock.patch.object(Path, "resolve", side_effect=AssertionError("hot path resolve")):
+            self.assertEqual(self.manager._validate_run_id("safe-run"), "safe-run")
+            self.assertEqual(self.manager._run_file("safe-run", "state.json"), self.manager.runs_dir / "safe-run" / "state.json")
+        for value in ("../escape", "a/b", "a\\b", ".."):
+            with self.assertRaises(ValueError):
+                self.manager._validate_run_id(value)
+
+    def test_terminal_broker_merge_skips_get_run(self) -> None:
+        data = {
+            "run_id": "terminal-broker", "backend": "broker", "status": "done",
+            "finished_at": 123.0, "ephemeral_broker": False, "last_turn_usage": None,
+            "codex_home_mode": "shared", "context_window": None,
+        }
+        with mock.patch.object(self.manager, "_broker_call", side_effect=AssertionError("unexpected IPC")):
+            merged = self.manager._broker_merge(data)
+        self.assertEqual(merged["status"], "done")
+        self.assertFalse(merged["can_steer_live"])
+        self.assertIsNone(merged["active_turn_id"])
+
+    def test_control_journal_cache_hits_and_invalidates_on_change_or_delete(self) -> None:
+        gid = "20261206-journal-cache"
+        journal_path = self.data_dir / "broker-control" / f"{gid}.json"
+        journal_path.parent.mkdir(parents=True, exist_ok=True)
+        journal_path.write_text(
+            json.dumps({
+                "control_seq": 1,
+                "events": [{"seq": 1, "kind": "steer", "actor": "agent", "disposition": "accepted", "run_id": gid}],
+            }),
+            encoding="utf-8",
+        )
+        events1, steer1, seq1 = self.manager._control_events_for_run(gid, gid)
+        self.assertEqual((len(events1), steer1, seq1), (1, 1, 1))
+        with mock.patch("os.open", side_effect=AssertionError("expected mtime/size cache hit")):
+            events2, steer2, seq2 = self.manager._control_events_for_run(gid, gid)
+        self.assertEqual((len(events2), steer2, seq2), (1, 1, 1))
+        journal_path.write_text(
+            json.dumps({
+                "control_seq": 2,
+                "events": [
+                    {"seq": 1, "kind": "steer", "actor": "agent", "disposition": "accepted", "run_id": gid},
+                    {"seq": 2, "kind": "steer", "actor": "user", "disposition": "accepted", "run_id": gid},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        events3, steer3, seq3 = self.manager._control_events_for_run(gid, gid)
+        self.assertEqual((len(events3), steer3, seq3), (2, 2, 2))
+        journal_path.unlink()
+        self.assertEqual(self.manager._control_events_for_run(gid, gid), ([], 0, 0))
+
+    def test_strip_sidecar_env_stabilizes_broker_generation_hash(self) -> None:
+        mcp_env = {"PATH": "/usr/bin", "CODEX_HOME": "/tmp/home"}
+        sidecar_env = {
+            **mcp_env,
+            "ANTIGRAVITY_SIDECAR_UI_TOKEN": "tok",
+            "ANTIGRAVITY_SIDECAR_WEB_PORT": "54321",
+            "antigravity_sidecar_extra": "1",
+        }
+        self.manager._strip_sidecar_env(mcp_env)
+        self.manager._strip_sidecar_env(sidecar_env)
+        self.assertEqual(self.manager._hash_payload(mcp_env), self.manager._hash_payload(sidecar_env))
+        self.assertEqual(sidecar_env, {"PATH": "/usr/bin", "CODEX_HOME": "/tmp/home"})
+
     def test_close_codex_task_history_grouping_running_guard_and_reopen(self) -> None:
         finished_start = self._call_tool_raw(
             70,

@@ -264,6 +264,10 @@ class RunLifecycleMixin:
         try:
             gid = runtime_broker._identifier(group_id)
             path = self.data_dir / "broker-control" / f"{gid}.json"
+            with self._cache_lock:
+                cache = getattr(self, "_control_journal_cache", None)
+                if cache is not None:
+                    cache.pop(gid, None)
             if path.exists():
                 runtime_broker._regular(path)
                 path.unlink()
@@ -336,6 +340,9 @@ class RunLifecycleMixin:
             for rid in run_ids:
                 self._runs.pop(rid, None)
                 self._summary_cache.pop(rid, None)
+                journal_cache = getattr(self, "_control_journal_cache", None)
+                if journal_cache is not None:
+                    journal_cache.pop(rid, None)
 
     def _evict_if_destroyed_on_disk(self, rid: str) -> bool:
         with self._lock, self._cache_lock:
@@ -358,6 +365,9 @@ class RunLifecycleMixin:
                 return False
             self._runs.pop(rid, None)
             self._summary_cache.pop(rid, None)
+            journal_cache = getattr(self, "_control_journal_cache", None)
+            if journal_cache is not None:
+                journal_cache.pop(rid, None)
             return True
 
     def active_count(self) -> int:
@@ -575,7 +585,9 @@ class RunLifecycleMixin:
             for item in ordered
         ]
 
-    def infer_default_cwd(self, parent_session_id: str | None = None) -> str:
+    def infer_default_cwd(
+        self, parent_session_id: str | None = None, *, runs: Iterable[Mapping[str, Any]] | None = None,
+    ) -> str:
         worktrees_root = codex_run.get_worktree_root(self.data_dir)
 
         def validated_cwd(raw_cwd: Any, *, from_history: bool = False) -> str | None:
@@ -599,7 +611,13 @@ class RunLifecycleMixin:
         )
         # ws: 分组由目录名推断，不是会话身份，同名项目可能碰撞。
         if session and session != "default" and not session.startswith("ws:"):
-            for item in self.list_runs(limit=10, include_closed=True, parent_session_id=session):
+            candidates = (
+                list(runs) if runs is not None
+                else self.list_runs(limit=10, include_closed=True, parent_session_id=session)
+            )
+            if runs is not None:
+                candidates = [item for item in candidates if self._run_parent_session_id(item) == session][:10]
+            for item in candidates:
                 if item.get("expired"):
                     continue
                 worktree = item.get("worktree")
@@ -614,16 +632,37 @@ class RunLifecycleMixin:
         return self.data_dir / "thread-groups.json"
 
     def _read_groups(self, *, recover=True) -> dict[str, dict[str, Any]]:
-        if _data_path_is_link(self._groups_path):
+        path = self._groups_path
+        if not recover:
+            with self._cache_lock:
+                self._groups_cache = None
+        if _data_path_is_link(path):
             raise ValueError("Thread groups must not be stored in a linked file.")
         try:
-            groups = json.loads(self._groups_path.read_text(encoding="utf-8"))
+            info = path.lstat()
         except FileNotFoundError:
+            with self._cache_lock:
+                self._groups_cache = None
+            return {}
+        signature = (info.st_mtime_ns, info.st_size, info.st_ino)
+        if recover:
+            with self._cache_lock:
+                cached = getattr(self, "_groups_cache", None)
+                if cached is not None and cached[:3] == signature:
+                    return copy.deepcopy(cached[3])
+        try:
+            groups = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            with self._cache_lock:
+                self._groups_cache = None
             return {}
         if not isinstance(groups, dict) or not all(isinstance(value, dict) for value in groups.values()):
             raise ValueError("Invalid thread-groups.json.")
         if recover:
             self._recover_pending_groups(groups)
+        if recover and all("pending_launch" not in value for value in groups.values()):
+            with self._cache_lock:
+                self._groups_cache = (signature[0], signature[1], signature[2], copy.deepcopy(groups))
         return groups
 
     def _recover_pending_groups(self, groups):
@@ -651,6 +690,8 @@ class RunLifecycleMixin:
             yield groups
 
     def _write_groups(self, groups: dict[str, dict[str, Any]]) -> None:
+        with self._cache_lock:
+            self._groups_cache = None
         codex_catalog.atomic_write_text(self._groups_path, json.dumps(groups, ensure_ascii=False) + "\n")
 
     @staticmethod
@@ -715,6 +756,29 @@ class RunLifecycleMixin:
 
     def persistence_meta(self, source_home: Path, wb_cfg: dict[str, Any]) -> dict[str, Any]:
         mapping = wb_cfg.get("mapping") or {}
+        def file_sig(path: Path):
+            try:
+                info = path.stat()
+                return (info.st_mtime_ns, info.st_size)
+            except OSError:
+                return None
+        env_sig = tuple(
+            (k, bool(v.strip()))
+            for k, v in sorted(os.environ.items())
+            if _SENSITIVE_ENV_KEY_RE.search(k) or k in ("CODEX_HOME", "AGY_CODEX_DATA_DIR")
+        )
+        key = (
+            Path(source_home), file_sig(Path(source_home) / "config.toml"),
+            file_sig(Path(source_home) / "auth.json"),
+            file_sig(codex_catalog.get_private_codex_home_by_id(self.data_dir, "oauth-private") / "auth.json"),
+            self._hash_payload(wb_cfg), env_sig,
+        )
+        with self._cache_lock:
+            cache = getattr(self, "_persistence_meta_cache", None)
+            if cache is None:
+                cache = self._persistence_meta_cache = {}
+            if key in cache:
+                return dict(cache[key])
         try:
             if wb_cfg.get("_config_error"):
                 raise ValueError(wb_cfg["_config_error"])
@@ -729,8 +793,16 @@ class RunLifecycleMixin:
                 )
         except (OSError, ValueError, RuntimeError) as exc:
             eligible, reason = False, str(exc)
-        return {"subagent_storage_mode": mapping.get("subagent_storage_mode", "private"),
-                "private_persist_eligible": eligible, "private_persist_reason": reason}
+        result = {"subagent_storage_mode": mapping.get("subagent_storage_mode", "private"),
+                  "private_persist_eligible": eligible, "private_persist_reason": reason}
+        with self._cache_lock:
+            cache = getattr(self, "_persistence_meta_cache", None)
+            if cache is None:
+                cache = self._persistence_meta_cache = {}
+            cache[key] = dict(result)
+            if len(cache) > 32:
+                cache.pop(next(iter(cache)))
+        return result
 
     @staticmethod
     def _hash_payload(payload: Any) -> str:
@@ -848,9 +920,11 @@ class RunLifecycleMixin:
         data.update(last_activity_at=last_activity, health=health, health_reason=reason, idle_sec=idle)
         data.setdefault("in_flight_command", None)
         data.setdefault("recent_errors", [])
-        task_source = data.get("task_prompt") or data.get("prompt") or data.get("prompt_preview")
-        data["task_prompt"] = _safe_task_prompt(task_source)
-        data["context_files"] = _normalize_context_file_labels(data.get("context_files"))
+        pre_normalized = data.pop("_pre_normalized_prompt", False) is True
+        if not pre_normalized:
+            task_source = data.get("task_prompt") or data.get("prompt") or data.get("prompt_preview")
+            data["task_prompt"] = _safe_task_prompt(task_source)
+            data["context_files"] = _normalize_context_file_labels(data.get("context_files"))
         if data.get("status") != "running":
             data["in_flight_command"] = None
         data.update(_pin_fields(data))
@@ -893,40 +967,73 @@ class RunLifecycleMixin:
         if not isinstance(gid, str) or not _RUN_ID_RE.fullmatch(gid):
             return [], 0, 0
         path = self.data_dir / "broker-control" / f"{gid}.json"
-        if _data_path_is_link(path):
-            return [], 0, 0
+        def drop_cached() -> None:
+            with self._cache_lock:
+                cache = getattr(self, "_control_journal_cache", None)
+                if cache is not None:
+                    cache.pop(gid, None)
         try:
             info = path.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024
                     or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                drop_cached()
                 return [], 0, 0
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-            with os.fdopen(os.open(path, flags), "rb") as stream:
-                if not os.path.samestat(info, os.fstat(stream.fileno())):
+        except FileNotFoundError:
+            drop_cached()
+            return [], 0, 0
+        except OSError:
+            drop_cached()
+            return [], 0, 0
+        signature = (info.st_mtime_ns, info.st_size, info.st_ino)
+        with self._cache_lock:
+            cache = getattr(self, "_control_journal_cache", None)
+            if cache is None:
+                cache = self._control_journal_cache = {}
+            cached = cache.get(gid)
+        if cached is not None and cached[:3] == signature:
+            control_seq, events = cached[3], cached[4]
+        else:
+            try:
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                with os.fdopen(os.open(path, flags), "rb") as stream:
+                    if not os.path.samestat(info, os.fstat(stream.fileno())):
+                        drop_cached()
+                        return [], 0, 0
+                    raw = stream.read(16 * 1024 * 1024 + 1)
+                if len(raw) > 16 * 1024 * 1024:
+                    drop_cached()
                     return [], 0, 0
-                raw = stream.read(16 * 1024 * 1024 + 1)
-            if len(raw) > 16 * 1024 * 1024:
+                journal = json.loads(raw.decode("utf-8-sig"))
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                drop_cached()
                 return [], 0, 0
-            journal = json.loads(raw.decode("utf-8-sig"))
-        except (OSError, ValueError, UnicodeError, RecursionError):
-            return [], 0, 0
-        if not isinstance(journal, dict):
-            return [], 0, 0
-        control_seq = journal.get("control_seq")
-        control_seq = control_seq if type(control_seq) is int and control_seq >= 0 else 0
-        filtered: list[dict[str, Any]] = []
-        for raw_event in journal.get("events") if isinstance(journal.get("events"), list) else []:
-            if not isinstance(raw_event, dict):
-                continue
-            raw_run_id = raw_event.get("run_id")
+            if not isinstance(journal, dict):
+                drop_cached()
+                return [], 0, 0
+            control_seq = journal.get("control_seq")
+            control_seq = control_seq if type(control_seq) is int and control_seq >= 0 else 0
+            normalized = []
+            for raw_event in journal.get("events") if isinstance(journal.get("events"), list) else []:
+                event = _control_event(raw_event)
+                if event is not None:
+                    normalized.append(event)
+            events = tuple(normalized)
+            with self._cache_lock:
+                cache = getattr(self, "_control_journal_cache", None)
+                if cache is None:
+                    cache = self._control_journal_cache = {}
+                cache[gid] = (signature[0], signature[1], signature[2], control_seq, events)
+                if len(cache) > 512:
+                    cache.pop(next(iter(cache)))
+        filtered = []
+        for event in events:
+            raw_run_id = event.get("run_id")
             if isinstance(raw_run_id, str) and raw_run_id.strip():
                 if raw_run_id != run_id:
                     continue
             elif turn_index != 1 and run_id != gid:
                 continue
-            event = _control_event(raw_event)
-            if event is not None:
-                filtered.append(event)
+            filtered.append(dict(event))
         steer_count = sum(
             1 for event in filtered if event.get("kind") == "steer" and event.get("disposition") == "accepted"
         )
@@ -1477,6 +1584,7 @@ class RunLifecycleMixin:
         closed_by: str,
         close_all_finished: bool = False,
         parent_session_id: str | None = None,
+        candidate_runs: Iterable[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if close_all_finished:
             self._maybe_prune_expired()
@@ -1484,9 +1592,16 @@ class RunLifecycleMixin:
         with self._locked_groups() as groups:
             requested = [self._validate_run_id(run_id) for run_id in run_ids]
             if close_all_finished:
-                requested = [run["run_id"] for run in self.list_runs(
-                    status="all", limit=1000, include_closed=False, parent_session_id=scope_sid, _prune=False,
-                )]
+                if candidate_runs is None:
+                    candidate_runs = self.list_runs(
+                        status="all", limit=1000, include_closed=False, parent_session_id=scope_sid, _prune=False,
+                    )
+                requested = [
+                    run["run_id"] for run in candidate_runs
+                    if isinstance(run, Mapping)
+                    and (not scope_sid or self._run_parent_session_id(run) == scope_sid)
+                    and not run.get("closed")
+                ]
             if not requested and not close_all_finished:
                 raise ValueError("Provide 'run_id', 'run_ids', or 'close_all_finished=true'.")
             targets, running, closing = [], [], {}

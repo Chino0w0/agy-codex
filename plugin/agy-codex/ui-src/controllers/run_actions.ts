@@ -171,8 +171,8 @@ export function createRunActionsController(ctx: RunActionsContext) {
     }
   }
 
-  function bindRunLifecycle(): void {
-    document.querySelectorAll<HTMLButtonElement>("[data-pin-run], [data-destroy-run], [data-confirm-destroy-run], [data-cancel-destroy-run]").forEach((button) => {
+  function bindRunLifecycle(scope: ParentNode = document): void {
+    scope.querySelectorAll<HTMLButtonElement>("[data-pin-run], [data-destroy-run], [data-confirm-destroy-run], [data-cancel-destroy-run]").forEach((button) => {
       button.addEventListener("click", () => {
         const { pinRun, pinNext, destroyRun, confirmDestroyRun, cancelDestroyRun } = button.dataset;
         if (ctx.lifecycleBusy) return;
@@ -334,8 +334,8 @@ export function createRunActionsController(ctx: RunActionsContext) {
     }
   }
 
-  function bindSteer(): void {
-    const form = document.querySelector<HTMLFormElement>("[data-steer-form]");
+  function bindSteer(scope: ParentNode = document): void {
+    const form = scope.querySelector<HTMLFormElement>("[data-steer-form]");
     const runId = form?.dataset.steerForm;
     const run = runId ? ctx.findActionRun(runId) : undefined;
     if (!form || !run) return;
@@ -355,8 +355,8 @@ export function createRunActionsController(ctx: RunActionsContext) {
     });
   }
 
-  function bindFollowup(): void {
-    const form = document.querySelector<HTMLFormElement>("[data-followup-form]");
+  function bindFollowup(scope: ParentNode = document): void {
+    const form = scope.querySelector<HTMLFormElement>("[data-followup-form]");
     const runId = form?.dataset.followupForm;
     const run = runId ? ctx.findActionRun(runId) : undefined;
     if (!form || !run) return;
@@ -375,7 +375,7 @@ export function createRunActionsController(ctx: RunActionsContext) {
     });
     const imageInput = form.querySelector<HTMLInputElement>("#followup-image-input");
     imageInput?.addEventListener("input", () => saveDraft({ imageInput: imageInput.value }));
-    document.getElementById("followup-toggle-images")?.addEventListener("click", () => {
+    form.querySelector<HTMLButtonElement>("#followup-toggle-images")?.addEventListener("click", () => {
       const draft = saveDraft({ imagesOpen: !ctx.followupDrafts.get(key)?.imagesOpen });
       ctx.render();
       if (draft.imagesOpen) document.getElementById("followup-image-input")?.focus();
@@ -391,7 +391,7 @@ export function createRunActionsController(ctx: RunActionsContext) {
       ctx.render();
       document.getElementById("followup-image-input")?.focus();
     };
-    document.getElementById("followup-add-image")?.addEventListener("click", addImage);
+    form.querySelector<HTMLButtonElement>("#followup-add-image")?.addEventListener("click", addImage);
     imageInput?.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" || event.isComposing) return;
       event.preventDefault();

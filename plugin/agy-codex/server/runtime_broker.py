@@ -131,6 +131,11 @@ def _configured_max_clients(data_dir: Path, fallback: int = 5) -> int:
     except Exception:
         return fallback
 
+
+def _is_active_writer_conflict(exc: BaseException) -> bool:
+    return isinstance(exc, AppServerError) and "already has an active writer" in str(exc).lower()
+
+
 class RuntimeBroker:
     """Manage one active head per group, with independent transports between groups."""
 
@@ -344,29 +349,62 @@ class RuntimeBroker:
                 group.save_run(run.record, head=True)
                 self._runs[run_key] = run
             self._notify()
-            binding: dict[str, AppServerClient] = {}
-            sent_start = False
-            if self._pool_owned:
-                self.pool.max_clients = max(self.pool.max_clients, _configured_max_clients(self.data_dir))
-            try:
-                run.client = self.pool.get_or_create(
+            def acquire_client() -> AppServerClient:
+                # Each process keeps its own callback binding, even after a retry.
+                binding: dict[str, AppServerClient] = {}
+                client = self.pool.get_or_create(
                     key, cmd=cmd, cwd=workdir, env=launch_env, lease=True,
                     on_notification=lambda method, params: self._on_notification(group, binding, method, params),
                     on_question_pending=lambda rpc_id, params: self._on_question(group, binding, rpc_id, params),
                     on_disconnect=lambda reason: self._on_disconnect(group, binding),
                 )
-                binding["client"] = run.client
+                binding["client"] = run.client = client
                 run.leased = True
-                if not getattr(run.client, "_broker_initialized", False):
-                    run.client.initialize()
-                    run.client._broker_initialized = True
+                return client
+
+            def evict_idle_group_clients(*, exclude_key: tuple[Any, ...] | None = None) -> None:
+                evict = getattr(self.pool, "evict_idle_for_group", None)
+                if callable(evict):
+                    evicted = evict(group_id) if exclude_key is None else evict(group_id, exclude_key=exclude_key)
+                    with self._table_lock:
+                        for old_key in evicted or ():
+                            # Keep the current key reserved across the retry.
+                            if old_key != key and self._key_owners.get(old_key) == group_id:
+                                self._key_owners.pop(old_key, None)
+
+            sent_start = False
+            if self._pool_owned:
+                self.pool.max_clients = max(self.pool.max_clients, _configured_max_clients(self.data_dir))
+            try:
+                evict_idle_group_clients(exclude_key=key)
+                client = acquire_client()
+                if not getattr(client, "_broker_initialized", False):
+                    client.initialize()
+                    client._broker_initialized = True
                 if fork_from_thread_id:
                     if thread_params.get("sandbox") != "read-only":
                         raise ValueError("a fork requires the read-only sandbox")
                     reply = run.client.thread_fork(fork_from_thread_id, last_turn_id=fork_last_turn_id,
                                                    cwd=str(workdir), sandbox="read-only")
                 elif thread_id:
-                    reply = run.client.thread_resume(thread_id, cwd=str(workdir), **thread_params)
+                    try:
+                        reply = run.client.thread_resume(thread_id, cwd=str(workdir), **thread_params)
+                    except AppServerError as exc:
+                        if not _is_active_writer_conflict(exc):
+                            raise
+                        self._release(run)
+                        evict_key = getattr(self.pool, "evict_key", None)
+                        if callable(evict_key):
+                            evict_key(key, force=False)
+                        evict_idle_group_clients()
+                        time.sleep(0.05)
+                        replacement = acquire_client()
+                        if replacement is client:
+                            # Another lease may still protect the original client.
+                            raise
+                        replacement.initialize()
+                        replacement._broker_initialized = True
+                        reply = replacement.thread_resume(thread_id, cwd=str(workdir), **thread_params)
                 else:
                     reply = run.client.thread_start(cwd=str(workdir), **thread_params)
                 actual_thread = reply.get("thread", {}).get("id")

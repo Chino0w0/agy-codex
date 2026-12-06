@@ -19,11 +19,69 @@ SERVER = ROOT / "plugin" / "agy-codex" / "server"
 if str(SERVER) not in sys.path:
     sys.path.insert(0, str(SERVER))
 
-from codex_app_server_client import AppServerError
+from codex_app_server_client import AppServerError, AppServerPool
 from codex_catalog import ensure_private_codex_home_with_receipt
 from codex_handoff import stage_handoff_batch
 from runtime_broker import (BrokerSingletonLock, GroupControlLedger, RuntimeBroker, RuntimeBrokerClient,
                              RuntimeBrokerServer, _sanitize_control_preview)
+
+
+class _WriterTrackingClient:
+    active_writers: dict[str, "_WriterTrackingClient"] = {}
+    next_thread = 1
+
+    def __init__(self, *, fail_resume_count: int = 0, **kwargs):
+        self._closed = False
+        self._disconnected = False
+        self._broker_initialized = False
+        self._last_used = time.monotonic()
+        self.fail_resume_count = fail_resume_count
+        self.resume_calls = 0
+        self.thread_id: str | None = None
+
+    @property
+    def last_used(self):
+        return self._last_used
+
+    def initialize(self):
+        return {}
+
+    def close(self):
+        self._closed = True
+        self._disconnected = True
+        for thread_id, owner in list(self.active_writers.items()):
+            if owner is self:
+                self.active_writers.pop(thread_id, None)
+
+    def thread_start(self, *, cwd, **kwargs):
+        self.thread_id = f"writer-thread-{self.next_thread}"
+        type(self).next_thread += 1
+        self.active_writers[self.thread_id] = self
+        return {"thread": {"id": self.thread_id, "turns": []}}
+
+    def thread_resume(self, thread_id, *, cwd, **kwargs):
+        self.resume_calls += 1
+        if self.fail_resume_count:
+            self.fail_resume_count -= 1
+            raise AppServerError(
+                f"rpc_error (code=-32600): thread {thread_id} already has an active writer",
+                code=-32600, reason_code="rpc_error",
+            )
+        owner = self.active_writers.get(thread_id)
+        if owner is not None and owner is not self:
+            raise AppServerError(
+                f"rpc_error (code=-32600): thread {thread_id} already has an active writer",
+                code=-32600, reason_code="rpc_error",
+            )
+        self.thread_id = thread_id
+        self.active_writers[thread_id] = self
+        return {"thread": {"id": thread_id, "turns": []}}
+
+    def turn_start(self, thread_id, inputs, **kwargs):
+        return {"turn": {"id": f"turn-{thread_id}", "status": "inProgress"}}
+
+    def stderr_tail(self, limit=16):
+        return []
 
 
 FAKE = r'''
@@ -613,6 +671,96 @@ os._exit(75)
             got = client.get_run("big-run")
             self.assertEqual(len(got["last_agent_message"]), len(big_payload))
             self.assertLess(rb._MAX_IPC_BODY, len(big_payload))
+
+    def _finish_starting_run_for_followup(self, broker, result):
+        run = broker._run(result["run_id"])
+        self.assertIsNotNone(run)
+        group = broker._group(result["group_id"])
+        with group.lock:
+            broker._save_run(group, run, status="done", finished_at=time.time())
+        broker._release(run)
+
+    def test_group_followup_evicts_idle_client_from_different_pool_key(self):
+        _WriterTrackingClient.active_writers.clear()
+        _WriterTrackingClient.next_thread = 1
+        clients = []
+
+        def factory(*args, **kwargs):
+            client = _WriterTrackingClient()
+            clients.append(client)
+            return client
+
+        pool = AppServerPool(client_factory=factory)
+        broker = self.broker(pool=pool)
+        first_key = ("home", "mcp", "policy", "cli", "group-cross-key")
+        second_key = ("home", "sidecar", "policy", "cli", "group-cross-key")
+        first = broker.start_managed_turn(
+            "group-cross-key", run_id="cross-1", prompt="initial", pool_key=first_key, **self.launch,
+        )
+        self.assertEqual(first["status"], "running")
+        self._finish_starting_run_for_followup(broker, first)
+
+        second = broker.start_managed_turn(
+            "group-cross-key", run_id="cross-2", prompt="follow up", pool_key=second_key,
+            thread_id=first["thread_id"], **self.launch,
+        )
+        self.assertEqual(second["status"], "running", second)
+        self.assertEqual(len(clients), 2)
+        self.assertTrue(clients[0]._closed)
+        self.assertFalse(clients[1]._closed)
+        self.assertNotIn(first_key, broker._key_owners)
+        self.assertEqual(broker._key_owners.get(second_key), "group-cross-key")
+
+    def test_same_pool_key_active_writer_retries_once_after_rebuild(self):
+        _WriterTrackingClient.active_writers.clear()
+        _WriterTrackingClient.next_thread = 1
+        clients = []
+        failures = iter((1, 0))
+
+        def factory(*args, **kwargs):
+            client = _WriterTrackingClient(fail_resume_count=next(failures))
+            clients.append(client)
+            return client
+
+        pool = AppServerPool(client_factory=factory)
+        broker = self.broker(pool=pool)
+        key = ("home", "same", "policy", "cli", "group-same-key")
+        first = broker.start_managed_turn(
+            "group-same-key", run_id="same-1", prompt="initial", pool_key=key, **self.launch,
+        )
+        self._finish_starting_run_for_followup(broker, first)
+        second = broker.start_managed_turn(
+            "group-same-key", run_id="same-2", prompt="follow up", pool_key=key,
+            thread_id=first["thread_id"], **self.launch,
+        )
+        self.assertEqual(second["status"], "running", second)
+        self.assertEqual(len(clients), 2)
+        self.assertTrue(clients[0]._closed)
+        self.assertEqual(clients[1].resume_calls, 1)
+
+        _WriterTrackingClient.active_writers.clear()
+        always_conflict_clients = []
+
+        def always_conflict_factory(*args, **kwargs):
+            client = _WriterTrackingClient(fail_resume_count=1)
+            always_conflict_clients.append(client)
+            return client
+
+        retry_pool = AppServerPool(client_factory=always_conflict_factory)
+        retry_broker = RuntimeBroker(self.root / "retry-limit", pool=retry_pool)
+        self.addCleanup(retry_broker.close)
+        retry_key = ("home", "retry", "policy", "cli", "group-retry-limit")
+        retry_first = retry_broker.start_managed_turn(
+            "group-retry-limit", run_id="retry-1", prompt="initial", pool_key=retry_key, **self.launch,
+        )
+        self._finish_starting_run_for_followup(retry_broker, retry_first)
+        retry_result = retry_broker.start_managed_turn(
+            "group-retry-limit", run_id="retry-2", prompt="follow up", pool_key=retry_key,
+            thread_id=retry_first["thread_id"], **self.launch,
+        )
+        self.assertEqual(retry_result["status"], "error")
+        self.assertEqual(len(always_conflict_clients), 2)
+        self.assertEqual(sum(client.resume_calls for client in always_conflict_clients), 2)
 
     def test_broker_default_pool_supports_five_concurrent_runs_and_respects_workbench_config(self):
         broker = self.broker()

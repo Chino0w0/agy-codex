@@ -150,6 +150,12 @@ class RunExecutionMixin:
         if self.broker is not None:
             self._broker_call("detach_ui")
 
+    @staticmethod
+    def _strip_sidecar_env(env: dict[str, str]) -> None:
+        for key in tuple(env):
+            if key.upper().startswith("ANTIGRAVITY_SIDECAR_"):
+                del env[key]
+
     def _reconcile_broker_run(self, run_id: str) -> dict[str, Any]:
         """Reconcile a detached broker run by supplying fresh secret-free app-server launch context."""
         spec = self._read_launch_spec(run_id)
@@ -197,7 +203,7 @@ class RunExecutionMixin:
                 env = codex_run.build_worker_env(codex_home, self.data_dir, cwd, runtime_codex_home=home,
                                                  worktree=spec.get("worktree"))
                 env.update(credential_env)
-            env.pop("ANTIGRAVITY_SIDECAR_UI_TOKEN", None)
+            self._strip_sidecar_env(env)
             env["CODEX_HOME"] = str(home)
             codex_bin = codex_run.find_codex_bin()
             launcher = codex_run._codex_launcher(codex_bin)
@@ -218,7 +224,27 @@ class RunExecutionMixin:
     def _broker_merge(self, data, *, view=None):
         if data.get("backend") != "broker":
             return data
-        if view is None:
+        terminal_fast = (
+            view is None
+            and data.get("status") in codex_recovery.TERMINAL_RUN_STATUSES
+            and data.get("finished_at") is not None
+        )
+        if view is None and terminal_fast:
+            view = {
+                "status": data.get("status"), "thread_id": data.get("session_id"),
+                "live_phase": data.get("live_phase"), "ephemeral": data.get("ephemeral_broker"),
+                "observed": data.get("observed"), "transport": data.get("transport_state"),
+                "control_seq": data.get("control_seq", 0), "recovery": {
+                    "can_steer_live": False, "next_action": data.get("next_action", "none"),
+                }, "telemetry": {}, "turn_id": None, "pending_questions": [],
+                "in_flight_command": None, "completed_commands": data.get("completed_commands", 0),
+                "result": data.get("result"), "finished_at": data.get("finished_at"),
+                "reverse_handoff": data.get("reverse_handoff"),
+                "diagnostic_output": data.get("diagnostic_output"),
+                "reason_code": data.get("error"),
+                "handoff_failure_reason": data.get("handoff_failure_reason"),
+            }
+        elif view is None:
             view = self._broker_call("get_run", data["run_id"])
             is_ephemeral = bool(data.get("ephemeral_broker") or view.get("ephemeral"))
             if (view.get("transport") == "lost" and view.get("thread_id")
@@ -408,7 +434,7 @@ class RunExecutionMixin:
                                                  runtime_codex_home=home, worktree=state.worktree)
                 env.update(profile_env or {})
                 env.update(credential_env)
-            env.pop("ANTIGRAVITY_SIDECAR_UI_TOKEN", None)
+            self._strip_sidecar_env(env)
             env["CODEX_HOME"] = str(home)
             launcher = codex_run._codex_launcher(codex_bin)
             cli = codex_run.probe_cli_capabilities(codex_bin, env=env)

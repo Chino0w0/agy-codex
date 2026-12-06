@@ -3,6 +3,7 @@
 export interface PopoverContext { [key: string]: any; }
 
 let popoverHintFallbackBound = false;
+let popoverAbortController: AbortController | null = null;
 let interestPolyfillActiveTip: HTMLElement | null = null;
 let interestCloseTimer: number | null = null;
 let interestOpenTimer: number | null = null;
@@ -12,9 +13,18 @@ export function createPopoverController(ctx: PopoverContext) {
   function setupPopoverAndInterestSupport(): void {
     if (popoverHintFallbackBound) return;
     popoverHintFallbackBound = true;
-    const probe = document.createElement("div");
-    probe.popover = "hint";
-    if (probe.popover !== "hint") {
+    popoverAbortController?.abort();
+    popoverAbortController = new AbortController();
+    const { signal } = popoverAbortController;
+
+    const supportsNativePopover = typeof HTMLElement !== "undefined" && "popover" in HTMLElement.prototype;
+    let supportsHint = false;
+    if (supportsNativePopover) {
+      const probe = document.createElement("div");
+      probe.popover = "hint";
+      supportsHint = probe.popover === "hint";
+    }
+    if (supportsNativePopover && !supportsHint) {
       document.addEventListener(
         "beforetoggle",
         (ev) => {
@@ -27,44 +37,110 @@ export function createPopoverController(ctx: PopoverContext) {
             target.popover = "auto";
           }
         },
-        true,
+        { capture: true, signal },
       );
     }
+
+    document.addEventListener("click", (ev) => {
+      const targetEl = ev.target as HTMLElement | null;
+      const inMorePopover = targetEl?.closest<HTMLElement>(".trace-more-popover");
+      if (inMorePopover && targetEl?.closest("button")) {
+        const pop = inMorePopover as HTMLElement & { hidePopover?: () => void };
+        window.setTimeout(() => {
+          try {
+            if (supportsNativePopover && typeof pop.hidePopover === "function") pop.hidePopover();
+            else pop.classList.remove(":popover-open");
+          } catch {
+            // Ignore already-closed popover
+          }
+        }, 0);
+      }
+      const trigger = targetEl?.closest<HTMLElement>("[popovertarget]");
+      if (!trigger) return;
+      const targetId = trigger.getAttribute("popovertarget");
+      if (!targetId) return;
+      const pop = document.getElementById(targetId) as (HTMLElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+      if (!pop) return;
+      if (supportsNativePopover && typeof pop.showPopover === "function" && typeof pop.hidePopover === "function") {
+        requestAnimationFrame(() => positionTipFallback(trigger, pop));
+        return;
+      }
+      ev.preventDefault();
+      const open = pop.classList.contains(":popover-open");
+      if (open) {
+        pop.classList.remove(":popover-open");
+        trigger.setAttribute("aria-expanded", "false");
+        return;
+      }
+      document.querySelectorAll<HTMLElement>("[popover].\\:popover-open").forEach((other) => {
+        if (other !== pop) other.classList.remove(":popover-open");
+      });
+      pop.classList.add(":popover-open");
+      trigger.setAttribute("aria-expanded", "true");
+      positionTipFallback(trigger, pop);
+    }, { capture: true, signal });
+
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape") return;
+      document.querySelectorAll<HTMLElement>("[popover].\\:popover-open").forEach((pop) => {
+        pop.classList.remove(":popover-open");
+        if (pop.id) {
+          document.querySelectorAll<HTMLElement>(`[popovertarget="${CSS.escape(pop.id)}"]`).forEach((btn) => {
+            btn.setAttribute("aria-expanded", "false");
+          });
+        }
+      });
+    }, { signal });
 
     document.addEventListener(
       "toggle",
       (ev) => {
         const pop = ev.target as HTMLElement | null;
         if (!pop || !pop.id) return;
-        const triggers = document.querySelectorAll(
-          `[interestfor="${CSS.escape(pop.id)}"][popovertarget]`,
+        const triggers = document.querySelectorAll<HTMLElement>(
+          `[popovertarget="${CSS.escape(pop.id)}"]`,
         );
         const isOpen = (ev as ToggleEvent).newState === "open";
         triggers.forEach((btn) => {
           btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
         });
+        if (isOpen && triggers.length > 0 && (pop.matches(".trace-info-popover, .trace-more-popover") || triggers[0].hasAttribute("data-popover-anchor"))) {
+          requestAnimationFrame(() => positionTipFallback(triggers[0], pop));
+        }
       },
-      true,
+      { capture: true, signal },
     );
   }
 
   function positionTipFallback(trigger: HTMLElement, tip: HTMLElement): void {
-    if (typeof CSS !== "undefined" && CSS.supports && CSS.supports("position-area: block-end")) {
+    const isAnchoredMenu = tip.matches(".trace-info-popover, .trace-more-popover") || trigger.hasAttribute("data-popover-anchor");
+    if (!isAnchoredMenu && typeof CSS !== "undefined" && CSS.supports && CSS.supports("position-area: block-end")) {
       return;
     }
     const rect = trigger.getBoundingClientRect();
-    const tipW = Math.min(280, window.innerWidth - 24);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const maxW = Math.min(isAnchoredMenu ? 400 : 280, vw - 16);
     tip.style.position = "fixed";
     tip.style.margin = "0";
     tip.style.inset = "auto";
-    tip.style.maxWidth = `${tipW}px`;
-    const left = Math.min(Math.max(12, rect.left - 8), window.innerWidth - tipW - 12);
-    let top = rect.bottom + 6;
-    if (top + 120 > window.innerHeight) {
-      top = Math.max(12, rect.top - 116);
+    tip.style.maxWidth = `${maxW}px`;
+    const measured = tip.getBoundingClientRect();
+    const tipW = measured.width > 0 ? Math.min(measured.width, maxW) : Math.min(280, maxW);
+    const tipH = measured.height > 0 ? measured.height : 140;
+    const alignRight = isAnchoredMenu && (rect.right >= vw / 2);
+    const rawLeft = alignRight ? rect.right - tipW : rect.left;
+    const left = Math.min(Math.max(8, rawLeft), Math.max(8, vw - tipW - 8));
+    const preferUp = (trigger.getAttribute("popovertarget") || tip.id || "").includes("trace-more-pop-");
+    let top = preferUp ? rect.top - tipH - 6 : rect.bottom + 6;
+    if (preferUp && top < 8) {
+      top = Math.min(vh - tipH - 8, rect.bottom + 6);
+    } else if (!preferUp && top + tipH > vh - 8) {
+      top = Math.max(8, rect.top - tipH - 6);
     }
-    tip.style.left = `${left}px`;
-    tip.style.top = `${top}px`;
+    top = Math.min(Math.max(8, top), Math.max(8, vh - tipH - 8));
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
   }
 
   function wireHelpTips(container: HTMLElement): void {
@@ -205,5 +281,7 @@ export function cleanupPopoverResources(): void {
   interestPolyfillActiveTip = null;
   for (const obs of tablistObservers.values()) obs.disconnect();
   tablistObservers.clear();
+  popoverAbortController?.abort();
+  popoverAbortController = null;
   popoverHintFallbackBound = false;
 }

@@ -157,6 +157,25 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertIn('rel="noopener noreferrer"', self.models)
         self.assertIn('payload?.private_oauth ?? payload', self.settings)
 
+    def test_option_c_navigation_popovers_and_zero_flicker_slots(self) -> None:
+        for marker in (
+            "overview-card",
+            "data-open-detail-run",
+            "data-monitor-view",
+            "detail-tablist",
+            "until-found",
+            "trace-info-popover",
+            "trace-more-popover",
+            "data-trace-slot",
+            "content-visibility: auto",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, self.app)
+        self.assertIn("renderTraceSlots", self.main)
+        self.assertIn("traceSlotHtmlCache", self.main)
+        self.assertNotIn("Math.floor((r.duration_sec", self.main)
+        self.assertNotIn("formatDuration(run.total_tokens)", (self.source / "views" / "monitor.ts").read_text(encoding="utf-8"))
+
     def test_no_unicode_middle_dot_in_workbench(self) -> None:
         source = self.plugin / "ui-src"
         assets = self.plugin / "assets"

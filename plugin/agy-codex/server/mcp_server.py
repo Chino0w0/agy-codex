@@ -175,7 +175,10 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         except (OSError, ValueError) as exc:
             self.storage_error = str(exc)
         self._runs: dict[str, RunState] = {}
-        self._summary_cache: dict[str, tuple[int, dict[str, Any]]] = {}
+        self._summary_cache: dict[str, tuple[int, int, int, dict[str, Any]]] = {}
+        self._control_journal_cache: dict[str, tuple[int, int, int, int, tuple[dict[str, Any], ...]]] = {}
+        self._groups_cache: tuple[int, int, int, dict[str, dict[str, Any]]] | None = None
+        self._persistence_meta_cache: dict[Any, dict[str, Any]] = {}
         self._rollout_usage_cache: dict[str, Any] = {}
         self._last_prune_ts: float = 0.0
         self.last_private_home_prune: dict[str, Any] = {}
@@ -185,6 +188,10 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         self._reconcile_attempts: dict[str, float] = {}
         self._any_done_cond = threading.Condition(self._lock)
         self._shutting_down = False
+        try:
+            self._resolved_runs_dir = self.runs_dir.resolve() if self.runs_dir.exists() else self.runs_dir
+        except (OSError, RuntimeError):
+            self._resolved_runs_dir = self.runs_dir
 
     def _summary_recovery(self, data, **kwargs):
         self._broker_merge(data)
@@ -217,24 +224,20 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
     def _validate_run_id(self, run_id: str) -> str:
         if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id) or ".." in run_id:
             raise ValueError(f"Invalid run_id: {run_id!r}")
-        try:
-            root = self.runs_dir.resolve()
-            candidate = (self.runs_dir / run_id).resolve()
-            if candidate != root and candidate.is_relative_to(root):
-                return run_id
-        except (OSError, RuntimeError, ValueError):
-            pass
-        raise ValueError(f"Invalid run_id outside the runs directory: {run_id!r}")
+        if _data_path_is_link(self.data_dir) or _data_path_is_link(self.runs_dir) or _data_path_is_link(self.runs_dir / run_id):
+            raise ValueError(f"Invalid run_id outside the runs directory: {run_id!r}")
+        return run_id
 
     def _run_file(self, run_id: str, name: str) -> Path:
+        if (not isinstance(name, str) or not name or name in (".", "..")
+                or "/" in name or "\\" in name or ":" in name
+                or any(ord(char) < 32 for char in name)):
+            raise ValueError(f"Invalid run file for run_id: {run_id!r}")
         directory = self.runs_dir / self._validate_run_id(run_id)
         target = directory / name
-        try:
-            if not target.is_symlink() and target.resolve().parent == directory.resolve():
-                return target
-        except (OSError, RuntimeError, ValueError):
-            pass
-        raise ValueError(f"Invalid run file for run_id: {run_id!r}")
+        if _data_path_is_link(target):
+            raise ValueError(f"Invalid run file for run_id: {run_id!r}")
+        return target
 
     def _state_path(self, run_id: str) -> Path:
         return self._run_file(run_id, "state.json")
@@ -283,19 +286,31 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
     def _load_persisted_state(self, run_id: str) -> dict[str, Any] | None:
         path = self._state_path(run_id)
         try:
-            st = path.stat()
+            st = path.lstat()
+            if (not stat.S_ISREG(st.st_mode)
+                    or getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                with self._cache_lock:
+                    self._summary_cache.pop(run_id, None)
+                return None
         except OSError:
             with self._cache_lock:
                 self._summary_cache.pop(run_id, None)
             return None
 
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
         with self._cache_lock:
             cached = self._summary_cache.get(run_id)
-            if cached is not None and cached[0] == st.st_mtime_ns:
-                return copy.deepcopy(cached[1])
+            if cached is not None and cached[:3] == sig:
+                return copy.deepcopy(cached[3])
 
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(path, flags), "rb") as stream:
+                fst = os.fstat(stream.fileno())
+                if not os.path.samestat(st, fst):
+                    return None
+                raw = stream.read()
+            data = json.loads(raw.decode("utf-8"))
         except Exception:
             return None
         if not isinstance(data, dict):
@@ -309,8 +324,13 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         summary.setdefault("closed", False)
         summary.setdefault("closed_at", None)
         summary.setdefault("closed_by", None)
+        summary["task_prompt"] = _safe_task_prompt(
+            summary.get("task_prompt") or summary.get("prompt") or summary.get("prompt_preview")
+        )
+        summary["context_files"] = _normalize_context_file_labels(summary.get("context_files"))
+        summary["_pre_normalized_prompt"] = True
         with self._cache_lock:
-            self._summary_cache[run_id] = (st.st_mtime_ns, summary)
+            self._summary_cache[run_id] = (sig[0], sig[1], sig[2], summary)
         return copy.deepcopy(summary)
 
     def _apply_cancellation(self, data: dict[str, Any], run_id: str) -> bool:
@@ -913,6 +933,34 @@ class McpServer:
                     ids.append(item.strip())
         return ids
 
+    def _scan_runs_snapshot(
+        self, *, status: str = "all", limit: int | None = 40, include_closed: bool = False,
+        scope_sid: str | None = None,
+    ) -> dict[str, Any]:
+        all_disk = self.manager.list_runs(limit=None, include_closed=True)
+        all_unclosed = [r for r in all_disk if not r.get("closed")]
+        all_unclosed.sort(key=lambda r: (0 if r.get("status") == "running" else 1,
+                                         -float(r.get("started_at") or 0)))
+        all_unclosed = all_unclosed[:500]
+        source = all_disk if include_closed else all_unclosed
+        if scope_sid:
+            source = [r for r in source if self.manager._run_parent_session_id(r) == scope_sid]
+        if status and status != "all":
+            source = [r for r in source if r.get("status") == status]
+        source = list(source)
+        if include_closed:
+            source.sort(key=lambda r: -float(r.get("started_at") or 0))
+        else:
+            source.sort(key=lambda r: (0 if r.get("status") == "running" else 1,
+                                       -float(r.get("started_at") or 0)))
+        runs = source if limit is None else source[:limit]
+        return {
+            "all_disk": all_disk,
+            "all_unclosed": all_unclosed,
+            "runs": runs,
+            "closed_24h": sum(1 for r in all_disk if (r.get("closed") or r.get("closed_at"))),
+        }
+
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
         method = req.get("method")
         req_id = req.get("id")
@@ -1212,7 +1260,8 @@ class McpServer:
                 if env_sid and env_sid != "default":
                     scope_sid = env_sid
 
-            all_unclosed = self.manager.list_runs(limit=500, include_closed=False)
+            snapshot = self._scan_runs_snapshot(include_closed=False, scope_sid=scope_sid)
+            all_unclosed = snapshot["all_unclosed"]
             if scope_sid:
                 runs = [r for r in all_unclosed if self.manager._run_parent_session_id(r) == scope_sid][:40]
                 if not scope_title and runs:
@@ -1220,8 +1269,8 @@ class McpServer:
             else:
                 runs = all_unclosed[:40]
             runs = self.manager.redact_model_recovery(runs, reply_token=arguments.get("reply_token"))
-            all_disk = self.manager.list_runs(limit=500, include_closed=True)
-            closed_24h = sum(1 for r in all_disk if (r.get("closed") or r.get("closed_at")))
+            all_disk = snapshot["all_disk"]
+            closed_24h = snapshot["closed_24h"]
             selected = requested_run_id
             if not selected and runs:
                 selected = runs[0].get("run_id")
@@ -1245,7 +1294,7 @@ class McpServer:
                 "total_unclosed_runs": total_unclosed,
                 "other_sessions_runs": other_sessions,
                 "global_active_runs": global_active,
-                "default_cwd": self.manager.infer_default_cwd(parent_session_id=scope_sid),
+                "default_cwd": self.manager.infer_default_cwd(parent_session_id=scope_sid, runs=all_disk),
                 "enabled": bool(wb_cfg.get("enabled", True)),
                 "intercept_native_subagents": bool(wb_cfg.get("intercept_native_subagents", True)),
                 "exclude_orchestrator_models": bool(wb_cfg.get("exclude_orchestrator_models", True)),
@@ -1353,15 +1402,13 @@ class McpServer:
             limit = int(arguments.get("limit") or 40)
             include_closed = bool(arguments.get("include_closed", False))
             scope_sid = codex_catalog._clean_optional_str(arguments.get("parent_session_id"))
-            runs = self.manager.list_runs(
-                status=status,
-                limit=limit,
-                include_closed=include_closed,
-                parent_session_id=scope_sid,
+            snapshot = self._scan_runs_snapshot(
+                status=status, limit=limit, include_closed=include_closed, scope_sid=scope_sid,
             )
-            all_unclosed = self.manager.list_runs(limit=500, include_closed=False)
-            all_disk = self.manager.list_runs(limit=500, include_closed=True)
-            closed_24h = sum(1 for r in all_disk if (r.get("closed") or r.get("closed_at")))
+            runs = snapshot["runs"]
+            all_unclosed = snapshot["all_unclosed"]
+            all_disk = snapshot["all_disk"]
+            closed_24h = snapshot["closed_24h"]
             wb_cfg = codex_catalog.load_workbench_config(ddir)
             total_unclosed = len(all_unclosed)
             global_active = sum(1 for r in all_unclosed if r.get("status") == "running")
@@ -1386,7 +1433,7 @@ class McpServer:
                     "total_unclosed_runs": total_unclosed,
                     "other_sessions_runs": other_sessions,
                     "global_active_runs": global_active,
-                    "default_cwd": self.manager.infer_default_cwd(parent_session_id=scope_sid),
+                    "default_cwd": self.manager.infer_default_cwd(parent_session_id=scope_sid, runs=all_disk),
                     "enabled": bool(wb_cfg.get("enabled", True)),
                     "intercept_native_subagents": bool(
                         wb_cfg.get("intercept_native_subagents", True)
@@ -1417,8 +1464,9 @@ class McpServer:
         if name == "destroy_run":
             scope_sid = codex_catalog._clean_optional_str(arguments.get("parent_session_id"))
             res = self.manager.destroy_run(arguments.get("run_id"))
-            all_unclosed = self.manager.list_runs(limit=500)
-            all_disk = self.manager.list_runs(limit=500, include_closed=True)
+            snapshot = self._scan_runs_snapshot(include_closed=True, scope_sid=scope_sid)
+            all_unclosed = snapshot["all_unclosed"]
+            all_disk = snapshot["all_disk"]
             runs = (
                 [r for r in all_unclosed if self.manager._run_parent_session_id(r) == scope_sid][:40]
                 if scope_sid
@@ -1440,17 +1488,36 @@ class McpServer:
             run_ids = self._collect_run_ids(arguments)
             close_all = bool(arguments.get("close_all_finished", False))
             scope_sid = codex_catalog._clean_optional_str(arguments.get("parent_session_id"))
+            snapshot = None
+            if close_all:
+                snapshot = self._scan_runs_snapshot(include_closed=True, scope_sid=scope_sid)
             res = self.manager.close_runs(
-                run_ids, closed_by="user", close_all_finished=close_all, parent_session_id=scope_sid
+                run_ids, closed_by="user", close_all_finished=close_all, parent_session_id=scope_sid,
+                candidate_runs=(snapshot["all_unclosed"] if snapshot is not None else None),
             )
-            all_unclosed = self.manager.list_runs(limit=500, include_closed=False)
+            if snapshot is None:
+                snapshot = self._scan_runs_snapshot(include_closed=True, scope_sid=scope_sid)
+            elif close_all:
+                closed_ids = set(res.get("closed_ids") or [])
+                snapshot["all_unclosed"] = [
+                    item for item in snapshot["all_unclosed"] if item.get("run_id") not in closed_ids
+                ]
+                for item in snapshot["all_disk"]:
+                    if item.get("run_id") in closed_ids:
+                        item["closed"] = True
+                        item["closed_at"] = res.get("closed_at")
+                        item["closed_by"] = res.get("closed_by")
+                snapshot["closed_24h"] = sum(
+                    1 for r in snapshot["all_disk"] if (r.get("closed") or r.get("closed_at"))
+                )
+            all_unclosed = snapshot["all_unclosed"]
             runs = (
                 [r for r in all_unclosed if self.manager._run_parent_session_id(r) == scope_sid][:40]
                 if scope_sid
                 else all_unclosed[:40]
             )
-            all_disk = self.manager.list_runs(limit=500, include_closed=True)
-            closed_24h = sum(1 for r in all_disk if (r.get("closed") or r.get("closed_at")))
+            all_disk = snapshot["all_disk"]
+            closed_24h = snapshot["closed_24h"]
             res.update(self._active_session_meta(all_unclosed, scope_sid=scope_sid))
             res["runs"] = runs
             res["groups"] = self.manager.group_summaries(runs)
