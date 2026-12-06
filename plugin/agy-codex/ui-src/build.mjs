@@ -20,13 +20,24 @@ for (const [entry, templateName, outputName] of [
   });
 
   const template = fs.readFileSync(path.join(here, templateName), "utf8");
-  const bundledHtml = template.replace(
+  let bundledHtml = template.replace(
     '<script type="module" src="./bundle.js"></script>',
     () => `<script type="module">
 ${result.outputFiles[0].text}
 </script>`,
   );
   if (bundledHtml === template) throw new Error(`Missing bundle placeholder in ${templateName}`);
+  if (templateName === "index.html") {
+    const css = fs.readFileSync(path.join(here, "styles.css"), "utf8");
+    const beforeCss = bundledHtml;
+    bundledHtml = bundledHtml.replace(
+      '<link rel="stylesheet" href="./styles.css" />',
+      () => `<style>
+${css}
+</style>`,
+    );
+    if (bundledHtml === beforeCss) throw new Error("Missing stylesheet placeholder in index.html");
+  }
 
   const bytes = Buffer.byteLength(bundledHtml, "utf8");
   if (entry === "progress.ts") {
