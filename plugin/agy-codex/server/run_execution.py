@@ -85,7 +85,11 @@ def _plugin_root() -> Path:
     return getattr(module, "PLUGIN_ROOT", Path(__file__).resolve().parent.parent) if module is not None else Path(__file__).resolve().parent.parent
 
 
-SERVER_VERSION = "1.8.0"
+def _server_version() -> str:
+    module = _mcp()
+    return str(getattr(module, "SERVER_VERSION", None) or runtime_broker.SERVER_VERSION)
+
+
 _LOG = logging.getLogger("mcp_server")
 
 import run_state as _run_state
@@ -118,7 +122,7 @@ class RunExecutionMixin:
             return dict(detail)
         return {
             "running_version": getattr(self.broker, "server_version", None),
-            "expected_version": SERVER_VERSION,
+            "expected_version": _server_version(),
         }
 
     def _broker_call(self, method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:

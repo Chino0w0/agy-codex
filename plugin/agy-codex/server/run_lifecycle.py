@@ -85,7 +85,6 @@ def _plugin_root() -> Path:
     return getattr(module, "PLUGIN_ROOT", Path(__file__).resolve().parent.parent) if module is not None else Path(__file__).resolve().parent.parent
 
 
-SERVER_VERSION = "1.8.0"
 _LOG = logging.getLogger("mcp_server")
 
 import run_state as _run_state

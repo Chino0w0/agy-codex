@@ -34,24 +34,28 @@ from codex_process import (
     probe_cli_capabilities,
 )
 from codex_git import build_exec_env, build_worker_env, find_git_bin
-import codex_run as _run
 
 subprocess = _SubprocessProxy()
 
 
 def _core_proxy(name):
-    fallback = getattr(_run, name)
     def proxy(*args, **kwargs):
         facade = _facade()
-        target = getattr(facade, name, fallback) if facade is not None else fallback
-        return target(*args, **kwargs)
+        if facade is None:
+            import codex_run as facade
+        return getattr(facade, name)(*args, **kwargs)
     return proxy
 
 get_codex_home = _core_proxy("get_codex_home")
 get_plugin_data_dir = _core_proxy("get_plugin_data_dir")
 sanitize_command_for_meta = _core_proxy("sanitize_command_for_meta")
 build_codex_command = _core_proxy("build_codex_command")
-DEFAULT_SCHEMA = _run.DEFAULT_SCHEMA
+_SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_SCHEMA = (
+    _SCRIPT_DIR / "handoff_schema.json"
+    if (_SCRIPT_DIR / "handoff_schema.json").is_file()
+    else _SCRIPT_DIR.parent / "resources" / "handoff_schema.json"
+)
 
 
 @_facade_compatible("_check_image_path_syntax")

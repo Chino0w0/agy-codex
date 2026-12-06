@@ -16,6 +16,7 @@ import stat
 import unicodedata
 import subprocess as _stdlib_subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -31,22 +32,21 @@ from codex_process import (
     find_git_bin as _process_find_git_bin,
     terminate_process_tree,
 )
-import codex_run as _run
 
 subprocess = _SubprocessProxy()
 
 
 def _core_proxy(name):
-    fallback = getattr(_run, name)
     def proxy(*args, **kwargs):
         facade = _facade()
-        target = getattr(facade, name, fallback) if facade is not None else fallback
-        return target(*args, **kwargs)
+        if facade is None:
+            import codex_run as facade
+        return getattr(facade, name)(*args, **kwargs)
     return proxy
 
 get_codex_home = _core_proxy("get_codex_home")
 get_plugin_data_dir = _core_proxy("get_plugin_data_dir")
-DEFAULT_WORKTREE_ROOT = _run.DEFAULT_WORKTREE_ROOT
+DEFAULT_WORKTREE_ROOT = Path(tempfile.gettempdir()) / "agy-codex-worktrees"
 
 
 def _doctor_proxy(name):

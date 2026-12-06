@@ -101,6 +101,16 @@ def _scope_lock(data_dir: Path) -> Iterator[None]:
         fd = os.open(lock_path, flags, 0o600)
         locked = False
         try:
+            post_lstat = lock_path.lstat()
+            fd_stat = os.fstat(fd)
+            is_reparse = bool(getattr(post_lstat, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            if (
+                stat.S_ISLNK(post_lstat.st_mode)
+                or is_reparse
+                or not stat.S_ISREG(fd_stat.st_mode)
+                or not os.path.samestat(post_lstat, fd_stat)
+            ):
+                raise OSError("refusing linked scope lock")
             if os.name == "nt":
                 import msvcrt
 
