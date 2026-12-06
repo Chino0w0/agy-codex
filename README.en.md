@@ -6,7 +6,7 @@
 
 **Let Antigravity (Neon) orchestrate GPT and other models in your local Codex CLI (v1.8.0)**
 
-[简体中文](README.md) | [English](README.en.md) | [Changelog](CHANGELOG.md) | [Agent Install Guide](docs/INSTALL_AGENT.md)
+[简体中文](README.md) | [English](README.en.md) | [Changelog](CHANGELOG.md) | [Architecture Guide](docs/ARCHITECTURE.md) | [Agent Install Guide](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
@@ -63,18 +63,19 @@ flowchart LR
 
 ## Architecture & Module Map
 
-Agy Codex runs on a zero-dependency Python 3.11+ standard-library backend and a single-file esbuild workbench UI with clear single-responsibility modules:
+Agy Codex runs on a zero-dependency Python 3.11+ standard-library backend and a single-file esbuild workbench UI organized into single-responsibility modules (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full "where to edit X" developer guide):
 
-| Layer | Module Path | Responsibility |
+| Layer | Directory / Modules | Responsibility |
 | :--- | :--- | :--- |
-| **Lifecycle Hooks** | `plugin/agy-codex/server/routing_hook.py` | Handles `SessionStart`, `PreToolUse`, and `PreInvocation` routing, readiness checks, and `sidecar_ready` hints |
-| **Conversation Scope** | `plugin/agy-codex/server/codex_scope.py` | Atomic `active-scope.json` persistence and loopback-only `ConversationService` title resolution with TTL cache |
-| **Runtime Broker** | `plugin/agy-codex/server/runtime_broker.py` + `codex_app_server_client.py` | OS-ACL local IPC daemon managing `codex app-server --stdio` pools, live steering, pending questions, and ephemeral/persistent threads |
-| **Broker Telemetry** | `plugin/agy-codex/server/codex_broker_telemetry.py` | Protocol normalization for shell, MCP tool calls, file changes, commentary, thinking phases, and camel/snake token usage |
-| **MCP Orchestration** | `plugin/agy-codex/server/mcp_server.py` + `codex_run.py` + `codex_recovery.py` | Serves the 10 compact model-visible tools and app-only workbench tools, worktree isolation, attention summaries, and read-only diff previews |
-| **Handoff, Catalog & OAuth** | `codex_handoff.py` / `codex_briefs.py` / `codex_catalog.py` / `codex_oauth.py` | Strict handoff decoding and secret redaction, concise text briefs, model/preset allowlist resolution, and isolated private OAuth |
-| **Stats, Probe & Updater** | `codex_telemetry.py` / `codex_probe.py` / `codex_updater.py` | Ledger metrics, 24h TTL cleanup, model connectivity probes, CLI onboarding/doctor, and GitHub self-updater |
-| **Sidecar & UI Views** | `sidecar_server.py` + `ui-src/views/` (`fleet.ts` / `handoff_cards.ts` / `monitor.ts` / `trace.ts` / `history.ts` / `stats.ts` / `models.ts`) | Authenticated loopback Sidecar HTTP server and responsive 4-tab UI bundled to `assets/app.html` |
+| **Host Routing & Scope** | `server/routing_hook.py`, `codex_scope.py` | Handles `SessionStart`, `PreToolUse`, and `PreInvocation` routing, `sidecar_ready` hints, and loopback `ConversationService` title sync |
+| **MCP Orchestration & State** | `server/mcp_server.py`, `mcp_schemas.py`, `run_state.py`, `run_execution.py`, `run_lifecycle.py`, `codex_briefs.py` | Exposes strictly 10 model-visible tools plus app-only workbench tools, managing state, Broker/CLI execution, lifecycle mutations, and read-only diff previews |
+| **Runtime Broker** | `server/runtime_broker.py`, `broker_storage.py`, `broker_ipc.py`, `codex_app_server_client.py`, `codex_broker_telemetry.py` | OS-ACL local IPC daemon managing `codex app-server --stdio` pools, live steering, pending questions, ephemeral threads, and normalized telemetry |
+| **CLI, Process, Git & Doctor** | `server/codex_run.py`, `codex_process.py`, `codex_git.py`, `codex_doctor.py` | Command construction, verified process-tree management (Windows silent spawns), Git worktree isolation, image validation, and `doctor` diagnostics |
+| **Catalog, Config & Storage** | `server/codex_catalog.py`, `codex_storage.py`, `codex_workbench_config.py`, `codex_oauth.py` | Model discovery, isolated allowlist presets, receipt-backed private `CODEX_HOME` locks, and isolated private OAuth login |
+| **Handoff, Recovery & Stats** | `server/codex_handoff.py`, `codex_recovery.py`, `codex_telemetry.py`, `codex_local_sessions.py`, `codex_retention.py`, `codex_probe.py`, `codex_updater.py` | Strict handoff decoding and redaction, persistence policy, SQLite/rollout scanning, ledger metrics, 24h TTL cleanup, probes, and GitHub self-updater |
+| **Sidecar HTTP & UI** | `server/sidecar_server.py` + `ui-src/` (`styles.css`, `transport.ts`, `popover.ts`, `controllers/`, `views/`) | Authenticated loopback Sidecar HTTP server and responsive 4-tab UI bundled inline into `assets/app.html` |
+
+Per-directory developer & AI guides: [docs/README.md](docs/README.md) | [plugin/agy-codex/README.md](plugin/agy-codex/README.md) | [server/README.md](plugin/agy-codex/server/README.md) | [ui-src/README.md](plugin/agy-codex/ui-src/README.md) | [tests/README.md](tests/README.md) | [profiles/README.md](profiles/README.md)
 
 ---
 

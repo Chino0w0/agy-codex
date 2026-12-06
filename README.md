@@ -6,7 +6,7 @@
 
 **让 Antigravity（Neon）来指挥本机 Codex CLI 中的 GPT 等模型协同开发（v1.8.0）**
 
-[简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
+[简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [架构与目录导航](docs/ARCHITECTURE.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
@@ -63,18 +63,19 @@ flowchart LR
 
 ## 项目架构与模块职责
 
-插件采用纯 Python 3.11+ 标准库后端与 esbuild 打包的单文件前端工作台，按职责清晰分层：
+插件采用纯 Python 3.11+ 标准库后端与 esbuild 打包的单文件前端工作台，按单一职责清晰分层（完整“改什么去哪里”速查与目录导航见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）：
 
-| 层次 | 模块路径 | 核心职责 |
+| 层次 | 目录 / 模块 | 核心职责 |
 | :--- | :--- | :--- |
-| **生命周期钩子** | `plugin/agy-codex/server/routing_hook.py` | 处理 `SessionStart` / `PreToolUse` / `PreInvocation`，负责默认路由接管、就绪检测与 `sidecar_ready` 提示 |
-| **会话作用域同步** | `plugin/agy-codex/server/codex_scope.py` | 原子维护 `active-scope.json` 与本机 loopback `ConversationService` 真实会话标题缓存 |
-| **常驻运行时 Broker** | `plugin/agy-codex/server/runtime_broker.py` + `codex_app_server_client.py` | OS-ACL 本机 IPC 常驻管理 `codex app-server --stdio` 进程池、盘中插话、盘中提问与临时/持久线程 |
-| **Broker 遥测归一化** | `plugin/agy-codex/server/codex_broker_telemetry.py` | 统一归一化命令、MCP 工具调用、文件变更、解说、思考阶段与双格式 Token/上下文用量事件 |
-| **MCP 编排与状态机** | `plugin/agy-codex/server/mcp_server.py` + `codex_run.py` + `codex_recovery.py` | 暴露 10 个精简模型工具与 app-only 管理工具，编排 Worktree、持久化策略、跨会话提醒与只读 Diff 预览 |
-| **交接、目录与鉴权** | `codex_handoff.py` / `codex_briefs.py` / `codex_catalog.py` / `codex_oauth.py` | 严格交接解码与凭据脱敏、精简文本简报、模型/预设白名单解析及隔离私有 OAuth 登录 |
-| **统计、自检与更新** | `codex_telemetry.py` / `codex_probe.py` / `codex_updater.py` | 账本统计、24h 自动销毁留存、连通性探测、CLI 体检安装与 GitHub 在线自更新 |
-| **Sidecar HTTP 与前端** | `sidecar_server.py` + `ui-src/views/`（`fleet.ts` / `handoff_cards.ts` / `monitor.ts` / `trace.ts` / `history.ts` / `stats.ts` / `models.ts`） | 带会话令牌与 Origin 校验的本机工作台服务，及编译为单文件 `assets/app.html` 的四标签响应式 UI |
+| **宿主路由与作用域** | `server/routing_hook.py`、`codex_scope.py` | 处理 `SessionStart` / `PreToolUse` / `PreInvocation` 路由接管、`sidecar_ready` 提示与回环真实会话标题同步 |
+| **MCP 编排与状态机** | `server/mcp_server.py`、`mcp_schemas.py`、`run_state.py`、`run_execution.py`、`run_lifecycle.py`、`codex_briefs.py` | 严格暴露 10 个模型工具与 app-only 管理工具，编排状态模型、Broker/CLI 执行流、生命周期与只读 Diff 预览 |
+| **常驻运行时 Broker** | `server/runtime_broker.py`、`broker_storage.py`、`broker_ipc.py`、`codex_app_server_client.py`、`codex_broker_telemetry.py` | OS-ACL 本机 IPC 常驻管理 `codex app-server --stdio` 进程池、盘中插话/提问、临时无痕线程与全量步骤/Token 归一化 |
+| **CLI、进程、Git 与体检** | `server/codex_run.py`、`codex_process.py`、`codex_git.py`、`codex_doctor.py` | 命令拼装、跨平台进程树管理（Windows 无黑窗）、Git Worktree 隔离、图片安全校验与 `doctor` 体检 |
+| **目录、配置与私有存储** | `server/codex_catalog.py`、`codex_storage.py`、`codex_workbench_config.py`、`codex_oauth.py` | 模型发现、隔离白名单预设、数据目录与私有 `CODEX_HOME` 回执锁、隔离私有 OAuth 登录 |
+| **交接、恢复、统计与留存** | `server/codex_handoff.py`、`codex_recovery.py`、`codex_telemetry.py`、`codex_local_sessions.py`、`codex_retention.py`、`codex_probe.py`、`codex_updater.py` | 严格 Handoff 解码与脱敏、持久化策略、SQLite/Rollout 扫描、账本统计、24h 自动销毁、连通性探针与 GitHub 更新 |
+| **Sidecar HTTP 与前端** | `server/sidecar_server.py` + `ui-src/`（`styles.css`、`transport.ts`、`popover.ts`、`controllers/`、`views/`） | 带会话令牌与 Origin 校验的本机工作台服务，以及编译内联为单文件 `assets/app.html` 的四标签响应式 UI |
+
+各子目录均提供面向开发者与 AI 的独立导航指南：[docs/README.md](docs/README.md) | [plugin/agy-codex/README.md](plugin/agy-codex/README.md) | [server/README.md](plugin/agy-codex/server/README.md) | [ui-src/README.md](plugin/agy-codex/ui-src/README.md) | [tests/README.md](tests/README.md) | [profiles/README.md](profiles/README.md)
 
 ---
 
