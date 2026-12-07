@@ -1414,6 +1414,21 @@
       gap: 6px;
     }
 
+    .rail-live-status {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 3px 6px;
+      margin-left: -6px;
+      color: var(--color-text-secondary, light-dark(#505965, #8b949e));
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+
+    .rail-live-status .status-dot {
+      flex-shrink: 0;
+    }
+
     .group {
       display: flex;
       flex-direction: column;

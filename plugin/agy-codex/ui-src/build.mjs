@@ -5,11 +5,60 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const checkOnly = process.argv.includes("--check");
+// The bundle is a browser ESM, not a Node program. Keep implicit host names explicit.
+const globals = new Set(`
+  AbortController Array ArrayBuffer BigInt Boolean CSS Date Element Error Event EventTarget HTMLButtonElement
+  HTMLElement HTMLInputElement IntersectionObserver Intl JSON Map Math MutationObserver Number Object Promise RangeError
+  RegExp ResizeObserver Set String Symbol TextDecoder TextEncoder TypeError URL URLSearchParams
+  Uint8Array WeakMap WeakSet atob btoa cancelAnimationFrame clearInterval clearTimeout console crypto
+  decodeURIComponent document encodeURIComponent fetch getComputedStyle globalThis history isNaN
+  location matchMedia navigator parseFloat parseInt performance queueMicrotask requestAnimationFrame
+  sessionStorage setInterval setTimeout structuredClone undefined window NaN Infinity
+`.trim().split(/\s+/));
+const keywords = new Set(`
+  break case catch class const continue debugger default delete do else enum export extends false
+  finally for function if import in instanceof new null return super switch this throw true try
+  typeof var void while with
+`.trim().split(/\s+/));
+const identifiers = /[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*/gu;
+
+async function checkUndeclaredSymbols(entry) {
+  const result = await esbuild.build({
+    entryPoints: [path.join(here, entry)],
+    bundle: true,
+    treeShaking: false,
+    minifyIdentifiers: true,
+    minifySyntax: false,
+    minifyWhitespace: false,
+    charset: "utf8",
+    format: "esm",
+    target: ["es2020"],
+    external: ["@modelcontextprotocol/ext-apps", "zod"],
+    write: false,
+  });
+  const code = result.outputFiles[0].text;
+  // The first parse resolves imports and declarations without renaming free names.
+  // Over-collect words here; the second parse's define pass
+  // tags free references only, skipping bound names, member keys, comments, strings,
+  // template text and regexes while still handling template substitutions.
+  let marker = "__agy_ui_free_identifier__";
+  while (code.includes(marker)) marker += "_";
+  const define = Object.fromEntries([...new Set(code.match(identifiers) ?? [])]
+    .filter((name) => !globals.has(name) && !keywords.has(name))
+    .map((name) => [name, `${marker}.${name}`]));
+  const checked = await esbuild.transform(code, {
+    loader: "js", format: "esm", target: "es2020", charset: "utf8", define,
+  });
+  const marked = new RegExp(`${marker}\\.([$_\\p{ID_Start}][$\\u200c\\u200d\\p{ID_Continue}]*)`, "gu");
+  const missing = [...new Set(Array.from(checked.code.matchAll(marked), (match) => match[1]))].sort();
+  if (missing.length) throw new Error(`Undeclared UI symbols in ${entry}: ${missing.join(", ")}`);
+}
 
 for (const [entry, templateName, outputName] of [
   ["main.ts", "index.html", "app.html"],
   ["progress.ts", "progress.html", "progress.html"],
 ]) {
+  await checkUndeclaredSymbols(entry);
   const result = await esbuild.build({
     entryPoints: [path.join(here, entry)],
     bundle: true,

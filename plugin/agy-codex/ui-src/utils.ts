@@ -276,13 +276,17 @@ export function shortFileName(filePath: string, cwd: string): string {
   return normFile;
 }
 
+export function isCommandInProgress(cmd: CommandEvent): boolean {
+  return cmd.status === "in_progress" || cmd.status === "inProgress" || cmd.exit_code === null;
+}
+
 export function classifyCommand(cmdEv: CommandEvent): ClassifiedCmd {
   const raw = (cmdEv.display_command || cmdEv.command || "").trim();
   const failed = typeof cmdEv.exit_code === "number" && cmdEv.exit_code !== 0;
   if (failed) {
     return { semantic: "exec", label: `Command failed (${raw})`, isProseLabel: true };
   }
-  if (cmdEv.status === "in_progress" || cmdEv.exit_code === null) {
+  if (isCommandInProgress(cmdEv)) {
     return { semantic: "exec", label: raw, isProseLabel: false };
   }
 
@@ -363,7 +367,7 @@ export function summarizeGroup(
   for (const ev of events) {
     if (ev.kind === "command") {
       const cmdEv = ev as CommandEvent;
-      if (cmdEv.status === "in_progress" || cmdEv.exit_code === null) hasRunning = true;
+      if (isCommandInProgress(cmdEv)) hasRunning = true;
       else if (typeof cmdEv.exit_code === "number" && cmdEv.exit_code !== 0) failures += 1;
 
       const cls = classifyCommand(cmdEv);

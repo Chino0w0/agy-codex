@@ -1,5 +1,6 @@
 // Plugin update checks, status polling, update actions, and update rendering.
 import { isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderUpdateCard, updateBlockReason, updateComparisonWarning } from "../views/models";
+import { escapeHtml } from "../utils";
 import { UI_VERSION } from "../version";
 import type { UpdateCheckPayload, UpdateStatusPayload } from "../types";
 

@@ -35,6 +35,121 @@ class TestMcpLifecycle(McpServerTestBase):
         self.assertFalse(merged["can_steer_live"])
         self.assertIsNone(merged["active_turn_id"])
 
+    def test_execute_broker_counts_commands_only_after_completion(self) -> None:
+        state = mcp_server.RunState(
+            run_id="broker-command-lifecycle", cwd=str(self.workdir), mode="read-only", config_mode="isolated",
+            model=None, provider=None, effort=None, preset=None, prompt="Check command status",
+            backend="broker", raw=True,
+        )
+        started = {"kind": "command", "item_id": "c1", "command": "echo hello", "status": "inProgress"}
+        completed = {**started, "status": "completed", "exit_code": 0, "output": "hello"}
+        running_view = {"status": "running", "completed_commands": 0,
+                        "telemetry": {"activity_events": [started]}}
+        finished_view = {"status": "done", "finished_at": time.time(), "completed_commands": 1,
+                         "telemetry": {"activity_events": [started, completed]}}
+        replay_view = {**running_view, "telemetry": {"activity_events": [{**started, "status": " RUnNiNg "}]}}
+        outcomes = mock.Mock(wraps=state.record_command_outcome)
+
+        def poll():
+            self.assertEqual(state.completed_commands, 0)
+            outcomes.assert_not_called()
+            rows = self.manager._read_persisted_events(state.run_id)
+            self.assertEqual([(ev["kind"], ev["status"], ev["exit_code"]) for ev in rows],
+                             [("command", "in_progress", None)])
+            return next(updates)
+
+        updates = iter([replay_view, finished_view])
+        with (
+            mock.patch("run_execution.build_secret_free_app_server_config", return_value=("", {}, "policy")),
+            mock.patch("run_execution.write_private_app_server_config"),
+            mock.patch.object(mcp_server.codex_catalog, "_read_private_home_receipt"),
+            mock.patch.object(mcp_server.codex_catalog, "_workbench_config_lock", return_value=nullcontext()),
+            mock.patch.object(codex_run, "build_worker_env", return_value={}),
+            mock.patch.object(codex_run, "probe_cli_capabilities", return_value={}),
+            mock.patch.object(self.manager._broker_stop, "wait", return_value=False),
+            mock.patch.object(state, "record_command_outcome", outcomes),
+            mock.patch.object(self.manager, "_record_group_session"),
+            mock.patch.object(self.manager, "_append_ledger"),
+            mock.patch.object(self.manager, "_broker_call", side_effect=lambda method, *a, **kw: (
+                running_view if method == "start_managed_turn" else poll()
+            )) as broker_call,
+        ):
+            self.manager._execute_broker(state, str(self.fake_bin), {}, self.codex_home, None, None, None, None)
+
+        self.assertEqual([call.args[0] for call in broker_call.call_args_list],
+                         ["start_managed_turn", "get_run", "get_run"])
+        self.assertEqual(state.completed_commands, 1)
+        outcomes.assert_called_once_with("echo hello", 0, "hello")
+        rows = self.manager._read_persisted_events(state.run_id)
+        self.assertEqual([row["status"] for row in rows], ["in_progress", "completed"])
+
+    def test_persisted_broker_events_backfill_without_advancing_disk_cursor(self) -> None:
+        run_id = "broker-cross-process-events"
+        state = mcp_server.RunState(
+            run_id=run_id, cwd=str(self.workdir), mode="read-only", config_mode="isolated",
+            model=None, provider=None, effort=None, preset=None, prompt="Check live events", backend="broker",
+            owner_pid=self.manager.owner_pid, owner_process_create_time=self.manager.owner_process_create_time,
+            owner_instance_id=self.manager.owner_instance_id,
+        )
+        self.manager._persist_state(state, force=True)
+        command = {"kind": "command", "item_id": "c1", "status": "inProgress", "command": "echo hello",
+                   "ts": state.started_at + 1}
+        file_change = {"kind": "file_change", "item_id": "f1", "status": "completed",
+                       "changes": [{"kind": "modify", "path": "src/app.py"}], "ts": state.started_at + 2}
+        commentary = {"kind": "commentary", "text": "Checking sk-regression-secret-123", "ts": state.started_at + 3}
+        view = {"status": "running", "thread_id": "broker-thread", "turn_id": "broker-turn",
+                "in_flight_command": "echo hello", "telemetry": {"activity_events": [command, file_change, commentary]}}
+        broker = mock.Mock()
+        broker.get_run.return_value = view
+        sidecar = mcp_server.RunManager(data_dir=self.data_dir, codex_home=self.codex_home, broker=broker)
+        self.addCleanup(sidecar.shutdown)
+
+        def poll(since_seq):
+            broker.reset_mock()
+            result = sidecar.get_run_events(run_id, since_seq=since_seq)
+            self.assertEqual(broker.mock_calls, [mock.call.get_run(run_id)])
+            return result
+
+        self.assertNotIn(run_id, sidecar._runs)
+        self.assertFalse(self.manager._events_path(run_id).exists())
+        first = poll(0)
+        self.assertEqual(first["latest_seq"], 0)
+        self.assertEqual(first["active_turn_id"], "broker-turn")
+        self.assertEqual([event["kind"] for event in first["events"]], ["command", "file_change", "commentary"])
+        self.assertEqual([event["seq"] for event in first["events"]], [1, 2, 3])
+        self.assertEqual(first["events"][0]["status"], "in_progress")
+        self.assertEqual(first["events"][1]["changes"], file_change["changes"])
+        anonymous_id = first["events"][2]["item_id"]
+        self.assertTrue(anonymous_id)
+        self.assertNotIn("sk-regression-secret-123", first["events"][2]["text"])
+        self.assertEqual(poll(0)["events"][2]["item_id"], anonymous_id)
+
+        # The journal can be ahead of state.json, and the broker can still retain its old start.
+        completed = {**command, "status": "completed", "exit_code": 0, "output": "hello"}
+        self.manager._append_event(state, completed.copy())
+        caught_up = poll(0)
+        self.assertEqual(caught_up["latest_seq"], 1)
+        self.assertEqual([(ev["item_id"], ev.get("status")) for ev in caught_up["events"]],
+                         [("c1", "completed"), ("f1", "completed"), (anonymous_id, None)])
+        view["telemetry"]["activity_events"] = [file_change, commentary]
+        incremental = poll(caught_up["latest_seq"])
+        self.assertEqual([ev["item_id"] for ev in incremental["events"]], ["f1", anonymous_id])
+        # The worker's projection supplies the same IDs when the remaining events are persisted.
+        for event in self.manager._broker_activity_events(view, started_at=state.started_at):
+            if event["kind"] != "command":
+                self.manager._append_event(state, event)
+        reconciled = poll(incremental["latest_seq"])
+        self.assertEqual(reconciled["latest_seq"], 3)
+        self.assertEqual([ev["item_id"] for ev in reconciled["events"]], ["f1", anonymous_id])
+        self.assertEqual(poll(3)["events"], [])
+
+        # Legacy brokers may only supply the command list, whose rows can omit kind.
+        view["telemetry"] = {"command_events": [{"item_id": "c2", "command": "echo next", "status": "running"}]}
+        legacy = poll(3)
+        self.assertEqual(legacy["latest_seq"], 3)
+        self.assertEqual([(ev["seq"], ev["kind"], ev["item_id"], ev["status"]) for ev in legacy["events"]],
+                         [(4, "command", "c2", "in_progress")])
+
     def test_control_journal_cache_hits_and_invalidates_on_change_or_delete(self) -> None:
         gid = "20261206-journal-cache"
         journal_path = self.data_dir / "broker-control" / f"{gid}.json"

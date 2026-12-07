@@ -193,8 +193,8 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         except (OSError, RuntimeError):
             self._resolved_runs_dir = self.runs_dir
 
-    def _summary_recovery(self, data, **kwargs):
-        self._broker_merge(data)
+    def _summary_recovery(self, data, *, broker_view=None, **kwargs):
+        self._broker_merge(data, view=broker_view)
         restore = {key: data[key] for key in ("can_steer_live", "next_action") if key in data}
         self._with_recovery(data, **kwargs)
         if data.get("backend") == "broker" and data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:

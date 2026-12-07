@@ -96,6 +96,16 @@ class CodexBrokerTelemetryTests(unittest.TestCase):
         )
         self.assertIsNone(zero_window["model_context_window"])
 
+    def test_started_in_progress_status_is_normalized(self) -> None:
+        for kind in ("commandExecution", "mcpToolCall", "fileChange"):
+            for status in ("inProgress", "running", "completed"):
+                with self.subTest(kind=kind, status=status):
+                    event = codex_broker_telemetry.normalize_broker_item_event(
+                        "item/started", {"id": "start", "type": kind, "status": status, "exitCode": 0}, ts=1.0,
+                    )["event"]
+                    self.assertEqual(event["status"], "in_progress")
+                    self.assertIsNone(event.get("exit_code"))
+
     def test_normalize_broker_item_event_covers_command_mcp_file_commentary_reasoning(self) -> None:
         cmd_start = codex_broker_telemetry.normalize_broker_item_event(
             "item/started",

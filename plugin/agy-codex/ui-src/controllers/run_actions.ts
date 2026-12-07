@@ -1,7 +1,8 @@
 // Run lifecycle, steering, follow-up, and retry actions.
-import { groupHead, MAX_RUN_IMAGES } from "../utils";
-import type { CloseRunPayload, RetryRunPayload, RunSnapshot, SendFollowupPayload, SteerRunReceipt } from "../types";
-import type { FollowupDraft, TransitionFeedback } from "../views/trace";
+import { createClientRequestId, getRunShortTitle, groupHead, groupRunning, MAX_RUN_IMAGES, runThreadId } from "../utils";
+import type { CloseRunPayload, RetryRunPayload, RunSnapshot, SendFollowupPayload, SteerRunReceipt, ThreadGroupSummary } from "../types";
+import { visibleHistorySessions } from "../views/history";
+import { canFollowup, canRetry, type FollowupDraft, type TransitionFeedback } from "../views/trace";
 
 export interface RunActionsContext { [key: string]: any; }
 
@@ -97,7 +98,7 @@ export function createRunActionsController(ctx: RunActionsContext) {
       if (run?.run_id) {
         ctx.monitorRunMutationSeq++;
         ctx.revealMonitorRunScope(run);
-        ctx.panelRuns = [run, ...panelRuns.filter((r) => r.run_id !== run.run_id)];
+        ctx.panelRuns = [run, ...ctx.panelRuns.filter((r) => r.run_id !== run.run_id)];
         ctx.activeRunsCount = ctx.panelRuns.filter((r) => r.status === "running").length;
         await ctx.selectRun(run.run_id);
         ctx.showToast(`已将「${getRunShortTitle(run)}」恢复到活跃监控标签栏`);
@@ -144,7 +145,7 @@ export function createRunActionsController(ctx: RunActionsContext) {
         ctx.panelRuns = ctx.panelRuns.filter((run) => !removed.has(run.run_id));
         if (ctx.activeRunId && removed.has(ctx.activeRunId)) ctx.resetMonitorSelection(null, null);
         if (ctx.historyPayload) {
-          ctx.historyPayload = { ...historyPayload, sessions: ctx.historyPayload.sessions.map((session) => ({
+          ctx.historyPayload = { ...ctx.historyPayload, sessions: ctx.historyPayload.sessions.map((session) => ({
             ...session, runs: session.runs.filter((run) => !removed.has(run.run_id)),
           })), total_runs: Math.max(0, ctx.historyPayload.total_runs - removed.size) };
         }

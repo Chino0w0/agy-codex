@@ -12,6 +12,7 @@ import {
   getRunRole,
   groupHead,
   groupRunning,
+  isCommandInProgress,
   MAX_RUN_IMAGES,
   renderImagePathChips,
   runThreadId,
@@ -86,7 +87,7 @@ export function renderStepEvent(
     const cmdEv = ev as CommandEvent;
     const id = cmdEv.item_id || `cmd_${idx}`;
     const expanded = expandedCmdIds.has(id);
-    const isRunning = cmdEv.status === "in_progress" || cmdEv.exit_code === null;
+    const isRunning = isCommandInProgress(cmdEv);
     const isFailed = typeof cmdEv.exit_code === "number" && cmdEv.exit_code !== 0;
     const cls = classifyCommand(cmdEv);
 
@@ -359,9 +360,11 @@ export function renderMetricStrip(run: RunSnapshot, group?: ThreadGroupSummary |
   const tokenTip = [usageParts,
     groupTokens != null && `本轮 ${compact(tokens)} / 整组累计 ${compact(groupTokens)}`].filter(Boolean).join(" | ");
   const elapsed = run.duration_sec ?? run.total_duration_sec ?? run.elapsed_sec;
-  const started = run.started_at && run.started_at > 0 ? run.started_at : Date.now() / 1000 - (elapsed ?? 0);
+  const hasStartedAt = typeof run.started_at === "number" && run.started_at > 0;
+  const started = hasStartedAt ? run.started_at! : Date.now() / 1000 - (elapsed ?? 0);
   const running = run.status === "running";
-  const current = running ? Math.max(0, Date.now() / 1000 - started) : elapsed;
+  // Keep running template markup stable across 1s ticks when started_at is anchored; paintLiveTimers() fills live text synchronously before paint.
+  const current = running ? (hasStartedAt ? 0 : Math.max(0, Date.now() / 1000 - started)) : elapsed;
   const cumulative = multi ? group?.total_duration_sec : null;
   return `<div class="metric-strip${flat ? " is-flat" : ""} tabular-nums" aria-label="运行指标">
     <div class="metric-cell"><span>上下文占用</span><strong>${pct == null ? "--" : `${pct}%`}</strong>
@@ -655,51 +658,65 @@ function buildTraceParts(
     }
   }
 
-  const stepCount = events.filter((e) => e.kind !== "session" && e.kind !== "turn_done").length;
-  const railHeading =
-    run.status === "running"
-      ? `执行中 ${formatDuration(elapsedSec)} | ${stepCount} 个步骤`
-      : `用时 ${formatDuration(elapsedSec)} | ${stepCount} 个执行步骤`;
+  const stepCount = events.filter((ev) => ev.kind !== "session" && ev.kind !== "turn_done").length;
+  const nowSec = Date.now() / 1000;
+  const hasStartedAt = typeof run.started_at === "number" && run.started_at > 0;
+  const started = hasStartedAt ? run.started_at! : nowSec - elapsedSec;
+  // Keep running tabActivity markup stable when started_at is known so sub-slot caching avoids redundant #timeline-box replacements; paintLiveTimers() stamps exact elapsed synchronously.
+  const liveElapsedSeed = hasStartedAt ? 0 : Math.max(0, nowSec - started);
+  const railHeading = run.status === "running"
+    ? `执行中 <span id="trace-rail-elapsed" data-started-at="${started}">${escapeHtml(formatDuration(liveElapsedSeed))}</span> | ${stepCount} 个步骤`
+    : escapeHtml(`用时 ${formatDuration(elapsedSec)} | ${stepCount} 个执行步骤`);
 
-  const railContentHtml =
-    blocks.length === 0
-      ? `<div class="empty-hint">${
-          run.status === "running"
-              ? run.live_phase === "starting"
-                ? "正在启动 Codex 运行时..."
-                : run.live_phase === "thinking"
-                  ? `模型推理中（已运行 ${formatDuration(elapsedSec)}）`
-                  : run.live_phase === "running_command" && run.in_flight_command
-                    ? `正在执行: ${run.in_flight_command}`
-                    : "正在等待 Codex 输出..."
-              : run.error
-                ? escapeHtml(run.error)
-                : "暂无中间步骤记录。"
-        }</div>`
-      : blocks
-          .map((blk, bIdx) => {
-            if (blk.type === "commentary") {
-              return `<div class="commentary prose-inline-code">${formatInlineMarkdown(blk.text)}</div>`;
-            }
-            const { icon, title, hasRunning } = summarizeGroup(blk.events);
-            const isLastGroup = bIdx === lastGroupIdx;
-            const defaultOpen = hasRunning || isLastGroup || blk.events.length <= 4;
-            const isOpen = timelineMatches && st.groupOpenOverrides.has(blk.id)
-              ? st.groupOpenOverrides.get(blk.id)!
-              : defaultOpen;
-            const innerHtml = isOpen
-              ? `<div class="group-rail">${blk.events
-                  .map((ev, eIdx) => renderStepEvent(ev, eIdx, run.cwd || ".", expandedCmdIds))
-                  .join("")}</div>`
-              : "";
-            return `<div class="group">
-              <button type="button" class="group-header" data-toggle-group="${escapeHtml(blk.id)}" data-current-open="${isOpen ? "1" : "0"}">
-                ${icon}<span class="group-header-label">${escapeHtml(title)}</span>${isOpen ? ICONS.chevronDown : ICONS.chevron}
-              </button>
-              ${innerHtml}
-            </div>`;
-          })
-          .join("");
+  let lastCommand: CommandEvent | undefined;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.kind === "command") {
+      lastCommand = event as CommandEvent;
+      break;
+    }
+  }
+  let lastCommandVisible = false;
+  const stepGroupsHtml = blocks.map((blk, bIdx) => {
+    if (blk.type === "commentary") {
+      return `<div class="commentary prose-inline-code">${formatInlineMarkdown(blk.text)}</div>`;
+    }
+    const { icon, title, hasRunning } = summarizeGroup(blk.events);
+    const defaultOpen = hasRunning || bIdx === lastGroupIdx || blk.events.length <= 4;
+    const isOpen = timelineMatches && st.groupOpenOverrides.has(blk.id)
+      ? st.groupOpenOverrides.get(blk.id)!
+      : defaultOpen;
+    if (isOpen && lastCommand && blk.events.includes(lastCommand)) lastCommandVisible = true;
+    const innerHtml = isOpen
+      ? `<div class="group-rail">${blk.events
+          .map((ev, eIdx) => renderStepEvent(ev, eIdx, run.cwd || ".", expandedCmdIds))
+          .join("")}</div>`
+      : "";
+    return `<div class="group">
+      <button type="button" class="group-header" data-toggle-group="${escapeHtml(blk.id)}" data-current-open="${isOpen ? "1" : "0"}">
+        ${icon}<span class="group-header-label">${escapeHtml(title)}</span>${isOpen ? ICONS.chevronDown : ICONS.chevron}
+      </button>
+      ${innerHtml}
+    </div>`;
+  }).join("");
+
+  let liveStatusHtml = "";
+  if (run.status === "running") {
+    const inFlight = run.in_flight_command;
+    const commandVisible = lastCommandVisible && lastCommand && isCommandInProgress(lastCommand) &&
+      (lastCommand.command === inFlight || lastCommand.display_command === inFlight);
+    const phaseElapsed = `<span id="trace-phase-elapsed" data-started-at="${started}">${escapeHtml(formatDuration(liveElapsedSeed))}</span>`;
+    const phaseText = inFlight ? `正在执行: <code>${escapeHtml(inFlight)}</code>`
+      : blocks.length > 0 ? `模型推理与整理中（已运行 ${phaseElapsed}）`
+        : run.live_phase === "starting" ? "正在启动 Codex 运行时..."
+          : `模型推理中（已运行 ${phaseElapsed}）`;
+    if (!inFlight || !commandVisible) {
+      liveStatusHtml = `<div class="rail-live-status${inFlight ? " is-cmd" : ""}"><span class="status-dot is-running" aria-hidden="true"></span><span>${phaseText}</span></div>`;
+    }
+  }
+  const railContentHtml = blocks.length > 0 || run.status === "running"
+    ? stepGroupsHtml + liveStatusHtml
+    : `<div class="empty-hint">${run.error ? escapeHtml(run.error) : "暂无中间步骤记录。"}</div>`;
 
   const execRailHtml =
     timelineLoading
@@ -708,7 +725,7 @@ function buildTraceParts(
       ? `<div class="exec-rail">
           <button type="button" class="rail-toggle-btn" data-toggle-trace="${escapeHtml(run.run_id)}">
             ${traceOpen ? ICONS.chevronDown : ICONS.chevron}
-            <span>${escapeHtml(railHeading)}</span>
+            <span>${railHeading}</span>
           </button>
           ${traceOpen ? `<div class="rail-body">${railContentHtml}</div>` : ""}
         </div>`

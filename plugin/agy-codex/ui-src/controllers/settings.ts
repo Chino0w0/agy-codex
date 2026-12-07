@@ -49,7 +49,6 @@ export function createSettingsController(ctx: SettingsContext) {
     if (bar) bar.hidden = ctx.activeTab !== "models" || !isWorkbenchDirty();
   }
 
-  type ConfigFlags = Pick<WorkbenchConfig, "enabled" | "intercept_native_subagents" | "exclude_orchestrator_models">;
 
   function currentConfigFlags(): Required<ConfigFlags> {
     return { enabled: ctx.codexEnabled, intercept_native_subagents: ctx.interceptNativeSubagents, exclude_orchestrator_models: ctx.excludeOrchestratorModels };

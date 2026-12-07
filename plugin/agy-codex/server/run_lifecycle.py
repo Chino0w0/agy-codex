@@ -650,12 +650,28 @@ class RunLifecycleMixin:
                 cached = getattr(self, "_groups_cache", None)
                 if cached is not None and cached[:3] == signature:
                     return copy.deepcopy(cached[3])
-        try:
-            groups = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            with self._cache_lock:
-                self._groups_cache = None
-            return {}
+        raw_text: str | None = None
+        for attempt in range(5):
+            try:
+                raw_text = path.read_text(encoding="utf-8")
+                break
+            except FileNotFoundError:
+                with self._cache_lock:
+                    self._groups_cache = None
+                return {}
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+                try:
+                    info = path.lstat()
+                    signature = (info.st_mtime_ns, info.st_size, info.st_ino)
+                except FileNotFoundError:
+                    with self._cache_lock:
+                        self._groups_cache = None
+                    return {}
+        assert raw_text is not None
+        groups = json.loads(raw_text)
         if not isinstance(groups, dict) or not all(isinstance(value, dict) for value in groups.values()):
             raise ValueError("Invalid thread-groups.json.")
         if recover:
@@ -1335,7 +1351,9 @@ class RunLifecycleMixin:
         persisted = self._load_persisted_state(run_id)
         if persisted is None:
             raise ValueError(f"Unknown run_id: {run_id}")
-        persisted = self._summary_recovery(self._normalize_persisted_state(persisted, run_id))
+        persisted = self._normalize_persisted_state(persisted, run_id)
+        broker_view = self._broker_summary_view(persisted)
+        persisted = self._summary_recovery(persisted, broker_view=broker_view)
         prompt_path = self._prompt_path(run_id)
         full_prompt: str | None = None
         if prompt_path.is_file():
@@ -1357,9 +1375,26 @@ class RunLifecycleMixin:
         self._attach_control_summary(persisted)
         all_events = self._read_persisted_events(run_id)
         max_event_seq = max((int(ev.get("seq", i)) for i, ev in enumerate(all_events, 1)), default=0)
-        latest_seq = max(int(persisted.pop("seq", 0) or 0), max_event_seq)
-        persisted["events"] = [ev for ev in all_events if int(ev.get("seq", 0)) > since_seq]
-        persisted["latest_seq"] = latest_seq
+        max_disk_seq = max(int(persisted.pop("seq", 0) or 0), max_event_seq)
+        events = [ev for ev in all_events if int(ev.get("seq", 0)) > since_seq]
+        if broker_view is not None:
+            covered = {self._broker_activity_key(ev) for ev in all_events
+                       if ev.get("kind") in ("command", "file_change", "commentary")}
+            finished = {(kind, item_id) for kind, item_id, status in covered
+                        if kind in ("command", "file_change") and item_id and status != "in_progress"}
+            display_seq = max_disk_seq
+            for ev in self._broker_activity_events(broker_view, started_at=persisted.get("started_at")):
+                key = self._broker_activity_key(ev)
+                if key in covered or (ev.get("status") == "in_progress" and key[:2] in finished):
+                    continue
+                covered.add(key)
+                display_seq += 1
+                if display_seq > since_seq:
+                    events.append({**ev, "seq": display_seq})
+        persisted["events"] = events
+        # A live overlay must not advance the durable polling cursor. When the mirror
+        # catches up, the client fetches the real events and replaces them by item_id.
+        persisted["latest_seq"] = max_disk_seq
         return persisted
 
     def list_runs(

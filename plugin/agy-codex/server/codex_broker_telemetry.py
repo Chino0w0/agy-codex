@@ -74,6 +74,14 @@ def normalize_token_usage_notification(method: str, params: Mapping[str, Any]) -
     return result if any(value is not None for value in result.values()) else None
 
 
+def normalize_item_status(raw_status: Any, *, started: bool) -> str:
+    """Normalize app-server item status spellings for durable event handling."""
+    cleaned = str(raw_status or "").strip()
+    if started or cleaned.lower() in ("in_progress", "inprogress", "running"):
+        return "in_progress"
+    return cleaned or "completed"
+
+
 def _text(item: Mapping[str, Any]) -> str:
     value = item.get("text")
     return value if isinstance(value, str) else ""
@@ -88,7 +96,7 @@ def normalize_broker_item_event(method: str, item: Mapping[str, Any], *, env_sec
     raw_type = str(item.get("type") or "")
     kind = raw_type.lower().replace("_", "")
     started = method == "item/started"
-    status = str(item.get("status") or ("in_progress" if started else "completed"))
+    status = normalize_item_status(item.get("status"), started=started)
     if kind == "commandexecution":
         command = item.get("command", item.get("cmd", ""))
         if isinstance(command, (list, tuple)):
@@ -104,14 +112,12 @@ def normalize_broker_item_event(method: str, item: Mapping[str, Any], *, env_sec
                 "in_flight_command": display if started else None, "event": event}
     if kind == "mcptoolcall":
         event, observed_model, observed_effort = codex_run.extract_mcp_tool_call_event(dict(item))
+        event["status"] = status
         for key in ("command", "display_command", "output"):
             event[key] = redact_diagnostic_text(event.get(key, ""), env_secrets, limit=4000 if key == "output" else 240)
         if started:
-            event["status"] = str(item.get("status") or "in_progress")
             event["exit_code"] = None
             event["output"] = ""
-        elif not event.get("status"):
-            event["status"] = status
         event["ts"] = stamp
         return {"event_kind": "command", "counts_as_command": True, "item_id": item_id, "started": started,
                 "in_flight_command": event.get("display_command") if started else None, "event": event,

@@ -83,6 +83,7 @@ let activeDetailTab: "activity" | "prompt" | "diff" | "control" = "activity";
 let scopeSwitching = false;
 let currentRun: RunSnapshot | null = null;
 let monitorTimeline: TimelineEvent[] = [];
+let monitorTimelineLoadedRunId: string | null = null;
 let monitorItemIndexById = new Map<string, number>();
 let monitorExpandedCmdIds = new Set<string>();
 let monitorGroupOpenOverrides = new Map<string, boolean>();
@@ -397,17 +398,21 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
     } else if (monitorView === "detail" && force && activeRunId) {
       await selectRun(activeRunId, true);
       return;
-    } else if (monitorView === "detail" && currentRun && currentRun.run_id === activeRunId) {
+    } else if (monitorView === "detail" && activeRunId && currentRun?.run_id === activeRunId && !monitorSelectionPending && activeTab === "subagents") {
       const fresh = panelRuns.find((r) => r.run_id === activeRunId);
-      if (
-        fresh &&
-        !monitorSelectionPending &&
-        (fresh.status !== currentRun.status || runRecoverySignature({ ...currentRun, ...fresh }) !== runRecoverySignature(currentRun)) &&
-        viewMode === "panel" &&
-        activeTab === "subagents"
-      ) {
-        await selectRun(activeRunId);
-        return;
+      if (fresh) {
+        const previous = currentRun;
+        const merged = { ...previous, ...preserveControlCursor(fresh, previous), prompt: previous.prompt ?? fresh.prompt };
+        if (fresh.status === "running" && previous.status === "running") {
+          currentRun = merged;
+          focusedChanged = runAlertSignature(merged) !== runAlertSignature(previous) ||
+            runMetricSignature(merged) !== runMetricSignature(previous) ||
+            runRecoverySignature(merged) !== runRecoverySignature(previous);
+          if (!pollInFlight && !monitorSelectionPending) void fetchIncrementalEvents();
+        } else if (fresh.status !== previous.status || runRecoverySignature(merged) !== runRecoverySignature(previous)) {
+          await selectRun(activeRunId, true);
+          return;
+        }
       }
     }
 
@@ -436,12 +441,12 @@ async function selectRun(runId: string, force = false): Promise<void> {
     monitorView = "detail";
     if (enteringNewThread) activeDetailTab = "activity";
   }
-  const keepVisibleTrace = force && activeRunId === runId && currentRun?.run_id === runId;
+  const keepVisibleTrace = activeRunId === runId && currentRun?.run_id === runId;
   const token = keepVisibleTrace ? ++selectRunSeq : resetMonitorSelection(runId, listRun);
-  monitorSelectionPending = true;
-  syncPollingTimers();
-  if (viewMode === "inline" || activeTab === "subagents") render();
   try {
+    monitorSelectionPending = true;
+    syncPollingTimers();
+    if (viewMode === "inline" || activeTab === "subagents") render();
     const res = await callTool("get_run_events", { run_id: runId, since_seq: 0 });
     if (force && (res?.isError || (res?.structuredContent as RunSnapshot | undefined)?.run_id !== runId)) {
       throw new Error(extractToolErrorMessage(res, "任务事件接口返回空数据"));
@@ -451,7 +456,7 @@ async function selectRun(runId: string, force = false): Promise<void> {
     if (!res?.isError && data?.run_id === runId) {
       const previous = keepVisibleTrace ? currentRun : listRun;
       const snapshot = preserveControlCursor(data, previous);
-      resetRunTimeline({ ...previous, ...snapshot });
+      resetRunTimeline({ ...previous, ...snapshot }, keepVisibleTrace);
       const idx = panelRuns.findIndex((r) => r.run_id === runId);
       if (idx >= 0) panelRuns[idx] = { ...panelRuns[idx], ...snapshot };
     }
@@ -698,7 +703,7 @@ function focusTransitionRun(run: RunSnapshot): void {
   }
   activeRunsCount = panelRuns.filter((item) => item.status === "running").length;
   resetMonitorSelection(run.run_id, run);
-  resetRunTimeline(run);
+  if (Array.isArray(run.events)) resetRunTimeline(run);
   syncPollingTimers();
   void refreshMonitorRuns(true).catch((err) => showToast(`新轮次已启动，刷新失败: ${errorText(err)}`));
 }
@@ -741,7 +746,7 @@ function switchTab(tab: PanelTab, focusHistoryRunId?: string): void {
 function getMonitorTraceViewState(): TraceViewState {
   return {
     timelineEntries: monitorTimeline,
-    timelineRunId: activeRunId,
+    timelineRunId: monitorTimelineLoadedRunId,
     expandedCmdIds: monitorExpandedCmdIds,
     groupOpenOverrides: monitorGroupOpenOverrides,
     traceExpandedOverrides,
@@ -865,6 +870,7 @@ function render(): void {
     }
     root.innerHTML = renderTraceView(currentRun, getMonitorTraceViewState(), { inline: true, compact: true });
     restorePreviews();
+    paintLiveTimers();
     bindInteractions();
     restoreTimelineScroll();
     return;
@@ -1162,6 +1168,7 @@ function render(): void {
 
   updateVersionBanner();
   if (timelinePatched) restorePreviews();
+  paintLiveTimers();
   setupPopoverAndInterestSupport();
   for (const container of patchedContainers) {
     bindInteractions(container);
@@ -2124,25 +2131,28 @@ function updateLocalTiming(run: RunSnapshot): void {
   }
 }
 
-function resetMonitorTimelineState(): void {
+function resetMonitorTimelineState(preserveExpansion = false): void {
   monitorTimeline = [];
+  monitorTimelineLoadedRunId = null;
   monitorItemIndexById = new Map();
-  monitorExpandedCmdIds = new Set();
-  monitorGroupOpenOverrides = new Map();
   latestSeq = 0;
-  monitorUserPinnedToBottom = true;
-  monitorSavedScrollTop = 0;
   localTimeoutDeadlineMs = null;
+  if (!preserveExpansion) {
+    monitorExpandedCmdIds = new Set();
+    monitorGroupOpenOverrides = new Map();
+    monitorUserPinnedToBottom = true;
+    monitorSavedScrollTop = 0;
+  }
 }
 
-function applyIncomingEvents(events: TimelineEvent[]): void {
+function applyIncomingEvents(events: TimelineEvent[], autoExpandFailures = true): void {
   for (const ev of events) {
     if (ev.kind === "session" || ev.kind === "turn_done") continue;
     const itemId = "item_id" in ev && typeof ev.item_id === "string" && ev.item_id ? ev.item_id : null;
     if (itemId && monitorItemIndexById.has(itemId)) {
       const idx = monitorItemIndexById.get(itemId)!;
       monitorTimeline[idx] = ev;
-      if (ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
+      if (autoExpandFailures && ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
         monitorExpandedCmdIds.add(itemId);
       }
     } else {
@@ -2150,7 +2160,7 @@ function applyIncomingEvents(events: TimelineEvent[]): void {
       monitorTimeline.push(ev);
       if (itemId) {
         monitorItemIndexById.set(itemId, idx);
-        if (ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
+        if (autoExpandFailures && ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
           monitorExpandedCmdIds.add(itemId);
         }
       }
@@ -2172,13 +2182,15 @@ function resetMonitorSelection(runId: string | null, summary: RunSnapshot | null
   return token;
 }
 
-function resetRunTimeline(run: RunSnapshot): void {
+function resetRunTimeline(run: RunSnapshot, preserveExpansion = false): void {
+  const keepExpansion = preserveExpansion && monitorTimelineLoadedRunId === run.run_id;
   currentRun = run;
   activeRunId = run.run_id;
-  resetMonitorTimelineState();
+  resetMonitorTimelineState(keepExpansion);
+  monitorTimelineLoadedRunId = run.run_id;
   updateLocalTiming(run);
   if (Array.isArray(run.events)) {
-    applyIncomingEvents(run.events);
+    applyIncomingEvents(run.events, !keepExpansion);
     latestSeq = typeof run.latest_seq === "number" ? run.latest_seq : latestSeq;
   }
 }
@@ -2220,37 +2232,52 @@ function canPollHistoryRun(): boolean {
     historyTimelineRunId === historySelectedRunId;
 }
 
+function paintLiveTimers(): void {
+  const nowSec = Date.now() / 1000;
+  document.querySelectorAll<HTMLElement>(".overview-card-duration[data-live-started-at]").forEach((el) => {
+    const started = Number(el.dataset.liveStartedAt);
+    if (Number.isFinite(started) && started > 0) {
+      el.textContent = formatDuration(Math.max(0, nowSec - started));
+    }
+  });
+  document.querySelectorAll<HTMLElement>("#trace-rail-elapsed, #trace-phase-elapsed").forEach((el) => {
+    const started = Number(el.dataset.startedAt);
+    if (Number.isFinite(started) && started > 0) {
+      el.textContent = formatDuration(Math.max(0, nowSec - started));
+    }
+  });
+  const metric = document.querySelector<HTMLElement>("#metric-elapsed-timer");
+  if (metric) {
+    const started = Number(metric.dataset.startedAt);
+    if (Number.isFinite(started) && started > 0) {
+      const live = Math.max(0, nowSec - started);
+      metric.textContent = formatDuration(live);
+      const total = metric.parentElement?.querySelector<HTMLElement>("[data-metric-duration-base]");
+      if (total) total.textContent = `累计 ${formatDuration(Number(total.dataset.metricDurationBase) + live)}`;
+    }
+  }
+  if (!canPollActiveRun()) return;
+  const sec = Math.max(0, (Date.now() - localStartedMs) / 1000);
+  const durText = formatDuration(sec);
+  const footerTimer = document.getElementById("running-footer-elapsed");
+  if (footerTimer) footerTimer.textContent = `已运行 ${durText}`;
+  const remEl = document.getElementById("timeout-remaining-hint");
+  if (remEl && localTimeoutDeadlineMs !== null) {
+    const remSec = Math.max(0, (localTimeoutDeadlineMs - Date.now()) / 1000);
+    remEl.textContent = `超时剩余 ${formatDuration(remSec)}`;
+  }
+}
+
 function syncTickTimer(): void {
   const overviewLive = resourcesActive && !document.hidden && viewMode === "panel"
     && activeTab === "subagents" && monitorView === "overview" && activeRunsCount > 0;
-  if (canPollActiveRun() || canPollHistoryRun() || overviewLive) {
+  const activeTraceLive = resourcesActive && !document.hidden && currentRun?.status === "running" &&
+    (viewMode === "inline" || (activeTab === "subagents" && monitorView === "detail"));
+  if (activeTraceLive || canPollHistoryRun() || overviewLive) {
     if (tickTimer === null) {
       tickTimer = window.setInterval(() => {
         if (!resourcesActive || document.hidden) return;
-        const nowSec = Date.now() / 1000;
-        document.querySelectorAll<HTMLElement>(".overview-card-duration[data-live-started-at]").forEach((el) => {
-          const started = Number(el.dataset.liveStartedAt);
-          if (Number.isFinite(started) && started > 0) {
-            el.textContent = formatDuration(Math.max(0, nowSec - started));
-          }
-        });
-        const metric = document.querySelector<HTMLElement>("#metric-elapsed-timer");
-        if (metric) {
-          const live = Math.max(0, nowSec - Number(metric.dataset.startedAt));
-          metric.textContent = formatDuration(live);
-          const total = metric.parentElement?.querySelector<HTMLElement>("[data-metric-duration-base]");
-          if (total) total.textContent = `累计 ${formatDuration(Number(total.dataset.metricDurationBase) + live)}`;
-        }
-        if (!canPollActiveRun()) return;
-        const sec = Math.max(0, (Date.now() - localStartedMs) / 1000);
-        const durText = formatDuration(sec);
-        const footerTimer = document.getElementById("running-footer-elapsed");
-        if (footerTimer) footerTimer.textContent = `已运行 ${durText}`;
-        const remEl = document.getElementById("timeout-remaining-hint");
-        if (remEl && localTimeoutDeadlineMs !== null) {
-          const remSec = Math.max(0, (localTimeoutDeadlineMs - Date.now()) / 1000);
-          remEl.textContent = `超时剩余 ${formatDuration(remSec)}`;
-        }
+        paintLiveTimers();
       }, 1000);
     }
   } else if (tickTimer !== null) {
@@ -2293,7 +2320,7 @@ function syncPollingTimers(): void {
 }
 
 function runAlertSignature(run: RunSnapshot | null): string {
-  return JSON.stringify([run?.health, run?.health_reason, run?.in_flight_command, run?.recent_errors]);
+  return JSON.stringify([run?.health, run?.health_reason, run?.in_flight_command, run?.recent_errors, run?.live_phase]);
 }
 
 function runMetricSignature(run: RunSnapshot | null): string {
@@ -2366,7 +2393,7 @@ async function fetchIncrementalEvents(): Promise<void> {
   try {
     const res = await callTool("get_run_events", { run_id: targetRunId, since_seq: latestSeq });
     const incoming = res?.structuredContent as RunSnapshot | undefined;
-    if (pollToken !== selectRunSeq || activeRunId !== targetRunId || incoming?.run_id !== targetRunId) return;
+    if (pollToken !== selectRunSeq || activeRunId !== targetRunId || res?.isError || incoming?.run_id !== targetRunId) return;
     const data = preserveControlCursor(incoming, currentRun);
 
     const idx = panelRuns.findIndex((r) => r.run_id === targetRunId);
@@ -2382,13 +2409,16 @@ async function fetchIncrementalEvents(): Promise<void> {
     const prevNativeResult = runNativeResultSignature(currentRun);
     const prevSeq = latestSeq;
     const incomingEvents = Array.isArray(data.events) ? data.events : [];
+    const firstTimelineLoad = monitorTimelineLoadedRunId !== targetRunId;
 
     currentRun = { ...currentRun, ...data };
+    monitorTimelineLoadedRunId = targetRunId;
     updateLocalTiming(data);
     if (incomingEvents.length > 0) applyIncomingEvents(incomingEvents);
     if (typeof data.latest_seq === "number") latestSeq = Math.max(latestSeq, data.latest_seq);
 
     const changed =
+      firstTimelineLoad ||
       incomingEvents.length > 0 ||
       data.status !== prevStatus ||
       (data.tokens_used ?? null) !== prevTokens ||
@@ -2465,7 +2495,7 @@ const transportController = createWorkbenchTransport({
 const callTool = transportController.callTool;
 const errorText = transportController.errorText;
 const extractToolErrorMessage = transportController.extractToolErrorMessage;
-const openExternalUrl = transportController.openExternalUrl;
+const { openExternalUrl, openFileInAuxPane } = transportController;
 const controllerContext: Record<string, any> = {};
 Object.defineProperties(controllerContext, {
   activeRunId: { enumerable: true, get: () => activeRunId, set: (value: any) => { activeRunId = value; } },
@@ -2568,11 +2598,7 @@ Object.defineProperties(controllerContext, {
   viewMode: { enumerable: true, get: () => viewMode, set: (value: any) => { viewMode = value; } },
   workbenchData: { enumerable: true, get: () => workbenchData, set: (value: any) => { workbenchData = value; } },
   workbenchDraft: { enumerable: true, get: () => workbenchDraft, set: (value: any) => { workbenchDraft = value; } },
-  a: { enumerable: true, get: () => a },
   closed24hCount: { enumerable: true, get: () => closed24hCount, set: (value: any) => { closed24hCount = value; } },
-  ctx: { enumerable: true, get: () => ctx },
-  id: { enumerable: true, get: () => id },
-  idx: { enumerable: true, get: () => idx },
   savingConfig: { enumerable: true, get: () => savingConfig, set: (value: any) => { savingConfig = value; } },
 });
 const popoverController = createPopoverController({ get resourcesActive() { return resourcesActive; } });
@@ -2769,7 +2795,7 @@ app.ontoolresult = (result) => {
     stopPanelRefresh();
     const run = sc as unknown as RunSnapshot;
     resetMonitorSelection(run.run_id, run);
-    resetRunTimeline(run);
+    if (Array.isArray(run.events)) resetRunTimeline(run);
     syncPollingTimers();
     render();
   }

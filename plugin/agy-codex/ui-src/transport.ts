@@ -5,6 +5,7 @@ import { z } from "zod";
 
 const SID_STORAGE_KEY = "agy_codex_sidecar_sid";
 const SID_PATTERN = /^[a-f0-9]{64}$/;
+const LONG_SIDECAR_TOOLS = new Set<string>(["probe_model_connectivity", "run_doctor", "start_cli_install", "start_plugin_update"]);
 const SIDECAR_AUTH_NOTICE = "认证已失效，请关闭并在 Antigravity 中重新点击「打开 Agy Codex」胶囊。";
 const AuxPaneResponseSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
@@ -25,20 +26,30 @@ export function createWorkbenchTransport(ctx: TransportContext) {
   const transport = ctx.isSidecarSurface ? {
     async callTool(name: ServerToolName | "open_codex_panel", args: Record<string, unknown>) {
       if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
-      const response = await fetch("/api/tool", {
-        method: "POST", cache: "no-store", credentials: "omit",
-        headers: { "Content-Type": "application/json", ...(sidecarSid ? { Authorization: `Bearer ${sidecarSid}` } : {}) },
-        body: JSON.stringify({ name, arguments: args }),
-      });
-      if (response.status === 401) handleSidecarAuthLoss();
-      if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
-      if (!response.ok) {
-        const detail = (await response.text().catch(() => "")).trim().replace(/\s+/g, " ").slice(0, 100);
-        throw new Error(`工作台请求失败（${name}，HTTP ${response.status}${detail ? ` - ${detail}` : ""}）`);
+      const controller = new AbortController();
+      const timeoutMs = LONG_SIDECAR_TOOLS.has(name) ? 60_000 : 20_000;
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await fetch("/api/tool", {
+          method: "POST", cache: "no-store", credentials: "omit", signal: controller.signal,
+          headers: { "Content-Type": "application/json", ...(sidecarSid ? { Authorization: `Bearer ${sidecarSid}` } : {}) },
+          body: JSON.stringify({ name, arguments: args }),
+        });
+        if (response.status === 401) handleSidecarAuthLoss();
+        if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
+        if (!response.ok) {
+          const detail = (await response.text().catch(() => "")).trim().replace(/\s+/g, " ").slice(0, 100);
+          throw new Error(`工作台请求失败（${name}，HTTP ${response.status}${detail ? ` - ${detail}` : ""}）`);
+        }
+        const result = await response.json();
+        if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
+        return result;
+      } catch (err) {
+        if (controller.signal.aborted) throw new Error(`工作台请求超时（${name}，${timeoutMs / 1000} 秒），请重试。`);
+        throw err;
+      } finally {
+        clearTimeout(timer);
       }
-      const result = await response.json();
-      if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
-      return result;
     },
   } : { callTool(name: ServerToolName | "open_codex_panel", args: Record<string, unknown>) { return ctx.app.callServerTool({ name, arguments: args }); } };
 

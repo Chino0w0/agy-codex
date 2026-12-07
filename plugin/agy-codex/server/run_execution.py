@@ -221,15 +221,45 @@ class RunExecutionMixin:
         except (OSError, ValueError, RuntimeError, TypeError, KeyError):
             return self._broker_call("reconcile_run", run_id)
 
+    def _broker_summary_view(self, data):
+        """Fetch the live snapshot once, preserving the terminal fast path and reconciliation."""
+        if data.get("backend") != "broker" or (
+            data.get("status") in codex_recovery.TERMINAL_RUN_STATUSES and data.get("finished_at") is not None
+        ):
+            return None
+        view = self._broker_call("get_run", data["run_id"])
+        is_ephemeral = bool(data.get("ephemeral_broker") or view.get("ephemeral"))
+        if (view.get("transport") == "lost" and view.get("thread_id")
+                and view.get("status") not in (None, *codex_recovery.TERMINAL_RUN_STATUSES)):
+            if is_ephemeral:
+                view = {
+                    **view,
+                    "status": "error",
+                    "ephemeral": True,
+                    "reason_code": view.get("reason_code") or "ephemeral_transport_lost",
+                    "diagnostic_output": (
+                        view.get("diagnostic_output")
+                        or "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。"
+                    ),
+                    "finished_at": view.get("finished_at") or time.time(),
+                    "recovery": {"can_steer_live": False, "next_action": "none"},
+                }
+            else:
+                now_mono = time.monotonic()
+                rid = data["run_id"]
+                if now_mono - self._reconcile_attempts.get(rid, 0.0) >= 5.0:
+                    self._reconcile_attempts[rid] = now_mono
+                    reconciled = self._reconcile_broker_run(rid)
+                    if reconciled.get("status") is not None:
+                        view = reconciled
+        return view
+
     def _broker_merge(self, data, *, view=None):
         if data.get("backend") != "broker":
             return data
-        terminal_fast = (
-            view is None
-            and data.get("status") in codex_recovery.TERMINAL_RUN_STATUSES
-            and data.get("finished_at") is not None
-        )
-        if view is None and terminal_fast:
+        if view is None:
+            view = self._broker_summary_view(data)
+        if view is None:
             view = {
                 "status": data.get("status"), "thread_id": data.get("session_id"),
                 "live_phase": data.get("live_phase"), "ephemeral": data.get("ephemeral_broker"),
@@ -244,32 +274,6 @@ class RunExecutionMixin:
                 "reason_code": data.get("error"),
                 "handoff_failure_reason": data.get("handoff_failure_reason"),
             }
-        elif view is None:
-            view = self._broker_call("get_run", data["run_id"])
-            is_ephemeral = bool(data.get("ephemeral_broker") or view.get("ephemeral"))
-            if (view.get("transport") == "lost" and view.get("thread_id")
-                    and view.get("status") not in (None, *codex_recovery.TERMINAL_RUN_STATUSES)):
-                if is_ephemeral:
-                    view = {
-                        **view,
-                        "status": "error",
-                        "ephemeral": True,
-                        "reason_code": view.get("reason_code") or "ephemeral_transport_lost",
-                        "diagnostic_output": (
-                            view.get("diagnostic_output")
-                            or "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。"
-                        ),
-                        "finished_at": view.get("finished_at") or time.time(),
-                        "recovery": {"can_steer_live": False, "next_action": "none"},
-                    }
-                else:
-                    now_mono = time.monotonic()
-                    rid = data["run_id"]
-                    if now_mono - self._reconcile_attempts.get(rid, 0.0) >= 5.0:
-                        self._reconcile_attempts[rid] = now_mono
-                        reconciled = self._reconcile_broker_run(rid)
-                        if reconciled.get("status") is not None:
-                            view = reconciled
         broker_activity = view.get("last_activity_at")
         if type(broker_activity) in (int, float) and math.isfinite(broker_activity) and broker_activity > 0:
             data["last_activity_at"] = max(float(data.get("last_activity_at") or 0), float(broker_activity))
@@ -388,6 +392,62 @@ class RunExecutionMixin:
         data.update(_context_fields(data.get("context_window"), last_usage))
         return data
 
+    @staticmethod
+    def _broker_activity_key(event):
+        kind = event.get("kind")
+        item_id = str(event.get("item_id") or "")
+        if kind == "commentary":
+            detail = _control_text(_clean_error_text(event.get("text")), 120)
+        else:
+            detail = codex_broker_telemetry.normalize_item_status(event.get("status"), started=False)
+        return kind, item_id, detail
+
+    @staticmethod
+    def _broker_activity_events(view, *, started_at=None):
+        """Use the same payload and IDs for live overlays and the durable mirror."""
+        telemetry = view.get("telemetry") if isinstance(view, Mapping) else None
+        if not isinstance(telemetry, Mapping):
+            return
+        events = telemetry.get("activity_events")
+        if not isinstance(events, list) or not events:
+            events = telemetry.get("command_events")
+        if not isinstance(events, list):
+            return
+        for raw in events:
+            if not isinstance(raw, Mapping):
+                continue
+            kind = raw.get("kind") or "command"
+            item_id = str(raw.get("item_id") or "")
+            status = codex_broker_telemetry.normalize_item_status(raw.get("status"), started=False)
+            event = {"kind": kind, "item_id": item_id}
+            if kind == "command":
+                command = _control_text(raw.get("command"), 4096)
+                display = _control_text(raw.get("display_command") or codex_run.strip_shell_wrapper(command), 240)
+                output = _control_text(_clean_error_text(raw.get("output")), 12000)
+                exit_code = raw.get("exit_code")
+                event.update(command=command, display_command=display, status=status,
+                             exit_code=exit_code if status != "in_progress" and type(exit_code) is int else None,
+                             output=output)
+            elif kind == "file_change":
+                changes = raw.get("changes")
+                event.update(status=status, changes=[
+                    {"path": _control_text(change.get("path"), 240),
+                     "kind": _control_text(str(change.get("kind") or "modify"), 120)}
+                    for change in (changes if isinstance(changes, list) else []) if isinstance(change, Mapping)
+                ])
+            elif kind == "commentary":
+                event["text"] = _control_text(_clean_error_text(raw.get("text")), 2000)
+            else:
+                continue
+            stamp = raw.get("ts")
+            if not item_id:
+                # The broker buffer can slide between polls, so its list index is not an identity.
+                sig = json.dumps([stamp, event], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+                event["item_id"] = "broker-live-" + hashlib.sha256(sig.encode("ascii")).hexdigest()[:24]
+            if type(stamp) in (int, float) and math.isfinite(stamp) and type(started_at) in (int, float):
+                event["ts"] = round(max(0, stamp - started_at), 2)
+            yield event
+
     def _append_event(self, state: RunState, event_payload: dict[str, Any]) -> None:
         state.seq += 1
         state.updated_at = time.time()
@@ -486,12 +546,8 @@ class RunExecutionMixin:
             self._notify_done(state)
             return
         prev_sig = None
-        seen_broker_cmds: set[tuple[str, str, str]] = set()
-        for event in state.events:
-            if event.get("kind") == "command":
-                item_id = str(event.get("item_id") or "")
-                status_val = str(event.get("status") or "")
-                seen_broker_cmds.add((item_id, status_val, str(event.get("ts") or "") if not item_id else ""))
+        seen_broker_events = {self._broker_activity_key(event) for event in state.events
+                              if event.get("kind") in ("command", "file_change", "commentary")}
         while not self._broker_stop.is_set():
             with state.lock:
                 restored = self._broker_merge(state.to_summary_dict(), view=view)
@@ -512,36 +568,15 @@ class RunExecutionMixin:
                 restored_activity = restored.get("last_activity_at")
                 if type(restored_activity) in (int, float) and math.isfinite(restored_activity) and restored_activity > 0:
                     state.last_activity_at = max(state.last_activity_at, float(restored_activity))
-                broker_events = ((view.get("telemetry") or {}).get("activity_events")
-                                 or (view.get("telemetry") or {}).get("command_events") if isinstance(view, dict) else None)
-                if isinstance(broker_events, list):
-                    for broker_event in broker_events:
-                        if not isinstance(broker_event, dict):
-                            continue
-                        item_id = str(broker_event.get("item_id") or "")
-                        status_val = str(broker_event.get("status") or "")
-                        event_key = (item_id, status_val,
-                                     str(broker_event.get("ts") or "") if not item_id else "")
-                        if event_key in seen_broker_cmds:
-                            continue
-                        seen_broker_cmds.add(event_key)
-                        kind = str(broker_event.get("kind") or "command")
-                        if kind in ("file_change", "commentary"):
-                            self._append_event(state, {k: v for k, v in broker_event.items() if k != "ts"} | {"kind": kind})
-                            continue
-                        raw_command = _control_text(broker_event.get("command"), 4096)
-                        display_command = _control_text(
-                            broker_event.get("display_command") or codex_run.strip_shell_wrapper(raw_command), 240
-                        )
-                        output = _clean_error_text(str(broker_event.get("output") or ""))[:12000]
-                        exit_code = broker_event.get("exit_code")
-                        self._append_event(state, {
-                            "kind": "command", "item_id": item_id, "command": raw_command,
-                            "display_command": display_command, "status": status_val,
-                            "exit_code": exit_code, "output": output,
-                        })
-                        if status_val not in ("in_progress", "running") and state.record_command_completion(item_id):
-                            state.record_command_outcome(display_command, exit_code, output)
+                for event in self._broker_activity_events(view, started_at=state.started_at):
+                    event_key = self._broker_activity_key(event)
+                    if event_key in seen_broker_events:
+                        continue
+                    seen_broker_events.add(event_key)
+                    self._append_event(state, event)
+                    if (event["kind"] == "command" and event["status"] != "in_progress"
+                            and state.record_command_completion(event["item_id"])):
+                        state.record_command_outcome(event["display_command"], event["exit_code"], event["output"])
                 broker_commands = restored.get("completed_commands")
                 if type(broker_commands) is int and broker_commands >= 0:
                     missing = broker_commands - state.completed_commands

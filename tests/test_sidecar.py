@@ -176,6 +176,24 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertNotIn("Math.floor((r.duration_sec", self.main)
         self.assertNotIn("formatDuration(run.total_tokens)", (self.source / "views" / "monitor.ts").read_text(encoding="utf-8"))
 
+    def test_ui_build_static_undeclared_symbol_gate(self) -> None:
+        build = subprocess.run(
+            ["node", str(self.source / "build.mjs"), "--check"],
+            cwd=self.source,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        self.assertEqual(build.returncode, 0, build.stderr or build.stdout)
+
+    def test_live_trace_activity_in_bundled_workbench(self) -> None:
+        self.assertIn("trace-rail-elapsed", self.app)
+        self.assertIn("trace-phase-elapsed", self.app)
+        self.assertIn("rail-live-status", self.app)
+        self.assertRegex(self.app, r'\.status\s*===\s*"inProgress"')
+        self.assertNotIn(chr(0xB7), self.app)
+
     def test_no_unicode_middle_dot_in_workbench(self) -> None:
         source = self.plugin / "ui-src"
         assets = self.plugin / "assets"
