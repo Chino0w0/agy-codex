@@ -48,17 +48,22 @@ class TestInstaller(unittest.TestCase):
             dest = self.repo / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO_ROOT / name, dest)
-        # 只复制实际 Hook 及最小依赖；UI 占位文件始终留在临时目录。
+        # 复制全部服务端运行模块与最小插件清单；UI 占位文件始终留在临时目录。
         original = REPO_ROOT / "plugin" / "agy-codex"
         for name in (
             "plugin.json", "hooks.json", "mcp_config.json", "rules/AGENTS.md",
-            "skills/codex-dispatch/SKILL.md", "server/routing_hook.py", "server/codex_run.py",
-            "server/codex_briefs.py", "server/codex_catalog.py", "server/codex_telemetry.py",
-            "server/sidecar_server.py", "server/mcp_server.py", "server/codex_updater.py", "sidecars/workbench/sidecar.json",
+            "skills/codex-dispatch/SKILL.md", "sidecars/workbench/sidecar.json",
         ):
             dest = self.source_plugin / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(original / name, dest)
+        server_dest = self.source_plugin / "server"
+        server_dest.mkdir(parents=True, exist_ok=True)
+        for py_file in (original / "server").glob("*.py"):
+            shutil.copy2(py_file, server_dest / py_file.name)
+        for json_file in (original / "server").glob("*.json"):
+            shutil.copy2(json_file, server_dest / json_file.name)
+        (server_dest / "README.md").write_text("# Dev guide\n", encoding="utf-8", newline="\n")
         assets = self.source_plugin / "assets"
         assets.mkdir()
         (assets / "app.html").write_text("<html></html>\n", encoding="utf-8", newline="\n")
@@ -511,6 +516,7 @@ class TestInstaller(unittest.TestCase):
         commands = {
             "SessionStart": hooks["SessionStart"][0]["command"],
             "PreToolUse": hooks["PreToolUse"][0]["hooks"][0]["command"],
+            "PreInvocation": hooks["PreInvocation"][0]["command"],
         }
         blank_cwd = self.root / "empty cwd"
         blank_cwd.mkdir()
@@ -534,6 +540,8 @@ class TestInstaller(unittest.TestCase):
                 result = json.loads(proc.stdout)
                 if event == "SessionStart":
                     self.assertIn("enabled=false", result["injectSteps"][0]["systemMessage"]["systemMessage"])
+                elif event == "PreInvocation":
+                    self.assertEqual(result, {})
                 else:
                     self.assertEqual(result, {"decision": "allow"})
 
@@ -820,6 +828,14 @@ class TestInstaller(unittest.TestCase):
         )
         self._assert_ok(proc2)
         self.assertTrue((personal_inside / "auth.json").is_file())
+
+    def test_install_excludes_dev_server_readme_from_runtime_bundle(self) -> None:
+        self._assert_ok(self._install())
+        self.assertFalse((self.installed / "server" / "README.md").exists())
+        receipt = json.loads((self.installed / installer.INSTALL_RECEIPT_FILENAME).read_text(encoding="utf-8"))
+        paths = {entry["path"] for entry in receipt.get("files", [])}
+        self.assertNotIn("server/README.md", paths)
+        self.assertIn("server/mcp_server.py", paths)
 
 
 if __name__ == "__main__":

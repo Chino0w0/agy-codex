@@ -19,6 +19,13 @@
           }
         ]
       }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 server/routing_hook.py PreInvocation",
+        "timeout": 5
+      }
     ]
   }
 }

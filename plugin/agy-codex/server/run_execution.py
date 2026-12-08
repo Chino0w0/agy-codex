@@ -1,0 +1,1208 @@
+"""Broker/CLI execution, event parsing, and completion plumbing.
+
+This mixin is mounted by :mod:`mcp_server`; facade lookups below preserve
+legacy monkeypatch seams while keeping the implementation split by concern.
+"""
+
+from __future__ import annotations
+
+
+
+import copy
+import hashlib
+import hmac
+import http.client
+import json
+import logging
+import math
+import ntpath
+import os
+import posixpath
+import queue
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import codex_briefs
+import codex_handoff
+import codex_oauth
+import codex_probe
+import codex_recovery
+import codex_telemetry
+import codex_updater
+import runtime_broker
+import codex_broker_telemetry
+import codex_scope
+from codex_app_server_client import (
+    AppServerClient, AppServerError, build_secret_free_app_server_config, write_private_app_server_config,
+)
+
+
+
+def _mcp():
+    """Return the facade module when loaded, allowing test monkeypatches to flow through."""
+    return sys.modules.get("mcp_server")
+
+
+class _PatchedModuleProxy:
+    def __init__(self, name: str, fallback: Any) -> None:
+        self._name = name
+        self._fallback = fallback
+
+    def __getattr__(self, attr: str) -> Any:
+        module = _mcp()
+        target = getattr(module, self._name, None) if module is not None else None
+        if target is None:
+            target = self._fallback
+        return getattr(target, attr)
+
+
+import codex_catalog as _codex_catalog
+import codex_run as _codex_run
+codex_catalog = _PatchedModuleProxy("codex_catalog", _codex_catalog)
+codex_run = _PatchedModuleProxy("codex_run", _codex_run)
+
+
+def _startup_commit() -> Any:
+    module = _mcp()
+    return getattr(module, "STARTUP_COMMIT", None) if module is not None else None
+
+
+def _plugin_root() -> Path:
+    module = _mcp()
+    return getattr(module, "PLUGIN_ROOT", Path(__file__).resolve().parent.parent) if module is not None else Path(__file__).resolve().parent.parent
+
+
+def _server_version() -> str:
+    module = _mcp()
+    return str(getattr(module, "SERVER_VERSION", None) or runtime_broker.SERVER_VERSION)
+
+
+_LOG = logging.getLogger("mcp_server")
+
+import run_state as _run_state
+import mcp_schemas as _mcp_schemas
+globals().update({name: getattr(_run_state, name) for name in dir(_run_state) if (name.startswith("_") and not name.startswith("__")) or name in {"RunState"}})
+globals().update({name: getattr(_mcp_schemas, name) for name in dir(_mcp_schemas) if (name.startswith("_") and not name.startswith("__")) or name in {"TOOLS_DEF", "APP_URI", "PROGRESS_URI"}})
+
+_BROKER_ACTIVITY_KINDS = ("command", "file_change", "commentary", "steer", "question_answer")
+
+
+class RunExecutionMixin:
+    """Single-responsibility methods mixed into ``mcp_server.RunManager``."""
+
+    def _broker_client(self, *, start: bool = False) -> Any:
+        with self._broker_guard:
+            if self.storage_error is None:
+                try:
+                    if start and (self.broker is None or (
+                        isinstance(self.broker, runtime_broker.RuntimeBrokerClient)
+                        and not getattr(self, "_broker_version_verified", False)
+                    )):
+                        self.broker = runtime_broker.start_or_connect_broker(self.data_dir, enable_ui=self._ui_attached)
+                        self._broker_version_verified = True
+                    elif self.broker is None and (self.data_dir / "runtime-broker.json").is_file():
+                        self.broker = runtime_broker.RuntimeBrokerClient(self.data_dir)
+                        self._broker_version_verified = False
+                        if self._ui_attached:
+                            self.broker.attach_ui()
+                except _BROKER_ERRORS:
+                    self.broker = None
+                    self._broker_version_verified = False
+            return self.broker
+
+    def broker_version_mismatch_info(self) -> dict[str, Any] | None:
+        if self.broker is None or not getattr(self.broker, "version_mismatch", False):
+            return None
+        detail = getattr(self.broker, "version_mismatch_detail", None)
+        if isinstance(detail, dict):
+            return dict(detail)
+        return {
+            "running_version": getattr(self.broker, "server_version", None),
+            "expected_version": _server_version(),
+        }
+
+    def _broker_call(self, method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        client = self._broker_client()
+        if client is not None:
+            try:
+                return getattr(client, method)(*args, **kwargs)
+            except _BROKER_ERRORS:
+                # Never replay an ambiguous mutation; rediscover on the next call.
+                if isinstance(client, runtime_broker.RuntimeBrokerClient):
+                    with self._broker_guard:
+                        if self.broker is client:
+                            self.broker = None
+                            self._broker_version_verified = False
+        return {"reason_code": "transport_lost"}
+
+    def attach_ui(self) -> None:
+        self._ui_attached = True
+        if self.broker is not None:
+            self._broker_call("attach_ui")
+        else:
+            self._broker_client()
+
+    def detach_ui(self) -> None:
+        self._ui_attached = False
+        if self.broker is not None:
+            self._broker_call("detach_ui")
+
+    @staticmethod
+    def _strip_sidecar_env(env: dict[str, str]) -> None:
+        for key in tuple(env):
+            if key.upper().startswith("ANTIGRAVITY_SIDECAR_"):
+                del env[key]
+
+    def _reconcile_broker_run(self, run_id: str) -> dict[str, Any]:
+        """Reconcile a detached broker run by supplying fresh secret-free app-server launch context."""
+        spec = self._read_launch_spec(run_id)
+        in_mem = self._runs.get(run_id)
+        if bool((spec or {}).get("ephemeral_broker")) or (in_mem is not None and bool(in_mem.ephemeral_broker)):
+            return {
+                "ok": False,
+                "reason_code": "ephemeral_not_reconcilable",
+                "status": "error",
+                "transport": "lost",
+                "ephemeral": True,
+                "diagnostic_output": "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。",
+                "finished_at": time.time(),
+                "recovery": {"can_steer_live": False, "next_action": "none"},
+            }
+        if not spec or spec.get("backend") != "broker":
+            return self._broker_call("reconcile_run", run_id)
+        try:
+            codex_home = codex_run.get_codex_home(self.codex_home)
+            home_id = str(spec.get("home_id") or "default")
+            home = codex_catalog.get_private_codex_home_by_id(self.data_dir, home_id)
+            codex_catalog._read_private_home_receipt(home, home_id)
+            cwd = Path(spec["cwd"])
+            oauth = home_id == codex_oauth.OAUTH_PRIVATE_HOME_ID
+            resolved = codex_catalog.resolve_effective_run_config(
+                codex_home, self.data_dir,
+                cli_model=(spec.get("effective") or {}).get("model"),
+                cli_provider=(spec.get("effective") or {}).get("provider"),
+                cli_effort=(spec.get("effective") or {}).get("effort"),
+                preset=spec.get("preset"),
+                cli_mode=spec.get("mode"),
+                cli_config_mode="isolated",
+                enforce_orchestrator_guard=False,
+            )
+            sandbox = "read-only" if spec.get("mode") == "read-only" else "workspace-write"
+            toml, credential_env, policy_hash = build_secret_free_app_server_config(
+                {**resolved, "environment": os.environ}, sandbox_mode=sandbox,
+            )
+            if oauth:
+                if not codex_oauth.get_private_oauth_status(self.data_dir, codex_home).get("ready"):
+                    return self._broker_call("reconcile_run", run_id)
+                toml = 'cli_auth_credentials_store = "file"\n' + toml
+                env = codex_oauth.private_oauth_env(home)
+            else:
+                env = codex_run.build_worker_env(codex_home, self.data_dir, cwd, runtime_codex_home=home,
+                                                 worktree=spec.get("worktree"))
+                env.update(credential_env)
+            self._strip_sidecar_env(env)
+            env["CODEX_HOME"] = str(home)
+            codex_bin = codex_run.find_codex_bin()
+            launcher = codex_run._codex_launcher(codex_bin)
+            cli = codex_run.probe_cli_capabilities(codex_bin, env=env)
+            generation = self._hash_payload(env)
+            gid = spec.get("thread_group_id") or run_id
+            with codex_catalog._workbench_config_lock(self.data_dir):
+                codex_catalog._read_private_home_receipt(home, home_id)
+                write_private_app_server_config(home, toml)
+                return self._broker_call(
+                    "reconcile_run", run_id,
+                    cmd=[*launcher, "app-server", "--stdio"], env=env,
+                    pool_key=(home_id, generation, policy_hash, cli.get("version", ""), gid),
+                )
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            return self._broker_call("reconcile_run", run_id)
+
+    def _broker_summary_view(self, data):
+        """Fetch the live snapshot once, preserving the terminal fast path and reconciliation."""
+        if data.get("backend") != "broker" or (
+            data.get("status") in codex_recovery.TERMINAL_RUN_STATUSES and data.get("finished_at") is not None
+        ):
+            return None
+        view = self._broker_call("get_run", data["run_id"])
+        is_ephemeral = bool(data.get("ephemeral_broker") or view.get("ephemeral"))
+        if (view.get("transport") == "lost" and view.get("thread_id")
+                and view.get("status") not in (None, *codex_recovery.TERMINAL_RUN_STATUSES)):
+            if is_ephemeral:
+                view = {
+                    **view,
+                    "status": "error",
+                    "ephemeral": True,
+                    "reason_code": view.get("reason_code") or "ephemeral_transport_lost",
+                    "diagnostic_output": (
+                        view.get("diagnostic_output")
+                        or "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。"
+                    ),
+                    "finished_at": view.get("finished_at") or time.time(),
+                    "recovery": {"can_steer_live": False, "next_action": "none"},
+                }
+            else:
+                now_mono = time.monotonic()
+                rid = data["run_id"]
+                if now_mono - self._reconcile_attempts.get(rid, 0.0) >= 5.0:
+                    self._reconcile_attempts[rid] = now_mono
+                    reconciled = self._reconcile_broker_run(rid)
+                    if reconciled.get("status") is not None:
+                        view = reconciled
+        return view
+
+    def _broker_merge(self, data, *, view=None):
+        if data.get("backend") != "broker":
+            return data
+        if view is None:
+            view = self._broker_summary_view(data)
+        if view is None:
+            view = {
+                "status": data.get("status"), "thread_id": data.get("session_id"),
+                "live_phase": data.get("live_phase"), "ephemeral": data.get("ephemeral_broker"),
+                "observed": data.get("observed"), "transport": data.get("transport_state"),
+                "control_seq": data.get("control_seq", 0), "recovery": {
+                    "can_steer_live": False, "next_action": data.get("next_action", "none"),
+                }, "telemetry": {}, "turn_id": None, "pending_questions": [],
+                "in_flight_command": None, "completed_commands": data.get("completed_commands", 0),
+                "result": data.get("result"), "finished_at": data.get("finished_at"),
+                "reverse_handoff": data.get("reverse_handoff"),
+                "diagnostic_output": data.get("diagnostic_output"),
+                "reason_code": data.get("error"),
+                "handoff_failure_reason": data.get("handoff_failure_reason"),
+            }
+        broker_activity = view.get("last_activity_at")
+        if type(broker_activity) in (int, float) and math.isfinite(broker_activity) and broker_activity > 0:
+            data["last_activity_at"] = max(float(data.get("last_activity_at") or 0), float(broker_activity))
+        status = view.get("status")
+        if status is None:
+            data.update(can_steer_live=False, active_turn_id=None, transport_state="lost", pending_question=None)
+            if data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
+                in_mem = self._runs.get(data.get("run_id") or "")
+                still_launching = bool(in_mem is not None and not in_mem.launch_confirmed)
+                if bool(data.get("ephemeral_broker")) and not still_launching:
+                    data.update(
+                        status="error",
+                        ok=False,
+                        error=data.get("error") or "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。",
+                        finished_at=data.get("finished_at") or time.time(),
+                        next_action="none",
+                        can_resume_next_turn=False,
+                    )
+                elif still_launching:
+                    data["next_action"] = "wait"
+                    data["transport_state"] = None
+                else:
+                    data["next_action"] = "reconcile"
+            loop_reason = data.get("health_reason") if data.get("health") == "loop_warning" else None
+            data.update(dict(zip(("health", "health_reason", "idle_sec"),
+                                 _run_health(data.get("status", ""), data.get("last_activity_at") or 0,
+                                             loop_reason, time.time()))))
+            data["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(data)
+            return data
+        active = status not in codex_recovery.TERMINAL_RUN_STATUSES
+        telemetry = view.get("telemetry") or {}
+        recovery = view.get("recovery") or {}
+        pending = view.get("pending_questions") or []
+        plan = (telemetry.get("turn/plan/updated") or {}).get("plan")
+        data.update(status=status, ok=status == "done", session_id=view.get("thread_id"),
+                    live_phase=view.get("live_phase") or codex_broker_telemetry.compute_live_phase(
+                        status, in_flight_command=view.get("in_flight_command"),
+                        completed_commands=view.get("completed_commands") or 0,
+                        saw_any_event=bool((telemetry.get("activity_events") or telemetry.get("command_events")))),
+                    ephemeral_broker=bool(data.get("ephemeral_broker") or view.get("ephemeral")),
+                    observed=view.get("observed") if isinstance(view.get("observed"), dict) else data.get("observed"),
+                    active_turn_id=view.get("turn_id") if active else None, transport_state=view.get("transport"),
+                    control_seq=view.get("control_seq", 0), pending_question=_pending_question(pending[0]) if pending else None,
+                    can_steer_live=recovery.get("can_steer_live", False),
+                    live_diff_preview=(
+                        _control_text((telemetry.get("turn/diff/updated") or {}).get("diff"), 8192)
+                        or _control_text(data.get("live_diff_preview"), 8192)
+                    ),
+                    live_plan_preview=[{"step": _control_text(x.get("step"), 256), "status": _control_text(x.get("status"), 32)}
+                                       for x in (plan[:20] if isinstance(plan, list) else []) if isinstance(x, dict)])
+        broker_commands = view.get("completed_commands")
+        if type(broker_commands) is int and broker_commands >= 0:
+            data["completed_commands"] = max(int(data.get("completed_commands") or 0), broker_commands)
+        inflight = view.get("in_flight_command")
+        data["in_flight_command"] = (
+            _control_text(inflight, 240)
+            if active and isinstance(inflight, str) and _control_text(inflight, 240)
+            else None
+        )
+        loop_reason = data.get("health_reason") if data.get("health") == "loop_warning" else None
+        data.update(dict(zip(("health", "health_reason", "idle_sec"),
+                             _run_health(status, data.get("last_activity_at") or 0, loop_reason, time.time()))))
+        data["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(data)
+        if active:
+            data["next_action"] = recovery.get("next_action", "wait")
+        else:
+            result = view.get("result")
+            diag = codex_catalog._clean_optional_str(view.get("diagnostic_output"))
+            data.update(finished_at=view.get("finished_at"), result=result, reverse_handoff=view.get("reverse_handoff"),
+                        exit_code=0 if status in ("done", "partial", "blocked") else None,
+                        error=(codex_run.truncate_text(diag, 400) if diag else (view.get("reason_code") or "Codex turn failed.")) if status == "error" else None,
+                        diagnostic_output=diag or data.get("diagnostic_output"),
+                        handoff_failure_reason=view.get("handoff_failure_reason"))
+            if isinstance(result, dict) and result.get("summary"):
+                data["work_digest"] = codex_run.truncate_text(result["summary"], 120)
+            if data.get("ephemeral_broker"):
+                data["next_action"] = "none"
+                data["can_resume_next_turn"] = False
+        token_usage = (telemetry.get("thread/tokenUsage/updated") or {}).get("tokenUsage")
+        obs_model = (data.get("observed") or {}).get("model") if isinstance(data.get("observed"), dict) else None
+        eff_model = (data.get("effective") or {}).get("model") if isinstance(data.get("effective"), dict) else data.get("model")
+        model_changed = bool(obs_model and eff_model and obs_model != eff_model)
+        if isinstance(token_usage, dict):
+            cw = _positive_int(token_usage.get("modelContextWindow")) or _positive_int(token_usage.get("model_context_window"))
+            data["context_window"] = _merge_context_window(
+                data.get("context_window"), cw, allow_fallback_override=model_changed,
+            )
+            last_u = _normalize_broker_usage_dict(token_usage.get("last") or token_usage.get("last_token_usage"))
+            if last_u and (last_u.get("input_tokens", 0) > 0 or last_u.get("total_tokens", 0) > 0):
+                data["last_turn_usage"] = last_u
+                data["last_turn_usage_source"] = "last_token_usage"
+                data.update(_context_fields(data.get("context_window"), last_u))
+            tot_u = _normalize_broker_usage_dict(token_usage.get("total") or token_usage.get("total_token_usage"))
+            if tot_u:
+                data["usage"] = {k: tot_u[k] for k in _USAGE_KEYS}
+                data["usage_source"] = "thread/tokenUsage/updated"
+                data["tokens_used"] = tot_u.get("total_tokens") or (tot_u["input_tokens"] + tot_u["output_tokens"])
+        if data.get("last_turn_usage") is None and data.get("codex_home_mode") == "private" and data.get("session_id"):
+            home_id = data.get("home_id") or "default"
+            try:
+                private_home = codex_catalog.get_private_codex_home_by_id(self.data_dir, str(home_id))
+                rollout = _find_private_rollout(private_home, str(data["session_id"]))
+                if rollout is not None:
+                    with self._cache_lock:
+                        if len(self._rollout_usage_cache) > 256:
+                            self._rollout_usage_cache.clear()
+                        rdata, _ = codex_telemetry.parse_rollout_tail(rollout, self._rollout_usage_cache)
+                    data["context_window"] = _merge_context_window(
+                        data.get("context_window"), rdata.get("model_context_window")
+                    )
+                    last_u = _normalize_broker_usage_dict(rdata.get("last_token_usage"))
+                    if last_u and (last_u.get("input_tokens", 0) > 0 or last_u.get("total_tokens", 0) > 0):
+                        data["last_turn_usage"] = last_u
+                        data["last_turn_usage_source"] = "last_token_usage"
+                        data.update(_context_fields(data.get("context_window"), last_u))
+            except (OSError, ValueError):
+                pass
+        last_usage = data.get("last_turn_usage") if isinstance(data.get("last_turn_usage"), dict) else None
+        data.update(_context_fields(data.get("context_window"), last_usage))
+        return data
+
+    @staticmethod
+    def _broker_activity_key(event):
+        kind = event.get("kind")
+        item_id = str(event.get("item_id") or "")
+        if kind in ("commentary", "steer", "question_answer"):
+            detail = _control_text(_clean_error_text(event.get("text")), 120)
+        else:
+            detail = codex_broker_telemetry.normalize_item_status(event.get("status"), started=False)
+        return kind, item_id, detail
+
+    @staticmethod
+    def _broker_activity_events(view, *, started_at=None):
+        """Use the same payload and IDs for live overlays and the durable mirror."""
+        telemetry = view.get("telemetry") if isinstance(view, Mapping) else None
+        if not isinstance(telemetry, Mapping):
+            return
+        events = telemetry.get("activity_events")
+        if not isinstance(events, list) or not events:
+            events = telemetry.get("command_events")
+        if not isinstance(events, list):
+            return
+        for raw in events:
+            if not isinstance(raw, Mapping):
+                continue
+            kind = raw.get("kind") or "command"
+            item_id = str(raw.get("item_id") or "")
+            status = codex_broker_telemetry.normalize_item_status(raw.get("status"), started=False)
+            event = {"kind": kind, "item_id": item_id}
+            if kind == "command":
+                command = _control_text(raw.get("command"), 4096)
+                display = _control_text(raw.get("display_command") or codex_run.strip_shell_wrapper(command), 240)
+                output = _control_text(_clean_error_text(raw.get("output")), 12000)
+                exit_code = raw.get("exit_code")
+                event.update(command=command, display_command=display, status=status,
+                             exit_code=exit_code if status != "in_progress" and type(exit_code) is int else None,
+                             output=output)
+            elif kind == "file_change":
+                changes = raw.get("changes")
+                event.update(status=status, changes=[
+                    {"path": _control_text(change.get("path"), 240),
+                     "kind": _control_text(str(change.get("kind") or "modify"), 120)}
+                    for change in (changes if isinstance(changes, list) else []) if isinstance(change, Mapping)
+                ])
+            elif kind == "commentary":
+                event["text"] = _control_text(_clean_error_text(raw.get("text")), 2000)
+            elif kind in ("steer", "question_answer"):
+                if raw.get("disposition", "accepted") != "accepted":
+                    continue
+                event.update(actor=_control_text(raw.get("actor"), 32), disposition="accepted",
+                             text=_control_text(runtime_broker._redact_control_activity_text(
+                                 _clean_error_text(raw.get("text"))), 2048))
+                attachments = raw.get("attachments")
+                if isinstance(attachments, Mapping):
+                    safe_attachments = {}
+                    images = attachments.get("images")
+                    if type(images) is int and images >= 0:
+                        safe_attachments["images"] = images
+                    labels = attachments.get("context_files")
+                    if isinstance(labels, list):
+                        safe_attachments["context_files"] = runtime_broker._control_attachment_labels(labels)
+                    if safe_attachments:
+                        event["attachments"] = safe_attachments
+            else:
+                continue
+            stamp = raw.get("ts")
+            if not item_id:
+                # The broker buffer can slide between polls, so its list index is not an identity.
+                sig = json.dumps([stamp, event], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+                event["item_id"] = "broker-live-" + hashlib.sha256(sig.encode("ascii")).hexdigest()[:24]
+            if type(stamp) in (int, float) and math.isfinite(stamp):
+                if type(started_at) in (int, float) and math.isfinite(started_at):
+                    event["ts"] = round(max(0, stamp - started_at), 2)
+                if kind in ("steer", "question_answer"):
+                    event["wall_ts"] = float(stamp)
+            yield event
+
+    def _append_event(self, state: RunState, event_payload: dict[str, Any]) -> None:
+        state.seq += 1
+        state.updated_at = time.time()
+        event_payload["seq"] = state.seq
+        event_payload.setdefault("ts", round(state.updated_at - state.started_at, 2))
+        state.events.append(event_payload)
+        ev_path = self._events_path(state.run_id)
+        try:
+            if not state._last_state_write:
+                ev_path.parent.mkdir(parents=True, exist_ok=True)
+            with ev_path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(event_payload, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _notify_done(self, state: RunState) -> None:
+        state.done_event.set()
+        with self._any_done_cond:
+            self._any_done_cond.notify_all()
+
+    def _execute_broker(self, state, codex_bin, resolved, home, batch, fork_session, fork_turn, profile_env):
+        """Mirror durable broker state for legacy history; never own the transport."""
+        run_dir = self._state_path(state.run_id).parent
+        try:
+            cwd = Path(state.cwd)
+            oauth = state.home_id == codex_oauth.OAUTH_PRIVATE_HOME_ID
+            config = copy.deepcopy(resolved)
+            if oauth:
+                # Never pass official OAuth credentials to a configured relay.
+                for key in ("base_cfg", "worker_cfg"):
+                    config[key].pop("model_providers", None)
+            instructions = codex_catalog.build_worker_developer_instructions(
+                resolved.get("worker_cfg") or {}, allow_nested=False, extra_instructions=resolved.get("preset_instructions"),
+            )
+            sandbox = "read-only" if state.mode == "read-only" else "workspace-write"
+            toml, credential_env, policy_hash = build_secret_free_app_server_config(
+                config, sandbox_mode=sandbox, extra_instructions=instructions,
+            )
+            if oauth:
+                toml = 'cli_auth_credentials_store = "file"\n' + toml
+                env = codex_oauth.private_oauth_env(home)
+            else:
+                env = codex_run.build_worker_env(codex_run.get_codex_home(self.codex_home), self.data_dir, cwd,
+                                                 runtime_codex_home=home, worktree=state.worktree)
+                env.update(profile_env or {})
+                env.update(credential_env)
+            self._strip_sidecar_env(env)
+            env["CODEX_HOME"] = str(home)
+            launcher = codex_run._codex_launcher(codex_bin)
+            cli = codex_run.probe_cli_capabilities(codex_bin, env=env)
+            generation = self._hash_payload(env)
+            if oauth:
+                info = (home / "auth.json").stat()
+                generation = self._hash_payload([generation, info.st_mtime_ns, info.st_ino])
+            images = [{**item, "path": item["staged_path"]} for item in (batch or {}).get("images", ())]
+            with codex_catalog._workbench_config_lock(self.data_dir):
+                codex_catalog._read_private_home_receipt(home, state.home_id)
+                if oauth and not codex_oauth.get_private_oauth_status(
+                    self.data_dir, codex_run.get_codex_home(self.codex_home)
+                ).get("ready"):
+                    raise ValueError("Private OAuth authorization is no longer ready.")
+                write_private_app_server_config(home, toml)
+                view = self._broker_call(
+                    "start_managed_turn", state.thread_group_id, run_id=state.run_id, cwd=cwd, run_dir=run_dir,
+                    cmd=[*launcher, "app-server", "--stdio"], env=env,
+                    pool_key=(state.home_id, generation, policy_hash, cli.get("version", ""), state.thread_group_id),
+                    thread_id=state.resume_session_id, fork_from_thread_id=fork_session, fork_last_turn_id=fork_turn,
+                    input_items=AppServerClient.build_user_inputs(state.prompt, staged_images=images),
+                    thread_options={"sandbox": sandbox, "model": state.model, "approval_policy": "never", "ephemeral": bool(state.ephemeral_broker)},
+                    turn_options={"output_schema": None if state.raw else json.loads(codex_run.DEFAULT_SCHEMA.read_text(encoding="utf-8")),
+                                  "effort": state.effort, "model": state.model},
+                    artifact_registry=self.artifact_registry, initial_handoff_batch_seq=state.handoff_batch_seq,
+                    initial_handoff_bytes=state.handoff_run_bytes, worktree=state.worktree, timeout_sec=state.timeout_sec,
+                )
+            with state.lock:
+                state.launch_confirmed = bool(view.get("status") or view.get("reason_code") == "transport_lost")
+                state.launch_failed = not state.launch_confirmed
+                if state.launch_failed:
+                    state.status, state.error = "error", "The runtime broker rejected the managed launch."
+                    state.finished_at = time.time()
+                self._persist_state(state, force=True)
+        except (OSError, ValueError, RuntimeError, TypeError):
+            with state.lock:
+                state.launch_failed = not state.launch_confirmed
+                if state.launch_failed:
+                    state.status, state.error = "error", "Could not prepare the managed launch."
+                    state.finished_at = time.time()
+            view = {}
+        finally:
+            state.launch_event.set()
+        if state.launch_failed:
+            try:
+                self._persist_state(state, force=True)
+            except (OSError, ValueError):
+                pass
+            self._notify_done(state)
+            return
+        prev_sig = None
+        seen_broker_events = {self._broker_activity_key(event) for event in state.events
+                              if event.get("kind") in _BROKER_ACTIVITY_KINDS}
+        while not self._broker_stop.is_set():
+            with state.lock:
+                restored = self._broker_merge(state.to_summary_dict(), view=view)
+                for field in ("status", "session_id", "result", "exit_code", "error", "finished_at", "reverse_handoff", "handoff_failure_reason", "diagnostic_output", "live_phase", "ephemeral_broker"):
+                    setattr(state, field, restored.get(field))
+                if restored.get("live_diff_preview"):
+                    state.live_diff_preview = str(restored["live_diff_preview"])
+                if isinstance(restored.get("observed"), dict):
+                    state.observed.update({k: restored["observed"].get(k) for k in ("model", "effort") if restored["observed"].get(k)})
+                if restored.get("context_window"):
+                    state.context_window = restored["context_window"]
+                if isinstance(restored.get("last_turn_usage"), dict):
+                    state.last_turn_usage = dict(restored["last_turn_usage"])
+                if isinstance(restored.get("usage"), dict):
+                    state.usage = {k: int(restored["usage"].get(k) or 0) for k in _USAGE_KEYS}
+                    state.saw_usage = True
+                    state.usage_source = str(restored.get("usage_source") or "thread/tokenUsage/updated")
+                if restored.get("tokens_used") is not None:
+                    state.tokens_used = restored["tokens_used"]
+                restored_activity = restored.get("last_activity_at")
+                if type(restored_activity) in (int, float) and math.isfinite(restored_activity) and restored_activity > 0:
+                    state.last_activity_at = max(state.last_activity_at, float(restored_activity))
+                for event in self._broker_activity_events(view, started_at=state.started_at):
+                    event_key = self._broker_activity_key(event)
+                    if event_key in seen_broker_events:
+                        continue
+                    seen_broker_events.add(event_key)
+                    self._append_event(state, event)
+                    if (event["kind"] == "command" and event["status"] != "in_progress"
+                            and state.record_command_completion(event["item_id"])):
+                        state.record_command_outcome(event["display_command"], event["exit_code"], event["output"])
+                broker_commands = restored.get("completed_commands")
+                if type(broker_commands) is int and broker_commands >= 0:
+                    missing = broker_commands - state.completed_commands
+                    if missing > 0:
+                        state._anonymous_commands += missing
+                state.in_flight_command = (
+                    restored.get("in_flight_command")
+                    if state.status not in codex_recovery.TERMINAL_RUN_STATUSES else None
+                )
+                plan = restored.get("live_plan_preview")
+                plan_sig = json.dumps(plan if isinstance(plan, list) else [], sort_keys=True, ensure_ascii=False)
+                cur_sig = (
+                    restored.get("tokens_used"), restored.get("completed_commands"),
+                    restored.get("in_flight_command"), restored.get("control_seq"),
+                    len(restored.get("live_diff_preview") or ""), plan_sig, restored.get("status"),
+                )
+                if cur_sig != prev_sig:
+                    state.last_activity_at = max(state.last_activity_at, time.time())
+                prev_sig = cur_sig
+                if state.finished_at is not None:
+                    state.duration_sec = round(max(0, state.finished_at - state.started_at), 2)
+                state.updated_at = time.time()
+                try:
+                    self._persist_state(state, force=True)
+                except (OSError, ValueError):
+                    pass
+                if state.status in codex_recovery.TERMINAL_RUN_STATUSES:
+                    break
+            if not self._broker_stop.wait(0.5):
+                view = self._broker_call("get_run", state.run_id)
+        if state.status in codex_recovery.TERMINAL_RUN_STATUSES:
+            self._notify_done(state)
+            self._record_group_session(state)
+            try:
+                self._append_ledger(state.to_summary_dict(), state.raw_image_paths)
+            except (OSError, ValueError):
+                pass
+
+    def _execute_worker(
+        self,
+        state: RunState,
+        cmd: list[str],
+        log_file: Path,
+        output_file: Path,
+        timeout: int,
+        stdin_prompt: str | None = None,
+        secret_env: Mapping[str, str] | None = None,
+    ) -> None:
+        proc: subprocess.Popen[str] | None = None
+        timer: threading.Timer | None = None
+        finishing = timed_out = False
+        idle_timeout_error: str | None = None
+        idle_timeout = state.idle_timeout_sec
+        stop_readers = threading.Event()
+        active_pipes = set()
+        lines: queue.Queue[tuple[bool, str | None]] = queue.Queue(maxsize=256)
+        stderr_tail: deque[str] = deque(maxlen=12)
+        log_head: list[str] = []
+        log_tail: deque[str] = deque(maxlen=128)
+        raw_output = ""
+        review_stdout: deque[str] = deque(maxlen=256)
+        fallback: dict[str, Any] = {}
+
+        def enqueue(stderr: bool, line: str | None) -> None:
+            while not stop_readers.is_set():
+                try:
+                    lines.put((stderr, line), timeout=0.1)
+                    return
+                except queue.Full:
+                    continue
+
+        def drain(pipe: Any, stderr: bool) -> None:
+            try:
+                with pipe:
+                    for raw_line in pipe:
+                        if stop_readers.is_set():
+                            break
+                        with state.lock:
+                            state.last_activity_at = time.time()
+                        enqueue(stderr, raw_line)
+            except (OSError, ValueError):
+                pass
+            finally:
+                enqueue(stderr, None)
+
+        def on_timeout(*, idle: bool = False) -> None:
+            nonlocal timed_out, idle_timeout_error
+            with state.lock:
+                if (proc is None or finishing or timed_out or state.status != "running"
+                        or proc.poll() is not None):
+                    return
+                if idle and time.time() - state.last_activity_at < idle_timeout:
+                    return
+                timed_out = True
+                if idle:
+                    idle_timeout_error = f"连续无输出卡死超时 ({idle_timeout}s)"
+                    state.error = idle_timeout_error
+            codex_run.terminate_process_tree(proc)
+
+        try:
+            with state.lock:
+                if state.status == "cancelled":
+                    return
+            worker_env = codex_run.build_worker_env(
+                codex_run.get_codex_home(self.codex_home), self.data_dir, Path(state.cwd),
+                runtime_codex_home=state.runtime_codex_home,
+                worktree=state.worktree,
+            )
+            if secret_env:
+                worker_env.update(secret_env)
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.PIPE if stdin_prompt is not None else subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+                "env": worker_env,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            with state.lock:
+                if state.status == "cancelled":
+                    return  # finally 负责回收 Popen 交接期间被取消的进程。
+                state.process = proc
+                state.pid = proc.pid
+                state.process_create_time = codex_run.get_process_create_time(proc.pid)
+                state.owner_instance_id = self.owner_instance_id
+                state.owner_pid = self.owner_pid
+                state.owner_process_create_time = self.owner_process_create_time
+                state.launch_confirmed = True
+                state.updated_at = time.time()
+                self._persist_state(state, force=True)
+            state.launch_event.set()
+
+            if timeout > 0:
+                timer = threading.Timer(timeout, on_timeout)
+                timer.daemon = True
+                timer.start()
+            for stderr, pipe in ((False, proc.stdout), (True, proc.stderr)):
+                threading.Thread(target=drain, args=(pipe, stderr), daemon=True).start()
+                active_pipes.add(pipe)
+            if stdin_prompt is not None:
+                threading.Thread(target=codex_run.write_prompt_to_stdin,
+                                 args=(proc, stdin_prompt), daemon=True).start()
+                active_pipes.add(proc.stdin)
+
+            open_pipes = 2
+            next_cancel_poll = 0.0
+            state_path = self._state_path(state.run_id)
+            abort_at: float | None = None
+            piped_exit_at: float | None = None
+            log_file = self._run_file(state.run_id, log_file.name)
+            with log_file.open("w", encoding="utf-8", newline='\n', buffering=1) as log:
+                while open_pipes or proc.poll() is None:
+                    now = time.monotonic()
+                    if now >= next_cancel_poll and proc.poll() is None:
+                        next_cancel_poll = now + 0.15
+                        if flag := codex_run.read_run_cancellation(state_path):
+                            with state.lock:
+                                state.status = "cancelled"
+                                state.error = flag.get("reason") or "Cancelled by user."
+                                state.finished_at = flag.get("cancelled_at") or time.time()
+                            break  # The owner reaps its own Popen in finally.
+                    with state.lock:
+                        aborting = timed_out or state.status == "cancelled"
+                    if aborting:
+                        abort_at = abort_at or now
+                        if now - abort_at >= 1:
+                            break
+                    try:
+                        stderr, raw_line = lines.get(timeout=0.1)
+                    except queue.Empty:
+                        if proc.poll() is not None:
+                            piped_exit_at = piped_exit_at or now
+                            if now - piped_exit_at >= 1:
+                                break  # 子进程已退出，不无限等待继承管道的后代。
+                        else:
+                            with state.lock:
+                                if (not state._stdout_last_turn_usage and state.session_id
+                                        and state.codex_home_mode == "private"
+                                        and self._backfill_usage_from_private_rollout(state, force=False)):
+                                    self._persist_state(state)
+                            if idle_timeout:
+                                on_timeout(idle=True)
+                        continue
+                    piped_exit_at = None
+                    if raw_line is None:
+                        open_pipes -= 1
+                        continue
+                    log.write(raw_line)
+                    if len(log_head) < 128:
+                        log_head.append(raw_line[:8192])
+                    else:
+                        log_tail.append(raw_line[:8192])
+                    if state.review_target is not None and not stderr:
+                        review_stdout.append(raw_line[:8192])
+                    self._handle_worker_line(state, raw_line, stderr, stderr_tail)
+                with state.lock:
+                    finishing = True
+
+            if state.status != "cancelled":
+                output_file = self._run_file(state.run_id, output_file.name)
+                raw_output = output_file.read_text(encoding="utf-8").strip() if output_file.is_file() else ""
+                if state.review_target is not None and not raw_output:
+                    raw_output = "".join(review_stdout)
+                fallback = codex_run.parse_telemetry("".join([*log_head, *log_tail]))
+        except Exception as exc:
+            with state.lock:
+                if state.status == "running" and not timed_out:
+                    message = f"Failed to launch codex CLI: {exc}" if proc is None else str(exc)
+                    state.status = "error"
+                    state.error = message
+                    state.record_error(message)
+        finally:
+            try:
+                with state.lock:
+                    finishing = True
+                if timer is not None:
+                    timer.cancel()
+                stop_readers.set()
+                if proc is None and state.owns_new_worktree and state.worktree is not None:
+                    if codex_run.rollback_new_worktree(state.worktree):
+                        state.worktree = None
+                    else:
+                        state.warnings.append(f"Could not roll back the new worktree: {state.worktree['path']}")
+                if proc is not None:
+                    if proc.poll() is None or (os.name != "nt" and any(not p.closed for p in active_pipes)):
+                        codex_run.terminate_process_tree(proc, force=True)
+                    try:
+                        proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1)
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None and pipe not in active_pipes:
+                            pipe.close()
+            finally:
+                state.launch_failed = proc is None
+                state.launch_rolled_back = state.launch_failed and state.turn_index > 1
+                state.launch_event.set()
+                try:
+                    self._finish_worker(
+                        state, proc, timeout, timed_out, idle_timeout_error, raw_output, fallback, stderr_tail
+                    )
+                finally:
+                    self._notify_done(state)
+
+    def _handle_worker_line(
+        self, state: RunState, raw_line: str, stderr: bool, stderr_tail: deque[str]
+    ) -> None:
+        stripped = _clean_error_text(raw_line).strip()
+        if stripped.startswith("{"):
+            try:
+                event = json.loads(stripped)
+            except json.JSONDecodeError:
+                event = None
+            if isinstance(event, dict):
+                self._handle_json_event(state, event)
+                return
+        with state.lock:
+            if state.status != "running":
+                return
+            if stderr and stripped:
+                stderr_tail.append(codex_run.truncate_text(stripped, 300))
+                if _ERROR_LINE_RE.search(stripped):
+                    state.record_error(stripped)
+                    self._append_event(state, {"kind": "log", "text": stripped})
+            elif "ERROR" in stripped or "fatal" in stripped.lower() or "warning:" in stripped.lower():
+                self._append_event(state, {"kind": "log", "text": stripped})
+            self._persist_state(state)
+
+    def _backfill_usage_from_private_rollout(self, state: RunState, *, force: bool = False) -> bool:
+        """Backfill last_turn_usage and context_window from a plugin-owned private rollout JSONL."""
+        if state.codex_home_mode != "private" or not state.session_id or state.runtime_codex_home is None:
+            return False
+        now_mono = time.monotonic()
+        if not force and (now_mono - state._last_rollout_probe_at) < 3.0:
+            return False
+        state._last_rollout_probe_at = now_mono
+        try:
+            private_root = (self.data_dir / "codex_home").resolve()
+            runtime_home = Path(state.runtime_codex_home).resolve()
+            if not runtime_home.is_relative_to(private_root):
+                return False
+        except (OSError, ValueError):
+            return False
+        rollout = state._rollout_path_cache
+        if rollout is None or _data_path_is_link(rollout) or not rollout.is_file():
+            rollout = _find_private_rollout(runtime_home, state.session_id)
+            if rollout is None:
+                return False
+            state._rollout_path_cache = rollout
+        with self._cache_lock:
+            if len(self._rollout_usage_cache) > 256:
+                self._rollout_usage_cache.clear()
+            rdata, _ = codex_telemetry.parse_rollout_tail(rollout, self._rollout_usage_cache)
+        updated = False
+        cw = _merge_context_window(state.context_window, rdata.get("model_context_window"))
+        if cw != state.context_window:
+            state.context_window = cw
+            updated = True
+        last = rdata.get("last_token_usage")
+        if isinstance(last, dict) and any(
+            type(last.get(k)) is int and last.get(k) > 0 for k in ("input_tokens", "total_tokens")
+        ):
+            snap = _usage_snapshot(last)
+            if type(total := last.get("total_tokens")) is int and total >= 0:
+                snap["total_tokens"] = total
+            if snap != state.last_turn_usage:
+                state.last_turn_usage = snap
+                updated = True
+        return updated
+
+    def _finish_worker(
+        self, state: RunState, proc: subprocess.Popen[str] | None, timeout: int, timed_out: bool,
+        idle_timeout_error: str | None, raw_output: str | None, fallback: dict[str, Any],
+        stderr_tail: deque[str],
+    ) -> None:
+        with state.lock:
+            state.process = None
+            state.pid = None
+            state.in_flight_command = None
+            state.finished_at = state.finished_at or time.time()
+            state.updated_at = state.finished_at
+            state.duration_sec = round(max(0.0, state.finished_at - state.started_at), 2)
+            state.exit_code = 124 if timed_out else (proc.returncode if proc and proc.returncode is not None else 1)
+            for key in ("model", "effort"):
+                if fallback.get(key) and not state.observed.get(key):
+                    state.observed[key] = fallback[key]
+            if state.observed.get("model"):
+                state.model = state.observed["model"]
+            if not state.session_id and fallback.get("session_id"):
+                state.session_id = fallback["session_id"]
+            if state.last_turn_usage is None or not state._stdout_last_turn_usage:
+                self._backfill_usage_from_private_rollout(state, force=True)
+            if state.saw_usage:
+                state.tokens_used = state.usage["input_tokens"] + state.usage["output_tokens"]
+            elif state.tokens_used is None and not state.resume_session_id and fallback.get("tokens_used"):
+                state.tokens_used = fallback["tokens_used"]
+
+            external_cancel = codex_run.read_run_cancellation(self._state_path(state.run_id))
+            cancelled = state.status == "cancelled" or external_cancel is not None
+            if state.review_target is not None:
+                target_changed = False
+                if state.review_target["kind"] == "uncommitted":
+                    try:
+                        target_changed = (codex_run.compute_uncommitted_fingerprint(Path(state.cwd))
+                                          != state.review_target["initial_fingerprint"])
+                    except ValueError:
+                        target_changed = True
+                        state.warnings.append("Could not verify the uncommitted review target after execution.")
+                state.result = state.review_result = codex_handoff.decode_native_review(
+                    raw_output or "", state.last_agent_message, target=state.review_target,
+                    exit_code=state.exit_code, timed_out=timed_out, cancelled=cancelled, target_changed=target_changed,
+                )
+            elif not state.saw_turn_failed:
+                try:
+                    state.result, warnings, state.handoff_failure_reason = codex_run.resolve_handoff_output_detailed(
+                        raw_output or "", state.last_agent_message, raw=state.raw, exit_code=state.exit_code,
+                        timed_out=timed_out, cancelled=cancelled,
+                    )
+                    state.warnings.extend(warnings)
+                except (ValueError, TypeError, RecursionError) as exc:
+                    state.handoff_failure_reason = "invalid_structured_handoff"
+                    state.warnings.append(f"Failed to parse handoff output: {exc}")
+                if state.handoff_failure_reason and not cancelled:
+                    state.diagnostic_output = codex_run.truncate_text(state.last_agent_message or raw_output or "", 600) or None
+
+            if cancelled:
+                state.status = "cancelled"
+                state.error = (external_cancel or {}).get("reason") or state.error or "Cancelled by user."
+            elif state.status == "running":
+                if timed_out:
+                    count = state.completed_commands
+                    error = idle_timeout_error or (
+                        f"执行超时 ({timeout}s)，中止前已完成 {count} 条命令"
+                        "（完整过程日志已保存在 codex.log，可展开步骤查看）"
+                        if count else f"Timed out after {timeout}s"
+                    )
+                else:
+                    error = state.error or (
+                        (state.recent_errors[-1] if state.recent_errors else None) or
+                        (stderr_tail[-1] if stderr_tail else None) if state.exit_code != 0 else None
+                    )
+                if state.saw_turn_failed and not timed_out:
+                    state.status, state.error = "error", error or "Codex turn failed."
+                elif state.review_result is not None and state.review_result["verdict"] == "inconclusive":
+                    state.status, state.error = "error", error or state.review_result["summary"]
+                else:
+                    state.status, state.error = codex_run.classify_terminal_result(
+                        raw=state.raw or state.review_result is not None, exit_code=state.exit_code, timed_out=timed_out,
+                        cancelled=False, parsed_result=state.result, error=error,
+                    )
+            if proc is not None and state.status in codex_recovery.TERMINAL_RUN_STATUSES:
+                reported = state.result.get("changed_files", []) if isinstance(state.result, dict) else []
+                try:
+                    state.reverse_handoff = codex_handoff.collect_reverse_handoff(
+                        self._state_path(state.run_id).parent, Path(state.cwd), worktree=state.worktree,
+                        base_oid=(state.worktree or {}).get("base_oid"), model_changed_files=reported,
+                    )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    state.warnings.append(f"Could not write the reverse handoff artifact: {exc}")
+            try:
+                if state.status == "error" and state.error:
+                    self._append_event(state, {"kind": "error", "message": state.error})
+            finally:
+                try:
+                    self._persist_state(state, force=True)
+                except (OSError, ValueError):
+                    pass
+            summary = state.to_summary_dict()
+            try:
+                with self._locked_run_storage():
+                    if not state.launch_rolled_back and self._state_path(state.run_id).is_file():
+                        self._append_ledger(summary, state.raw_image_paths)
+            except (OSError, ValueError):
+                pass
+        if not state.launch_rolled_back:
+            self._record_group_session(state)
+
+    def _handle_json_event(self, state: RunState, evt: dict[str, Any]) -> None:
+        etype = evt.get("type")
+        force_write = False
+        with state.lock:
+            if state.status != "running":
+                return
+            state.last_activity_at = state.updated_at = time.time()
+            payload_obj = evt.get("payload")
+            info = payload_obj.get("info") if isinstance(payload_obj, dict) else None
+            for source in (evt, info):
+                if isinstance(source, dict):
+                    window = _positive_int(source.get("model_context_window")) or _positive_int(source.get("context_window"))
+                    merged_window = _merge_context_window(state.context_window, window)
+                    if merged_window != state.context_window:
+                        state.context_window = merged_window
+                        force_write = True
+            if isinstance(info, dict):
+                last = info.get("last_token_usage")
+                if isinstance(last, dict) and any(
+                    type(last.get(key)) is int and last.get(key) >= 0
+                    for key in ("input_tokens", "total_tokens")
+                ):
+                    state.last_turn_usage = _usage_snapshot(last)
+                    if type(total := last.get("total_tokens")) is int and total >= 0:
+                        state.last_turn_usage["total_tokens"] = total
+                    state._stdout_last_turn_usage = True
+                    force_write = True
+            if not state._stdout_last_turn_usage and state.session_id and state.codex_home_mode == "private":
+                if self._backfill_usage_from_private_rollout(state, force=False):
+                    force_write = True
+            if isinstance(evt.get("model"), str) and evt["model"].strip():
+                state.observed["model"] = evt["model"].strip()
+            if isinstance(evt.get("reasoning_effort"), str) and evt["reasoning_effort"].strip():
+                state.observed["effort"] = evt["reasoning_effort"].strip()
+            if etype == "thread.started":
+                tid = evt.get("thread_id")
+                if isinstance(tid, str) and tid:
+                    state.session_id = tid
+                    self._append_event(state, {"kind": "session", "session_id": tid})
+                    force_write = True
+            elif etype in ("item.started", "item.completed"):
+                item = evt.get("item")
+                state.live_phase = codex_broker_telemetry.compute_live_phase(
+                    state.status, in_flight_command=state.in_flight_command,
+                    completed_commands=state.completed_commands, saw_any_event=True)
+                if not isinstance(item, dict):
+                    return
+                item_id = str(item.get("id") or "")
+                itype = str(item.get("type") or "")
+                if itype == "command_execution":
+                    raw_cmd = str(item.get("command") or "")
+                    display_command = codex_run.strip_shell_wrapper(raw_cmd)
+                    output = str(item.get("aggregated_output") or "")[:12000]
+                    if etype == "item.started":
+                        state.in_flight_command = display_command
+                    else:
+                        state.in_flight_command = None
+                        if state.record_command_completion(item_id):
+                            state.record_command_outcome(display_command, item.get("exit_code"), output)
+                    self._append_event(
+                        state,
+                        {
+                            "kind": "command",
+                            "item_id": item_id,
+                            "command": raw_cmd,
+                            "display_command": display_command,
+                            "status": str(item.get("status") or ""),
+                            "exit_code": item.get("exit_code"),
+                            "output": output,
+                        },
+                    )
+                    state.live_phase = codex_broker_telemetry.compute_live_phase(
+                        state.status, in_flight_command=state.in_flight_command,
+                        completed_commands=state.completed_commands, saw_any_event=True)
+                elif itype == "file_change":
+                    changes = item.get("changes") or []
+                    norm_changes = [
+                        {
+                            "path": str(c.get("path") or ""),
+                            "kind": str(c.get("kind") or "modify"),
+                        }
+                        for c in changes
+                        if isinstance(c, dict)
+                    ]
+                    self._append_event(
+                        state,
+                        {
+                            "kind": "file_change",
+                            "item_id": item_id,
+                            "status": str(item.get("status") or ""),
+                            "changes": norm_changes,
+                        },
+                    )
+                elif itype == "agent_message":
+                    text = str(item.get("text") or "")
+                    state.last_agent_message = text
+                    if text.strip() and not codex_run.is_structured_handoff_text(text):
+                        self._append_event(
+                            state,
+                            {
+                                "kind": "commentary",
+                                "item_id": item_id,
+                                "text": text.strip(),
+                            },
+                        )
+                elif itype == "mcp_tool_call":
+                    mcp_ev, obs_m, obs_e = codex_run.extract_mcp_tool_call_event(item)
+                    if "arguments" in item or etype == "item.completed":
+                        state.record_tool_call(item, mcp_ev["display_command"])
+                    if etype == "item.completed" and state.record_command_completion(item_id):
+                        if mcp_ev["exit_code"] not in (None, 0):
+                            state.record_error(f"{mcp_ev['display_command']}: {mcp_ev['output'] or '工具调用失败'}")
+                    if obs_m:
+                        state.observed["model"] = obs_m
+                    if obs_e:
+                        state.observed["effort"] = obs_e
+                    self._append_event(state, mcp_ev)
+            elif etype == "turn.completed":
+                u = evt.get("usage")
+                if isinstance(u, dict):
+                    state.saw_usage = True
+                    state.usage_source = "turn.completed"
+                    turn_usage = _usage_snapshot(u)
+                    for key, value in turn_usage.items():
+                        state.usage[key] += value
+                    state.tokens_used = state.usage["input_tokens"] + state.usage["output_tokens"]
+                    self._append_event(state, {"kind": "turn_done", "usage": turn_usage})
+                    force_write = True
+            elif etype in ("error", "turn.failed"):
+                if etype == "turn.failed":
+                    state.saw_turn_failed = True
+                err_obj = evt.get("error")
+                msg = (
+                    evt.get("message")
+                    or (err_obj.get("message") if isinstance(err_obj, dict) else err_obj)
+                    or json.dumps(evt, ensure_ascii=False)
+                )
+                state.error = str(msg)
+                state.record_error(state.error)
+                self._append_event(state, {"kind": "error", "message": state.error})
+                force_write = True
+
+            if etype != "turn.completed" and not state.saw_usage:
+                info_obj = info
+                snap_u = evt.get("usage")
+                source = "last_token_usage"
+                if isinstance(info_obj, dict) and "last_token_usage" in info_obj:
+                    snap_u = info_obj["last_token_usage"]
+                elif not isinstance(snap_u, dict):
+                    if (not state.resume_session_id and state.usage_source != "last_token_usage"
+                            and isinstance(info_obj, dict)):
+                        snap_u = info_obj.get("total_token_usage")
+                        source = "total_token_usage"
+                if isinstance(snap_u, dict) and snap_u:
+                    in_t = int(snap_u.get("input_tokens") or 0)
+                    c_t = int(snap_u.get("cached_input_tokens") or 0)
+                    out_t = int(snap_u.get("output_tokens") or 0)
+                    r_t = int(snap_u.get("reasoning_output_tokens") or 0)
+                    state._snapshot_usage = {
+                        "input_tokens": in_t,
+                        "cached_input_tokens": c_t,
+                        "output_tokens": out_t,
+                        "reasoning_output_tokens": r_t,
+                    }
+                    state.usage_source = source
+                    state.tokens_used = (in_t + out_t) if (in_t or out_t) else int(snap_u.get("total_tokens") or 0)
+
+            self._persist_state(state, force=force_write)
+

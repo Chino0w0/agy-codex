@@ -5,6 +5,7 @@ import {
   groupHead,
   renderTurnCountBadge,
   formatDuration,
+  formatSessionLabel,
   formatTimestamp,
   formatTokensBadge,
   getRunDisplayTitle,
@@ -149,11 +150,13 @@ export function renderHistoryView(st: HistoryViewState): string {
             r.status === "cancelled",
         ).length;
         const updatedLabel = formatTimestamp(sess.updated_at);
-        const metaParts = [sess.workspace || "", updatedLabel !== "-" ? updatedLabel : ""].filter(
+        const projectName = (sess.project_name || "").trim() || null;
+        const baseTitle = sess.title && sess.title !== "default" ? sess.title : "未关联大会话 (default)";
+        const sessionTitle = formatSessionLabel(baseTitle, projectName, sess.session_id);
+        const extraWorkspace = sess.workspace && sess.workspace !== projectName ? sess.workspace : "";
+        const metaParts = [extraWorkspace, updatedLabel !== "-" ? updatedLabel : ""].filter(
           Boolean,
         );
-        const sessionTitle =
-          sess.title && sess.title !== "default" ? sess.title : "未关联大会话 (default)";
         const subParts = [
           actCount > 0 ? `${actCount} 活跃` : "",
           `${sess.groups.filter((group) => group.pinned).length} 已归档`,

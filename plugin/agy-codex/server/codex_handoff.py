@@ -25,6 +25,7 @@ _RUN_LIMIT = 20 * _MIB
 _EXCERPT_LIMIT = 16 * 1024
 _BATCH_EXCERPT_LIMIT = 48 * 1024
 _PATCH_LIMIT = 256 * 1024
+_UNTRACKED_TEXT_LIMIT = 64 * 1024
 _HANDOFF_KEYS = ("status", "summary", "changed_files", "verification", "risks", "next_steps")
 _TERMINAL = {"done", "partial", "blocked"}
 _JSON_FENCE = re.compile(r"```json[ \t]*\r?\n(.*?)\r?\n```", re.IGNORECASE | re.DOTALL)
@@ -532,23 +533,58 @@ def _git(cwd: Path, *args: str) -> str:
     return result.stdout
 
 
-def _untracked_note(root: Path, name: str) -> str:
+def _untracked_text(root: Path, name: str) -> tuple[bytes | None, str]:
     size: int | str = "unknown"
     binary = "unknown"
+    raw = None
     try:
         path = _local_path(root / name, "Untracked file", strict=True)
         if not path.is_relative_to(root):
             raise ValueError("Untracked file must be in the worktree.")
         with _checked_reader(path, "Untracked file") as (stream, size):
-            # Match Git's default binary heuristic without following links or dumping contents.
-            binary = "yes" if b"\0" in stream.read(8000) else "no"
+            if size > _UNTRACKED_TEXT_LIMIT:
+                sample = stream.read(8000)
+            else:
+                # Read one extra byte so a file that grows during collection cannot exceed the cap.
+                sample = stream.read(_UNTRACKED_TEXT_LIMIT + 1)
+                size = len(sample)
+            binary = "yes" if b"\0" in sample else "no"
+            if size <= _UNTRACKED_TEXT_LIMIT and binary == "no":
+                raw = sample
     except ValueError:
         pass
-    return f"# {json.dumps(name, ensure_ascii=True)}: bytes={size}, binary={binary}\n"
+    return raw, f"# {json.dumps(name, ensure_ascii=True)}: bytes={size}, binary={binary}\n"
+
+
+def _diff_path(path: str) -> str:
+    """Quote unusual paths using Git's C-style representation."""
+    encoded = path.encode("utf-8")
+    if all(32 < byte < 127 and byte not in (34, 92) for byte in encoded):
+        return path
+    escaped = "".join(
+        "\\" + chr(byte) if byte in (34, 92) else chr(byte) if 32 <= byte < 127 else f"\\{byte:03o}"
+        for byte in encoded
+    )
+    return f'"{escaped}"'
+
+
+def _untracked_patch(name: str, lines: list[str], *, ends_with_newline: bool) -> bytes:
+    before, after = _diff_path(f"a/{name}"), _diff_path(f"b/{name}")
+    header = _redact_patch_text(f"diff --git {before} {after}\nnew file mode 100644\n--- /dev/null\n+++ {after}\n")
+    if not lines:
+        return header.encode("utf-8")
+    body = _redact_patch_text("".join(f"+{line}\n" for line in lines))
+    # PEM redaction can collapse multiple lines; describe the redacted hunk, not the original.
+    if not body.endswith("\n"):
+        body += "\n"
+    line_count = body.count("\n")
+    header += f"@@ -0,0 +1,{line_count} @@\n"
+    if not ends_with_newline:
+        body += "\\ No newline at end of file\n"
+    return (header + body).encode("utf-8")
 
 
 _MANIFEST_BYTE_LIMIT = 512 * 1024
-_STAT_BYTE_LIMIT = 16 * 1024
 _OBSERVED_FILES_LIMIT = 200
 _PATCH_PEM_RE = re.compile(
     r"(?m)^([ +-]?)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?^[ +-]?-----END [A-Z0-9 ]*PRIVATE KEY-----",
@@ -605,7 +641,8 @@ def collect_reverse_handoff(
     """Observe Git only on a verified linked worktree with a fixed commit baseline."""
     reported = list(model_changed_files)
     result: dict[str, Any] = {"source": "model_reported" if reported else "unknown", "artifact_ref": None,
-                              "stats": "", "truncated": False, "observed_files": [], "model_reported_files": reported}
+                              "stats": "", "added_lines": 0, "deleted_lines": 0, "file_count": 0,
+                              "truncated": False, "observed_files": [], "model_reported_files": reported}
     if not worktree or not base_oid or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", base_oid):
         return result
     try:
@@ -635,23 +672,27 @@ def collect_reverse_handoff(
         safe_tracked = [name for name in tracked_all if not _is_sensitive_relpath(name)]
         safe_untracked = [name for name in untracked_all if not _is_sensitive_relpath(name)]
         omitted_sensitive = (len(tracked_all) - len(safe_tracked)) + (len(untracked_all) - len(safe_untracked))
-        stats_parts: list[str] = []
+        added_lines = deleted_lines = 0
         patch_bytes = bytearray()
-        patch_trunc = False
+        patch_trunc = stat_trunc = False
         if safe_tracked:
             chunk_size = 64
-            stat_budget = _STAT_BYTE_LIMIT
             # Prefix every entry with :(literal) so Git never interprets wildcards or pathspec magic
             # that could accidentally pull excluded sensitive files into the diff.
             literal_tracked = [f":(literal){name}" for name in safe_tracked]
             for offset in range(0, len(literal_tracked), chunk_size):
                 chunk = literal_tracked[offset:offset + chunk_size]
-                if stat_budget > 0:
-                    stat_raw, _ = _git_limited(root, *diff, "--stat", base_oid, "--", *chunk, max_bytes=stat_budget)
-                    stat_text = stat_raw.decode("utf-8", errors="replace").strip()
-                    if stat_text:
-                        stats_parts.append(stat_text)
-                        stat_budget = max(0, stat_budget - len(stat_raw))
+                # NUL records keep tabs/newlines in filenames out of the numeric fields.
+                stat_raw, stat_part_trunc = _git_limited(
+                    root, *diff, "--numstat", "-z", base_oid, "--", *chunk,
+                    max_bytes=_MANIFEST_BYTE_LIMIT + 64 * chunk_size,
+                )
+                stat_trunc |= stat_part_trunc
+                for record in stat_raw.split(b"\0")[:-1]:
+                    fields = record.split(b"\t", 2)
+                    if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+                        added_lines += int(fields[0])
+                        deleted_lines += int(fields[1])
                 if not patch_trunc:
                     rem = _PATCH_LIMIT - len(patch_bytes)
                     if rem <= 0:
@@ -661,26 +702,34 @@ def collect_reverse_handoff(
                         patch_bytes.extend(part_raw)
                         if part_trunc:
                             patch_trunc = True
-        stats = "\n".join(stats_parts)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return result
-    overflow = patch_trunc or tracked_trunc or untracked_trunc
-    if omitted_sensitive and len(patch_bytes) < _PATCH_LIMIT:
+    overflow = patch_trunc or stat_trunc or tracked_trunc or untracked_trunc
+    tracked_patch = _redact_patch_text(patch_bytes.decode("utf-8", errors="ignore")).encode("utf-8")
+    patch_bytes = bytearray(tracked_patch[:_PATCH_LIMIT])
+    if len(tracked_patch) > _PATCH_LIMIT:
+        patch_trunc = overflow = True
+    if omitted_sensitive:
         note = f"\n# Omitted {omitted_sensitive} sensitive file(s) from reverse diff patch\n".encode("utf-8")
         if len(patch_bytes) + len(note) <= _PATCH_LIMIT:
             patch_bytes.extend(note)
         else:
             overflow = True
-    if safe_untracked and not overflow and len(patch_bytes) < _PATCH_LIMIT:
-        header = b"\n# Untracked files (not included in the diff)\n"
-        if len(patch_bytes) + len(header) <= _PATCH_LIMIT:
-            patch_bytes.extend(header)
-            for name in safe_untracked:
-                entry = _untracked_note(root, name).encode("utf-8")
-                if len(patch_bytes) + len(entry) > _PATCH_LIMIT:
-                    overflow = True
-                    break
-                patch_bytes.extend(entry)
+    for name in safe_untracked:
+        raw, note = _untracked_text(root, name)
+        remaining = _PATCH_LIMIT - len(patch_bytes)
+        if raw is not None:
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+            added_lines += len(lines)
+            if not patch_trunc and remaining > 0:
+                part = _untracked_patch(name, lines, ends_with_newline=raw.endswith(b"\n"))
+                if len(part) <= remaining:
+                    patch_bytes.extend(part)
+                    continue
+            overflow = True
+        entry = _redact_patch_text(note).encode("utf-8")
+        if len(entry) <= remaining:
+            patch_bytes.extend(entry)
         else:
             overflow = True
     all_observed = sorted(set(safe_tracked + safe_untracked))
@@ -689,13 +738,11 @@ def collect_reverse_handoff(
         overflow = True
     artifact_ref = "artifacts/diff.patch"
     artifact = _local_path(run_dir / artifact_ref, "Reverse handoff patch")
-    patch_text = _redact_patch_text(patch_bytes[:_PATCH_LIMIT].decode("utf-8", errors="ignore"))
-    encoded_patch = patch_text.encode("utf-8")
-    if len(encoded_patch) > _PATCH_LIMIT:
-        patch_text = encoded_patch[:_PATCH_LIMIT].decode("utf-8", errors="ignore")
-        overflow = True
-    codex_catalog.atomic_write_text(artifact, patch_text)
-    result.update(source="observed_git", artifact_ref=artifact_ref, stats=stats[:4096],
+    codex_catalog.atomic_write_text(artifact, patch_bytes.decode("utf-8", errors="ignore"))
+    file_count = len(all_observed)
+    stats = f"{file_count} 个文件 (+{added_lines} / -{deleted_lines})" if file_count else ""
+    result.update(source="observed_git", artifact_ref=artifact_ref, stats=stats,
+                  added_lines=added_lines, deleted_lines=deleted_lines, file_count=file_count,
                   truncated=overflow, observed_files=all_observed,
                   **({"omitted_sensitive_count": omitted_sensitive} if omitted_sensitive else {}))
     return result

@@ -36,11 +36,29 @@ export interface ErrorEvent {
   text?: string;
 }
 
+export interface SteerAttachments {
+  images?: number;
+  context_files?: string[];
+}
+
+export interface SteerTimelineEvent {
+  seq?: number;
+  kind: "steer" | "question_answer";
+  item_id?: string;
+  actor: "agent" | "user" | "broker" | string;
+  disposition?: "accepted" | "rejected" | "unknown" | string;
+  text: string;
+  attachments?: SteerAttachments;
+  ts?: number;      // Seconds relative to run.started_at.
+  wall_ts?: number; // Epoch seconds, when available.
+}
+
 export type TimelineEvent =
   | CommandEvent
   | FileChangeEvent
   | CommentaryEvent
   | ErrorEvent
+  | SteerTimelineEvent
   | {
       seq: number;
       kind: string;
@@ -71,6 +89,9 @@ export interface ReverseHandoff {
   truncated?: boolean;
   observed_files?: string[];
   model_reported_files?: string[];
+  added_lines?: number;
+  deleted_lines?: number;
+  file_count?: number;
 }
 
 export interface NativeReviewResult {
@@ -169,6 +190,10 @@ export interface PlanStepPreview {
 export interface RunSnapshot extends RunLifecycle, RunMetrics {
   run_id: string;
   source?: "mcp" | "cli";
+  backend?: "broker" | "exec" | null;
+  live_phase?: "starting" | "thinking" | "running_command" | "completed" | "idle" | null;
+  steer_unavailable_reason?: string | null;
+  ephemeral_broker?: boolean;
   origin?: "agent" | "user";
   raw?: boolean;
   status: "running" | "done" | "partial" | "error" | "cancelled" | "blocked";
@@ -292,6 +317,7 @@ export type SendFollowupPayload =
 export interface HistorySessionGroup {
   session_id: string;
   title: string;
+  project_name?: string | null;
   workspace?: string;
   updated_at?: number | string | null;
   active_count: number;
@@ -336,10 +362,36 @@ export interface PrivatePersistence {
 export interface ActiveSessionSummary {
   session_id: string;
   title: string;
+  project_name?: string | null;
   running_count: number;
   total_count: number;
   group_count: number;
   latest_ts?: number;
+}
+
+export interface AttentionRunItem {
+  run_id: string;
+  thread_group_id: string;
+  parent_session_id: string;
+  parent_session_title: string;
+  project_name?: string | null;
+  title: string;
+  role: string;
+  kind: "question_pending" | "blocked" | "stalled" | "loop_warning" | "error" | "transport_lost";
+  label: string;
+  detail?: string | null;
+  updated_at?: number | null;
+}
+
+export interface DiffPreviewPayload {
+  ok: boolean;
+  run_id: string;
+  available: boolean;
+  diff: string;
+  truncated?: boolean;
+  stats?: string | null;
+  observed_files?: string[];
+  byte_length?: number;
 }
 
 export interface ListRunsPayload extends RuntimeVersion, PrivatePersistence {
@@ -347,10 +399,13 @@ export interface ListRunsPayload extends RuntimeVersion, PrivatePersistence {
   runs: RunSnapshot[];
   scope_session_id?: string | null;
   scope_session_title?: string | null;
+  scope_session_project?: string | null;
   scope_mode?: "session" | "all";
   active_sessions?: ActiveSessionSummary[];
   latest_session_id?: string | null;
   latest_session_title?: string | null;
+  latest_session_project?: string | null;
+  latest_session_seq?: number | null;
   total_unclosed_runs?: number;
   other_sessions_runs?: number;
   global_active_runs?: number;
@@ -362,6 +417,7 @@ export interface ListRunsPayload extends RuntimeVersion, PrivatePersistence {
   exclude_orchestrator_models?: boolean;
   retention_hours?: number;
   groups?: ThreadGroupSummary[];
+  attention_runs?: AttentionRunItem[];
 }
 
 export interface CloseRunPayload {
@@ -371,6 +427,8 @@ export interface CloseRunPayload {
   active_sessions?: ActiveSessionSummary[];
   latest_session_id?: string | null;
   latest_session_title?: string | null;
+  latest_session_project?: string | null;
+  latest_session_seq?: number | null;
   total_unclosed_runs?: number;
   other_sessions_runs?: number;
   global_active_runs?: number;
@@ -741,4 +799,5 @@ export type ServerToolName =
   | "toggle_exclude_orchestrator"
   | "toggle_intercept_native_subagents"
   | "run_doctor"
-  | "preview_resolved_command";
+  | "preview_resolved_command"
+  | "get_run_diff_preview";

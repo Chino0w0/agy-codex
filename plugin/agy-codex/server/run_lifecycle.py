@@ -1,0 +1,2566 @@
+"""Run lifecycle transitions, persistence cleanup, queries, and replies.
+
+This mixin is mounted by :mod:`mcp_server`; facade lookups below preserve
+legacy monkeypatch seams while keeping the implementation split by concern.
+"""
+
+from __future__ import annotations
+
+
+
+import copy
+import hashlib
+import hmac
+import http.client
+import json
+import logging
+import math
+import ntpath
+import os
+import posixpath
+import queue
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import codex_briefs
+import codex_handoff
+import codex_oauth
+import codex_probe
+import codex_recovery
+import codex_telemetry
+import codex_updater
+import runtime_broker
+import codex_broker_telemetry
+import codex_scope
+from codex_app_server_client import (
+    AppServerClient, AppServerError, build_secret_free_app_server_config, write_private_app_server_config,
+)
+
+
+
+def _mcp():
+    """Return the facade module when loaded, allowing test monkeypatches to flow through."""
+    return sys.modules.get("mcp_server")
+
+
+class _PatchedModuleProxy:
+    def __init__(self, name: str, fallback: Any) -> None:
+        self._name = name
+        self._fallback = fallback
+
+    def __getattr__(self, attr: str) -> Any:
+        module = _mcp()
+        target = getattr(module, self._name, None) if module is not None else None
+        if target is None:
+            target = self._fallback
+        return getattr(target, attr)
+
+
+import codex_catalog as _codex_catalog
+import codex_run as _codex_run
+codex_catalog = _PatchedModuleProxy("codex_catalog", _codex_catalog)
+codex_run = _PatchedModuleProxy("codex_run", _codex_run)
+
+
+def _startup_commit() -> Any:
+    module = _mcp()
+    return getattr(module, "STARTUP_COMMIT", None) if module is not None else None
+
+
+def _plugin_root() -> Path:
+    module = _mcp()
+    return getattr(module, "PLUGIN_ROOT", Path(__file__).resolve().parent.parent) if module is not None else Path(__file__).resolve().parent.parent
+
+
+_LOG = logging.getLogger("mcp_server")
+
+import run_state as _run_state
+import mcp_schemas as _mcp_schemas
+globals().update({name: getattr(_run_state, name) for name in dir(_run_state) if (name.startswith("_") and not name.startswith("__")) or name in {"RunState"}})
+globals().update({name: getattr(_mcp_schemas, name) for name in dir(_mcp_schemas) if (name.startswith("_") and not name.startswith("__")) or name in {"TOOLS_DEF", "APP_URI", "PROGRESS_URI"}})
+
+from run_execution import _BROKER_ACTIVITY_KINDS
+
+
+def _filter_control_events(events, run_id, group_id, *, turn_index=1):
+    """Include scoped events and attribute legacy unscoped events only to the first turn."""
+    result = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        raw_run_id = event.get("run_id")
+        if isinstance(raw_run_id, str) and raw_run_id.strip():
+            if raw_run_id != run_id:
+                continue
+        elif raw_run_id or (turn_index != 1 and run_id != group_id):
+            continue
+        result.append(dict(event))
+    return result
+
+
+class RunLifecycleMixin:
+    """Single-responsibility methods mixed into ``mcp_server.RunManager``."""
+
+    def _reconcile_dead_persisted_run(self, rid: str) -> dict[str, Any] | None:
+        """Caller holds the lifecycle lock. Never acquire a live worker's lock here."""
+        if codex_telemetry.verified_run_directory(self.runs_dir, rid) is None:
+            return None
+        path = self._state_path(rid)
+        if not codex_telemetry._regular_path(path, stat.S_ISREG):
+            return None
+        data = self._load_persisted_state(rid)
+        if not data or data.get("status") != "running" or data.get("backend") == "broker":
+            return data
+        with self._lock:
+            local = self._runs.get(rid)
+            if local is not None and local.worker is not None and local.worker.is_alive():
+                return data
+        with codex_run.run_state_lock(path):
+            self._invalidate_summary(rid)
+            raw = codex_catalog._read_json_object(path, reject_symlink=True)
+            if not raw:
+                return None
+            if raw.get("status") != "running":
+                return self._load_persisted_state(rid)
+            if self._owner_process_may_be_alive(raw) or self._persisted_process_identity(raw) not in ("exited", "reused"):
+                return self._load_persisted_state(rid)
+            if not self._apply_cancellation(raw, rid):
+                # The actual exit time is unknown. Use the last observed activity for retention.
+                now = time.time()
+                finished_at = max((float(value) for key in ("started_at", "updated_at", "last_activity_at")
+                                   if type(value := raw.get(key)) in (int, float) and 0 < value <= now),
+                                  default=min(now, path.stat().st_mtime))
+                raw.update(status="error", ok=False, pid=None, process_verified=False, finished_at=finished_at,
+                           updated_at=now, remaining_timeout_sec=None, in_flight_command=None,
+                           error="Process exited unexpectedly.")
+                if type(started_at := raw.get("started_at")) in (int, float) and 0 < started_at <= finished_at:
+                    raw["duration_sec"] = raw["elapsed_sec"] = round(finished_at - started_at, 2)
+            # Write the full raw snapshot back intact so legacy embedded events and seq are preserved.
+            codex_catalog.atomic_write_text(path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+            self._evict_runs([rid])
+            summary = {key: value for key, value in raw.items() if key != "events"}
+            summary["run_id"] = rid
+            return summary
+
+    def _has_running_worker(self, rid: str) -> bool:
+        # Takes no RunState lock; the worker may hold that lock while waiting on lifecycle storage.
+        state = self._runs.get(rid)
+        return bool(state and state.backend != "broker" and state.status == "running" and state.worker and state.worker.is_alive())
+
+    def _maybe_prune_expired(self, *, force: bool = False) -> None:
+        now = time.time()
+        if self.storage_error is not None or (not force and (now - self._last_prune_ts) < 900.0):
+            return
+        with self._prune_lock:
+            now = time.time()
+            if not force and (now - self._last_prune_ts) < 900.0:
+                return
+            self._last_prune_ts = now
+            try:
+                retention_hours = self._retention_hours()
+                with self._locked_groups() as groups:
+                    with self._lock:
+                        active_ids = {rid for rid, run in self._runs.items() if run.worker and run.worker.is_alive()}
+                    snapshots = {}
+                    with self._locked_run_storage():
+                        for child in self.runs_dir.iterdir():
+                            try:
+                                data = (self._load_persisted_state(child.name) if child.name in active_ids
+                                        else self._reconcile_dead_persisted_run(child.name))
+                                if data and not data.get("launch_rolled_back"):
+                                    snapshots[child.name] = data
+                            except (OSError, ValueError):
+                                continue  # Unverifiable group members are protected by the pruner.
+
+                    protected_ids = set()
+                    cutoff = now - retention_hours * 3600
+                    private_refs = copy.deepcopy(groups)
+                    grouped_ids = set()
+                    active_home_ids = set()
+                    for gid, group in list(private_refs.items()):
+                        turns = group["turns"]
+                        grouped_ids.update(turns)
+                        if head := snapshots.get(group.get("head_run_id")):
+                            group.update(status=head.get("status"), finished_at=head.get("finished_at"))
+                            if not group.get("session_id") and head.get("persist"):
+                                group["session_id"] = head.get("session_id")
+                        if any(rid not in snapshots for rid in turns):
+                            group["status"] = "starting"  # A missing or unverifiable turn is not cleanup evidence.
+                        pairs = {(group.get("home_id", "default"), group.get("session_id"))}
+                        for rid in turns:
+                            data = snapshots.get(rid, {})
+                            if data.get("codex_home_mode") != "private" or not isinstance(data.get("session_id"), str):
+                                continue
+                            pair = (data.get("home_id", "default"), data["session_id"])
+                            if pair not in pairs:
+                                pairs.add(pair)
+                                # A fresh-thread retry can leave previous private sessions in the same group.
+                                private_refs[f"turn:{gid}:{rid}"] = {**group, "codex_home_mode": "private",
+                                                                     "home_id": pair[0], "session_id": pair[1]}
+                        if (group.get("pinned") is True or active_ids.intersection(turns)
+                                or any(not (data := snapshots.get(rid)) or data.get("pinned") is True
+                                       or data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES
+                                       or (codex_telemetry.retention_reference(data) or now) >= cutoff
+                                       for rid in turns if os.path.lexists(self.runs_dir / rid))):
+                            protected_ids.update(turns)
+                    for rid, data in snapshots.items():
+                        if data.get("codex_home_mode") == "private" and (rid in active_ids or
+                            data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES):
+                            active_home_ids.add(data.get("home_id") or "default")
+                        if rid not in grouped_ids and data.get("session_id"):
+                            # Preserve independent legacy references as well as indexed threads.
+                            ref_key = f"legacy:{rid}"
+                            private_refs[ref_key] = {**data, "turns": [rid]}
+
+                    # Do not hold the lifecycle lock while consulting live turn summaries.
+                    report = codex_recovery.prune_expired_private_homes(
+                        self.data_dir, private_refs, retention_hours=retention_hours, now=now,
+                        active_home_ids=active_home_ids, source_codex_home=codex_run.get_codex_home(self.codex_home),
+                        load_turn_summary=self._summary_if_present,
+                    )
+                    self.last_private_home_prune = report
+                    retry_pairs = {(entry["home_id"], entry["session_id"]) for entry in report["errors"]}
+                    retry_pairs.update((entry["home_id"], entry["session_id"]) for entry in report["skipped_active"]
+                                       if entry["reason"] == "active_home")
+                    for group in private_refs.values():
+                        sid = group.get("session_id")
+                        if isinstance(sid, str) and (group.get("home_id", "default"), sid.lower()) in retry_pairs:
+                            protected_ids.update(group["turns"])
+                    if report["errors"]:
+                        _LOG.warning("Private Codex rollout cleanup reported %d retryable errors", len(report["errors"]))
+                    _LOG.debug("Private rollout cleanup: %d pruned, %d protected", len(report["pruned_sessions"]),
+                               len(report["skipped_active"]))
+                    with self._locked_run_storage():
+                        res = codex_telemetry.prune_expired_runs(
+                            self.runs_dir, self.data_dir, retention_hours=retention_hours,
+                            active_run_ids=active_ids, protected_run_ids=protected_ids,
+                        )
+                        gone = set(res["pruned_run_ids"])
+                        removed_group_ids: list[str] = []
+                        for group_id, group in list(groups.items()):
+                            if not active_ids.intersection(group["turns"]) and not any(
+                                os.path.lexists(self.runs_dir / rid) for rid in group["turns"]
+                            ):
+                                if not self._delete_broker_group_journal(group_id, strict=False):
+                                    continue
+                                gone.update(group["turns"])
+                                del groups[group_id]
+                                removed_group_ids.append(group_id)
+                        self._evict_runs(gone)
+                        if removed_group_ids:
+                            self._write_groups(groups)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                self.last_private_home_prune = {"pruned_sessions": [], "skipped_active": [], "errors": [{"error": str(exc)}]}
+                _LOG.warning("Codex retention cleanup failed", exc_info=True)
+
+    def _delete_broker_group_journal(self, group_id: str | None, *, strict: bool = False) -> bool:
+        if not isinstance(group_id, str) or not group_id:
+            return True
+        if self._broker_client() is not None:
+            res = self._broker_call("forget_group", group_id)
+            reason = res.get("reason_code")
+            if reason == "group_active":
+                if strict:
+                    raise ValueError("Cannot destroy a running task; stop it first.")
+                return False
+            if res.get("ok") is not True and reason != "transport_lost":
+                if strict:
+                    raise RuntimeError(f"Broker refused journal cleanup for {group_id}: {reason or 'unknown'}")
+                return False
+        try:
+            gid = runtime_broker._identifier(group_id)
+            path = self.data_dir / "broker-control" / f"{gid}.json"
+            with self._cache_lock:
+                cache = getattr(self, "_control_journal_cache", None)
+                if cache is not None:
+                    cache.pop(gid, None)
+            if path.exists():
+                runtime_broker._regular(path)
+                path.unlink()
+            return True
+        except (OSError, ValueError):
+            if strict:
+                raise
+            return False
+
+    @staticmethod
+    def _collect_private_session(run_or_group: dict[str, Any], ids: set[tuple[str, str]]) -> None:
+        sid = run_or_group.get("session_id")
+        if (not run_or_group.get("launch_rolled_back") and run_or_group.get("codex_home_mode") == "private"
+                and isinstance(sid, str)):
+            home_id = run_or_group.get("home_id")
+            hid = home_id if isinstance(home_id, str) and home_id.strip() else "default"
+            ids.add((hid, sid.lower()))
+
+    def _active_session_ids(self, groups: dict[str, dict[str, Any]]) -> set[str]:
+        """Collect all surviving references with groups and lifecycle locks held."""
+        refs = {sid.lower() for group in groups.values() if isinstance(sid := group.get("session_id"), str)}
+        for child in self.runs_dir.iterdir():
+            path = child / "state.json"
+            try:
+                info = path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if (codex_telemetry.verified_run_directory(self.runs_dir, child.name) is None
+                    or not codex_telemetry._path_identity(info, stat.S_ISREG)):
+                raise ValueError(f"Cannot verify surviving run state: {child.name!r}")
+            # Read the disk state, not an mtime-keyed cache, before irreversible cleanup.
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"Invalid surviving run state: {child.name!r}")
+            if not data.get("launch_rolled_back") and isinstance(sid := data.get("session_id"), str):
+                refs.add(sid.lower())
+        return refs
+
+    def _delete_private_sessions(self, ids: set[Any], groups: dict[str, dict[str, Any]]) -> int:
+        if not ids:
+            return 0
+        by_home: dict[str, set[str]] = {}
+        for item in ids:
+            if isinstance(item, tuple) and len(item) == 2:
+                hid, sid = item
+                by_home.setdefault(str(hid), set()).add(str(sid).lower())
+            elif isinstance(item, str):
+                by_home.setdefault("default", set()).add(item.lower())
+        try:
+            active = self._active_session_ids(groups)
+        except (OSError, ValueError, RuntimeError):
+            return 0
+        source_home = codex_run.get_codex_home(self.codex_home)
+        total = 0
+        for hid, sids in by_home.items():
+            remaining = sids - active
+            if not remaining:
+                continue
+            try:
+                private_home = codex_catalog.get_private_codex_home_by_id(self.data_dir, hid)
+                if codex_catalog._private_home_overlaps(private_home, source_home):
+                    continue
+                total += codex_telemetry.delete_private_codex_sessions(self.data_dir, remaining, home_id=hid)
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return total
+
+    def _evict_runs(self, run_ids) -> None:
+        with self._lock, self._cache_lock:
+            for rid in run_ids:
+                self._runs.pop(rid, None)
+                self._summary_cache.pop(rid, None)
+                journal_cache = getattr(self, "_control_journal_cache", None)
+                if journal_cache is not None:
+                    journal_cache.pop(rid, None)
+
+    def _evict_if_destroyed_on_disk(self, rid: str) -> bool:
+        with self._lock, self._cache_lock:
+            state = self._runs.get(rid)
+            if state is not None and not (state._last_state_write or state.status != "running"
+                                          or (state.launch_confirmed and not state.launch_failed)):
+                return False  # A launch that has not been persisted cannot have been destroyed.
+            if state is None and rid not in self._summary_cache:
+                return False
+            path = self._state_path(rid)
+            try:
+                if path.is_file():
+                    return False
+                path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError:
+                return False
+            else:
+                return False
+            self._runs.pop(rid, None)
+            self._summary_cache.pop(rid, None)
+            journal_cache = getattr(self, "_control_journal_cache", None)
+            if journal_cache is not None:
+                journal_cache.pop(rid, None)
+            return True
+
+    def active_count(self) -> int:
+        with self._lock:
+            return sum(1 for s in self._runs.values() if s.status == "running")
+
+    @staticmethod
+    def _clean_scope_title(value: Any, limit: int = 120) -> str | None:
+        return codex_scope.clean_scope_title(value, limit)
+
+    @staticmethod
+    def _cached_scope_titles(data_dir: Path) -> dict[str, str]:
+        fn = getattr(codex_scope, "read_cached_titles", None)
+        return fn(data_dir) if callable(fn) else {}
+
+    def record_active_scope(
+        self, conversation_id: str | None, conversation_title: str | None = None,
+        *, resolve_remote_title: bool = False, fallback_workspace: str | None = None,
+    ) -> dict[str, Any] | None:
+        if self.storage_error is not None:
+            return
+        path = self.data_dir / codex_scope.ACTIVE_SCOPE_FILENAME
+        try:
+            if _data_path_is_link(self.data_dir) or _data_path_is_link(path):
+                return
+        except (OSError, ValueError):
+            return
+        authoritative_title = None
+        if conversation_id and conversation_id.casefold() not in {
+            "default", "unscoped", "user-direct",
+        }:
+            # Resolve remote title first (60s TTL cache inside lookup) so renames propagate,
+            # then fall back to any cached native title when offline.
+            remote_title = (
+                codex_scope.lookup_conversation_title(self.data_dir, conversation_id, env=os.environ)
+                if resolve_remote_title else None
+            )
+            authoritative_title = remote_title or self._cached_scope_titles(self.data_dir).get(conversation_id)
+        recorded = codex_scope.record_active_scope(
+            self.data_dir, conversation_id, authoritative_title or conversation_title,
+            env=os.environ, fallback_workspace=fallback_workspace,
+        )
+        return {**recorded, "authoritative_title": authoritative_title} if recorded is not None else None
+
+    def read_active_scope_meta(self) -> dict[str, Any]:
+        empty: dict[str, Any] = {
+            "conversation_id": None,
+            "conversation_title": None,
+            "workspace": None,
+            "seq": None,
+        }
+        if getattr(self, "storage_error", None) is not None:
+            return empty
+        path = self.data_dir / codex_scope.ACTIVE_SCOPE_FILENAME
+        try:
+            if _data_path_is_link(self.data_dir) or _data_path_is_link(path):
+                return empty
+        except (OSError, ValueError):
+            return empty
+        return codex_scope.read_active_scope_meta(self.data_dir)
+
+    def read_active_scope(self) -> tuple[str | None, str | None]:
+        meta = self.read_active_scope_meta()
+        return meta["conversation_id"], meta["conversation_title"]
+
+    @classmethod
+    def _project_name_from_path(cls, raw: Any, *, reject_worktree_dir: bool = False) -> str | None:
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        normalized = cleaned.replace("\\", "/").rstrip("/")
+        if not normalized:
+            return None
+        if reject_worktree_dir:
+            lowered = normalized.lower()
+            if "/plugin_data/agy-codex/worktrees/" in lowered or "/.agy-codex/worktrees/" in lowered:
+                return None
+        parts = [part for part in normalized.split("/") if part]
+        if not parts:
+            return None
+        leaf = parts[-1]
+        if leaf in {".", ".."} or leaf.endswith(":"):
+            return None
+        return cls._clean_scope_title(leaf)
+
+    @classmethod
+    def _run_project_name(cls, run: Mapping[str, Any]) -> str | None:
+        worktree = run.get("worktree")
+        if isinstance(worktree, Mapping):
+            if name := cls._project_name_from_path(worktree.get("base_repo")):
+                return name
+            git_common = worktree.get("git_common_dir")
+            if isinstance(git_common, str) and git_common.strip():
+                normalized = git_common.strip().replace("\\", "/").rstrip("/")
+                parts = [part for part in normalized.split("/") if part]
+                if parts and parts[-1].lower() == ".git":
+                    parts = parts[:-1]
+                if parts:
+                    if name := cls._project_name_from_path("/".join(parts)):
+                        return name
+        return cls._project_name_from_path(run.get("cwd"), reject_worktree_dir=True)
+
+    @classmethod
+    def summarize_attention_runs(cls, all_unclosed: list[dict[str, Any]], *, limit: int = 12) -> list[dict[str, Any]]:
+        priority = (
+            ("question_pending", lambda r: bool(r.get("pending_question"))),
+            ("error", lambda r: r.get("status") == "error"),
+            ("blocked", lambda r: r.get("status") == "blocked"),
+            ("transport_lost", lambda r: r.get("transport_state") == "lost" and r.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES),
+            ("stalled", lambda r: r.get("health") == "stalled"),
+            ("loop_warning", lambda r: r.get("health") == "loop_warning"),
+        )
+        labels = {
+            "question_pending": "需要回答",
+            "error": "执行失败",
+            "blocked": "待裁决",
+            "transport_lost": "连接中断",
+            "stalled": "长时间无进展",
+            "loop_warning": "可能循环",
+        }
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for kind, predicate in priority:
+            for run in all_unclosed:
+                rid = str(run.get("run_id") or "").strip()
+                if not rid or rid in seen_ids or not predicate(run):
+                    continue
+                seen_ids.add(rid)
+                def clean(v: Any, n: int = 256) -> str:
+                    return _redact_credentials_text(str(v or "")).replace("\u00b7", " ").strip()[:n]
+                if kind == "question_pending":
+                    pq = run.get("pending_question")
+                    detail_raw = (
+                        pq.get("question") or pq.get("prompt") or pq.get("header") or ""
+                        if isinstance(pq, dict) else pq
+                    )
+                else:
+                    detail_raw = run.get("health_reason") or run.get("error") or run.get("steer_unavailable_reason") or ""
+                out.append({
+                    "run_id": clean(rid, 128),
+                    "thread_group_id": clean(run.get("thread_group_id") or rid, 128),
+                    "parent_session_id": clean(run.get("parent_session_id") or "default", 128),
+                    "parent_session_title": clean(run.get("parent_session_title"), 140),
+                    "project_name": cls._run_project_name(run),
+                    "title": clean(run.get("title") or rid, 140),
+                    "role": clean(run.get("role"), 140),
+                    "kind": kind,
+                    "label": labels[kind],
+                    "detail": clean(detail_raw, 256) or None,
+                    "updated_at": run.get("updated_at"),
+                })
+                if len(out) >= limit:
+                    return out
+        return out
+
+    def get_run_diff_preview(self, run_id: str, *, max_bytes: int = 32768) -> dict[str, Any]:
+        rid = self._validate_run_id(str(run_id or "").strip())
+        max_bytes = max(1, min(int(max_bytes), 262144))
+        run_dir = self._state_path(rid).parent
+        artifacts = run_dir / "artifacts"
+        patch = artifacts / "diff.patch"
+        available = False
+        text, truncated, byte_length = "", False, 0
+        stat_counts: dict[str, int] = {"files": 0, "additions": 0, "deletions": 0}
+        observed_files: list[str] = []
+        try:
+            if _data_path_is_link(run_dir) or _data_path_is_link(artifacts) or _data_path_is_link(patch):
+                raise OSError("linked artifact")
+            info = patch.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("not regular")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(patch, flags), "rb") as fh:
+                if not os.path.samestat(info, os.fstat(fh.fileno())):
+                    raise OSError("artifact changed")
+                raw = fh.read(max_bytes + 1)
+            if b"\x00" in raw:
+                raise ValueError("binary patch omitted")
+            available = True
+            truncated = len(raw) > max_bytes
+            if truncated:
+                raw = raw[:max_bytes]
+            byte_length = info.st_size
+            extra_secrets = _collect_runtime_secret_values(codex_run.get_codex_home(self.codex_home))
+            decoded = codex_handoff._redact_patch_text(raw.decode("utf-8", "replace"))
+            text = _redact_credentials_text(decoded, extra_secrets=extra_secrets)
+            for line in text.splitlines():
+                if line.startswith("diff --git a/"):
+                    stat_counts["files"] += 1
+                elif line.startswith("+++ b/"):
+                    path = line[6:].strip()
+                    if path and path != "/dev/null" and path not in observed_files:
+                        observed_files.append(path[:240])
+                elif line.startswith("+") and not line.startswith("+++"):
+                    stat_counts["additions"] += 1
+                elif line.startswith("-") and not line.startswith("---"):
+                    stat_counts["deletions"] += 1
+        except (OSError, ValueError):
+            pass
+        stats_text = (
+            f"{stat_counts['files']} files, +{stat_counts['additions']}/-{stat_counts['deletions']}"
+            if available else None
+        )
+        return {
+            "ok": True, "run_id": rid, "available": available, "diff": text, "truncated": truncated,
+            "stats": stats_text, "stat_counts": stat_counts, "observed_files": observed_files[:128],
+            "byte_length": int(byte_length),
+        }
+
+    @staticmethod
+    def _run_parent_session_id(run: Mapping[str, Any]) -> str:
+        return codex_catalog._clean_optional_str(run.get("parent_session_id")) or "default"
+
+    def _apply_cached_session_titles(
+        self, runs: Iterable[dict[str, Any]], cached_titles: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        data_dir = getattr(self, "data_dir", None)
+        titles = dict(cached_titles) if cached_titles is not None else (
+            self._cached_scope_titles(data_dir) if data_dir is not None else {}
+        )
+        if titles:
+            for run in runs:
+                if title := titles.get(self._run_parent_session_id(run)):
+                    run["parent_session_title"] = title
+        return titles
+
+    @classmethod
+    def summarize_active_sessions(
+        cls,
+        all_unclosed: list[dict[str, Any]],
+        *,
+        extra_sessions: Iterable[tuple[Any, ...]] = (),
+        cached_titles: Mapping[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        buckets: dict[str, dict[str, Any]] = {}
+        for run in all_unclosed:
+            sid = cls._run_parent_session_id(run)
+            title = cls._clean_scope_title(run.get("parent_session_title"))
+            project_name = cls._run_project_name(run)
+            gid = str(run.get("thread_group_id") or run.get("run_id") or "")
+            ts = max(
+                float(v) for v in (run.get("updated_at"), run.get("started_at"))
+                if type(v) in (int, float) and math.isfinite(v)
+            ) if any(type(v) in (int, float) and math.isfinite(v) for v in (run.get("updated_at"), run.get("started_at"))) else 0.0
+            entry = buckets.get(sid)
+            if entry is None:
+                entry = {
+                    "session_id": sid,
+                    "title": title or ("默认会话" if sid == "default" else sid),
+                    "project_name": project_name,
+                    "_project_ts": ts if project_name else -1.0,
+                    "running_count": 0,
+                    "total_count": 0,
+                    "latest_ts": ts,
+                    "_groups": set(),
+                }
+                buckets[sid] = entry
+            if title and (entry["title"] in (sid, "默认会话") or ts >= entry["latest_ts"]):
+                entry["title"] = title
+            if project_name and (not entry["project_name"] or ts >= entry["_project_ts"]):
+                entry["project_name"] = project_name
+                entry["_project_ts"] = ts
+            entry["total_count"] += 1
+            if run.get("status") == "running":
+                entry["running_count"] += 1
+            if gid:
+                entry["_groups"].add(gid)
+            if ts > entry["latest_ts"]:
+                entry["latest_ts"] = ts
+        for extra in extra_sessions:
+            raw_sid = extra[0] if len(extra) > 0 else None
+            raw_title = extra[1] if len(extra) > 1 else None
+            raw_project = extra[2] if len(extra) > 2 else None
+            extra_sid = codex_catalog._clean_optional_str(raw_sid)
+            if not extra_sid or extra_sid == "default":
+                continue
+            extra_title = cls._clean_scope_title(raw_title)
+            extra_project = cls._clean_scope_title(raw_project)
+            if extra_sid not in buckets:
+                buckets[extra_sid] = {
+                    "session_id": extra_sid,
+                    "title": extra_title or extra_sid,
+                    "project_name": extra_project,
+                    "_project_ts": 0.0 if extra_project else -1.0,
+                    "running_count": 0,
+                    "total_count": 0,
+                    "latest_ts": 0.0,
+                    "_groups": set(),
+                }
+            else:
+                if extra_title and buckets[extra_sid]["title"] == extra_sid:
+                    buckets[extra_sid]["title"] = extra_title
+                if extra_project and not buckets[extra_sid]["project_name"]:
+                    buckets[extra_sid]["project_name"] = extra_project
+        if cached_titles:
+            for sid, entry in buckets.items():
+                if title := cls._clean_scope_title(cached_titles.get(sid)):
+                    entry["title"] = title
+        ordered = sorted(
+            buckets.values(),
+            key=lambda item: (item["latest_ts"], item["total_count"], item["session_id"]),
+            reverse=True,
+        )
+        return [
+            {
+                "session_id": item["session_id"],
+                "title": item["title"],
+                "project_name": item["project_name"],
+                "running_count": item["running_count"],
+                "total_count": item["total_count"],
+                "group_count": len(item["_groups"]) or item["total_count"],
+                "latest_ts": item["latest_ts"],
+            }
+            for item in ordered
+        ]
+
+    def infer_default_cwd(
+        self, parent_session_id: str | None = None, *, runs: Iterable[Mapping[str, Any]] | None = None,
+    ) -> str:
+        worktrees_root = codex_run.get_worktree_root(self.data_dir)
+
+        def validated_cwd(raw_cwd: Any, *, from_history: bool = False) -> str | None:
+            if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+                return None
+            try:
+                path = Path(raw_cwd.strip())
+                if path.is_absolute():
+                    resolved = path.resolve()
+                    if resolved.is_dir() and not (from_history and resolved.is_relative_to(worktrees_root)):
+                        return str(resolved)
+            except (OSError, RuntimeError, ValueError):
+                pass
+            return None
+
+        for key in ("ANTIGRAVITY_WORKSPACE_ROOT", "WORKSPACE_FOLDER"):
+            if cwd := validated_cwd(os.environ.get(key)):
+                return cwd
+        session = codex_catalog._clean_optional_str(parent_session_id) or codex_catalog._clean_optional_str(
+            os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        )
+        # ws: 分组由目录名推断，不是会话身份，同名项目可能碰撞。
+        if session and session != "default" and not session.startswith("ws:"):
+            candidates = (
+                list(runs) if runs is not None
+                else self.list_runs(limit=10, include_closed=True, parent_session_id=session)
+            )
+            if runs is not None:
+                candidates = [item for item in candidates if self._run_parent_session_id(item) == session][:10]
+            for item in candidates:
+                if item.get("expired"):
+                    continue
+                worktree = item.get("worktree")
+                if isinstance(worktree, dict) and (cwd := validated_cwd(worktree.get("base_repo"), from_history=True)):
+                    return cwd
+                if cwd := validated_cwd(item.get("cwd"), from_history=True):
+                    return cwd
+        return ""
+
+    @property
+    def _groups_path(self) -> Path:
+        return self.data_dir / "thread-groups.json"
+
+    def _read_groups(self, *, recover=True) -> dict[str, dict[str, Any]]:
+        path = self._groups_path
+        if not recover:
+            with self._cache_lock:
+                self._groups_cache = None
+        if _data_path_is_link(path):
+            raise ValueError("Thread groups must not be stored in a linked file.")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            with self._cache_lock:
+                self._groups_cache = None
+            return {}
+        signature = (info.st_mtime_ns, info.st_size, info.st_ino)
+        if recover:
+            with self._cache_lock:
+                cached = getattr(self, "_groups_cache", None)
+                if cached is not None and cached[:3] == signature:
+                    return copy.deepcopy(cached[3])
+        raw_text: str | None = None
+        for attempt in range(5):
+            try:
+                raw_text = path.read_text(encoding="utf-8")
+                break
+            except FileNotFoundError:
+                with self._cache_lock:
+                    self._groups_cache = None
+                return {}
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+                try:
+                    info = path.lstat()
+                    signature = (info.st_mtime_ns, info.st_size, info.st_ino)
+                except FileNotFoundError:
+                    with self._cache_lock:
+                        self._groups_cache = None
+                    return {}
+        assert raw_text is not None
+        groups = json.loads(raw_text)
+        if not isinstance(groups, dict) or not all(isinstance(value, dict) for value in groups.values()):
+            raise ValueError("Invalid thread-groups.json.")
+        if recover:
+            self._recover_pending_groups(groups)
+        if recover and all("pending_launch" not in value for value in groups.values()):
+            with self._cache_lock:
+                self._groups_cache = (signature[0], signature[1], signature[2], copy.deepcopy(groups))
+        return groups
+
+    def _recover_pending_groups(self, groups):
+        recovered = False
+        for group_id, group in list(groups.items()):
+            if "pending_launch" not in group:
+                continue
+            previous = group.pop("pending_launch")
+            state = self._load_persisted_state(group["head_run_id"])
+            if not state or state.get("launch_rolled_back") or not state.get("launch_confirmed"):
+                if previous is None:
+                    groups.pop(group_id)
+                else:
+                    groups[group_id] = previous
+            recovered = True
+        return recovered
+
+    @contextmanager
+    def _locked_groups(self):
+        self._require_writable_storage()
+        with codex_run.run_state_lock(self._groups_path, lock_name=".thread-groups.lock"):
+            groups = self._read_groups(recover=False)
+            if self._recover_pending_groups(groups):
+                self._write_groups(groups)
+            yield groups
+
+    def _write_groups(self, groups: dict[str, dict[str, Any]]) -> None:
+        with self._cache_lock:
+            self._groups_cache = None
+        codex_catalog.atomic_write_text(self._groups_path, json.dumps(groups, ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def _group_for_run(groups: dict[str, dict[str, Any]], run_id: str):
+        for group_id, group in groups.items():
+            if run_id in group["turns"]:
+                return group_id, group
+        return None, None
+
+    @staticmethod
+    def _redact_attachment_paths(summary, raw_paths=()):
+        candidates = [*raw_paths, *(image["path"] for image in summary.get("images") or ())]
+        cwd_raw = summary.get("cwd")
+        if isinstance(cwd_raw, str) and cwd_raw.strip():
+            cwd_slash = posixpath.normpath(cwd_raw.strip().replace(chr(92), "/")).rstrip("/")
+            cwd_lower = cwd_slash.lower() if os.name == "nt" else cwd_slash
+            for p in tuple(candidates):
+                if not isinstance(p, str) or not p.strip():
+                    continue
+                p_slash = posixpath.normpath(p.strip().replace(chr(92), "/"))
+                p_cmp = p_slash.lower() if os.name == "nt" else p_slash
+                if p_cmp.startswith(cwd_lower + "/"):
+                    rel = p_slash[len(cwd_slash) + 1:]
+                    if rel:
+                        candidates.append(rel)
+        pattern = _image_path_variants(candidates)
+        if not pattern:
+            return summary
+        summary = dict(summary)
+        for key in ("work_digest", "error", "title", "role", "prompt_preview"):
+            if isinstance(summary.get(key), str):
+                summary[key] = pattern.sub("<image>", summary[key])
+        return summary
+
+    def _append_ledger(self, summary, raw_paths=()):
+        if not summary.get("launch_rolled_back"):
+            codex_telemetry.append_ledger_record(self.data_dir, self._redact_attachment_paths(summary, raw_paths))
+
+    def _read_launch_spec(self, run_id: str) -> dict[str, Any] | None:
+        path = self._run_file(run_id, "launch-spec.json")
+        return codex_catalog._read_json_object(path, reject_symlink=True) or None
+
+    def _persistence(self, params, resolved, source_home, origin, *, home_id="default", allow_oauth=False):
+        config_mode = codex_run.resolve_config_mode(resolved["effective"]["config_mode"], False, True)
+        oauth_id = codex_oauth.OAUTH_PRIVATE_HOME_ID
+        requested = params.get("persist")
+        requested = "auto" if requested is None else requested
+        shared = requested is True and (resolved["wb_cfg"].get("mapping") or {}).get("subagent_storage_mode") == "shared"
+        if ((allow_oauth or home_id == oauth_id) and home_id in ("default", oauth_id) and config_mode == "isolated"
+                and (requested == "auto" or requested is True) and not shared
+                and resolved["effective"].get("provider") == "openai"
+                and codex_oauth.get_private_oauth_status(self.data_dir, source_home).get("ready")):
+            eligible, _ = codex_catalog.can_use_private_codex_home(source_home, self.data_dir, cfg=resolved)
+            if home_id == oauth_id or not eligible:
+                return {"persist_requested": requested, "persist_effective": True, "codex_home_mode": "private",
+                        "runtime_home": codex_catalog.get_private_codex_home_by_id(self.data_dir, oauth_id),
+                        "home_id": oauth_id, "persist_fallback_reason": None}
+        return codex_recovery.resolve_persistence_policy(
+            params.get("persist"), {**resolved, "config_mode": config_mode}, source_home, self.data_dir,
+            origin, home_id=home_id, env=os.environ,
+        )
+
+    def persistence_meta(self, source_home: Path, wb_cfg: dict[str, Any]) -> dict[str, Any]:
+        mapping = wb_cfg.get("mapping") or {}
+        def file_sig(path: Path):
+            try:
+                info = path.stat()
+                return (info.st_mtime_ns, info.st_size)
+            except OSError:
+                return None
+        env_sig = tuple(
+            (k, bool(v.strip()))
+            for k, v in sorted(os.environ.items())
+            if _SENSITIVE_ENV_KEY_RE.search(k) or k in ("CODEX_HOME", "AGY_CODEX_DATA_DIR")
+        )
+        key = (
+            Path(source_home), file_sig(Path(source_home) / "config.toml"),
+            file_sig(Path(source_home) / "auth.json"),
+            file_sig(codex_catalog.get_private_codex_home_by_id(self.data_dir, "oauth-private") / "auth.json"),
+            self._hash_payload(wb_cfg), env_sig,
+        )
+        with self._cache_lock:
+            cache = getattr(self, "_persistence_meta_cache", None)
+            if cache is None:
+                cache = self._persistence_meta_cache = {}
+            if key in cache:
+                return dict(cache[key])
+        try:
+            if wb_cfg.get("_config_error"):
+                raise ValueError(wb_cfg["_config_error"])
+            resolved = codex_catalog.resolve_effective_run_config(
+                source_home, self.data_dir, workbench_config=wb_cfg, enforce_orchestrator_guard=False,
+            )
+            if codex_run.resolve_config_mode(resolved["effective"]["config_mode"], False, True) != "isolated":
+                eligible, reason = False, "Private CODEX_HOME persistence requires config_mode='isolated'"
+            else:
+                eligible, reason = codex_catalog.can_use_private_codex_home(
+                    source_home, self.data_dir, cfg=resolved, env=os.environ,
+                )
+        except (OSError, ValueError, RuntimeError) as exc:
+            eligible, reason = False, str(exc)
+        result = {"subagent_storage_mode": mapping.get("subagent_storage_mode", "private"),
+                  "private_persist_eligible": eligible, "private_persist_reason": reason}
+        with self._cache_lock:
+            cache = getattr(self, "_persistence_meta_cache", None)
+            if cache is None:
+                cache = self._persistence_meta_cache = {}
+            cache[key] = dict(result)
+            if len(cache) > 32:
+                cache.pop(next(iter(cache)))
+        return result
+
+    @staticmethod
+    def _hash_payload(payload: Any) -> str:
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _policy_fingerprint(cls, resolved, meta, *, cwd, search, add_dir, home_mode, home):
+        effective = {key: val for key, val in meta["effective"].items() if key != "original_effort"}
+        # 非隔离模式会加载源配置；对未知策略变化保守拒绝，不记录配置原文或凭据。
+        inherited = None
+        if effective["config_mode"] != "isolated":
+            inherited = [cls._hash_payload(resolved[key]) for key in ("base_cfg", "worker_cfg")]
+        return cls._hash_payload({
+            "effective": effective, "cwd": str(cwd), "search": search, "add_dir": add_dir,
+            "home_mode": home_mode, "home": str(home), "overrides": meta["raw_overrides_digest"],
+            "inherited": inherited,
+            "allow_nested": (resolved["wb_cfg"].get("mapping") or {}).get("allow_nested_subagents", False),
+        })
+
+    @staticmethod
+    def _validate_review_arguments(params: Mapping[str, Any]) -> None:
+        if not isinstance(params.get("review_target"), Mapping):
+            raise ValueError("review_target must be an object.")
+        forbidden = ("prompt", "preset", "add_dir", "session_id")
+        if any(key in params for key in forbidden) or params.get("mode") == "write":
+            raise ValueError("review_target is mutually exclusive with prompt, preset, mode='write', add_dir and session_id.")
+        if any(params.get(key) for key in ("images", "context_files", "acceptance_criteria", "non_goals")):
+            raise ValueError("Native review does not accept attachments or custom instructions.")
+
+    @staticmethod
+    def _git_head(cwd: Path) -> str | None:
+        try:
+            result = codex_run.run_git(cwd, ["rev-parse", "--verify", "HEAD"])
+        except (OSError, subprocess.SubprocessError):
+            return None
+        oid = result.stdout.strip()
+        return oid if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) else None
+
+    def _fork_source(self, groups, run_id, *, reply_token, cwd, home_mode, runtime_home):
+        _, group = self._group_for_run(groups, run_id)
+        if not self._reply_authorized(group, reply_token):
+            raise ValueError("fork_scope_mismatch: Cannot verify ownership of the source run.")
+        source = self._get_summary(run_id)
+        spec = self._read_launch_spec(run_id) or {}
+        broker = spec.get("backend") == "broker"
+        if (source.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES or source.get("expired")
+                or source.get("status") == "expired" or source.get("mode") != "read-only"
+                or not source.get("persist_effective") or self._has_running_worker(run_id)):
+            raise ValueError("fork_invalid_source: Requires a completed persistent read-only source.")
+        if not broker and group.get("head_run_id") != run_id:
+            raise ValueError("fork_stale_head: exec can only fork the current thread head.")
+        if home_mode != spec.get("codex_home_mode") or str(runtime_home.resolve()) != spec.get("codex_home_path"):
+            raise ValueError("fork_trust_mismatch: Source and target must use the same Codex home.")
+        if not isinstance(spec.get("cwd"), str) or Path(spec["cwd"]).resolve() != cwd.resolve():
+            raise ValueError("fork_workspace_mismatch: Source and target must use the same working directory.")
+        expected = spec.get("git_head_oid") or (spec.get("worktree") or {}).get("base_oid")
+        try:
+            clean = codex_run.run_git(cwd, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("fork_dirty_baseline: Cannot verify a clean Git baseline.") from None
+        if not expected or self._git_head(cwd) != expected or clean.returncode or clean.stdout.strip():
+            raise ValueError("fork_dirty_baseline: Requires a clean worktree at the recorded source HEAD.")
+        sid = codex_run.normalize_session_uuid(source.get("session_id"))
+        turn_id = None
+        if broker:
+            view = self._broker_call("get_run", run_id)
+            turn_id = view.get("turn_id")
+            if not turn_id or view.get("thread_id") != sid or view.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
+                raise ValueError("fork_unavailable: Cannot verify the completed broker turn.")
+        return sid, turn_id, broker
+
+    def _normalize_persisted_state(
+        self, data: dict[str, Any], run_id: str | None = None, *, retention_hours: int | None = None,
+    ) -> dict[str, Any]:
+        if run_id is not None:
+            self._apply_cancellation(data, run_id)
+        turn_index = data.get("turn_index")
+        if type(turn_index) is not int or turn_index < 1:
+            data["turn_index"] = 1
+        if data.get("status") == "running":
+            now = time.time()
+            identity = self._persisted_process_identity(data)
+            data["process_verified"] = identity == "verified"
+            if identity in ("verified", "unverified") or self._owner_process_may_be_alive(data):
+                started_at = data.get("started_at")
+                elapsed = data.get("elapsed_sec")
+                if isinstance(started_at, (int, float)):
+                    elapsed = round(max(0.0, now - float(started_at)), 2)
+                    data["elapsed_sec"] = elapsed
+                raw_timeout = data.get("timeout_sec")
+                if (
+                    isinstance(raw_timeout, (int, float))
+                    and not isinstance(raw_timeout, bool)
+                    and raw_timeout > 0
+                    and isinstance(elapsed, (int, float))
+                ):
+                    data["remaining_timeout_sec"] = max(
+                        0, int(round(float(raw_timeout) - float(elapsed)))
+                    )
+                else:
+                    data["remaining_timeout_sec"] = None
+            else:
+                data["status"] = "error"
+                data["ok"] = False
+                data["pid"] = None
+                data["remaining_timeout_sec"] = None
+                data["error"] = ("Original CLI process exited." if identity == "exited"
+                                 else "Original CLI process identity changed (PID reused).")
+        now = time.time()
+        last_activity = data.get("last_activity_at") or data.get("updated_at") or data.get("started_at")
+        if not isinstance(last_activity, (int, float)):
+            last_activity = now
+        loop_reason = data.get("health_reason") if data.get("health") == "loop_warning" else None
+        health, reason, idle = _run_health(data.get("status", ""), last_activity, loop_reason, now)
+        data.update(last_activity_at=last_activity, health=health, health_reason=reason, idle_sec=idle)
+        data.setdefault("in_flight_command", None)
+        data.setdefault("recent_errors", [])
+        pre_normalized = data.pop("_pre_normalized_prompt", False) is True
+        if not pre_normalized:
+            task_source = data.get("task_prompt") or data.get("prompt") or data.get("prompt_preview")
+            data["task_prompt"] = _safe_task_prompt(task_source)
+            data["context_files"] = _normalize_context_file_labels(data.get("context_files"))
+        if data.get("status") != "running":
+            data["in_flight_command"] = None
+        data.update(_pin_fields(data))
+        ref = codex_telemetry.retention_reference(data)
+        if retention_hours is None:
+            retention_hours = self._retention_hours() if ref is not None and data.get("status") != "running" else 24
+        _apply_recovery(data, retention_hours=retention_hours)
+        # Older versions also wrote cumulative turn usage to last_turn_usage; discard ambiguous snapshots.
+        last_usage = data.get("last_turn_usage") if data.get("last_turn_usage_source") == "last_token_usage" else None
+        data.update(_context_fields(data.get("context_window"), last_usage))
+        return data
+
+    def _get_summary(self, run_id: str) -> dict[str, Any]:
+        run_id = self._validate_run_id(run_id)
+        if self._evict_if_destroyed_on_disk(run_id):
+            raise ValueError(f"Unknown run_id: {run_id}")
+        with self._lock:
+            state = self._runs.get(run_id)
+        if state is not None:
+            with state.lock:
+                return self._live_summary(state)
+        persisted = self._load_persisted_state(run_id)
+        if persisted is None:
+            raise ValueError(f"Unknown run_id: {run_id}")
+        persisted.pop("events", None)
+        persisted.pop("seq", None)
+        return self._summary_recovery(self._normalize_persisted_state(persisted, run_id))
+
+    @staticmethod
+    def _control_cursors(value):
+        if not isinstance(value, dict) or any(not isinstance(key, str) or type(seq) is not int or seq < 0
+                                              for key, seq in value.items()):
+            raise ValueError("after_control_seq must map run identifiers to non-negative integers.")
+        return value
+
+    def _control_events_for_run(
+        self, run_id: str, group_id: str | None, *, turn_index: int = 1,
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        gid = group_id or run_id
+        if not isinstance(gid, str) or not _RUN_ID_RE.fullmatch(gid):
+            return [], 0, 0
+        path = self.data_dir / "broker-control" / f"{gid}.json"
+        def drop_cached() -> None:
+            with self._cache_lock:
+                cache = getattr(self, "_control_journal_cache", None)
+                if cache is not None:
+                    cache.pop(gid, None)
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024
+                    or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                drop_cached()
+                return [], 0, 0
+        except FileNotFoundError:
+            drop_cached()
+            return [], 0, 0
+        except OSError:
+            drop_cached()
+            return [], 0, 0
+        signature = (info.st_mtime_ns, info.st_size, info.st_ino)
+        with self._cache_lock:
+            cache = getattr(self, "_control_journal_cache", None)
+            if cache is None:
+                cache = self._control_journal_cache = {}
+            cached = cache.get(gid)
+        if cached is not None and cached[:3] == signature:
+            control_seq, events = cached[3], cached[4]
+        else:
+            try:
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                with os.fdopen(os.open(path, flags), "rb") as stream:
+                    if not os.path.samestat(info, os.fstat(stream.fileno())):
+                        drop_cached()
+                        return [], 0, 0
+                    raw = stream.read(16 * 1024 * 1024 + 1)
+                if len(raw) > 16 * 1024 * 1024:
+                    drop_cached()
+                    return [], 0, 0
+                journal = json.loads(raw.decode("utf-8-sig"))
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                drop_cached()
+                return [], 0, 0
+            if not isinstance(journal, dict):
+                drop_cached()
+                return [], 0, 0
+            control_seq = journal.get("control_seq")
+            control_seq = control_seq if type(control_seq) is int and control_seq >= 0 else 0
+            normalized = []
+            for raw_event in journal.get("events") if isinstance(journal.get("events"), list) else []:
+                event = _control_event(raw_event)
+                if event is not None:
+                    normalized.append(event)
+            events = tuple(normalized)
+            with self._cache_lock:
+                cache = getattr(self, "_control_journal_cache", None)
+                if cache is None:
+                    cache = self._control_journal_cache = {}
+                cache[gid] = (signature[0], signature[1], signature[2], control_seq, events)
+                if len(cache) > 512:
+                    cache.pop(next(iter(cache)))
+        filtered = _filter_control_events(events, run_id, gid, turn_index=turn_index)
+        steer_count = sum(
+            1 for event in filtered if event.get("kind") == "steer" and event.get("disposition") == "accepted"
+        )
+        return filtered[-32:], steer_count, control_seq
+
+    def _attach_control_summary(self, summary: dict[str, Any]) -> dict[str, Any]:
+        events, steer_count, control_seq = self._control_events_for_run(
+            str(summary.get("run_id") or ""), summary.get("thread_group_id"),
+            turn_index=summary.get("turn_index") if type(summary.get("turn_index")) is int else 1,
+        )
+        summary["control_events"] = events
+        summary["steer_count"] = max(0, int(steer_count))
+        if control_seq > int(summary.get("control_seq") or 0):
+            summary["control_seq"] = control_seq
+        return summary
+
+    def _control_page(self, summaries, cursors, *, timeout=0, wait_mode="all"):
+        ids = list(dict.fromkeys(s["run_id"] for s in summaries if s.get("backend") == "broker"))[:128]
+        if not ids:
+            return {}
+        view = self._broker_call("wait_for_events", ids, timeout=timeout, wait_mode=wait_mode,
+                                 after_control_seq=cursors)
+        pages = view.get("control_events") or {}
+        summary_by_id = {item.get("run_id"): item for item in summaries}
+        filtered_pages = {}
+        for rid, events in pages.items():
+            summary = summary_by_id.get(rid)
+            if rid not in cursors or not isinstance(events, list) or not summary:
+                continue
+            gid = summary.get("thread_group_id") or rid
+            turn_index = summary.get("turn_index") if type(summary.get("turn_index")) is int else 1
+            filtered_pages[rid] = [
+                item for raw in _filter_control_events(events[:32], rid, gid, turn_index=turn_index)
+                if (item := _control_event(raw))
+            ]
+        return {"wake_reason": view.get("wake_reason"),
+                "control_events": filtered_pages,
+                "has_more": view.get("has_more") is True, "cursor_expired": view.get("cursor_expired") is True}
+
+    def _scoped_cursors(self, summaries, cursors, reply_token, model_visible):
+        groups = self._read_groups() if model_visible and cursors else {}
+        return {r["run_id"]: cursors[r["run_id"]] for r in summaries if r["run_id"] in cursors
+                and (not model_visible or self._reply_authorized(groups.get(r.get("thread_group_id")), reply_token))}
+
+    def _control_run(self, run_id, expected_turn_id, request_id, expected_control_seq, *, actor, reply_token, **payload):
+        run_id = self._validate_run_id(run_id)
+        self._request_id(request_id)
+        if (not isinstance(expected_turn_id, str) or not expected_turn_id.strip()
+                or type(expected_control_seq) is not int or expected_control_seq < 0):
+            raise ValueError("Provide expected_turn_id and a non-negative expected_control_seq.")
+        gid, group = self._group_for_run(self._read_groups(), run_id)
+        def reject(reason):
+            return {"ok": False, "run_id": run_id, "disposition": "rejected", "reason_code": reason}
+        if actor == "agent" and not self._reply_authorized(group, reply_token):
+            if group and group.get("origin") != "agent":
+                return reject("user_thread_forbidden")
+            return reject("session_scope_mismatch")
+        if not group or (self._read_launch_spec(run_id) or {}).get("backend") != "broker":
+            return reject("steer_unavailable")
+        if group.get("closed"):
+            return reject("closed")
+        if actor == "agent" and not codex_catalog.load_workbench_config(self.data_dir).get("enabled", True):
+            return reject("disabled")
+        method = "answer_pending_question" if "question_id" in payload else "steer_turn"
+        turn_key = "turn_id" if method == "answer_pending_question" else "expected_turn_id"
+        reply = self._broker_call(method, gid, run_id=run_id, request_id=request_id,
+                                  expected_control_seq=expected_control_seq, actor=actor,
+                                  **{turn_key: expected_turn_id}, **payload)
+        if "disposition" not in reply:
+            return {"ok": False, "run_id": run_id, "disposition": "unknown", "reason_code": "delivery_unknown"}
+        if isinstance(reply.get("control_events"), list):
+            turn_index = (self._load_persisted_state(run_id) or {}).get("turn_index")
+            if type(turn_index) is not int or turn_index < 1:
+                turn_index = group["turns"].index(run_id) + 1
+            reply["control_events"] = [
+                item for raw in _filter_control_events(reply["control_events"][:32], run_id, gid, turn_index=turn_index)
+                if (item := _control_event(raw))
+            ]
+        reply["ok"] = reply.get("disposition") == "accepted"
+        return reply
+
+    def steer_run(self, run_id, expected_turn_id, request_id, expected_control_seq, *, prompt, images=(),
+                  context_files=(), actor="agent", reply_token=None):
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4096:
+            raise ValueError("prompt must be a non-empty string up to 4096 characters.")
+        if any(not isinstance(refs, (list, tuple)) or any(not isinstance(x, str) for x in refs)
+               for refs in (images, context_files)):
+            raise ValueError("images and context_files must be arrays of strings.")
+        return self._control_run(run_id, expected_turn_id, request_id, expected_control_seq, actor=actor,
+                                 reply_token=reply_token, prompt=prompt, images=images, context_files=context_files)
+
+    def answer_question(self, run_id, expected_turn_id, request_id, expected_control_seq, *, answer, actor="agent",
+                        reply_token=None):
+        if (not isinstance(answer, dict) or set(answer) != {"question_id", "answer_text"}
+                or not isinstance(answer["question_id"], str) or not 0 < len(answer["question_id"]) <= 128
+                or not isinstance(answer["answer_text"], str) or len(answer["answer_text"]) > 4096):
+            raise ValueError("answer requires question_id and answer_text.")
+        return self._control_run(run_id, expected_turn_id, request_id, expected_control_seq,
+                                 actor=actor, reply_token=reply_token, **answer)
+
+    def wait_runs(
+        self,
+        run_ids: list[str],
+        *,
+        wait_mode: str = "all",
+        timeout: int = 120, after_control_seq: dict[str, int] | None = None,
+        reply_token: str | None = None, model_visible: bool = False,
+    ) -> dict[str, Any]:
+        """Wait for one or multiple runs (`all` or `any`), treating wait timeout as non-fatal."""
+        if not run_ids:
+            raise ValueError("Provide 'run_id' or non-empty 'run_ids'.")
+        if wait_mode not in ("all", "any"):
+            raise ValueError("'wait_mode' must be 'all' or 'any'.")
+
+        deadline = None if timeout <= 0 else (time.monotonic() + timeout)
+        cursors = self._control_cursors(after_control_seq) if after_control_seq is not None else {}
+        page = {}
+        terminal = codex_recovery.TERMINAL_RUN_STATUSES
+        while True:
+            summaries = [self._get_summary(rid) for rid in run_ids]
+            groups = self._read_groups() if model_visible else {}
+            authorized_broker = [
+                s for s in summaries
+                if s.get("backend") == "broker"
+                and (not model_visible or self._reply_authorized(groups.get(s.get("thread_group_id")), reply_token))
+            ]
+            scoped = self._scoped_cursors(authorized_broker, cursors, reply_token, model_visible)
+            if scoped and page.get("wake_reason") not in ("control_changed", "question_pending"):
+                page = self._control_page(authorized_broker, scoped)
+            elif after_control_seq is None and page.get("wake_reason") != "question_pending":
+                if any(s.get("pending_question") for s in authorized_broker):
+                    page = {"wake_reason": "question_pending"}
+            finished_ids = [s["run_id"] for s in summaries if s.get("status") in terminal]
+            still_running_ids = [s["run_id"] for s in summaries if s.get("status") not in terminal]
+
+            if page.get("wake_reason") in ("control_changed", "question_pending"):
+                timed_out = False
+                break
+            if not still_running_ids:
+                timed_out = False
+                break
+            if wait_mode == "any" and finished_ids:
+                timed_out = False
+                break
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    break
+                wait_slice = min(rem, 0.5)
+            else:
+                wait_slice = 0.5
+
+            active = [r for r in summaries if r["run_id"] in still_running_ids]
+            active_broker = [
+                r for r in active
+                if r.get("backend") == "broker"
+                and (not model_visible or self._reply_authorized(groups.get(r.get("thread_group_id")), reply_token))
+            ]
+            if active_broker:
+                if len(active_broker) == len(active) and len(active) <= 128:
+                    wait_slice = min(120, rem) if deadline is not None else 120
+                next_page = self._control_page(active_broker, scoped, timeout=wait_slice,
+                                               wait_mode=wait_mode if after_control_seq is None else "any")
+                if next_page.get("wake_reason") in ("control_changed", "question_pending"):
+                    page = next_page
+                    continue
+                if next_page.get("wake_reason") not in (None, "broker_closing"):
+                    continue
+            with self._any_done_cond:
+                in_mem_done = False
+                for rid in still_running_ids:
+                    st = self._runs.get(rid)
+                    if st is not None and st.done_event.is_set():
+                        in_mem_done = True
+                        break
+                if not in_mem_done:
+                    self._any_done_cond.wait(timeout=wait_slice)
+
+        if after_control_seq is not None:
+            control = {
+                "control_events": page.get("control_events", {}), "has_more": page.get("has_more", False),
+                "cursor_expired": page.get("cursor_expired", False),
+                "wake_reason": page.get("wake_reason") if page.get("wake_reason") in ("control_changed", "question_pending")
+                else ("timeout" if timed_out else "terminal"),
+            }
+        elif page.get("wake_reason") == "question_pending":
+            control = {"wake_reason": "question_pending"}
+        else:
+            control = {}
+        if len(run_ids) == 1:
+            single = {**summaries[0], **control}
+            if timed_out:
+                single["wait_timed_out"] = True
+                single["still_running_ids"] = still_running_ids
+                single["note"] = (
+                    "Wait timed out while task is still running. Timeout is NOT a task failure; "
+                    "keep tracking with get_codex_task_status or wait_codex_task instead of re-spawning."
+                )
+            return single
+
+        return {
+            "wait_mode": wait_mode,
+            "wait_timed_out": timed_out,
+            "finished_ids": finished_ids,
+            "still_running_ids": still_running_ids,
+            "runs": summaries,
+            **control,
+            **(
+                {
+                    "note": (
+                        "Wait timed out while task(s) are still running. Timeout is NOT a task failure; "
+                        "continue tracking rather than duplicate-spawning."
+                    )
+                }
+                if timed_out
+                else {}
+            ),
+        }
+
+    def get_status(self, run_ids: list[str], *, after_control_seq=None, reply_token=None, model_visible=False) -> dict[str, Any]:
+        """Non-blocking status check for one or more runs."""
+        groups = self._read_groups() if model_visible else {}
+        items: list[dict[str, Any]] = []
+        for rid in run_ids:
+            if model_visible:
+                summary = self._get_summary(rid)
+                group = groups.get(summary.get("thread_group_id"))
+                if not self._reply_authorized(group, reply_token):
+                    items.append(self._unauthorized_model_projection(summary))
+                    continue
+            ev_data = self.get_run_events(rid, since_seq=0)
+            events = ev_data.get("events") or []
+            latest_event = events[-1] if events else None
+            ev_data.pop("events", None)
+            if model_visible:
+                # Never re-echo full prompt (which can embed staged reference excerpts) in status responses.
+                ev_data.pop("prompt", None)
+            ev_data["latest_event"] = latest_event
+            ev_data["event_count"] = len(events)
+            items.append(ev_data)
+
+        wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
+        max_conc = int((wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5))
+        extra = {}
+        if after_control_seq is not None:
+            scoped = self._scoped_cursors(items, self._control_cursors(after_control_seq), reply_token, model_visible)
+            page = self._control_page(items, scoped) if scoped else {}
+            reason = page.get("wake_reason")
+            extra = {"control_events": page.get("control_events", {}), "has_more": page.get("has_more", False),
+                     "cursor_expired": page.get("cursor_expired", False),
+                     "wake_reason": reason if reason in ("control_changed", "question_pending") else
+                     ("terminal" if items and all(r["status"] in codex_recovery.TERMINAL_RUN_STATUSES for r in items) else "timeout")}
+        return {"active_runs": self.active_count(), "max_concurrent_runs": max_conc, "runs": items, **extra}
+
+    def _read_persisted_events(self, run_id: str) -> list[dict[str, Any]]:
+        events_path = self._events_path(run_id)
+        all_events: list[dict[str, Any]] = []
+        if events_path.is_file():
+            try:
+                for raw_line in events_path.read_text(encoding="utf-8").split('\n'):
+                    s = raw_line.strip()
+                    if not s:
+                        continue
+                    try:
+                        ev = json.loads(s)
+                        if isinstance(ev, dict):
+                            all_events.append(ev)
+                    except json.JSONDecodeError:
+                        continue
+                return all_events
+            except OSError:
+                pass
+        # Legacy v1.0 fallback: embedded "events" array in state.json
+        state_path = self._state_path(run_id)
+        if state_path.is_file():
+            try:
+                raw_state = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(raw_state, dict) and isinstance(raw_state.get("events"), list):
+                    return [ev for ev in raw_state["events"] if isinstance(ev, dict)]
+            except Exception:
+                pass
+        return []
+
+    def _run_event_overlay(self, all_events, broker_view, *, started_at, since_seq, latest_seq):
+        events = [ev for ev in all_events if int(ev.get("seq", 0)) > since_seq]
+        if broker_view is None:
+            return events
+        covered = {self._broker_activity_key(ev) for ev in all_events if ev.get("kind") in _BROKER_ACTIVITY_KINDS}
+        finished = {(kind, item_id) for kind, item_id, status in covered
+                    if kind in ("command", "file_change") and item_id and status != "in_progress"}
+        display_seq = latest_seq
+        for ev in self._broker_activity_events(broker_view, started_at=started_at):
+            key = self._broker_activity_key(ev)
+            if key in covered or (ev.get("status") == "in_progress" and key[:2] in finished):
+                continue
+            covered.add(key)
+            display_seq += 1
+            if display_seq > since_seq:
+                events.append({**ev, "seq": display_seq})
+        return events
+
+    def get_run_events(self, run_id: str, since_seq: int = 0) -> dict[str, Any]:
+        run_id = self._validate_run_id(run_id)
+        if self._evict_if_destroyed_on_disk(run_id):
+            raise ValueError(f"Unknown run_id: {run_id}")
+        with self._lock:
+            state = self._runs.get(run_id)
+        if state is not None:
+            with state.lock:
+                summary, broker_view = self._live_summary_with_broker(state)
+                summary["prompt"] = state.prompt
+                self._attach_control_summary(summary)
+                latest_seq = state.seq
+                events = self._run_event_overlay(state.events, broker_view, started_at=state.started_at,
+                                                 since_seq=since_seq, latest_seq=latest_seq)
+            summary["events"] = events
+            summary["latest_seq"] = latest_seq
+            self._apply_cached_session_titles((summary,))
+            return summary
+
+        persisted = self._load_persisted_state(run_id)
+        if persisted is None:
+            raise ValueError(f"Unknown run_id: {run_id}")
+        persisted = self._normalize_persisted_state(persisted, run_id)
+        broker_view = self._broker_summary_view(persisted)
+        persisted = self._summary_recovery(persisted, broker_view=broker_view)
+        prompt_path = self._prompt_path(run_id)
+        full_prompt: str | None = None
+        if prompt_path.is_file():
+            try:
+                full_prompt = prompt_path.read_text(encoding="utf-8")
+            except OSError:
+                full_prompt = None
+        persisted["prompt"] = (
+            full_prompt if full_prompt is not None else persisted.get("prompt_preview")
+        )
+        if not persisted.get("context_files"):
+            spec = self._read_launch_spec(run_id) or {}
+            contract = spec.get("contract") if isinstance(spec, dict) else None
+            persisted["context_files"] = _normalize_context_file_labels(
+                contract.get("context_files") if isinstance(contract, dict) else None
+            )
+        task_source = full_prompt if full_prompt is not None else persisted.get("task_prompt") or persisted.get("prompt_preview")
+        persisted["task_prompt"] = _safe_task_prompt(task_source)
+        self._attach_control_summary(persisted)
+        all_events = self._read_persisted_events(run_id)
+        max_event_seq = max((int(ev.get("seq", i)) for i, ev in enumerate(all_events, 1)), default=0)
+        max_disk_seq = max(int(persisted.pop("seq", 0) or 0), max_event_seq)
+        persisted["events"] = self._run_event_overlay(all_events, broker_view, started_at=persisted.get("started_at"),
+                                                      since_seq=since_seq, latest_seq=max_disk_seq)
+        # A live overlay must not advance the durable polling cursor. When the mirror
+        # catches up, the client fetches the real events and replaces them by item_id.
+        persisted["latest_seq"] = max_disk_seq
+        self._apply_cached_session_titles((persisted,))
+        return persisted
+
+    def list_runs(
+        self,
+        *,
+        status: str = "all",
+        limit: int | None = 40,
+        include_closed: bool = False,
+        parent_session_id: str | None = None,
+        _prune: bool = True,
+        _disk_only: bool = False,
+        model_visible: bool = False,
+        reply_token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if _prune:
+            self._maybe_prune_expired()
+        retention_hours = self._retention_hours()
+        seen: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            cached_ids = set(self._runs)
+        with self._cache_lock:
+            cached_ids.update(self._summary_cache)
+        for rid in cached_ids:
+            self._evict_if_destroyed_on_disk(rid)
+        with self._lock:
+            active_states = list(self._runs.values())
+        for state in active_states:
+            if _disk_only or state._last_state_write:
+                directory = codex_telemetry.verified_run_directory(self.runs_dir, state.run_id)
+                if directory is None or not codex_telemetry._regular_path(directory / "state.json", stat.S_ISREG):
+                    continue
+            with state.lock:
+                state.retention_hours = retention_hours
+                seen[state.run_id] = self._live_summary(state, include_recovery=False)
+                self._attach_control_summary(seen[state.run_id])
+
+        try:
+            disk_entries = sorted(self.runs_dir.iterdir(), reverse=True)
+        except OSError:
+            disk_entries = []
+        if disk_entries:
+            for child in disk_entries:
+                if child.name in seen or not child.is_dir():
+                    continue
+                if _disk_only and (codex_telemetry.verified_run_directory(self.runs_dir, child.name) is None
+                                   or not codex_telemetry._regular_path(child / "state.json", stat.S_ISREG)):
+                    continue
+                try:
+                    persisted = self._load_persisted_state(child.name)
+                except ValueError:
+                    continue
+                if persisted is not None:
+                    persisted = self._normalize_persisted_state(persisted, child.name, retention_hours=retention_hours)
+                    persisted.pop("events", None)
+                    persisted.pop("seq", None)
+                    persisted["expired"] = False
+                    self._attach_control_summary(persisted)
+                    seen[child.name] = persisted
+
+        items = [item for item in seen.values() if not item.get("launch_rolled_back")]
+        self._apply_group_closure(items, retention_hours)
+        if not include_closed:
+            items = [r for r in items if not r.get("closed")]
+        scope_sid = codex_catalog._clean_optional_str(parent_session_id)
+        if scope_sid:
+            items = [r for r in items if self._run_parent_session_id(r) == scope_sid]
+        if status and status != "all":
+            items = [r for r in items if r.get("status") == status]
+        if include_closed:
+            items.sort(key=lambda r: -float(r.get("started_at") or 0))
+        else:
+            items.sort(
+                key=lambda r: (
+                    0 if r.get("status") == "running" else 1,
+                    -float(r.get("started_at") or 0),
+                )
+            )
+        items = items if limit is None else items[:limit]
+        return self.redact_model_recovery(items, reply_token=reply_token) if model_visible else items
+
+    def _write_cancel_flag(self, run_id: str, reason: str, cancelled_at: float) -> dict[str, Any]:
+        flag = {"reason": reason, "cancelled_at": cancelled_at}
+        codex_catalog.atomic_write_text(self._run_file(run_id, "cancel.flag"), json.dumps(flag, ensure_ascii=False) + "\n")
+        return flag
+
+    def cancel_run(self, run_id: str) -> dict[str, Any]:
+        self._require_writable_storage()
+        run_id = self._validate_run_id(run_id)
+        with self._lock:
+            state = self._runs.get(run_id)
+        persisted = self._load_persisted_state(run_id) if state is None else None
+        if (state is not None and state.backend == "broker") or (persisted or {}).get("backend") == "broker":
+            view = self._broker_call("interrupt_turn", run_id)
+            return self._broker_merge(self._get_summary(run_id), view=view)
+        if state is not None:
+            return self._cancel_live_run(state)
+
+        # 确认任务存在后才创建锁文件；拿锁后重读，避免取消已完成的任务。
+        if self._load_persisted_state(run_id) is None:
+            raise ValueError(f"Unknown run_id: {run_id}")
+        path = self._state_path(run_id)
+        with codex_run.run_state_lock(path):
+            self._invalidate_summary(run_id)
+            persisted = self._load_persisted_state(run_id)
+            if persisted is None:
+                raise ValueError(f"Unknown run_id: {run_id}")
+            already_cancelled = self._apply_cancellation(persisted, run_id)
+            if already_cancelled or persisted.get("status") != "running":
+                persisted.pop("seq", None)
+                return persisted
+
+            pid, create_time = persisted.get("pid"), persisted.get("process_create_time")
+            unverified_message = "无法核实原进程所有权，已标记取消且未向 PID 发送终止信号"
+            verified = persisted.get("process_verified") is not False and codex_run.has_process_identity(pid, create_time)
+            message = "Cancelled by user." if verified else unverified_message
+            now_ts = time.time()
+            flag = self._write_cancel_flag(run_id, message, now_ts)
+            codex_run.apply_run_cancellation(persisted, flag)
+            max_event_seq = max(
+                (int(ev.get("seq", 0)) for ev in self._read_persisted_events(run_id)),
+                default=0,
+            )
+            next_seq = max(int(persisted.get("seq") or 0), max_event_seq) + 1
+            persisted["seq"] = next_seq
+            codex_catalog.atomic_write_text(path, json.dumps(persisted, ensure_ascii=False, indent=2) + "\n")
+            self._invalidate_summary(run_id)
+
+            err_ev = {
+                "kind": "error", "message": message, "seq": next_seq,
+                "ts": round(max(0.0, now_ts - float(persisted.get("started_at") or now_ts)), 2),
+            }
+            try:
+                with self._events_path(run_id).open("a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(json.dumps(err_ev, ensure_ascii=False) + "\n")
+                self._append_ledger(persisted)
+            except (OSError, UnicodeError):
+                pass
+
+        if verified:
+            deadline = time.monotonic() + 1.5
+            while codex_run.has_process_identity(pid, create_time):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if not codex_run.terminate_verified_process(pid, create_time) and codex_run.has_process_identity(pid, create_time):
+                        with codex_run.run_state_lock(path):
+                            self._invalidate_summary(run_id)
+                            persisted = self._load_persisted_state(run_id) or persisted
+                            flag = self._write_cancel_flag(run_id, unverified_message, now_ts)
+                            codex_run.apply_run_cancellation(persisted, flag)
+                            codex_catalog.atomic_write_text(path, json.dumps(persisted, ensure_ascii=False, indent=2) + "\n")
+                            self._invalidate_summary(run_id)
+                    break
+                time.sleep(min(0.05, remaining))
+        persisted.pop("seq", None)
+        return persisted
+
+    def _cancel_live_run(self, state: RunState) -> dict[str, Any]:
+        proc = None
+        should_notify = False
+        try:
+            with state.lock:
+                if state.status != "running":
+                    return self._live_summary(state)
+                path = self._state_path(state.run_id)
+                now = time.time()
+                cancel_reason = "Cancelled by user."
+                with codex_run.run_state_lock(path):
+                    existing_cancel = codex_run.read_run_cancellation(path)
+                    if existing_cancel is None:
+                        self._write_cancel_flag(state.run_id, cancel_reason, now)
+                    else:
+                        cancel_reason = str(existing_cancel.get("error") or cancel_reason)
+                        if isinstance(existing_cancel.get("finished_at"), (int, float)):
+                            now = float(existing_cancel["finished_at"])
+                # 即使另一管理器已写入 cancel.flag，持有本地 Popen 的所属管理器仍必须终止并回收进程。
+                proc = state.process
+                should_notify = True
+                state.status = "cancelled"
+                state.pid = None
+                state.in_flight_command = None
+                state.error = cancel_reason
+                state.finished_at = now
+                state.duration_sec = round(max(0.0, now - state.started_at), 2)
+                self._append_event(state, {"kind": "error", "message": state.error})
+                self._persist_state(state, force=True, preserve_cancelled=False)
+                summary = state.to_summary_dict()
+        finally:
+            if should_notify:
+                self._notify_done(state)
+                if proc is not None and proc.poll() is None:
+                    codex_run.terminate_process_tree(proc)
+                if proc is not None and state.worker is not None:
+                    state.worker.join(timeout=4.0)
+        return summary  # Worker 的 finally 负责更新账本和回收进程句柄。
+
+    def shutdown(self) -> None:
+        """Stop new launches and terminate and reap active workers within a shared deadline."""
+        with self._lock:
+            self._shutting_down = True
+            states = [s for s in self._runs.values() if s.backend != "broker"]
+            mirrors = [s.worker for s in self._runs.values() if s.backend == "broker" and s.worker and s.worker.is_alive()]
+        self._broker_stop.set()
+
+        def stop(state: RunState) -> None:
+            try:
+                self._cancel_live_run(state)
+            except (OSError, ValueError):
+                pass
+
+        deadline = time.monotonic() + 8.0
+        workers = [s.worker for s in states if s.worker is not None and s.worker.is_alive()]
+        stoppers = [threading.Thread(target=stop, args=(s,), daemon=True) for s in states if s.status == "running"]
+        for thread in stoppers:
+            thread.start()
+        for thread in [*stoppers, *workers, *mirrors]:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+    def close_runs(
+        self,
+        run_ids: list[str],
+        *,
+        closed_by: str,
+        close_all_finished: bool = False,
+        parent_session_id: str | None = None,
+        candidate_runs: Iterable[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if close_all_finished:
+            self._maybe_prune_expired()
+        scope_sid = codex_catalog._clean_optional_str(parent_session_id)
+        with self._locked_groups() as groups:
+            requested = [self._validate_run_id(run_id) for run_id in run_ids]
+            if close_all_finished:
+                if candidate_runs is None:
+                    candidate_runs = self.list_runs(
+                        status="all", limit=1000, include_closed=False, parent_session_id=scope_sid, _prune=False,
+                    )
+                requested = [
+                    run["run_id"] for run in candidate_runs
+                    if isinstance(run, Mapping)
+                    and (not scope_sid or self._run_parent_session_id(run) == scope_sid)
+                    and not run.get("closed")
+                ]
+            if not requested and not close_all_finished:
+                raise ValueError("Provide 'run_id', 'run_ids', or 'close_all_finished=true'.")
+            targets, running, closing = [], [], {}
+            visited = set()
+            for run_id in dict.fromkeys(requested):
+                group_id, group = self._group_for_run(groups, run_id)
+                if not group:
+                    summary = self._get_summary(run_id)
+                    if scope_sid and self._run_parent_session_id(summary) != scope_sid:
+                        continue
+                    (running if summary.get("status") == "running" else targets).append(run_id)
+                    continue
+                if scope_sid and self._run_parent_session_id(group) != scope_sid:
+                    continue
+                if group_id in visited:
+                    continue
+                visited.add(group_id)
+                existing = [item for rid in group["turns"] if (item := self._summary_if_present(rid))]
+                active = [item["run_id"] for item in existing if item.get("status") == "running"]
+                if active:
+                    running.extend(active)
+                    continue
+                closing[group_id] = group
+                targets.extend(item["run_id"] for item in existing)
+            if not targets and not closing and running and not close_all_finished:
+                raise ValueError("Cannot close running task(s); call stop_codex_task first.")
+            now = time.time()
+            for group in closing.values():
+                group.update(closed=True, closed_at=now, closed_by=closed_by)
+            if closing:
+                self._write_groups(groups)
+            result = self._close_run_states(list(dict.fromkeys(targets)), closed_by, now) if targets else {
+                "closed_ids": [], "skipped_running_ids": [], "closed_by": closed_by, "closed_at": now if closing else None,
+            }
+            result["skipped_running_ids"] = list(dict.fromkeys(running + result["skipped_running_ids"]))
+            result["closed_group_ids"] = list(closing)
+            return result
+
+    @staticmethod
+    def _run_is_active(data):
+        status = data.get("status")
+        return status == "running" or (data.get("backend") == "broker" and status not in codex_recovery.TERMINAL_RUN_STATUSES)
+
+    def _close_run_states(self, targets: list[str], closed_by: str, now: float) -> dict[str, Any]:
+        retention_hours = self._retention_hours()
+        skipped_running_ids: list[str] = []
+        closed_ids: list[str] = []
+        for rid in targets:
+            with self._lock:
+                state = self._runs.get(rid)
+            if state is not None:
+                with state.lock:
+                    if self._run_is_active(self._broker_merge(state.to_summary_dict())):
+                        skipped_running_ids.append(rid)
+                        continue
+                    state.closed = True
+                    state.closed_at = now
+                    state.closed_by = closed_by
+                    state.retention_hours = retention_hours
+                    self._persist_state(state, force=True, preserve_cancelled=False)
+                    summary = state.to_summary_dict()
+            else:
+                persisted = self._load_persisted_state(rid)
+                if persisted is None:
+                    continue
+                persisted = self._normalize_persisted_state(persisted, rid)
+                if self._run_is_active(self._broker_merge(persisted)):
+                    skipped_running_ids.append(rid)
+                    continue
+                persisted["closed"] = True
+                persisted["closed_at"] = now
+                persisted["closed_by"] = closed_by
+                persisted.update(_expiry_fields(persisted["status"], persisted["pinned"], now, retention_hours, now))
+                codex_run.write_run_snapshot(self._state_path(rid), persisted, preserve_cancelled=False)
+                with self._cache_lock:
+                    self._summary_cache.pop(rid, None)
+                summary = persisted
+
+            self._append_ledger(summary)
+            closed_ids.append(rid)
+
+        return {
+            "closed_ids": closed_ids,
+            "skipped_running_ids": skipped_running_ids,
+            "closed_by": closed_by,
+            "closed_at": now if closed_ids else None,
+        }
+
+    def reopen_run(self, run_id: str) -> dict[str, Any]:
+        rid = self._validate_run_id(run_id)
+        with self._locked_groups() as groups:
+            _, group = self._group_for_run(groups, rid)
+            summary = self._reopen_run_unlocked(rid)
+            if group and group.get("closed"):
+                for other in group["turns"]:
+                    if other != rid and self._summary_if_present(other):
+                        self._reopen_run_unlocked(other)
+                group.update(closed=False, closed_at=None, closed_by=None)
+                self._write_groups(groups)
+            return summary
+
+    def _reopen_run_unlocked(self, run_id: str) -> dict[str, Any]:
+        self._require_writable_storage()
+        rid = self._validate_run_id(run_id)
+
+        with self._lock:
+            state = self._runs.get(rid)
+        if state is not None:
+            with state.lock:
+                state.closed = False
+                state.closed_at = None
+                state.closed_by = None
+                state.retention_hours = self._retention_hours()
+                self._persist_state(state, force=True, preserve_cancelled=False)
+                summary = state.to_summary_dict()
+            self._append_ledger(summary)
+            return summary
+
+        persisted = self._load_persisted_state(rid)
+        if persisted is None:
+            ledger_ids = {
+                rec.get("run_id") for rec in codex_telemetry.read_ledger_records(self.data_dir)
+            }
+            if rid in ledger_ids:
+                raise ValueError(f"Run {rid!r} has expired and cannot be reopened.")
+            raise ValueError(f"Unknown run_id: {rid}")
+
+        persisted = self._normalize_persisted_state(persisted, rid)
+        persisted["closed"] = False
+        persisted["closed_at"] = None
+        persisted["closed_by"] = None
+        persisted["expired"] = False
+        persisted.update(_expiry_fields(persisted["status"], persisted["pinned"], codex_telemetry.retention_reference(persisted),
+                                        self._retention_hours(), time.time()))
+        codex_run.write_run_snapshot(self._state_path(rid), persisted, preserve_cancelled=False)
+        with self._cache_lock:
+            self._summary_cache.pop(rid, None)
+        self._append_ledger(persisted)
+        persisted.pop("events", None)
+        persisted.pop("seq", None)
+        return persisted
+
+    @staticmethod
+    def _transition_error(run_id, group_id, reason, error, *, summary=None, authorized=False):
+        data = {"ok": False, "reason_code": reason, "error": error, "thread_group_id": group_id, "run_id": run_id}
+        if not authorized or not summary:
+            return _apply_recovery(data, authorized=False)
+        keys = codex_recovery.compute_recovery_state({}, None, None, authorized=False,
+                                                     worktree_intact=False, policy_matches=False)
+        data.update({key: summary.get(key) for key in (*keys, "resumable")})
+        return data
+
+    @staticmethod
+    def _reply_authorized(group, reply_token=None) -> bool:
+        if not group or group.get("origin") != "agent":
+            return False
+        scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+        owner = codex_catalog._clean_optional_str(group.get("trusted_owner_session_id"))
+        if scope or owner:
+            return bool(scope and owner and scope == owner)
+        expected = codex_catalog._clean_optional_str(group.get("reply_token_hash"))
+        presented = codex_catalog._clean_optional_str(reply_token)
+        if not expected or not expected.isascii() or not presented:
+            return False
+        try:
+            digest = hashlib.sha256(presented.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError:
+            return False
+        return hmac.compare_digest(digest, expected)
+
+    @staticmethod
+    def _unauthorized_model_projection(summary: dict[str, Any]) -> dict[str, Any]:
+        """Minimal cross-session projection: never expose prompts, excerpts, outputs, paths, or control details."""
+        minimal: dict[str, Any] = {
+            "run_id": summary.get("run_id"),
+            "status": summary.get("status"),
+            "ok": summary.get("ok"),
+            "elapsed_sec": summary.get("elapsed_sec"),
+            "duration_sec": summary.get("duration_sec"),
+            "authorized": False,
+            "reason_code": "session_scope_mismatch",
+        }
+        for wait_key in ("wait_timed_out", "still_running_ids", "note"):
+            if wait_key in summary:
+                minimal[wait_key] = summary[wait_key]
+        return _apply_recovery(minimal, authorized=False)
+
+    def _is_foreign_session(self, summary: dict[str, Any], group: dict[str, Any] | None) -> bool:
+        scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+        owner = codex_catalog._clean_optional_str((group or {}).get("trusted_owner_session_id"))
+        if scope or owner:
+            return not (scope and owner and scope == owner)
+        if group and group.get("origin") != "agent":
+            return True
+        run_owner = summary.get("owner_instance_id")
+        return run_owner != self.owner_instance_id
+
+    def redact_model_recovery(self, summaries, *, reply_token=None, strict_projection: bool = False):
+        groups = self._read_groups()
+        result = []
+        for summary in summaries:
+            group = groups.get(summary.get("thread_group_id"))
+            if not self._reply_authorized(group, reply_token):
+                if strict_projection or self._is_foreign_session(summary, group):
+                    summary = self._unauthorized_model_projection(summary)
+                else:
+                    summary = _apply_recovery(dict(summary), authorized=False)
+                    for key in ("prompt", "prompt_preview", "task_prompt", "context_files", "control_events", "steer_count",
+                                "active_turn_id", "control_seq",
+                                "pending_question", "live_diff_preview", "live_plan_preview"):
+                        summary.pop(key, None)
+                    if isinstance(summary.get("latest_event"), dict) and summary["latest_event"].get("kind") == "session":
+                        summary["latest_event"] = None
+            else:
+                summary = dict(summary)
+                summary.pop("prompt", None)
+            result.append(summary)
+        return result
+
+    def _with_recovery(self, summary, *, groups=None, retention_hours=None):
+        retention_hours = self._retention_hours() if retention_hours is None else retention_hours
+        if groups is None:
+            groups = self._read_groups()
+        group = groups.get(summary.get("thread_group_id"))
+        if not group:
+            _, group = self._group_for_run(groups, summary["run_id"])
+        if group:
+            for key in ("closed", "closed_at", "closed_by", "pinned", "pinned_at"):
+                if key in group:
+                    summary[key] = group[key]
+        if (not group or group.get("head_run_id") != summary["run_id"] or not summary.get("persist")
+                or summary.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES):
+            return _apply_recovery(summary, retention_hours=retention_hours)
+        spec = self._read_launch_spec(summary["run_id"])
+        _apply_recovery(summary, group, spec, worktree_intact=True, policy_matches=True,
+                        retention_hours=retention_hours)
+        if summary["can_resume_next_turn"]:
+            intact = self._worktree_intact(spec)
+            matches = intact and self._current_policy_matches(spec, group)
+            _apply_recovery(summary, group, spec, worktree_intact=intact, policy_matches=matches,
+                            retention_hours=retention_hours)
+        return summary
+
+    def _current_policy_matches(self, spec, group):
+        if any(group.get(key) != spec.get(key) for key in ("home_id", "codex_home_mode", "codex_home_path")):
+            return False
+        try:
+            params = self._frozen_params(spec)
+            source = codex_run.get_codex_home(self.codex_home).resolve()
+            config = codex_catalog.resolve_effective_run_config(
+                source, self.data_dir, cli_model=params.get("model"), cli_provider=params.get("provider"),
+                cli_effort=params.get("effort"), preset=params.get("preset"), cli_mode=params["mode"],
+                cli_config_mode=params["config_mode"],
+            )
+            persistence = self._persistence({"persist": spec.get("persist_requested", spec["persist"])}, config,
+                                            source, spec["origin"], home_id=spec.get("home_id") or "default")
+            home = persistence["runtime_home"].resolve()
+            home_mode = persistence["codex_home_mode"]
+            if not persistence["persist_effective"] or str(home) != spec.get("codex_home_path"):
+                return False
+            if home_mode == "private":
+                codex_catalog._read_private_home_receipt(home, spec.get("home_id") or "default")
+            cwd = Path(spec["cwd"])
+            _, meta = codex_run.build_codex_command(
+                codex_run.find_codex_bin(), cwd, cwd / "unused-output", codex_home=source, data_dir=self.data_dir,
+                cli_model=params.get("model"), cli_provider=params.get("provider"), cli_effort=params.get("effort"),
+                preset=params.get("preset"), cli_mode=spec["mode"], cli_config_mode=spec["config_mode"],
+                persist=True, raw=spec["raw"], search=spec["search"], add_dir=spec["add_dir"], check_git=False,
+                resolved_config=config,
+            )
+            return self._policy_fingerprint(config, meta, cwd=cwd, search=spec["search"], add_dir=spec["add_dir"],
+                                            home_mode=home_mode, home=home) == spec.get("policy_fingerprint")
+        except (KeyError, OSError, ValueError, RuntimeError, TypeError):
+            return False
+
+    @staticmethod
+    def _request_id(value):
+        if not isinstance(value, str) or not value.strip() or len(value) > 128 or not value.isprintable():
+            raise ValueError("'request_id' must be a non-empty printable string up to 128 characters.")
+        return value
+
+    def _summary_if_present(self, run_id):
+        try:
+            return self._get_summary(run_id)
+        except ValueError:
+            return None
+
+    def _check_replay(self, run_id, group_id, group, request_id, payload_hash):
+        previous = group["request_ids"].get(request_id)
+        if not previous:
+            return None
+        if previous["payload_hash"] != payload_hash:
+            return self._transition_error(run_id, group_id, "idempotency_conflict",
+                                          "This request_id was already used with a different payload.")
+        recorded = previous["run_id"]
+        summary = self._summary_if_present(recorded)
+        expired = summary and (summary.get("expired") or summary.get("status") == "expired")
+        if summary and not summary.get("launch_rolled_back") and not expired:
+            return {**summary, "ok": True, "reason_code": None, "thread_group_id": group_id, "replayed": True}
+        created_at = previous.get("created_at")
+        retention = (codex_catalog.load_workbench_config(self.data_dir).get("mapping") or {}).get("retention_hours", 24)
+        if (not summary and type(created_at) in (int, float) and time.time() - created_at >= retention * 3600
+                or expired and not summary.get("launch_rolled_back")):
+            return self._transition_error(recorded, group_id, "expired", "The recorded run has expired.")
+        return self._transition_error(recorded, group_id, "launch_failed", "The recorded launch was not completed.")
+
+    def _transition_data(self, groups, group_id, group, source_id, request_id, payload_hash):
+        return {"groups": groups, "group_id": group_id, "parent_run_id": source_id,
+                "run_id": f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}",
+                "turn_index": len(group["turns"]) + 1, "request_id": request_id, "payload_hash": payload_hash}
+
+    @staticmethod
+    def _frozen_params(spec):
+        params = {**spec["contract"], **{key: spec[key] for key in (
+            "cwd", "mode", "config_mode", "search", "add_dir", "raw", "origin", "role", "title",
+        )}, "timeout": spec["timeout_sec"]}
+        params.pop("worktree", None)
+        return params
+
+    @staticmethod
+    def _worktree_intact(spec):
+        try:
+            cwd = Path(spec["cwd"])
+            if not cwd.is_dir() or _data_path_is_link(cwd) or cwd.resolve() != cwd:
+                return False
+            wt = spec.get("worktree")
+            if not wt:
+                return True
+            result = codex_run.run_git(cwd, ["symbolic-ref", "--quiet", "HEAD"], timeout=5)
+            common = codex_run.run_git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=5)
+            base = codex_run.run_git(Path(wt["base_repo"]), ["rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=5)
+            return (Path(wt["path"]) == cwd and result.returncode == common.returncode == base.returncode == 0
+                    and result.stdout.strip() == f"refs/heads/{wt['branch']}"
+                    and Path(common.stdout.strip()).resolve() == Path(base.stdout.strip()).resolve()
+                    and (not wt.get("git_common_dir") or Path(common.stdout.strip()).resolve() == Path(wt["git_common_dir"])))
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
+            return False
+
+    def _reply_locked(self, groups, run_id, prompt, request_id, images, *, context_files=None,
+                      reply_token=None, model_visible=True):
+        group_id, group = self._group_for_run(groups, run_id)
+        summary = None
+        authorized = not model_visible or self._reply_authorized(group, reply_token)
+
+        def fail(reason, error):
+            return self._transition_error(run_id, group_id if authorized else None, reason, error,
+                                          summary=summary, authorized=authorized)
+
+        if model_visible and group and group.get("origin") != "agent":
+            return fail("user_thread_forbidden", "A model cannot reply to a user thread.")
+        if not authorized:
+            return fail("session_scope_mismatch", "Cannot verify conversation ownership. Supply the thread's reply_token "
+                        "when host conversation isolation is unavailable.")
+        enabled = codex_catalog.load_workbench_config(self.data_dir).get("enabled", True)
+        if not enabled and (model_visible or not group or group.get("origin") != "user"):
+            return fail("disabled", "Codex subagent dispatch is paused (enabled=false).")
+        if not group:
+            return fail("not_resumable", "The run has no plugin-owned thread group.")
+        payload_hash = self._hash_payload(["reply", run_id, prompt, images or [], context_files or []]
+                                          if context_files else ["reply", run_id, prompt, images or []])
+        if replay := self._check_replay(run_id, group_id, group, request_id, payload_hash):
+            return replay
+        summary = self._summary_if_present(run_id)
+        if group.get("closed"):
+            return fail("closed", "Reopen this thread group before replying.")
+        if group["head_run_id"] != run_id:
+            return fail("stale_head", "Reply to the current head run instead.")
+        if summary and (summary.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES
+                        or self._has_running_worker(run_id)):
+            return fail("running", "Wait for the current turn to finish before replying.")
+        spec = self._read_launch_spec(run_id)
+        if not spec or not summary or summary.get("expired") or summary.get("status") == "expired" or (
+            summary.get("expires_at") is not None and time.time() > summary["expires_at"]
+        ):
+            return fail("expired", "The frozen launch contract has expired.")
+        if not summary.get("session_id_seen") or not summary.get("persist_effective") or group.get("session_id") not in (
+            None, codex_run.normalize_session_uuid(summary["session_id"]),
+        ):
+            return fail("not_resumable", "The run has no resumable Codex session.")
+        if not summary.get("can_resume_next_turn"):
+            if not self._worktree_intact(spec):
+                return fail("worktree_missing", "The original working directory or worktree branch no longer matches.")
+            return fail("policy_changed", "The current launch policy differs from the frozen policy.")
+        params = self._frozen_params(spec)
+        params.pop("review_target", None)
+        params.update(prompt=prompt, images=images, persist=spec.get("persist_requested", True),
+                      context_files=context_files or [], acceptance_criteria=[], non_goals=[])
+        transition = self._transition_data(groups, group_id, group, run_id, request_id, payload_hash)
+        transition.update(frozen=spec, session_id=codex_run.normalize_session_uuid(summary["session_id"]),
+                          backend=spec.get("backend", "exec"))
+        try:
+            state = self.start_run(params, bypass_enabled_check=not model_visible and spec["origin"] == "user",
+                                   transition=transition)
+        except (ValueError, RuntimeError, OSError) as exc:
+            error = str(exc)
+            reason = ("unsupported_image_flag" if error.startswith("unsupported_image_flag:") else
+                      "invalid_images" if error.startswith(("Image", "images")) else
+                      "invalid_context_files" if error.startswith("Context file") else
+                      "disabled" if "enabled=false" in error else
+                      "policy_changed" if isinstance(exc, ValueError) else "launch_failed")
+            return fail(reason, error)
+        return {**self._live_summary(state), "ok": True, "reason_code": None}
+
+    def reply_run(self, run_id, prompt, request_id, images=None, *, context_files=None, reply_token=None, model_visible=True):
+        run_id = self._validate_run_id(run_id)
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("'prompt' is required.")
+        request_id = self._request_id(request_id)
+        self._maybe_prune_expired()
+        with self._locked_groups() as groups:
+            return self._reply_locked(groups, run_id, prompt.strip(), request_id, images, context_files=context_files,
+                                      reply_token=reply_token, model_visible=model_visible)
+
+    def reply_session(self, session_id, prompt, images=None, *, reply_token=None):
+        session_id = codex_run.normalize_session_uuid(session_id)
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("'prompt' is required.")
+        self._maybe_prune_expired()
+        with self._locked_groups() as groups:
+            for group in groups.values():
+                if group.get("session_id") == session_id:
+                    return self._reply_locked(groups, group["head_run_id"], prompt.strip(), uuid.uuid4().hex,
+                                              images, reply_token=reply_token)
+        return self._transition_error(None, None, "session_scope_mismatch",
+                                      "Cannot verify conversation ownership for model-visible reply.")
+
+    def send_followup(self, run_id, prompt, images=None, request_id=None):
+        return self.reply_run(run_id, prompt, uuid.uuid4().hex if request_id is None else request_id, images,
+                              model_visible=False)
+
+    def _record_group_session(self, state):
+        if not state.thread_group_id:
+            return
+        try:
+            session_id = codex_run.normalize_session_uuid(state.session_id) if state.persist else None
+        except ValueError:
+            session_id = None
+        try:
+            with self._locked_groups() as groups:
+                group = groups.get(state.thread_group_id)
+                if group and group["head_run_id"] == state.run_id:
+                    group.update(status=state.status, finished_at=state.finished_at, session_id=session_id)
+                    self._write_groups(groups)
+        except (OSError, ValueError):
+            _LOG.warning("Could not record the Codex thread completion: %s", state.run_id, exc_info=True)
+
+    def retry_run(self, run_id, request_id, *, worktree=None, allow_in_place=False):
+        run_id = self._validate_run_id(run_id)
+        request_id = self._request_id(request_id)
+        if type(allow_in_place) is not bool:
+            raise ValueError("'allow_in_place' must be a boolean.")
+        if worktree is not None and (not isinstance(worktree, str) or not worktree.strip()):
+            raise ValueError("'worktree' must be a non-empty name.")
+        self._maybe_prune_expired()
+        with self._locked_groups() as groups:
+            group_id, group = self._group_for_run(groups, run_id)
+            fail = lambda reason, error: self._transition_error(run_id, group_id, reason, error)
+            if not group:
+                return fail("expired", "The frozen launch contract has expired or is unavailable.")
+            payload_hash = self._hash_payload(["retry", run_id, worktree, allow_in_place])
+            if replay := self._check_replay(run_id, group_id, group, request_id, payload_hash):
+                return replay
+            head = self._summary_if_present(group["head_run_id"])
+            if head and head.get("status") == "running":
+                return fail("running", "Wait for the current turn to finish before retrying.")
+            spec = self._read_launch_spec(run_id)
+            if not spec:
+                return fail("expired", "The frozen launch contract has expired.")
+            if spec.get("worktree") and not self._worktree_intact(spec):
+                return fail("worktree_missing", "The original worktree branch or repository identity no longer matches.")
+            cwd = Path(spec["cwd"])
+            if not cwd.is_dir() or cwd.resolve() != cwd or _data_path_is_link(cwd):
+                return fail("worktree_missing", "The original working directory no longer exists or has changed.")
+            transition = self._transition_data(groups, group_id, group, run_id, request_id, payload_hash)
+            transition.update(retry_of_run_id=run_id, policy=spec)
+            params = self._frozen_params(spec)
+            params.update({k: v for k, v in spec["effective"].items() if k in ("model", "provider", "effort", "preset")})
+            params["persist"] = spec.get("persist_requested", spec["persist"])
+            if spec.get("review_target"):
+                params.pop("add_dir", None)
+                params.pop("preset", None)
+            if spec["mode"] == "read-only":
+                transition["existing_worktree"] = spec.get("worktree")
+            params.pop("cloned_from_run_id", None)
+            if spec["mode"] == "write":
+                if codex_run.is_git_repo(cwd):
+                    params["worktree"] = worktree or f"retry-{transition['run_id'].rsplit('-', 1)[-1]}"
+                elif not allow_in_place:
+                    return fail("non_git_write_retry_requires_clone", "Non-Git write retry is disabled; please dispatch a new task from the main conversation or enable allow_in_place.")
+            try:
+                state = self.start_run(params, bypass_enabled_check=spec["origin"] == "user", transition=transition)
+            except (ValueError, RuntimeError, OSError) as exc:
+                return fail("policy_changed" if str(exc).startswith("policy_changed:") else "launch_failed", str(exc))
+            return {**self._live_summary(state), "ok": True, "reason_code": None}
+
+    def get_clone_draft(self, run_id):
+        run_id = self._validate_run_id(run_id)
+        self._maybe_prune_expired()
+        spec = self._read_launch_spec(run_id)
+        if not spec:
+            return self._transition_error(run_id, None, "expired", "The frozen launch contract has expired.")
+        return {"ok": True, "run_id": run_id, "draft": {**spec["contract"], "cloned_from_run_id": run_id}}
+
+    def pin_run(self, run_id: str, pinned: bool = True) -> dict[str, Any]:
+        rid = self._validate_run_id(run_id)
+        if type(pinned) is not bool:
+            raise ValueError("'pinned' must be a boolean.")
+        with self._locked_groups() as groups:
+            group_id, group = self._group_for_run(groups, rid)
+            targets = group["turns"] if group else [rid]
+            original = group or self._load_persisted_state(rid) or {}
+            pinned_at = (_pin_fields(original)["pinned_at"] or time.time()) if pinned else None
+            pins = {"pinned": pinned, "pinned_at": pinned_at}
+            retention_hours = self._retention_hours()
+            found = False
+            for turn_id in targets:
+                if codex_telemetry.verified_run_directory(self.runs_dir, turn_id) is None:
+                    continue
+                path = self._state_path(turn_id)
+                with self._locked_run_storage():
+                    if not codex_telemetry._regular_path(path, stat.S_ISREG):
+                        continue
+                    with codex_run.run_state_lock(path):
+                        data = codex_catalog._read_json_object(path, reject_symlink=True)
+                        if not data:
+                            continue
+                        data.update(pins)
+                        data.update(_expiry_fields(data.get("status"), pinned, codex_telemetry.retention_reference(data),
+                                                   retention_hours, time.time()))
+                        codex_catalog.atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+                        self._invalidate_summary(turn_id)
+                found = True
+                with self._lock:
+                    state = self._runs.get(turn_id)
+                if state is not None:
+                    with state.lock:
+                        state.pinned, state.pinned_at, state.retention_hours = pinned, pinned_at, retention_hours
+            if not found:
+                raise ValueError(f"Unknown run_id: {rid}")
+            if group:
+                group.update(pins)
+                self._write_groups(groups)
+            found_runs = [item for turn_id in targets if (item := self._summary_if_present(turn_id))]
+            group_summary = self.group_summaries(found_runs)[0] if found_runs else None
+            return {"ok": True, "run_id": rid, "thread_group_id": group_id, **pins, "group": group_summary}
+
+    def destroy_run(self, run_id: str) -> dict[str, Any]:
+        rid = self._validate_run_id(run_id)
+        with self._locked_groups() as groups, self._locked_run_storage():
+            group_id, group = self._group_for_run(groups, rid)
+            targets = list(dict.fromkeys(group["turns"])) if group else [rid]
+            with self._lock:
+                active_ids = {key for key in targets if self._has_running_worker(key)}
+            if active_ids:
+                raise ValueError("Cannot destroy a running task; stop it first.")
+            summaries = {}
+            for turn_id in targets:
+                if not os.path.lexists(self.runs_dir / self._validate_run_id(turn_id)):
+                    continue
+                if codex_telemetry.verified_run_directory(self.runs_dir, turn_id) is None:
+                    raise ValueError(f"Invalid run directory: {turn_id!r}")
+                data = self._reconcile_dead_persisted_run(turn_id)
+                if not data:
+                    raise ValueError(f"Cannot verify run state: {turn_id!r}")
+                if self._run_is_active(self._broker_merge(data)):
+                    raise ValueError("Cannot destroy a running task; stop it first.")
+                summaries[turn_id] = data
+            if not summaries:
+                raise ValueError(f"Unknown run_id: {rid}")
+
+            private_sessions: set[tuple[str, str]] = set()
+            for summary in summaries.values():
+                self._append_ledger(summary)
+                self._collect_private_session(summary, private_sessions)
+            if group_id is not None:
+                self._delete_broker_group_journal(group_id, strict=True)
+            for turn_id in summaries:
+                directory = codex_telemetry.verified_run_directory(self.runs_dir, turn_id)
+                if directory is None:
+                    raise ValueError(f"Invalid run directory: {turn_id!r}")
+                shutil.rmtree(directory)
+                self._evict_runs([turn_id])
+            if group:
+                self._collect_private_session(group, private_sessions)
+            if group_id is not None:
+                del groups[group_id]
+                self._write_groups(groups)
+            deleted = self._delete_private_sessions(private_sessions, groups)
+            return {"ok": True, "destroyed_ids": list(summaries), "thread_group_id": group_id,
+                    "deleted_private_sessions": deleted}
+
+    def _apply_group_closure(self, runs, retention_hours):
+        groups = self._read_groups()
+        for run in runs:
+            self._summary_recovery(run, groups=groups, retention_hours=retention_hours)
+
+    def group_summaries(self, runs, *, model_visible=False, reply_token=None, cached_titles=None):
+        runs = list(runs)
+        titles = self._apply_cached_session_titles(runs, cached_titles)
+        groups = self._read_groups()
+        by_id = {run["run_id"]: run for run in runs}
+        members = {}
+        for run in runs:
+            members.setdefault(run.get("thread_group_id") or run["run_id"], []).append(run)
+        result = []
+        retention_hours = self._retention_hours()
+        now = time.time()
+        for group_id, subset in members.items():
+            group = groups.get(group_id, {})
+            head_id = group.get("head_run_id") or subset[0]["run_id"]
+            turns = group.get("turns", [run["run_id"] for run in subset])
+            all_turns = {rid: run for rid in turns if (run := by_id.get(rid) or self._summary_if_present(rid))}
+            head = all_turns.get(head_id) or subset[0]
+            if model_visible and not self._reply_authorized(group, reply_token):
+                head = _apply_recovery(dict(head), authorized=False)
+            pins = _pin_fields(group if "pinned" in group else head)
+            status = "running" if any(run.get("status") == "running" for run in all_turns.values()) else head.get("status")
+            ref = max((ref for run in all_turns.values() if (ref := codex_telemetry.retention_reference(run)) is not None),
+                      default=None)
+            result.append({
+                "thread_group_id": group_id, "head_run_id": head_id, "turn_count": len(turns),
+                "session_id": head.get("session_id"),
+                "parent_session_id": head.get("parent_session_id"), "parent_session_title": head.get("parent_session_title"),
+                "origin": head.get("origin"), "title": head.get("title"), "role": head.get("role"),
+                "status": status, "resumable": bool(head.get("resumable")),
+                "closed": bool(group.get("closed", head.get("closed"))),
+                "closed_at": group.get("closed_at", head.get("closed_at")),
+                "closed_by": group.get("closed_by", head.get("closed_by")),
+                **pins,
+                **(_expiry_fields(status, pins["pinned"], ref, retention_hours, now) if not model_visible else
+                   {"expires_at": head.get("expires_at"), "ttl_remaining_sec": head.get("ttl_remaining_sec")}),
+                **{key: head.get(key) for key in (*_CONTEXT_FIELDS, "session_id_seen", "can_steer_live",
+                   "can_resume_next_turn", "next_action", "persist_requested", "persist_effective", "codex_home_mode",
+                   "persist_fallback_reason")},
+                "total_tokens": sum(int(run.get("tokens_used") or 0) for run in all_turns.values()),
+                "total_duration_sec": round(sum(float(run.get("duration_sec") or 0) for run in all_turns.values()), 2),
+                "issue_count": sum(run.get("status") in _ISSUE_STATUSES for run in subset),
+                "turns": [run["run_id"] for run in sorted(subset, key=lambda item: item.get("turn_index", 1))],
+                "runs": subset,
+            })
+        # A group's persisted head may not be in the supplied run window.
+        self._apply_cached_session_titles(result, titles)
+        return result
+
+    def get_progress_snapshot(self, run_ids, conversation_id=None, *, model_visible=False):
+        if not isinstance(run_ids, list) or not run_ids:
+            raise ValueError("'run_ids' must be a non-empty array.")
+        requested = list(dict.fromkeys(self._validate_run_id(run_id) for run_id in run_ids))
+        scope = codex_catalog._clean_optional_str(conversation_id)
+        host_scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+        if model_visible and host_scope:
+            scope = host_scope
+        groups = self._read_groups()
+        items = []
+        seen = set()
+        for run_id in requested:
+            group_id, group = self._group_for_run(groups, run_id)
+            group_id = group_id or run_id
+            if group_id in seen:
+                continue
+            head_id = group["head_run_id"] if group else run_id
+            run = self._summary_if_present(head_id)
+            if not run or run.get("status") not in _ISSUE_STATUSES | {"running", "done"}:
+                continue
+            if scope and self._run_parent_session_id(run) not in (scope, "unscoped"):
+                continue
+            if model_visible and run.get("origin") not in (None, "agent"):
+                continue
+            seen.add(group_id)
+            items.append({
+                "run_id": head_id, "head_run_id": head_id, "thread_group_id": group_id,
+                "turn_index": int(run.get("turn_index") or 1), "turn_count": len(group["turns"]) if group else 1,
+                "title": run.get("title") or head_id, "role": run.get("role") or "",
+                "status": run["status"], "health": run.get("health") or "healthy", "health_reason": run.get("health_reason"),
+                "elapsed_sec": float(run.get("elapsed_sec") or 0), "completed_commands": int(run.get("completed_commands") or 0),
+                "latest_step": run.get("in_flight_command") or None, "model": run.get("model"),
+            })
+        return {"conversation_id": scope, "requested_run_ids": requested, "items": items,
+                "running_count": sum(item["status"] == "running" for item in items),
+                "done_count": sum(item["status"] == "done" for item in items),
+                "attention_count": sum(item["status"] in _ISSUE_STATUSES or item["health"] != "healthy" for item in items),
+                "sidecar_ready": codex_catalog.check_sidecar_ready(self.data_dir, pid_alive_fn=codex_run.is_pid_alive)["ready"],
+                "updated_at": time.time()}
+
+    def get_history(
+        self,
+        *,
+        query: str = "",
+        filter_mode: str = "all",
+        limit: int = 80,
+    ) -> dict[str, Any]:
+        fmode = str(filter_mode or "all").strip()
+        if fmode not in _HISTORY_FILTERS:
+            raise ValueError(f"Invalid filter_mode; expected one of {', '.join(_HISTORY_FILTERS)}.")
+
+        items = self.list_runs(status="all", limit=None, include_closed=True, _disk_only=True)
+        disk_total = len(items)
+        pinned_count = sum(r["pinned"] for r in items)
+        if fmode == "pinned":
+            items = [r for r in items if bool(r.get("pinned"))]
+        elif fmode == "temporary":
+            items = [r for r in items if not bool(r.get("pinned"))]
+        elif fmode == "closed":
+            items = [r for r in items if bool(r.get("closed"))]
+        elif fmode == "active":
+            items = [r for r in items if not bool(r.get("closed")) and not bool(r.get("expired"))]
+        elif fmode == "issue":
+            items = [r for r in items if r.get("status") in _ISSUE_STATUSES]
+
+        cached_titles = self._cached_scope_titles(self.data_dir)
+        scope_meta = self.read_active_scope_meta()
+        q = query.strip().lower()
+        if q:
+            items = [
+                r
+                for r in items
+                if q in str(r.get("title") or "").lower()
+                or q in str(r.get("role") or "").lower()
+                or q in str(r.get("work_digest") or "").lower()
+                or q in str(r.get("prompt_preview") or "").lower()
+                or q in str(r.get("model") or "").lower()
+                or q in str(r.get("provider") or "").lower()
+                or q in str(r.get("run_id") or "").lower()
+                or q in str(r.get("parent_session_id") or "").lower()
+                or q in str(r.get("parent_session_title") or "").lower()
+                or q in str(cached_titles.get(self._run_parent_session_id(r)) or "").lower()
+                or q in str(self._run_project_name(r) or "").lower()
+                or q in str(r.get("error") or "").lower()
+                or q in str(r.get("cwd") or "").lower()
+            ]
+
+        items.sort(key=lambda r: float(r.get("started_at") or 0), reverse=True)
+        sliced = items[:limit]
+        self._apply_cached_session_titles(sliced, cached_titles)
+
+        grouped: dict[str, dict[str, Any]] = {}
+        for r in sliced:
+            pid = self._run_parent_session_id(r)
+            ptitle = str(r.get("parent_session_title") or pid)
+            proj = self._run_project_name(r)
+            if not proj and pid == scope_meta["conversation_id"]:
+                proj = scope_meta["workspace"]
+            grp = grouped.get(pid)
+            if grp is None:
+                grp = {
+                    "session_id": pid,
+                    "title": ptitle,
+                    "project_name": proj,
+                    "parent_session_id": pid,
+                    "parent_session_title": ptitle,
+                    "workspace": proj or "",
+                    "updated_at": float(r.get("started_at") or 0),
+                    "latest_started_at": float(r.get("started_at") or 0),
+                    "run_count": 0,
+                    "active_count": 0,
+                    "running_count": 0,
+                    "closed_count": 0,
+                    "pinned_count": 0,
+                    "issue_count": 0,
+                    "total_tokens": 0,
+                    "runs": [],
+                }
+                grouped[pid] = grp
+            grp["runs"].append(r)
+            grp["run_count"] += 1
+            if r.get("status") == "running":
+                grp["running_count"] += 1
+            if not r.get("closed"):
+                grp["active_count"] += 1
+            if r.get("closed"):
+                grp["closed_count"] += 1
+            if r.get("pinned"):
+                grp["pinned_count"] += 1
+            if r.get("status") in _ISSUE_STATUSES:
+                grp["issue_count"] += 1
+            grp["total_tokens"] += int(r.get("tokens_used") or 0)
+            ts = float(r.get("started_at") or 0)
+            if proj and not grp["project_name"]:
+                grp["project_name"] = proj
+                grp["workspace"] = proj
+            if ts > grp["latest_started_at"]:
+                grp["latest_started_at"] = ts
+                grp["updated_at"] = ts
+                if ptitle:
+                    grp["parent_session_title"] = ptitle
+                    grp["title"] = ptitle
+                if proj:
+                    grp["project_name"] = proj
+                    grp["workspace"] = proj
+
+        sessions = sorted(grouped.values(), key=lambda g: g["latest_started_at"], reverse=True)
+        for sess in sessions:
+            sess["groups"] = self.group_summaries(sess["runs"], cached_titles=cached_titles)
+        return {
+            "sessions": sessions,
+            "groups": self.group_summaries(sliced, cached_titles=cached_titles),
+            "runs": sliced,
+            "total_runs": len(items),
+            "matched_runs": len(items),
+            "returned_runs": len(sliced),
+            "pinned_count": pinned_count,
+            "temporary_count": disk_total - pinned_count,
+            "retention_hours": self._retention_hours(),
+        }
+

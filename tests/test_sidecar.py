@@ -14,9 +14,11 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -27,6 +29,7 @@ SERVER = Path(__file__).resolve().parents[1] / "plugin" / "agy-codex" / "server"
 PORT_ENV = "ANTIGRAVITY_SIDECAR_WEB_PORT"
 TOKEN_ENV = "ANTIGRAVITY_SIDECAR_UI_TOKEN"
 TOKEN = "host-secret+x/y&z"
+LS_ENV = ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN")
 # Windows TerminateProcess 不派发 Python SIGTERM；以 stdin 触发真实 SIGINT 处理器。
 RUN_WITH_INTERRUPT = """
 import _thread, runpy, sys, threading
@@ -53,6 +56,8 @@ class TestWorkbenchUiContract(unittest.TestCase):
         cls.source = cls.plugin / "ui-src"
         cls.trace = (cls.source / "views" / "trace.ts").read_text(encoding="utf-8")
         cls.main = (cls.source / "main.ts").read_text(encoding="utf-8")
+        cls.run_actions = (cls.source / "controllers" / "run_actions.ts").read_text(encoding="utf-8")
+        cls.settings = (cls.source / "controllers" / "settings.ts").read_text(encoding="utf-8")
         cls.models = (cls.source / "views" / "models.ts").read_text(encoding="utf-8")
         cls.app = re.sub(r"\\u([0-9A-Fa-f]{4})", lambda match: chr(int(match[1], 16)), asset)
 
@@ -99,15 +104,22 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertIn('run.can_steer_live === true && Boolean(run.active_turn_id)', running)
         self.assertIn('data-steer-form=', running)
         self.assertNotIn('data-followup-form=', running)
-        self.assertIn('当前可执行（临时模式），暂不可实时插话', running)
+        self.assertIn('run.steer_unavailable_reason || "当前运行在回退通道，暂不可实时插话"', running)
+        self.assertIn('run.ephemeral_broker', running)
         self.assertIn('canFollowup(run, group)', terminal)
         self.assertIn('data-followup-form=', terminal)
         self.assertNotIn('data-steer-form=', terminal)
-        for marker in ('data-steer-form=', 'data-followup-form=', '开下一轮（同线程）', '盘中插话', 'btn-danger-ghost'):
+        for marker in (
+            'data-steer-form=', 'data-followup-form=', '开下一轮（同线程）', '盘中插话', 'btn-danger-ghost',
+            'trace-composer', 'trace-composer-toolbar', 'Conversation', 'fleet-rail', 'attention-queue-bar',
+            'data-toggle-diff-preview', 'data-prefill-decision',
+        ):
             self.assertIn(marker, self.app)
+        self.assertNotIn('data-toggle-auto-follow', self.app)
+        self.assertNotIn('cleanup_worktree', self.app)
 
     def test_steer_late_rejection_keeps_draft_and_requires_explicit_next_turn(self) -> None:
-        steer = self.main.split('async function submitSteer(', 1)[1].split('async function submitFollowup(', 1)[0]
+        steer = self.run_actions.split('async function submitSteer(', 1)[1].split('async function submitFollowup(', 1)[0]
         for marker in ('callTool("steer_run"', 'expected_turn_id: run.active_turn_id',
                        'const expectedControlSeq = reuse ? reuse.expectedControlSeq : (run.control_seq ?? 0)',
                        'expected_control_seq: expectedControlSeq', 'control_seq: seq', '投递状态未知'):
@@ -123,13 +135,14 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertIn('data-send-next-turn=', self.trace)
         self.assertIn('作为下一轮发送', self.app)
         self.assertIn('void submitFollowup(run, draft, true)', self.main)
-        self.assertIn('fromLateSteer ? !lateReceipt : !canFollowup(run, group)', self.main)
-        self.assertIn('const images = fromLateSteer ? [] : draft.images;', self.main)
+        self.assertIn('fromLateSteer ? !lateReceipt : !canFollowup(run, group)', self.run_actions)
+        self.assertIn('const images = fromLateSteer ? [] : draft.images;', self.run_actions)
 
     def test_broker_attention_and_control_receipts_are_visible(self) -> None:
         for marker in ('pending-question-strip', '等待主 Agent 回答盘中提问', '正在重连核对', '连接已断开',
-                       '主 Agent', '用户', '已送达', '已拒绝', '状态未知', '实时 diff 预览', '实时计划预览'):
+                       '主 Agent', '用户', '已送达', '已拒绝', '状态未知', '实时计划预览'):
             self.assertIn(marker, self.app)
+        self.assertIn('实时 diff 预览', self.app.lower())
         self.assertIn('renderPendingQuestionStrip(run)', self.trace)
         self.assertIn('pq.question', self.trace)
         self.assertIn('formatPlanPreview(run.live_plan_preview)', self.trace)
@@ -137,6 +150,50 @@ class TestWorkbenchUiContract(unittest.TestCase):
         for marker in ('轮内插话与控制记录', '同线程上下文连续', '参考文件 ('):
             self.assertIn(marker, self.app)
         self.assertIn('if (run.pending_question)', (self.source / 'views' / 'monitor.ts').read_text(encoding='utf-8'))
+
+    def test_trace_submit_handlers_read_the_current_snapshot(self) -> None:
+        for name in ("Steer", "Followup"):
+            with self.subTest(action=name):
+                binding = self.run_actions.split(f"function bind{name}(", 1)[1]
+                submit = binding.split('form.addEventListener("submit", (event) => {', 1)[1].split("});", 1)[0]
+                self.assertRegex(submit, rf"const latest = ctx\.findActionRun\(runId\) \?\? run;\s+void submit{name}\(latest,")
+        self.assertIn("runId: latest.run_id, error: ctx.errorText(err)", self.run_actions)
+
+    def test_trace_chat_slots_keep_audit_out_of_activity(self) -> None:
+        utils = (self.source / "utils.ts").read_text(encoding="utf-8")
+        blocks = utils.split("export function buildTimelineBlocks(", 1)[1].split("export function", 1)[0]
+        self.assertIn('if (ev.disposition !== undefined && ev.disposition !== "accepted") continue;', blocks)
+        self.assertRegex(blocks, r'flushGroup\(\);\s+blocks\.push\(\{ type: "message"')
+        self.assertIn("buildTimelineBlocks(mergeTimelineWithLegacyControls(events, run))", self.trace)
+        self.assertIn('if (seen.has(id)) continue;', self.trace)
+        self.assertIn('wall_ts: ce.ts', self.trace)
+        self.assertIn('return merged.sort((a, b) => time(a) - time(b));', self.trace)
+        self.assertIn('Array.from(text).length > 280 || lines.length > 6', self.trace)
+        self.assertIn('renderContextNameChips(names)', self.trace)
+        activity = self.trace.split("const activityHtml =", 1)[1].split(";", 1)[0]
+        self.assertRegex(activity, r'^ `\$\{renderDispatchBubble\(run, promptBodyText, promptOpen\)\}\$\{pendingQuestionHtml\}')
+        self.assertNotIn("renderControlEvents", activity)
+        self.assertNotIn("auditReceiptHtml", activity)
+        self.assertIn('tabControl: `${auditReceiptHtml}${renderControlEvents(run, st)}`', self.trace)
+        self.assertIn('data-chat-message=', self.trace)
+        self.assertIn('data-toggle-prompt=', self.trace)
+        self.assertIn('data-toggle-control-preview=', self.trace)
+        self.assertIn('monitorUserPinnedToBottom &&', self.main)
+        self.assertIn('(newMessage || (currentRun?.status === "running"', self.main)
+        self.assertIn('!previousMessages.has(el.dataset.chatMessage)', self.main)
+        css = (self.source / "styles.css").read_text(encoding="utf-8")
+        self.assertIn('width: calc(100% - 16px); margin-left: 16px;', css)
+        self.assertIn('--chat-clamp-lines: 3', css)
+
+    def test_trace_diff_counts_live_fallback_and_read_only_empty_state(self) -> None:
+        handoff = (self.source / "views" / "handoff_cards.ts").read_text(encoding="utf-8")
+        for marker in ('countUnifiedDiffLines', 'line.startsWith("diff --git ")', 'stats.added++', 'stats.deleted++'):
+            self.assertIn(marker, handoff)
+        for marker in ('diffCount(handoff?.added_lines) ?? live?.added', 'diffCount(handoff?.deleted_lines) ?? live?.deleted',
+                       'diffCount(handoff?.file_count) ?? live?.files', 'run.status === "running" || !hasDiffPatch(run)',
+                       'renderDiffLines(liveDiff)', 'diff-stat-add', 'diff-stat-del',
+                       '只读模式：禁止修改工作区文件，本次无代码改动。'):
+            self.assertIn(marker, self.trace)
 
     def test_private_oauth_card_is_gated_and_uses_https(self) -> None:
         for marker in ('为插件独立登录', '私有独立登录已就绪', '刷新状态', '取消登录', '退出私有登录',
@@ -147,12 +204,49 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertIn('!personalOnly && state !== "running" && state !== "ready" && state !== "error"', self.models)
         self.assertIn('url.protocol === "https:" && !url.username && !url.password', self.models)
         self.assertIn('rel="noopener noreferrer"', self.models)
-        self.assertIn('payload?.private_oauth ?? payload', self.main)
+        self.assertIn('payload?.private_oauth ?? payload', self.settings)
+
+    def test_option_c_navigation_popovers_and_zero_flicker_slots(self) -> None:
+        for marker in (
+            "overview-card",
+            "data-open-detail-run",
+            "data-monitor-view",
+            "detail-tablist",
+            "until-found",
+            "trace-info-popover",
+            "trace-more-popover",
+            "data-trace-slot",
+            "content-visibility: auto",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, self.app)
+        self.assertIn("renderTraceSlots", self.main)
+        self.assertIn("traceSlotHtmlCache", self.main)
+        self.assertNotIn("Math.floor((r.duration_sec", self.main)
+        self.assertNotIn("formatDuration(run.total_tokens)", (self.source / "views" / "monitor.ts").read_text(encoding="utf-8"))
+
+    def test_ui_build_static_undeclared_symbol_gate(self) -> None:
+        build = subprocess.run(
+            ["node", str(self.source / "build.mjs"), "--check"],
+            cwd=self.source,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        self.assertEqual(build.returncode, 0, build.stderr or build.stdout)
+
+    def test_live_trace_activity_in_bundled_workbench(self) -> None:
+        self.assertIn("trace-rail-elapsed", self.app)
+        self.assertIn("trace-phase-elapsed", self.app)
+        self.assertIn("rail-live-status", self.app)
+        self.assertRegex(self.app, r'\.status\s*===\s*"inProgress"')
+        self.assertNotIn(chr(0xB7), self.app)
 
     def test_no_unicode_middle_dot_in_workbench(self) -> None:
         source = self.plugin / "ui-src"
         assets = self.plugin / "assets"
-        for path in (*source.glob("*.ts"), *source.glob("views/*.ts"), *source.glob("*.html"),
+        for path in (*source.glob("*.ts"), *source.glob("controllers/*.ts"), *source.glob("views/*.ts"), *source.glob("*.css"), *source.glob("*.html"),
                      assets / "app.html", assets / "progress.html", Path(__file__)):
             with self.subTest(path=path.name):
                 self.assertNotIn(chr(0xB7), path.read_text(encoding="utf-8"))
@@ -171,7 +265,7 @@ class TestSidecar(unittest.TestCase):
         self.ready = self.data / "sidecar-ready.json"
         self.codex_home = self.root / "codex-home"
         self.codex_home.mkdir()
-        self.env = {k: v for k, v in os.environ.items() if k not in {PORT_ENV, TOKEN_ENV, "AGY_CODEX_DATA_DIR"}}
+        self.env = {k: v for k, v in os.environ.items() if k not in {PORT_ENV, TOKEN_ENV, "AGY_CODEX_DATA_DIR", *LS_ENV}}
 
     def _request(self, method: str, path: str, headers: dict | None = None,
                  body: bytes | None = None) -> tuple[int, dict, bytes]:
@@ -287,10 +381,10 @@ class TestSidecar(unittest.TestCase):
         asset.parent.mkdir()
         asset.write_text("<!doctype html><html><head><title>Fixture</title></head><body>FULL WORKBENCH</body></html>", encoding="utf-8")
         write_json(receipt, {"product": "agy-codex", "commitSha": "a" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.7.6"})
+        write_json(plugin / "plugin.json", {"version": "1.8.0"})
         self._launch(server=installed_server)
         write_json(receipt, {"product": "agy-codex", "commitSha": "b" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.8.0"})
+        write_json(plugin / "plugin.json", {"version": "1.9.0"})
         status, _, html = self._request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b'<meta name="agy-codex-surface" content="sidecar">\n</head>', html)
@@ -298,8 +392,143 @@ class TestSidecar(unittest.TestCase):
         status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
         self.assertEqual(status, 200)
         payload = json.loads(body)
-        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.7.6", "a" * 40))
-        self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.8.0", "b" * 40))
+        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.8.0", "a" * 40))
+        self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.9.0", "b" * 40))
+
+    def test_sidecar_alone_syncs_native_titles_for_snapshots_tools_and_mcp_starts(self) -> None:
+        if str(SERVER.parent) not in sys.path:
+            sys.path.insert(0, str(SERVER.parent))
+        import codex_scope
+        import mcp_server
+        import routing_hook
+
+        cid, archived, active_only = "native-conv", "archived-conv", "active-only-conv"
+        titles = {cid: "Native conversation", archived: "Archived conversation", active_only: "Active conversation"}
+        ls_calls = []
+
+        class ConversationService(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                method = self.path.removeprefix("/product.v1.ConversationService/")
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                ls_calls.append((method, body, self.headers.get("Connect-Protocol-Version"),
+                                 self.headers.get("x-antigravity-csrf-token")))
+                if method == "ListConversations":
+                    payload = {"conversations": [
+                        {"id": cid, "annotations": {"title": titles[cid]}, "state": {"summary": "Not the title"}},
+                    ]}
+                else:
+                    payload = {"conversation": {"annotations": {"title": titles.get(body.get("conversationId"))}}}
+                encoded = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        ls = HTTPServer(("127.0.0.1", 0), ConversationService)
+        self.addCleanup(ls.server_close)
+        threading.Thread(target=ls.serve_forever, daemon=True).start()
+        self.addCleanup(ls.shutdown)
+        self.env.update({LS_ENV[0]: f"http://127.0.0.1:{ls.server_port}", LS_ENV[1]: "fixture-ls-token"})
+
+        def run_hook(conversation_id):
+            with mock.patch.dict(os.environ):
+                for key in LS_ENV:
+                    os.environ.pop(key, None)
+                routing_hook.handle_pre_invocation({
+                    "conversationId": conversation_id, "conversationTitle": "Hook fallback",
+                }, self.data)
+
+        run_hook(cid)
+        cache_path = self.data / codex_scope.TITLE_CACHE_FILENAME
+        self.assertFalse(cache_path.exists())
+        self.assertEqual(codex_scope.read_active_scope(self.data), (cid, "Hook fallback"))
+        for run_id, session in (("old-native-run", cid), ("old-archived-run", archived)):
+            write_json(self.data / "runs" / run_id / "state.json", {
+                "run_id": run_id, "thread_group_id": run_id, "turn_index": 1, "status": "done",
+                "started_at": time.time(), "cwd": str(self.root),
+                "parent_session_id": session, "parent_session_title": "Old run title",
+            })
+
+        self._launch()
+        deadline = time.monotonic() + 5
+        while not cache_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(codex_scope.read_cached_titles(self.data), {cid: titles[cid]})
+
+        code, _, raw = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
+        self.assertEqual(code, 200, raw)
+        snapshot = json.loads(raw)
+        self.assertEqual({s["id"]: s["title"] for s in snapshot["sessions"]}, {sid: titles[sid] for sid in (cid, archived)})
+        self.assertEqual({r["parent_session_id"]: r["parent_session_title"]
+                          for g in snapshot["groups"] for r in g["turns"]}, {sid: titles[sid] for sid in (cid, archived)})
+
+        run_hook(active_only)  # Still uncached: the tool request must use the Sidecar's active-scope candidate.
+        headers = {"Authorization": "Bearer " + TOKEN, "Origin": f"http://127.0.0.1:{self.port}",
+                   "Content-Type": "application/json"}
+
+        def tool(name, **arguments):
+            raw = json.dumps({"name": name, "arguments": arguments}).encode()
+            code, _, body = self._request("POST", "/api/tool", headers, raw)
+            self.assertEqual(code, 200, body)
+            response = json.loads(body)
+            self.assertFalse(response.get("isError"), response)
+            return response["structuredContent"]
+
+        def check_projection(payload):
+            for key in ("runs", "groups"):
+                self.assertTrue(payload[key], key)
+                for item in payload[key]:
+                    self.assertEqual(item["parent_session_title"], titles[item["parent_session_id"]])
+            for group in payload["groups"]:
+                for run in group["runs"]:
+                    self.assertEqual(run["parent_session_title"], group["parent_session_title"])
+
+        listed = tool("list_runs")
+        check_projection(listed)
+        self.assertEqual({s["session_id"]: s["title"] for s in listed["active_sessions"]}, titles)
+        self.assertEqual(listed["latest_session_title"], titles[active_only])
+        panel = tool("open_codex_panel", run_id="old-native-run")
+        self.assertEqual(panel["scope_session_title"], titles[cid])
+        self.assertEqual({s["session_id"]: s["title"] for s in panel["active_sessions"]}, titles)
+        self.assertEqual(tool("get_run_events", run_id="old-native-run")["parent_session_title"], titles[cid])
+        history = tool("get_history")
+        check_projection(history)
+        self.assertEqual({s["session_id"]: s["title"] for s in history["sessions"]}, {sid: titles[sid] for sid in (cid, archived)})
+        for session in history["sessions"]:
+            check_projection(session)
+
+        def launch_stub(state, *_args):
+            state.launch_confirmed = True
+            state.status = "done"
+            state.done_event.set()
+            state.launch_event.set()
+
+        manager = mcp_server.RunManager(self.data, self.codex_home, enable_broker=False)
+        self.addCleanup(manager.shutdown)
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(mcp_server.codex_run, "find_codex_bin", return_value=sys.executable),
+              mock.patch.object(mcp_server.codex_run, "probe_cli_capabilities", return_value={
+                  "probed": True, "flags": {"sandbox", "ignore_user_config", "json", "ephemeral", "thread_source"},
+              }), mock.patch.object(manager, "_execute_worker", side_effect=launch_stub)):
+            for key in LS_ENV:
+                os.environ.pop(key, None)
+            started = mcp_server.McpServer(manager)._call_tool("start_codex_task", {
+                "cwd": str(self.root), "prompt": "Inspect the workspace", "conversation_id": cid,
+                "conversation_title": "MCP fallback", "mode": "read-only", "raw": True, "persist": False,
+            })["structuredContent"]
+        self.assertEqual(started["parent_session_title"], titles[cid])
+        self.assertEqual(manager.get_run_events(started["run_id"])["parent_session_title"], titles[cid])
+        self.assertEqual(codex_scope.read_active_scope(self.data), (cid, titles[cid]))
+        self.assertEqual(codex_scope.read_cached_titles(self.data), titles)
+        self.assertEqual(ls_calls, [
+            ("ListConversations", {"pageSize": 50, "includeArchived": False}, "1", "fixture-ls-token"),
+            ("GetConversation", {"conversationId": archived}, "1", "fixture-ls-token"),
+            ("GetConversation", {"conversationId": active_only}, "1", "fixture-ls-token"),
+        ])
 
     def test_authenticated_sidecar_can_pin_and_destroy_runs(self) -> None:
         run_dir = self.data / "runs" / "retained-run"
@@ -470,7 +699,7 @@ class TestSidecar(unittest.TestCase):
         code, panel = tool("open_codex_panel")
         self.assertEqual(code, 200)
         self.assertIs(panel["structuredContent"]["enabled"], False)
-        self.assertEqual(panel["structuredContent"]["server_version"], "1.7.6")
+        self.assertEqual(panel["structuredContent"]["server_version"], "1.8.0")
         out, err = self._stop(proc)
         self.assertEqual(proc.returncode, 0, err)
         self.assertNotIn(sid, out + err)
@@ -849,6 +1078,58 @@ const [port,a,b,query,sidA,sidB]=process.argv.slice(1);
             self.assertEqual(self._request("GET", path, auth)[0], 404)
         for path, (content, mtime) in before.items():
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), (content, mtime))
+
+    def test_v180_sidecar_diff_preview_and_projection_fields(self) -> None:
+        run_dir = self.data / "runs" / "20261206-010000-v18001"
+        art_dir = run_dir / "artifacts"
+        art_dir.mkdir(parents=True)
+        (art_dir / "diff.patch").write_text("diff --git a/a.py b/a.py\n+++ b/a.py\n+x = 1\n", encoding="utf-8")
+        write_json(run_dir / "state.json", {
+            "run_id": run_dir.name, "status": "running", "started_at": time.time(),
+            "backend": "broker", "ephemeral_broker": True, "live_phase": "thinking",
+            "steer_unavailable_reason": "正在等待当前轮次就绪...",
+        })
+        run_dir_persisted = self.data / "runs" / "20261206-010001-v18002"
+        run_dir_persisted.mkdir(parents=True)
+        write_json(run_dir_persisted / "state.json", {
+            "run_id": run_dir_persisted.name, "status": "running", "started_at": time.time(),
+            "backend": "broker", "ephemeral_broker": False, "live_phase": "thinking",
+        })
+        self._launch()
+        status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
+        self.assertEqual(status, 200)
+        turns_by_id = {
+            t["run_id"]: t
+            for g in json.loads(body)["groups"]
+            for t in g["turns"]
+        }
+        eph_turn = turns_by_id[run_dir.name]
+        self.assertEqual(eph_turn["backend"], "broker")
+        self.assertTrue(eph_turn["ephemeral_broker"])
+        self.assertEqual(eph_turn["live_phase"], "thinking")
+        # Orphan ephemeral broker run fails closed to non-recoverable error when broker is gone.
+        self.assertEqual(eph_turn["status"], "error")
+        self.assertEqual(eph_turn["next_action"], "none")
+        persisted_turn = turns_by_id[run_dir_persisted.name]
+        self.assertEqual(persisted_turn["backend"], "broker")
+        self.assertFalse(persisted_turn["ephemeral_broker"])
+        self.assertEqual(persisted_turn["steer_unavailable_reason"], "实时通道已断开，暂不可实时插话")
+
+        headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",
+                   "Origin": f"http://127.0.0.1:{self.port}"}
+        code, _, body = self._request("POST", "/api/tool", headers, json.dumps({
+            "name": "get_run_diff_preview", "arguments": {"run_id": run_dir.name},
+        }).encode())
+        self.assertEqual(code, 200, body)
+        diff_res = json.loads(body)["structuredContent"]
+        self.assertTrue(diff_res["available"])
+        self.assertIn("+x = 1", diff_res["diff"])
+
+        code, _, body = self._request("POST", "/api/tool", headers, json.dumps({
+            "name": "cleanup_worktree", "arguments": {"run_id": run_dir.name},
+        }).encode())
+        self.assertEqual(code, 403)
+        self.assertIn(b"tool_not_allowed", body)
 
 
 if __name__ == "__main__":

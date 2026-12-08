@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Read-only local Codex telemetry & dual-source statistics engine for Agy Codex.
+"""Backward-compatible telemetry facade and plugin statistics ledger.
 
-Reads:
-1. Antigravity plugin runs (`mcp` / `cli`) from `${PLUGIN_DATA}/runs/*/state.json`
-2. Local Codex CLI/Desktop sessions from `$CODEX_HOME/state_*.sqlite` (read-only)
-   and rollout `.jsonl` tails cached incrementally in `${PLUGIN_DATA}/telemetry-cache.json`.
+Ledger persistence and the stats aggregation engine remain here.  Local
+session discovery and retention are implemented in their dedicated modules;
+all historical symbols are re-exported below so existing callers and monkey
+patches continue to work.
 """
 
 from __future__ import annotations
@@ -28,565 +28,98 @@ import codex_catalog
 from codex_catalog import atomic_write_text, get_codex_home, get_plugin_data_dir
 
 LEDGER_FILENAME = "stats-ledger.jsonl"
-_LEDGER_LOCK = threading.Lock()
+
 _RELIABILITY_STATUSES = ("done", "blocked", "partial", "error")
+
 _BUCKET_STATUSES = (*_RELIABILITY_STATUSES, "cancelled")
+
 _TERMINAL_STATUSES = frozenset(_BUCKET_STATUSES)
+
 _ISSUE_MESSAGES = {
     "blocked": "Worker reported blocked",
     "partial": "Worker reported status=partial",
     "error": "Unknown error",
 }
 
-STATE_DB_RE = re.compile(r"^state_(\d+)\.sqlite$")
-THREAD_CANDIDATE_COLS = (
-    "id",
-    "rollout_path",
-    "created_at",
-    "updated_at",
-    "created_at_ms",
-    "updated_at_ms",
-    "source",
-    "model_provider",
-    "cwd",
-    "title",
-    "preview",
-    "first_user_message",
-    "tokens_used",
-    "archived",
-    "git_branch",
-    "model",
-    "reasoning_effort",
-    "thread_source",
-    "originator",
-    "agent_role",
-    "agent_nickname",
-    "attached_thread_parent_id",
+_LEDGER_LOCK = threading.Lock()
+
+import codex_local_sessions as _local_sessions
+import codex_retention as _retention
+
+from codex_local_sessions import (  # noqa: E402,F401
+    normalize_windows_path, find_latest_state_db, _normalize_epoch_sec,
+    _read_tail_text, _extract_usage_dict, parse_rollout_tail,
+    _load_telemetry_cache, _save_telemetry_cache, _open_readonly_sqlite,
+    _classify_local_source, read_local_codex_sessions,
+    _extract_recent_rollout_snippets, get_local_session_detail,
+    STATE_DB_RE, THREAD_CANDIDATE_COLS,
+)
+from codex_retention import (  # noqa: E402,F401
+    _path_identity, _regular_path, _unlink_windows_verified_rollout,
+    _unlink_verified_rollout, _walk_private_rollouts,
+    delete_private_codex_sessions, retention_reference, verified_run_directory,
+    prune_expired_runs, compute_archive_metrics, _SESSION_UUID_RE,
 )
 
-
-def normalize_windows_path(path: str | None) -> str:
-    """Strip Windows extended-length path prefixes (`\\?\\`, `\\?\\UNC\\`)."""
-    if not path:
-        return ""
-    s = str(path).strip()
-    if s.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + s[8:]
-    if s.startswith("\\\\?\\"):
-        return s[4:]
-    return s
-
-
-def find_latest_state_db(codex_home: Path) -> Path | None:
-    """Locate the highest-numbered `state_*.sqlite` file under `codex_home`."""
-    if not codex_home.is_dir():
-        return None
-    numbered: list[tuple[int, Path]] = []
-    for child in codex_home.iterdir():
-        if not child.is_file():
-            continue
-        m = STATE_DB_RE.match(child.name)
-        if m:
-            numbered.append((int(m.group(1)), child))
-    if numbered:
-        numbered.sort(key=lambda pair: pair[0], reverse=True)
-        return numbered[0][1]
-    fallback = codex_home / "state.sqlite"
-    return fallback if fallback.is_file() else None
-
-
-def _normalize_epoch_sec(ms_val: Any, sec_val: Any) -> float:
-    if isinstance(ms_val, (int, float)) and ms_val > 0:
-        return float(ms_val) / 1000.0
-    if isinstance(sec_val, (int, float)) and sec_val > 0:
-        val = float(sec_val)
-        return val / 1000.0 if val > 1e12 else val
-    return 0.0
-
-
-def _read_tail_text(path: Path, max_bytes: int) -> str:
-    size = path.stat().st_size
-    with path.open("rb") as fh:
-        if size > max_bytes:
-            fh.seek(size - max_bytes)
-            # Discard potentially partial first line
-            fh.readline()
-        raw = fh.read()
-    return raw.decode("utf-8", errors="replace")
-
-
-def _extract_usage_dict(obj: Any) -> dict[str, int] | None:
-    if not isinstance(obj, dict):
-        return None
-    in_t = int(obj.get("input_tokens") or 0)
-    c_t = int(obj.get("cached_input_tokens") or 0)
-    out_t = int(obj.get("output_tokens") or 0)
-    r_t = int(obj.get("reasoning_output_tokens") or 0)
-    tot_t = int(obj.get("total_tokens") or (in_t + out_t))
-    return {
-        "input_tokens": in_t,
-        "cached_input_tokens": c_t,
-        "output_tokens": out_t,
-        "reasoning_output_tokens": r_t,
-        "total_tokens": tot_t,
-    }
-
-
-def parse_rollout_tail(rollout_path: Path, cache: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    """Parse token_count & turn_context from a rollout `.jsonl` tail with mtime/size cache."""
-    key = str(rollout_path)
+@contextmanager
+def _facade_bindings(module: Any, names: tuple[str, ...]) -> Iterator[None]:
+    """Temporarily route moved-module lookups through this compatibility facade."""
+    originals = {name: getattr(module, name) for name in names if hasattr(module, name)}
     try:
-        st = rollout_path.stat()
-    except OSError:
-        return {}, False
-
-    cached = cache.get(key)
-    if (
-        isinstance(cached, dict)
-        and cached.get("mtime_ns") == st.st_mtime_ns
-        and cached.get("size") == st.st_size
-        and isinstance(cached.get("data"), dict)
-    ):
-        return cached["data"], False
-
-    data: dict[str, Any] = {}
-    for tail_bytes in (96 * 1024, 512 * 1024):
-        try:
-            text = _read_tail_text(rollout_path, tail_bytes)
-        except OSError:
-            return {}, False
-        lines = text.splitlines()
-        for line in reversed(lines):
-            stripped = line.strip()
-            if not stripped.startswith("{"):
-                continue
-            try:
-                evt = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(evt, dict):
-                continue
-            etype = evt.get("type")
-            payload = evt.get("payload")
-            if not isinstance(payload, dict):
-                continue
-
-            if (
-                ("total_token_usage" not in data or "last_token_usage" not in data)
-                and etype == "event_msg"
-                and payload.get("type") == "token_count"
-                and isinstance(payload.get("info"), dict)
-            ):
-                info = payload["info"]
-                if "total_token_usage" not in data:
-                    tot = _extract_usage_dict(info.get("total_token_usage"))
-                    if tot is not None:
-                        data["total_token_usage"] = tot
-                if "last_token_usage" not in data:
-                    last = _extract_usage_dict(info.get("last_token_usage"))
-                    if last is not None:
-                        data["last_token_usage"] = last
-                if "model_context_window" not in data:
-                    cw = info.get("model_context_window")
-                    if isinstance(cw, (int, float)) and int(cw) > 0:
-                        data["model_context_window"] = int(cw)
-
-            if "model" not in data and etype == "turn_context":
-                if isinstance(payload.get("model"), str) and payload["model"].strip():
-                    data["model"] = payload["model"].strip()
-                if isinstance(payload.get("effort"), str) and payload["effort"].strip():
-                    data["effort"] = payload["effort"].strip()
-                if isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
-                    data["cwd"] = normalize_windows_path(payload["cwd"])
-
-            if "total_token_usage" in data and "model" in data:
-                break
-        if "total_token_usage" in data or st.st_size <= tail_bytes:
-            break
-
-    cache[key] = {
-        "mtime_ns": st.st_mtime_ns,
-        "size": st.st_size,
-        "data": data,
-    }
-    return data, True
-
-
-def _load_telemetry_cache(data_dir: Path) -> dict[str, Any]:
-    path = data_dir / "telemetry-cache.json"
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except Exception:
-        return {}
-
-
-def _save_telemetry_cache(data_dir: Path, cache: dict[str, Any]) -> None:
-    if len(cache) > 2500:
-        # Keep cache bounded to recent entries
-        keys = list(cache.keys())[-2000:]
-        cache = {k: cache[k] for k in keys}
-    try:
-        atomic_write_text(
-            data_dir / "telemetry-cache.json",
-            json.dumps(cache, ensure_ascii=False),
-        )
-    except OSError:
-        pass
-
-
-def _open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
-    uri = db_path.resolve().as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=0.5)
-    conn.execute("PRAGMA query_only = ON")
-    return conn
-
-
-def _classify_local_source(row: dict[str, Any]) -> tuple[str, str | None]:
-    ts = str(row.get("thread_source") or "").strip().lower()
-    raw_src = row.get("source")
-    parent_id: str | None = None
-    if isinstance(raw_src, str) and raw_src.strip().startswith("{"):
-        try:
-            src_obj = json.loads(raw_src)
-            if isinstance(src_obj, dict) and isinstance(src_obj.get("subagent"), dict):
-                sub = src_obj["subagent"]
-                if isinstance(sub.get("thread_spawn"), dict):
-                    pid = sub["thread_spawn"].get("parent_thread_id")
-                    if isinstance(pid, str) and pid:
-                        parent_id = pid
-        except json.JSONDecodeError:
-            pass
-    if not parent_id and isinstance(row.get("attached_thread_parent_id"), str):
-        parent_id = row.get("attached_thread_parent_id") or None
-
-    if ts in ("subagent", "guardian_review") or parent_id:
-        return (ts or "subagent"), parent_id
-    return (ts or "user"), parent_id
-
-
-def read_local_codex_sessions(
-    codex_home: Path | str | None = None,
-    data_dir: Path | str | None = None,
-    *,
-    limit: int = 1000,
-    enrich_recent_days: int = 30,
-    enrich_max: int = 200,
-) -> dict[str, Any]:
-    """Read local Codex sessions from `$CODEX_HOME/state_*.sqlite` and rollout tails."""
-    chome = get_codex_home(codex_home)
-    ddir = get_plugin_data_dir(data_dir)
-    db_path = find_latest_state_db(chome)
-    warnings: list[str] = []
-
-    if db_path is None:
-        return {
-            "sessions": [],
-            "spawn_edges": [],
-            "db_path": None,
-            "warnings": ["Local Codex state_*.sqlite not found; showing plugin runs only."],
-        }
-
-    sessions_raw: list[dict[str, Any]] = []
-    spawn_edges: list[dict[str, Any]] = []
-    conn: sqlite3.Connection | None = None
-    try:
-        conn = _open_readonly_sqlite(db_path)
-        cur = conn.cursor()
-        tables = {
-            r[0]
-            for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        if "threads" not in tables:
-            return {
-                "sessions": [],
-                "spawn_edges": [],
-                "db_path": str(db_path),
-                "warnings": [f"SQLite DB {db_path.name} has no 'threads' table."],
-            }
-
-        existing_cols = {r[1] for r in cur.execute("PRAGMA table_info(threads)").fetchall()}
-        select_cols = [c for c in THREAD_CANDIDATE_COLS if c in existing_cols]
-        if "id" not in select_cols:
-            return {
-                "sessions": [],
-                "spawn_edges": [],
-                "db_path": str(db_path),
-                "warnings": [f"SQLite DB {db_path.name} missing 'id' column."],
-            }
-
-        order_col = (
-            "updated_at_ms"
-            if "updated_at_ms" in existing_cols
-            else ("updated_at" if "updated_at" in existing_cols else "rowid")
-        )
-        sql = f'SELECT {", ".join(select_cols)} FROM threads ORDER BY {order_col} DESC LIMIT ?'
-        for row in cur.execute(sql, (int(limit),)).fetchall():
-            sessions_raw.append(dict(zip(select_cols, row)))
-
-        if "thread_spawn_edges" in tables:
-            edge_cols = {
-                r[1] for r in cur.execute("PRAGMA table_info(thread_spawn_edges)").fetchall()
-            }
-            if {"parent_thread_id", "child_thread_id"}.issubset(edge_cols):
-                has_status = "status" in edge_cols
-                esql = (
-                    "SELECT parent_thread_id, child_thread_id, status FROM thread_spawn_edges"
-                    if has_status
-                    else "SELECT parent_thread_id, child_thread_id, '' FROM thread_spawn_edges"
-                )
-                for p_id, c_id, st in cur.execute(esql).fetchall():
-                    spawn_edges.append(
-                        {
-                            "parent_thread_id": str(p_id or ""),
-                            "child_thread_id": str(c_id or ""),
-                            "status": str(st or ""),
-                        }
-                    )
-    except sqlite3.Error as exc:
-        warnings.append(f"SQLite read warning ({db_path.name}): {exc}")
-        return {
-            "sessions": [],
-            "spawn_edges": [],
-            "db_path": str(db_path),
-            "warnings": warnings,
-        }
+        for name in names:
+            if name in globals() and hasattr(module, name):
+                setattr(module, name, globals()[name])
+        yield
     finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    edge_children: dict[str, list[dict[str, str]]] = {}
-    edge_parent: dict[str, str] = {}
-    for e in spawn_edges:
-        pid = e["parent_thread_id"]
-        cid = e["child_thread_id"]
-        if pid and cid:
-            edge_children.setdefault(pid, []).append(
-                {"child_thread_id": cid, "status": e["status"]}
-            )
-            edge_parent.setdefault(cid, pid)
-
-    cache = _load_telemetry_cache(ddir)
-    cache_dirty = False
-    cutoff_enrich = time.time() - (enrich_recent_days * 86400)
-    enriched_count = 0
-
-    sessions: list[dict[str, Any]] = []
-    for row in sessions_raw:
-        tid = str(row.get("id") or "")
-        created_ts = _normalize_epoch_sec(row.get("created_at_ms"), row.get("created_at"))
-        updated_ts = _normalize_epoch_sec(row.get("updated_at_ms"), row.get("updated_at")) or created_ts
-        thread_kind, src_parent = _classify_local_source(row)
-        parent_id = src_parent or edge_parent.get(tid)
-        is_subagent = thread_kind != "user" or bool(parent_id)
-
-        rollout_str = normalize_windows_path(row.get("rollout_path"))
-        rollout_data: dict[str, Any] = {}
-        if (
-            rollout_str
-            and enriched_count < enrich_max
-            and (updated_ts == 0 or updated_ts >= cutoff_enrich)
-        ):
-            rp = Path(rollout_str)
-            if rp.is_file():
-                rollout_data, updated_cache = parse_rollout_tail(rp, cache)
-                if updated_cache:
-                    cache_dirty = True
-                enriched_count += 1
-
-        tot_usage = rollout_data.get("total_token_usage")
-        last_usage = rollout_data.get("last_token_usage")
-        cw = rollout_data.get("model_context_window")
-
-        sqlite_tokens = int(row.get("tokens_used") or 0)
-        if isinstance(tot_usage, dict):
-            usage = {
-                "input_tokens": int(tot_usage.get("input_tokens") or 0),
-                "cached_input_tokens": int(tot_usage.get("cached_input_tokens") or 0),
-                "output_tokens": int(tot_usage.get("output_tokens") or 0),
-                "reasoning_output_tokens": int(tot_usage.get("reasoning_output_tokens") or 0),
-            }
-            tokens_used = usage["input_tokens"] + usage["output_tokens"]
-        else:
-            usage = None
-            tokens_used = sqlite_tokens
-
-        title = str(row.get("title") or row.get("preview") or row.get("first_user_message") or "").strip()
-        sessions.append(
-            {
-                "thread_id": tid,
-                "source": "codex_local",
-                "thread_kind": thread_kind,
-                "is_subagent": is_subagent,
-                "parent_thread_id": parent_id,
-                "child_threads": edge_children.get(tid, []),
-                "model": row.get("model") or rollout_data.get("model"),
-                "provider": row.get("model_provider"),
-                "effort": row.get("reasoning_effort") or rollout_data.get("effort"),
-                "cwd": normalize_windows_path(row.get("cwd")) or rollout_data.get("cwd") or "",
-                "git_branch": row.get("git_branch") or "",
-                "title": title[:180],
-                "originator": row.get("originator") or "",
-                "agent_nickname": row.get("agent_nickname"),
-                "agent_role": row.get("agent_role"),
-                "archived": bool(row.get("archived")),
-                "created_at": created_ts,
-                "updated_at": updated_ts,
-                "tokens_used": tokens_used,
-                "usage": usage,
-                "last_token_usage": last_usage,
-                "model_context_window": cw,
-                "rollout_path": rollout_str,
-            }
-        )
-
-    if cache_dirty:
-        _save_telemetry_cache(ddir, cache)
-
-    return {
-        "sessions": sessions,
-        "spawn_edges": spawn_edges,
-        "db_path": str(db_path),
-        "warnings": warnings,
-    }
+        for name, value in originals.items():
+            setattr(module, name, value)
 
 
-def _extract_recent_rollout_snippets(rollout_path: Path, max_snippets: int = 5) -> list[dict[str, str]]:
-    if not rollout_path.is_file():
-        return []
-    try:
-        text = _read_tail_text(rollout_path, 256 * 1024)
-    except OSError:
-        return []
-    snippets: list[dict[str, str]] = []
-    for line in reversed(text.splitlines()):
-        stripped = line.strip()
-        if not stripped.startswith("{"):
-            continue
-        try:
-            evt = json.loads(stripped)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(evt, dict):
-            continue
-        etype = evt.get("type")
-        payload = evt.get("payload")
-        if not isinstance(payload, dict):
-            continue
-        role = ""
-        msg_text = ""
-        if etype == "response_item" and payload.get("type") == "message":
-            role = str(payload.get("role") or "")
-            content = payload.get("content")
-            if isinstance(content, list):
-                parts = []
-                for blk in content:
-                    if isinstance(blk, dict) and isinstance(blk.get("text"), str):
-                        parts.append(blk["text"])
-                msg_text = "\n".join(parts).strip()
-        elif etype == "event_msg" and payload.get("type") in ("user_message", "agent_message"):
-            role = "user" if payload.get("type") == "user_message" else "assistant"
-            msg_text = str(payload.get("message") or payload.get("text") or "").strip()
+_LOCAL_BRIDGED = (
+    "normalize_windows_path", "find_latest_state_db", "_normalize_epoch_sec", "_read_tail_text",
+    "_extract_usage_dict", "parse_rollout_tail", "_load_telemetry_cache", "_save_telemetry_cache",
+    "_open_readonly_sqlite", "_classify_local_source", "_extract_recent_rollout_snippets",
+    "read_local_codex_sessions", "get_local_session_detail",
+)
+_RETENTION_BRIDGED = (
+    "_path_identity", "_regular_path", "_unlink_windows_verified_rollout", "_unlink_verified_rollout",
+    "_walk_private_rollouts", "retention_reference", "verified_run_directory", "append_ledger_record",
+)
 
-        if role in ("user", "assistant") and msg_text:
-            clean = " ".join(msg_text.split())
-            if len(clean) > 400:
-                clean = clean[:397] + "..."
-            snippets.append({"role": role, "text": clean})
-            if len(snippets) >= max_snippets:
-                break
-    snippets.reverse()
-    return snippets
+_read_local_codex_sessions_impl = read_local_codex_sessions
+_get_local_session_detail_impl = get_local_session_detail
+_delete_private_codex_sessions_impl = delete_private_codex_sessions
+_prune_expired_runs_impl = prune_expired_runs
 
 
-def get_local_session_detail(
-    codex_home: Path | str | None,
-    data_dir: Path | str | None,
-    thread_id: str,
-) -> dict[str, Any]:
-    """Fetch detailed metadata, spawn tree, context occupancy, and recent snippets for a local thread."""
-    tid = str(thread_id or "").strip()
-    if not tid:
-        raise ValueError("'thread_id' is required.")
+def read_local_codex_sessions(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Facade wrapper preserving legacy monkey-patching of local-session helpers."""
+    with _facade_bindings(_local_sessions, _LOCAL_BRIDGED):
+        return _read_local_codex_sessions_impl(*args, **kwargs)
 
-    local_data = read_local_codex_sessions(codex_home, data_dir, limit=1500)
-    sessions_by_id = {s["thread_id"]: s for s in local_data["sessions"]}
-    target = sessions_by_id.get(tid)
-    if target is None:
-        raise ValueError(f"Local Codex thread not found: {tid}")
 
-    cache = _load_telemetry_cache(get_plugin_data_dir(data_dir))
-    rollout_str = target.get("rollout_path") or ""
-    snippets: list[dict[str, str]] = []
-    if rollout_str:
-        rp = Path(rollout_str)
-        if rp.is_file():
-            rdata, dirty = parse_rollout_tail(rp, cache)
-            if dirty:
-                _save_telemetry_cache(get_plugin_data_dir(data_dir), cache)
-            if isinstance(rdata.get("total_token_usage"), dict):
-                tu = rdata["total_token_usage"]
-                target["usage"] = {
-                    "input_tokens": int(tu.get("input_tokens") or 0),
-                    "cached_input_tokens": int(tu.get("cached_input_tokens") or 0),
-                    "output_tokens": int(tu.get("output_tokens") or 0),
-                    "reasoning_output_tokens": int(tu.get("reasoning_output_tokens") or 0),
-                }
-                target["tokens_used"] = (
-                    target["usage"]["input_tokens"] + target["usage"]["output_tokens"]
-                )
-            if rdata.get("last_token_usage"):
-                target["last_token_usage"] = rdata["last_token_usage"]
-            if rdata.get("model_context_window"):
-                target["model_context_window"] = rdata["model_context_window"]
-            snippets = _extract_recent_rollout_snippets(rp, max_snippets=5)
+def get_local_session_detail(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Facade wrapper preserving legacy monkey-patching of local-session helpers."""
+    with _facade_bindings(_local_sessions, _LOCAL_BRIDGED):
+        return _get_local_session_detail_impl(*args, **kwargs)
 
-    last_u = target.get("last_token_usage") or {}
-    cw = target.get("model_context_window")
-    context_percent: float | None = None
-    context_raw_ratio: float | None = None
-    if isinstance(cw, int) and cw > 0 and isinstance(last_u, dict) and last_u.get("input_tokens"):
-        ratio = (float(last_u["input_tokens"]) / float(cw)) * 100.0
-        context_raw_ratio = round(ratio, 2)
-        context_percent = round(max(0.0, min(100.0, ratio)), 1)
 
-    child_details: list[dict[str, Any]] = []
-    for edge in target.get("child_threads") or []:
-        cid = edge.get("child_thread_id") or ""
-        cs = sessions_by_id.get(cid)
-        child_details.append(
-            {
-                "thread_id": cid,
-                "status": edge.get("status") or "",
-                "title": (cs or {}).get("title") or cid[:12],
-                "model": (cs or {}).get("model"),
-                "effort": (cs or {}).get("effort"),
-                "thread_kind": (cs or {}).get("thread_kind") or "subagent",
-                "tokens_used": (cs or {}).get("tokens_used") or 0,
-            }
-        )
+def delete_private_codex_sessions(*args: Any, **kwargs: Any) -> int:
+    """Facade wrapper preserving legacy monkey-patching of retention helpers."""
+    with _facade_bindings(_retention, _RETENTION_BRIDGED):
+        return _delete_private_codex_sessions_impl(*args, **kwargs)
 
-    return {
-        **target,
-        "context_percent": context_percent,
-        "context_raw_ratio": context_raw_ratio,
-        "child_details": child_details,
-        "snippets": snippets,
-        "warnings": local_data.get("warnings", []),
-    }
 
+def prune_expired_runs(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Facade wrapper preserving legacy monkey-patching of retention helpers."""
+    with _facade_bindings(_retention, _RETENTION_BRIDGED):
+        return _prune_expired_runs_impl(*args, **kwargs)
 
 def _truncate_compact(text: Any, limit: int) -> str:
     clean = " ".join(str(text or "").split())
     if len(clean) <= limit:
         return clean
     return clean[: limit - 3] + "..."
-
 
 def _normalize_ledger_record(run_summary: dict[str, Any]) -> dict[str, Any]:
     run_id = str(run_summary.get("run_id") or "").strip()
@@ -661,7 +194,6 @@ def _normalize_ledger_record(run_summary: dict[str, Any]) -> dict[str, Any]:
                 pass
     return record
 
-
 @contextmanager
 def _ledger_lock(path: Path) -> Iterator[None]:
     """Cross-process OS kernel lock (safe across concurrent Windows/POSIX MCP servers)."""
@@ -716,7 +248,6 @@ def _ledger_lock(path: Path) -> Iterator[None]:
                 pass
         fh.close()
 
-
 def append_ledger_record(data_dir: Path, run_summary: dict[str, Any]) -> None:
     """Upsert one compact record by run_id; raise on write failure."""
     ddir = Path(data_dir)
@@ -752,7 +283,6 @@ def append_ledger_record(data_dir: Path, run_summary: dict[str, Any]) -> None:
         if updated != existing:
             atomic_write_text(ledger_path, updated)
 
-
 def _convert_ledger_numbers(record: dict[str, Any]) -> None:
     for key in ("started_at", "finished_at", "duration_sec", "closed_at"):
         value = record[key]
@@ -771,7 +301,6 @@ def _convert_ledger_numbers(record: dict[str, Any]) -> None:
         for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"):
             if key in usage and usage[key] is not None:
                 usage[key] = int(usage[key])
-
 
 def read_ledger_records_with_diagnostics(data_dir: Path) -> tuple[list[dict[str, Any]], int]:
     """逐行读取账本，保留每个 run_id 的最后一条有效记录并报告损坏行数。"""
@@ -802,353 +331,8 @@ def read_ledger_records_with_diagnostics(data_dir: Path) -> tuple[list[dict[str,
         by_id[rid] = norm
     return list(by_id.values()), corrupt_count
 
-
 def read_ledger_records(data_dir: Path) -> list[dict[str, Any]]:
     return read_ledger_records_with_diagnostics(data_dir)[0]
-
-
-_SESSION_UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-
-
-def _path_identity(info: os.stat_result, kind: Any) -> tuple[int, int] | None:
-    if kind(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-        return (info.st_dev, info.st_ino)
-    return None
-
-
-def _regular_path(path: Path, kind: Any) -> bool:
-    try:
-        return _path_identity(path.lstat(), kind) is not None
-    except OSError:
-        return False
-
-
-def _unlink_windows_verified_rollout(
-    child: Path, identity: tuple[int, int], directories: dict[Path, tuple[int, int]],
-) -> bool:
-    """Pin the approved Windows session subtree and delete the verified file via its open handle."""
-    import ctypes
-    import ctypes.wintypes as wt
-
-    class _FILE_BASIC_INFO(ctypes.Structure):
-        _fields_ = [
-            ("CreationTime", ctypes.c_int64),
-            ("LastAccessTime", ctypes.c_int64),
-            ("LastWriteTime", ctypes.c_int64),
-            ("ChangeTime", ctypes.c_int64),
-            ("FileAttributes", wt.DWORD),
-        ]
-
-    class _FILE_ID_INFO(ctypes.Structure):
-        _fields_ = [
-            ("VolumeSerialNumber", ctypes.c_uint64),
-            ("FileId", ctypes.c_ubyte * 16),
-        ]
-
-    class _FILETIME(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", wt.DWORD), ("dwHighDateTime", wt.DWORD)]
-
-    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("dwFileAttributes", wt.DWORD),
-            ("ftCreationTime", _FILETIME),
-            ("ftLastAccessTime", _FILETIME),
-            ("ftLastWriteTime", _FILETIME),
-            ("dwVolumeSerialNumber", wt.DWORD),
-            ("nFileSizeHigh", wt.DWORD),
-            ("nFileSizeLow", wt.DWORD),
-            ("nNumberOfLinks", wt.DWORD),
-            ("nFileIndexHigh", wt.DWORD),
-            ("nFileIndexLow", wt.DWORD),
-        ]
-
-    class _FILE_DISPOSITION_INFO(ctypes.Structure):
-        _fields_ = [("DeleteFile", ctypes.c_ubyte)]
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateFileW.argtypes = [
-        wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE,
-    ]
-    kernel32.CreateFileW.restype = wt.HANDLE
-    kernel32.GetFileInformationByHandleEx.argtypes = [wt.HANDLE, wt.DWORD, wt.LPVOID, wt.DWORD]
-    kernel32.GetFileInformationByHandleEx.restype = wt.BOOL
-    kernel32.GetFileInformationByHandle.argtypes = [wt.HANDLE, wt.LPVOID]
-    kernel32.GetFileInformationByHandle.restype = wt.BOOL
-    kernel32.GetFinalPathNameByHandleW.argtypes = [wt.HANDLE, wt.LPWSTR, wt.DWORD, wt.DWORD]
-    kernel32.GetFinalPathNameByHandleW.restype = wt.DWORD
-    kernel32.SetFileInformationByHandle.argtypes = [wt.HANDLE, wt.DWORD, wt.LPVOID, wt.DWORD]
-    kernel32.SetFileInformationByHandle.restype = wt.BOOL
-    kernel32.CloseHandle.argtypes = [wt.HANDLE]
-    kernel32.CloseHandle.restype = wt.BOOL
-
-    invalid_handle = ctypes.c_void_p(-1).value
-    dir_flag = 0x00000010
-
-    def _handle_attrs(handle: Any) -> int | None:
-        basic = _FILE_BASIC_INFO()
-        if not kernel32.GetFileInformationByHandleEx(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
-            return None
-        return int(basic.FileAttributes)
-
-    def _handle_matches_identity(handle: Any, expected: tuple[int, int]) -> bool:
-        # Python 3.12+ populates st_dev from 64-bit FileIdInfo.VolumeSerialNumber;
-        # Python 3.11 populates st_dev from 32-bit BY_HANDLE_FILE_INFORMATION.dwVolumeSerialNumber.
-        file_id = _FILE_ID_INFO()
-        if kernel32.GetFileInformationByHandleEx(handle, 18, ctypes.byref(file_id), ctypes.sizeof(file_id)):
-            vol64 = int(file_id.VolumeSerialNumber)
-            ino128 = int.from_bytes(bytes(file_id.FileId), "little")
-            if (vol64, ino128) == expected:
-                return True
-        legacy = _BY_HANDLE_FILE_INFORMATION()
-        if kernel32.GetFileInformationByHandle(handle, ctypes.byref(legacy)):
-            legacy_ino = (int(legacy.nFileIndexHigh) << 32) | int(legacy.nFileIndexLow)
-            if (int(legacy.dwVolumeSerialNumber), legacy_ino) == expected:
-                return True
-        return False
-
-    def _final_path(handle: Any) -> str:
-        buf = ctypes.create_unicode_buffer(1024)
-        length = int(kernel32.GetFinalPathNameByHandleW(handle, buf, len(buf), 0))
-        if length >= len(buf):
-            buf = ctypes.create_unicode_buffer(length + 1)
-            length = int(kernel32.GetFinalPathNameByHandleW(handle, buf, len(buf), 0))
-        return buf.value if length > 0 else ""
-
-    dir_items = list(directories.items())
-    if not dir_items or dir_items[-1][0] != child.parent:
-        return False
-    # Pin directories from the private sessions root down to child.parent without FILE_SHARE_DELETE (0x3)
-    # so no directory in the approved subtree or the file itself can be renamed/moved during verification.
-    pin_start = next((idx for idx, (path, _) in enumerate(dir_items) if path.name == "sessions"), len(dir_items) - 1)
-    pinned_handles: list[tuple[Path, Any, str]] = []
-    file_handle = None
-    try:
-        for path, expected in dir_items[pin_start:]:
-            # FILE_LIST_DIRECTORY (0x1) | FILE_READ_ATTRIBUTES (0x80) participates in NTFS share-mode
-            # enforcement so omitting FILE_SHARE_DELETE (0x3) blocks concurrent DELETE/rename (error 32).
-            dh = kernel32.CreateFileW(os.fsdecode(path), 0x00000081, 0x3, None, 3, 0x02200000, None)
-            if dh in (None, 0, invalid_handle):
-                return False
-            attrs = _handle_attrs(dh)
-            if attrs is None or not (attrs & dir_flag) or (attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                kernel32.CloseHandle(dh)
-                return False
-            if not _handle_matches_identity(dh, expected):
-                kernel32.CloseHandle(dh)
-                return False
-            fp = _final_path(dh)
-            if not fp:
-                kernel32.CloseHandle(dh)
-                return False
-            if pinned_handles:
-                prev_fp = pinned_handles[-1][2]
-                if os.path.normcase(fp) != os.path.normcase(prev_fp.rstrip("\\") + "\\" + path.name):
-                    kernel32.CloseHandle(dh)
-                    return False
-            pinned_handles.append((path, dh, fp))
-
-        # DELETE (0x10000) | FILE_READ_ATTRIBUTES (0x80), share read|write only (0x3),
-        # OPEN_EXISTING (3), FILE_FLAG_OPEN_REPARSE_POINT (0x00200000).
-        file_handle = kernel32.CreateFileW(os.fsdecode(child), 0x00010000 | 0x00000080, 0x3, None, 3, 0x00200000, None)
-        if file_handle in (None, 0, invalid_handle):
-            file_handle = None
-            return False
-        attrs = _handle_attrs(file_handle)
-        if attrs is None or (attrs & (dir_flag | stat.FILE_ATTRIBUTE_REPARSE_POINT)):
-            return False
-        if not _handle_matches_identity(file_handle, identity):
-            return False
-        file_fp = _final_path(file_handle)
-        parent_fp = pinned_handles[-1][2]
-        if not file_fp or os.path.normcase(file_fp) != os.path.normcase(parent_fp.rstrip("\\") + "\\" + child.name):
-            return False
-        if any(_path_identity(path.lstat(), stat.S_ISDIR) != expected for path, expected in dir_items):
-            return False
-        disp = _FILE_DISPOSITION_INFO(1)
-        return bool(kernel32.SetFileInformationByHandle(file_handle, 4, ctypes.byref(disp), ctypes.sizeof(disp)))
-    finally:
-        # Close file handle first so the disposition delete executes while parent directories remain pinned.
-        if file_handle is not None:
-            kernel32.CloseHandle(file_handle)
-        for _, dh, _ in reversed(pinned_handles):
-            kernel32.CloseHandle(dh)
-
-
-def _unlink_verified_rollout(
-    child: Path, identity: tuple[int, int], directories: dict[Path, tuple[int, int]], dir_fd: int | None,
-) -> bool:
-    """Recheck the file and its full directory chain immediately before deletion."""
-    if not identity[1]:
-        return False
-    if dir_fd is None and os.name == "nt":
-        return _unlink_windows_verified_rollout(child, identity, directories)
-    if dir_fd is not None:
-        info = os.lstat(child.name, dir_fd=dir_fd)
-    else:
-        info = child.lstat()
-    if _path_identity(info, stat.S_ISREG) != identity:
-        return False
-    if any(_path_identity(path.lstat(), stat.S_ISDIR) != expected for path, expected in directories.items()):
-        return False
-    if dir_fd is not None:
-        # POSIX lacks funlink(fd); unlinkat on the pinned dir_fd is the strongest kernel-supported primitive.
-        os.unlink(child.name, dir_fd=dir_fd)
-    else:
-        child.unlink()
-    return True
-
-
-def _walk_private_rollouts(
-    directory: Path, names: re.Pattern[str], directories: dict[Path, tuple[int, int]], *,
-    use_dir_fd: bool, parent_fd: int | None = None,
-) -> int:
-    deleted = 0
-    fd = None
-    try:
-        if use_dir_fd:
-            fd = os.open(directory.name if parent_fd is not None else directory,
-                         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-            if _path_identity(os.fstat(fd), stat.S_ISDIR) != directories[directory]:
-                return 0
-        for name in os.listdir(fd if fd is not None else directory):
-            child = directory / name
-            try:
-                info = os.lstat(name, dir_fd=fd) if fd is not None else child.lstat()
-                if (identity := _path_identity(info, stat.S_ISDIR)) is not None:
-                    if identity[1] and identity not in directories.values():
-                        deleted += _walk_private_rollouts(child, names, {**directories, child: identity},
-                                                          use_dir_fd=use_dir_fd, parent_fd=fd)
-                elif (child.suffix.lower() == ".jsonl" and names.search(name)
-                      and (identity := _path_identity(info, stat.S_ISREG)) is not None):
-                    deleted += _unlink_verified_rollout(child, identity, directories, fd)
-            except OSError:
-                continue
-    except OSError:
-        pass
-    finally:
-        if fd is not None:
-            os.close(fd)
-    return deleted
-
-
-def delete_private_codex_sessions(
-    data_dir: Path, session_ids: Iterable[str], *, home_id: str = "default",
-) -> int:
-    """Remove matching rollouts only from a verified, non-linked, plugin-owned session tree."""
-    ids = {sid.lower() for sid in session_ids if isinstance(sid, str) and _SESSION_UUID_RE.fullmatch(sid)}
-    if not ids:
-        return 0
-    names = re.compile(r"(?<![0-9a-f])(?:" + "|".join(sorted(ids)) + r")(?![0-9a-f])", re.IGNORECASE)
-    home = codex_catalog.get_private_codex_home_by_id(data_dir, home_id).absolute()
-    sessions = home / "sessions"
-    try:
-        directories = {}
-        for path in (*reversed(sessions.parents), sessions):
-            identity = _path_identity(path.lstat(), stat.S_ISDIR)
-            if not identity or not identity[1]:
-                return 0
-            directories[path] = identity
-        if not codex_catalog.is_managed_private_codex_home(home):
-            return 0
-        codex_catalog._read_private_home_receipt(home, home_id)
-        if any(codex_catalog._private_home_overlaps(home, personal) for personal in (
-            Path.home() / ".codex", get_codex_home(),
-            codex_catalog.get_codex_home(codex_catalog.read_install_receipt().get("codexHome")),
-        )):
-            return 0
-        if codex_catalog._private_home_is_protected(data_dir, home_id):
-            return 0
-    except (OSError, RuntimeError, ValueError):
-        return 0
-
-    return _walk_private_rollouts(sessions, names, directories, use_dir_fd=os.name == "posix")
-
-
-def retention_reference(data: dict[str, Any], fallback: float | None = None) -> float | None:
-    for key in ("closed_at", "finished_at", "started_at"):
-        value = data.get(key)
-        if type(value) in (int, float) and value > 0 and math.isfinite(value):
-            return float(value)
-    return fallback
-
-
-def verified_run_directory(runs_dir: Path, run_id: str) -> Path | None:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id) or ".." in run_id:
-        return None
-    child = runs_dir / run_id
-    try:
-        if (all(_regular_path(path, stat.S_ISDIR) for path in (runs_dir.parent, runs_dir, child))
-                and child.resolve(strict=True) == runs_dir.resolve(strict=True) / run_id):
-            return child
-    except (OSError, RuntimeError, ValueError):
-        pass
-    return None
-
-
-def prune_expired_runs(
-    runs_dir: Path,
-    data_dir: Path | None = None,
-    retention_hours: int = 24,
-    active_run_ids: set[str] | None = None,
-    pinned_run_ids: set[str] | None = None,
-    protected_run_ids: set[str] | None = None,
-) -> dict[str, Any]:
-    """Account for expired runs before deleting their directories; report private session IDs for cleanup."""
-    if data_dir is None:
-        ddir = Path(runs_dir)
-        rdir = ddir / "runs"
-    else:
-        rdir = Path(runs_dir)
-        ddir = Path(data_dir)
-    pruned_ids: list[str] = []
-    session_ids: set[str] = set()
-    excluded = (active_run_ids or set()) | (pinned_run_ids or set()) | (protected_run_ids or set())
-    cutoff = time.time() - max(1, int(retention_hours)) * 3600
-    if _regular_path(rdir, stat.S_ISDIR) and _regular_path(ddir, stat.S_ISDIR):
-        for child in sorted(rdir.iterdir()):
-            if child.name in excluded or verified_run_directory(rdir, child.name) is None:
-                continue
-            state_path = child / "state.json"
-            if not _regular_path(state_path, stat.S_ISREG):
-                continue
-            try:
-                data = json.loads(state_path.read_text(encoding="utf-8"))
-                if not isinstance(data, dict) or data.get("status") not in _TERMINAL_STATUSES or data.get("pinned") is True:
-                    continue
-                if retention_reference(data, state_path.stat().st_mtime) >= cutoff:
-                    continue
-                data["run_id"] = child.name
-                if not data.get("launch_rolled_back"):
-                    append_ledger_record(ddir, data)
-                shutil.rmtree(child)
-            except (OSError, ValueError):
-                continue
-            pruned_ids.append(child.name)
-            if (not data.get("launch_rolled_back") and data.get("codex_home_mode") == "private"
-                    and isinstance(data.get("session_id"), str)):
-                session_ids.add(data["session_id"])
-    return {"pruned": len(pruned_ids), "pruned_run_ids": pruned_ids, "private_session_ids": sorted(session_ids)}
-
-
-def compute_archive_metrics(runs_dir: Path, runs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Count closed non-expired runs and compute total byte size inside `runs_dir`."""
-    closed_count = sum(
-        1 for r in runs if (r.get("closed") or r.get("closed_at")) and not r.get("expired")
-    )
-    total_bytes = 0
-    rdir = Path(runs_dir)
-    if rdir.is_dir():
-        for root, _, files in os.walk(rdir):
-            for fname in files:
-                try:
-                    total_bytes += (Path(root) / fname).stat().st_size
-                except OSError:
-                    pass
-    return {
-        "archive_24h_count": closed_count,
-        "archive_storage_bytes": total_bytes,
-    }
-
 
 def _cutoff_timestamp(time_range: str) -> float | None:
     now = datetime.now()
@@ -1161,12 +345,10 @@ def _cutoff_timestamp(time_range: str) -> float | None:
         return (now - timedelta(days=30)).timestamp()
     return None
 
-
 def _date_label(ts: float) -> str:
     if ts <= 0:
         return "unknown"
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-
 
 def _stats_ratio(numerator: int, denominator: int) -> dict[str, Any]:
     return {
@@ -1175,20 +357,16 @@ def _stats_ratio(numerator: int, denominator: int) -> dict[str, Any]:
         "pct": round(numerator / denominator * 100.0, 1) if denominator else None,
     }
 
-
 def _execution_reliability(counts: dict[str, int]) -> dict[str, Any]:
     reliable = counts["done"] + counts["blocked"] + counts["partial"]
     return _stats_ratio(reliable, reliable + counts["error"])
-
 
 def _structured_group_id(run: dict[str, Any]) -> str:
     group_id = run.get("thread_group_id")
     return group_id.strip() if isinstance(group_id, str) else ""
 
-
 def _is_structured_delegation(run: dict[str, Any]) -> bool:
     return run.get("origin") != "user" and run.get("raw") is not True
-
 
 def _first_turns_by_group(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     first_turns: dict[str, dict[str, Any]] = {}
@@ -1210,7 +388,6 @@ def _first_turns_by_group(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any
             first_turns[group_id] = run
             first_times[group_id] = started_at
     return first_turns
-
 
 def compute_stats(
     plugin_runs: list[dict[str, Any]],

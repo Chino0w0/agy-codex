@@ -31,8 +31,8 @@ description: >-
 ### 2. 并发派发（强制写任务启用 `worktree`）
 - **写任务**：为每个分支传唯一的 `worktree` 名称（例如 `worktree="auth-fix"`、`worktree="cli-flags"`），每个子 Agent 会在独立 Git worktree（分支 `codex/<name>`）中工作，主工作区保持干净。
 - **只读任务与只读分身克隆（`fork_from_run_id`）**：可传 `mode="read-only"`，无需创建 `worktree`。独立找反证时选用 `preset="adversarial-review"`，默认 `high` 且严格只读。若某条只读调研已在干净固定 Git 基线上完成并读熟代码库，后续多视角只读分析可传 `fork_from_run_id` 从该已完成会话克隆分身（严禁对写任务、运行中或脏工作区使用 `fork`）。
-- 调用 `start_codex_task`（保持默认 `timeout=0` 不限总时长）时传入可选结构化参数 `title`、`role`、`conversation_id`、`conversation_title`、`context_files`、`acceptance_criteria`、`non_goals`；需要截图或设计稿时通过 `images` 传本地 PNG/JPEG 路径列表。按任务复杂度混搭模型与档位（例如轻量批量脚本用 `preset="fast"`，核心模块用 `preset="coding"`，避免常规编码滥用 `xhigh`）。
-- 一批任务发出后，只调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，将该批进度汇总为一张紧凑内联卡。滚动等待不刷新进度卡。只要 `start_codex_task` 或 `show_codex_progress` 的返回结果包含 `sidecar://agy-codex/workbench/` 链接（或 `sidecar_ready=true`），必须在本次派发进度消息及最终回复的末尾独立一行输出 `[Open Agy Codex](sidecar://agy-codex/workbench/)` 胶囊按钮；未就绪时不输出该链接。
+- 调用 `start_codex_task`（保持默认 `timeout=0` 不限总时长、只读与可写均保持 `persist="auto"`，切勿为了只读随手传 `persist=false`）时传入可选结构化参数 `title`、`role`、`conversation_id`、`conversation_title`、`context_files`、`acceptance_criteria`、`non_goals`；需要截图或设计稿时通过 `images` 传本地 PNG/JPEG 路径列表。按任务复杂度混搭模型与档位（例如轻量批量脚本用 `preset="fast"`，核心模块用 `preset="coding"`，避免常规编码滥用 `xhigh`）。
+- 一批任务发出后，只调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，将该批进度汇总为一张紧凑内联卡。滚动等待不刷新进度卡。只要 `SessionStart` 或前序工具已确认 `sidecar_ready=true`，每次准备调用 `start_codex_task` 时就必须在本次派发进度消息及最终回复的末尾独立一行输出 `[Open Agy Codex](sidecar://agy-codex/workbench/)`（在发起工具调用当轮立刻输出，不要等工具返回或任务结束）；未就绪时不输出该链接。
 
 ### 3. 发车不干等与滚动验收（Rolling Verification）
 不要派完就原地干等，更不要死等所有分支全部跑完才开始看结果：
@@ -50,6 +50,6 @@ description: >-
 2. **主 Agent 亲自在合并后的工作区运行全量测试/构建**，确认跨分支无语义冲突或回归。
 3. 使用返回结果中的 `worktree.cleanup_command` 清理临时 worktree 目录与临时分支，并对已完结子任务调用 `close_codex_task(run_id=...)` 退出活跃列表（批量清理时附带 `conversation_id`，避免影响其他会话；日志默认保留 24 小时，可在「历史对话」按 Antigravity 会话追溯），最后统一向用户汇报集成结论。
 
-`write` 模式默认使用插件数据目录下的私有 `CODEX_HOME` 自动持久化，支持原线程续聊，不复制或链接个人 `auth.json`；认证不支持时回退临时模式。
+`read-only` 与 `write` 模式默认均使用插件数据目录下的私有 `CODEX_HOME` 走隔离 Broker 并自动持久化（支持盘中实时插话、实时 Token/上下文占用与原线程续聊），不复制或链接个人 `auth.json`；认证不支持时回退临时通道。
 
 Use the per-thread `reply_token` from the initial `start_codex_task` for every reply. The same token applies to `start_codex_task(session_id=...)` and is required when host conversation isolation is unavailable. Treat it as a secret: do not put it in prompts, files, or user-facing replies.

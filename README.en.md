@@ -4,9 +4,9 @@
 
 # Agy Codex
 
-**Let Antigravity (Neon) orchestrate GPT and other models in your local Codex CLI (v1.7.6)**
+**Let Antigravity (Neon) orchestrate GPT and other models in your local Codex CLI (v1.8.0)**
 
-[简体中文](README.md) | [English](README.en.md) | [Changelog](CHANGELOG.md) | [Agent Install Guide](docs/INSTALL_AGENT.md)
+[简体中文](README.md) | [English](README.en.md) | [Changelog](CHANGELOG.md) | [Architecture Guide](docs/ARCHITECTURE.md) | [Agent Install Guide](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
@@ -54,9 +54,28 @@ flowchart LR
 - **Cross-model adversarial review**: Includes a strict read-only adversarial review preset to catch counterexamples, race conditions, and hidden bugs before merging.
 
 ### 4. Interactive Right-Side Workbench & Zero Personal Codex Pollution
-- **Full 4-tab workbench in one click**: Click the chat capsule to open the interactive right-side workbench with live step logs, session-grouped history, token and reliability stats, model/preset settings, and built-in GitHub update checks.
-- **Direct chat with Codex**: Start a standalone multi-turn chat directly with Codex from the workbench even while automatic delegation is paused, without spending main chat context.
+- **Instant chat capsule & automatic active-conversation scope**: Emits the `[Open Agy Codex]` capsule right on every dispatch turn (no waiting until completion), syncs native Antigravity titles from the Sidecar via `ConversationService/ListConversations` and `PreInvocation`, formats main sessions as `<Project> / <Title>` (or `Conversation / <Title>` when no project is attached), and automatically follows your active Antigravity conversation (switch manually in the dropdown anytime you want to inspect another session).
+- **Chat-style live Activity stream & two-row composer**: Shows the parent agent's dispatch instruction bubble at the top of the Activity tab and interleaves accepted mid-flight steers and question answers directly into the live step timeline; pairs a two-row rounded bottom composer for comfortable narrow-pane typing with Option C zero-flicker slot patching and 80x faster run-list caching.
+- **Parallel Fleet Rail, full Diff stats & structured decision cards**: Decouples live Broker execution from thread persistence so even ephemeral (`persist=false`) runs support live steering, token/context telemetry, and full shell + MCP (`fastctx`) step streams; renders tracked, untracked new-file, and live in-flight diffs with `+added / -deleted` counts (plus an explicit read-only empty state); turns `blocked`/`partial` decision lists into structured cards with one-click reply prefill and review/cleanup copy prompts.
 - **Private storage by default**: Persistent subagent sessions live in the plugin's own private directory without copying personal credentials or cluttering your personal Codex Desktop conversation history.
+
+---
+
+## Architecture & Module Map
+
+Agy Codex runs on a zero-dependency Python 3.11+ standard-library backend and a single-file esbuild workbench UI organized into single-responsibility modules (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full "where to edit X" developer guide):
+
+| Layer | Directory / Modules | Responsibility |
+| :--- | :--- | :--- |
+| **Host Routing & Scope** | `server/routing_hook.py`, `codex_scope.py` | Handles `SessionStart`, `PreToolUse`, and `PreInvocation` routing, `sidecar_ready` hints, and loopback `ConversationService` title sync |
+| **MCP Orchestration & State** | `server/mcp_server.py`, `mcp_schemas.py`, `run_state.py`, `run_execution.py`, `run_lifecycle.py`, `codex_briefs.py` | Exposes strictly 10 model-visible tools plus app-only workbench tools, managing state, Broker/CLI execution, lifecycle mutations, and read-only diff previews |
+| **Runtime Broker** | `server/runtime_broker.py`, `broker_storage.py`, `broker_ipc.py`, `codex_app_server_client.py`, `codex_broker_telemetry.py` | OS-ACL local IPC daemon managing `codex app-server --stdio` pools, live steering, pending questions, ephemeral threads, and normalized telemetry |
+| **CLI, Process, Git & Doctor** | `server/codex_run.py`, `codex_process.py`, `codex_git.py`, `codex_doctor.py` | Command construction, verified process-tree management (Windows silent spawns), Git worktree isolation, image validation, and `doctor` diagnostics |
+| **Catalog, Config & Storage** | `server/codex_catalog.py`, `codex_storage.py`, `codex_workbench_config.py`, `codex_oauth.py` | Model discovery, isolated allowlist presets, receipt-backed private `CODEX_HOME` locks, and isolated private OAuth login |
+| **Handoff, Recovery & Stats** | `server/codex_handoff.py`, `codex_recovery.py`, `codex_telemetry.py`, `codex_local_sessions.py`, `codex_retention.py`, `codex_probe.py`, `codex_updater.py` | Strict handoff decoding and redaction, persistence policy, SQLite/rollout scanning, ledger metrics, 24h TTL cleanup, probes, and GitHub self-updater |
+| **Sidecar HTTP & UI** | `server/sidecar_server.py` + `ui-src/` (`styles.css`, `transport.ts`, `popover.ts`, `controllers/`, `views/`) | Authenticated loopback Sidecar HTTP server and responsive 4-tab UI bundled inline into `assets/app.html` |
+
+Per-directory developer & AI guides: [docs/README.md](docs/README.md) | [plugin/agy-codex/README.md](plugin/agy-codex/README.md) | [server/README.md](plugin/agy-codex/server/README.md) | [ui-src/README.md](plugin/agy-codex/ui-src/README.md) | [tests/README.md](tests/README.md) | [profiles/README.md](profiles/README.md)
 
 ---
 

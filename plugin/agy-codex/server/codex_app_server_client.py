@@ -588,7 +588,7 @@ class AppServerClient:
             message["params"] = params
         self._send(message)
 
-    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.7.6", *, timeout: float = 30.0) -> dict[str, Any]:
+    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.8.0", *, timeout: float = 30.0) -> dict[str, Any]:
         result = self.request(
             "initialize",
             {"clientInfo": {"name": client_name, "version": client_version}, "capabilities": {"experimentalApi": False}},
@@ -913,6 +913,35 @@ class AppServerPool:
                     client.close()
         return removed
 
+    def evict_idle_for_group(self, group_id: Any, *, exclude_key: Sequence[Any] | None = None) -> list[tuple[Any, ...]]:
+        excluded = self._key(exclude_key) if exclude_key is not None else None
+        removed: list[tuple[Any, ...]] = []
+        clients: list[AppServerClient] = []
+        with self._lock:
+            for key, client in list(self._clients.items()):
+                if key[-1] == group_id and key != excluded and not self._leases.get(key):
+                    removed.append(key)
+                    self._clients.pop(key, None)
+                    clients.append(client)
+        for client in clients:
+            with suppress(Exception):
+                client.close()
+        return removed
+
+    def evict_key(self, key: Sequence[Any], *, force: bool = False) -> bool:
+        normalized = self._key(key)
+        client: AppServerClient | None = None
+        with self._lock:
+            if normalized in self._clients and (force or not self._leases.get(normalized)):
+                client = self._clients.pop(normalized)
+                if force:
+                    self._leases.pop(normalized, None)
+        if client is None:
+            return False
+        with suppress(Exception):
+            client.close()
+        return True
+
     def shutdown_all(self) -> None:
         with self._lock:
             clients = list(self._clients.values())
@@ -930,3 +959,4 @@ __all__ = [
     "AppServerError", "AppServerClient", "AppServerPool", "build_secret_free_app_server_config",
     "write_private_app_server_config",
 ]
+

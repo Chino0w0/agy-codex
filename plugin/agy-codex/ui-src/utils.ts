@@ -1,4 +1,4 @@
-import type { CommandEvent, RunSnapshot, ThreadGroupSummary, TimelineEvent, UsageInfo } from "./types";
+import type { CommandEvent, RunSnapshot, SteerTimelineEvent, ThreadGroupSummary, TimelineEvent, UsageInfo } from "./types";
 
 export type SemanticKind = "read" | "list" | "search" | "exec";
 
@@ -10,6 +10,7 @@ export interface ClassifiedCmd {
 
 export type TimelineBlock =
   | { type: "commentary"; text: string }
+  | { type: "message"; id: string; event: SteerTimelineEvent }
   | { type: "group"; id: string; events: TimelineEvent[] };
 
 export const ICONS = {
@@ -96,6 +97,26 @@ export function escapeHtml(text: string): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+export function formatSessionLabel(
+  title?: string | null,
+  projectName?: string | null,
+  fallbackId?: string | null,
+): string {
+  const rawTitle = (title || "").trim();
+  const cleanTitle = rawTitle && rawTitle !== "default"
+    ? rawTitle
+    : (fallbackId && fallbackId !== "default" ? fallbackId.trim() : "默认会话");
+  const cleanProject = (projectName || "").trim();
+  const prefix = cleanProject || "Conversation";
+  if (cleanProject && cleanTitle.toLowerCase() === cleanProject.toLowerCase()) {
+    return cleanTitle;
+  }
+  if (cleanTitle.toLowerCase().startsWith(`${prefix.toLowerCase()} / `)) {
+    return cleanTitle;
+  }
+  return `${prefix} / ${cleanTitle}`;
 }
 
 export function formatInlineMarkdown(text: string): string {
@@ -276,13 +297,17 @@ export function shortFileName(filePath: string, cwd: string): string {
   return normFile;
 }
 
+export function isCommandInProgress(cmd: CommandEvent): boolean {
+  return cmd.status === "in_progress" || cmd.status === "inProgress" || cmd.exit_code === null;
+}
+
 export function classifyCommand(cmdEv: CommandEvent): ClassifiedCmd {
   const raw = (cmdEv.display_command || cmdEv.command || "").trim();
   const failed = typeof cmdEv.exit_code === "number" && cmdEv.exit_code !== 0;
   if (failed) {
     return { semantic: "exec", label: `Command failed (${raw})`, isProseLabel: true };
   }
-  if (cmdEv.status === "in_progress" || cmdEv.exit_code === null) {
+  if (isCommandInProgress(cmdEv)) {
     return { semantic: "exec", label: raw, isProseLabel: false };
   }
 
@@ -324,6 +349,10 @@ export function classifyCommand(cmdEv: CommandEvent): ClassifiedCmd {
   return { semantic: "exec", label: raw, isProseLabel: false };
 }
 
+export function isSteerTimelineEvent(ev: TimelineEvent): ev is SteerTimelineEvent {
+  return ev.kind === "steer" || ev.kind === "question_answer";
+}
+
 export function buildTimelineBlocks(events: TimelineEvent[]): TimelineBlock[] {
   const blocks: TimelineBlock[] = [];
   let currentGroup: TimelineEvent[] = [];
@@ -332,12 +361,20 @@ export function buildTimelineBlocks(events: TimelineEvent[]): TimelineBlock[] {
   const flushGroup = () => {
     if (currentGroup.length === 0) return;
     groupCounter += 1;
-    blocks.push({ type: "group", id: `grp_${groupCounter}`, events: currentGroup });
+    const first = currentGroup[0];
+    const anchor = "item_id" in first && typeof first.item_id === "string" && first.item_id
+      ? `item:${first.item_id}`
+      : first.seq != null ? `seq:${first.seq}` : String(groupCounter);
+    blocks.push({ type: "group", id: `grp_${anchor}`, events: currentGroup });
     currentGroup = [];
   };
 
-  for (const ev of events) {
-    if (ev.kind === "commentary") {
+  for (const [idx, ev] of events.entries()) {
+    if (isSteerTimelineEvent(ev)) {
+      if (ev.disposition !== undefined && ev.disposition !== "accepted") continue;
+      flushGroup();
+      blocks.push({ type: "message", id: ev.item_id || `message-${ev.seq ?? idx}`, event: ev });
+    } else if (ev.kind === "commentary") {
       flushGroup();
       const text = String((ev as { text?: unknown }).text || "").trim();
       if (text) blocks.push({ type: "commentary", text });
@@ -363,7 +400,7 @@ export function summarizeGroup(
   for (const ev of events) {
     if (ev.kind === "command") {
       const cmdEv = ev as CommandEvent;
-      if (cmdEv.status === "in_progress" || cmdEv.exit_code === null) hasRunning = true;
+      if (isCommandInProgress(cmdEv)) hasRunning = true;
       else if (typeof cmdEv.exit_code === "number" && cmdEv.exit_code !== 0) failures += 1;
 
       const cls = classifyCommand(cmdEv);

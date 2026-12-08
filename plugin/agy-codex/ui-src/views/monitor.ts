@@ -6,6 +6,8 @@ import {
   renderTurnCountBadge,
   escapeHtml,
   formatDuration,
+  formatNumber,
+  formatSessionLabel,
   getRunDisplayTitle,
   getRunRole,
   getRunShortTitle,
@@ -17,6 +19,7 @@ import { renderPersistenceBadge, renderTraceView, type TraceViewState } from "./
 export interface MonitorScopeInfo {
   sessionId: string | null;
   sessionTitle: string | null;
+  sessionProject?: string | null;
   mode: "session" | "all";
   otherSessionsRuns: number;
   totalUnclosedRuns: number;
@@ -32,9 +35,13 @@ export interface MonitorViewState {
   retentionHours: number;
   scope?: MonitorScopeInfo;
   onboarding?: CliOnboardingInfo;
+  monitorView?: "overview" | "detail";
+  activeDetailTab?: "activity" | "prompt" | "diff" | "control";
+  scopeSwitching?: boolean;
+  scopeOptionsHtml?: string;
 }
 
-function shortScopeTitle(title: string, maxLen = 22): string {
+function shortScopeTitle(title: string, maxLen = 34): string {
   const clean = title.trim();
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
 }
@@ -49,13 +56,21 @@ export function renderScopeSelectOptions(scope?: MonitorScopeInfo): string {
   const hasSelected = Boolean(selectedId && sessions.some((s) => s.session_id === selectedId));
   const items: ActiveSessionSummary[] = hasSelected || !selectedId
     ? sessions
-    : [{ session_id: selectedId, title: scope?.sessionTitle || selectedId, running_count: 0, total_count: 0, group_count: 0 }, ...sessions];
+    : [{
+      session_id: selectedId,
+      title: scope?.sessionTitle || selectedId,
+      project_name: scope?.sessionProject ?? null,
+      running_count: 0,
+      total_count: 0,
+      group_count: 0,
+    }, ...sessions];
   const sessionOptions = items
     .map((session) => {
       const counts = session.running_count > 0
         ? `${session.group_count} 线程, ${session.running_count} 运行中`
         : `${session.group_count} 线程`;
-      const label = `${shortScopeTitle(session.title || session.session_id)} (${counts})`;
+      const fullLabel = formatSessionLabel(session.title, session.project_name, session.session_id);
+      const label = `${shortScopeTitle(fullLabel)} (${counts})`;
       return `<option value="${escapeHtml(session.session_id)}"${selectedId === session.session_id ? " selected" : ""}>${escapeHtml(label)}</option>`;
     })
     .join("");
@@ -132,7 +147,7 @@ export function renderNarrowAgentSwitcher(
     ? `<span class="switcher-alert-dot${hasError ? " is-error" : ""}" role="img" aria-label="其他任务需要关注" title="其他任务需要关注"></span>`
     : "";
   const scopeLabel = scope?.mode === "session" && scope?.sessionId
-    ? `对话: ${shortScopeTitle(scope.sessionTitle || scope.sessionId, 16)}`
+    ? `对话: ${shortScopeTitle(formatSessionLabel(scope.sessionTitle, scope.sessionProject, scope.sessionId), 24)}`
     : "全部对话子 Agent";
   const canToggleScope = Boolean(scope?.sessionId || scope?.latestSessionId || (scope?.sessions.length ?? 0) > 0);
   const scopeActionBtn = canToggleScope
@@ -174,8 +189,11 @@ export function renderNarrowAgentSwitcher(
           const model = run.observed?.model || run.model || run.effective?.model || "默认模型";
           const effort = run.observed?.effort || run.effort || run.effective?.effort || "默认";
           const alert = group.runs.map(getRunAlert).sort((a, b) => Number(b?.badgeClass === "badge-err") - Number(a?.badgeClass === "badge-err")).find(Boolean);
+          const sessionMeta = showSessionTag
+            ? scope?.sessions.find((s) => s.session_id === (run.parent_session_id || "default"))
+            : undefined;
           const sessionPrefix = showSessionTag
-            ? `${shortScopeTitle(run.parent_session_title || run.parent_session_id || "默认会话", 14)} | `
+            ? `${shortScopeTitle(formatSessionLabel(run.parent_session_title || sessionMeta?.title, sessionMeta?.project_name, run.parent_session_id || "default"), 20)} | `
             : "";
           const meta = `${sessionPrefix}${model} | ${effort} | ${isRunning ? "已运行" : "用时"} ${formatDuration(run.duration_sec ?? run.elapsed_sec ?? 0)}`;
           return `<div class="switcher-option-row${selected ? " is-selected" : ""}" role="presentation">
@@ -201,17 +219,117 @@ export function renderNarrowAgentSwitcher(
   </div>`;
 }
 
+
+function overviewStatusPhrase(run: RunSnapshot): string {
+  if (run.pending_question) return "等待回答";
+  if (run.health === "error" || run.status === "error") return "出错";
+  if (run.status === "blocked" || run.status === "partial") return "待裁决";
+  if (run.in_flight_command) {
+    const command = run.in_flight_command.trim();
+    return `执行: ${command.slice(0, 26)}${command.length > 26 ? "…" : ""}`;
+  }
+  if (run.live_phase === "thinking") return "思考中";
+  if ((run.completed_commands ?? 0) > 0) return `${run.completed_commands} 步`;
+  if (run.status === "running") return "运行中";
+  if (run.status === "done") return "已完成";
+  if (run.status === "cancelled") return "已取消";
+  return run.status;
+}
+
+function overviewAlert(run: RunSnapshot): string {
+  if (run.pending_question) return "待回答";
+  if (run.status === "blocked" || run.status === "partial") return "待裁决";
+  if (run.status === "error" || run.health === "error") return "异常";
+  if (run.transport_state === "lost") return "连接断开";
+  if (run.health === "stalled") return "输出停滞";
+  if (run.health === "loop_warning") return "疑似循环";
+  return "";
+}
+
+function overviewMetric(run: RunSnapshot): string {
+  const context = typeof run.context_usage_pct === "number" ? `上下文 ${Math.round(run.context_usage_pct)}%` : "";
+  const rawTokens = run.total_tokens ?? run.tokens_used;
+  const tokens = typeof rawTokens === "number" && Number.isFinite(rawTokens) && rawTokens > 0
+    ? `${formatNumber(rawTokens)} Token` : "";
+  return [context, tokens].filter(Boolean).join(" | ");
+}
+
+export function renderMonitorOverview(
+  groups: ThreadGroupSummary[],
+  activeRunId: string | null,
+  scope?: MonitorScopeInfo,
+  scopeSwitching = false,
+  scopeOptionsHtml = "",
+  cliHint = "",
+): string {
+  const scopeAction = scope?.mode === "session" && (scope.otherSessionsRuns ?? 0) > 0
+    ? `<button type="button" data-toggle-scope class="scope-pill-btn is-scoped" title="其他并行对话另有 ${scope.otherSessionsRuns} 个活跃任务，点击查看全部">+${scope.otherSessionsRuns} 其他</button>`
+    : scope?.mode === "all" && scope?.sessionId
+      ? `<button type="button" data-toggle-scope class="scope-pill-btn" title="切回仅看当前对话">仅本对话</button>`
+      : "";
+  const sessionBar = `<div class="overview-session-bar${scopeSwitching ? " is-switching" : ""}">
+    <label class="scope-bar-label" for="overview-scope-select">会话</label>
+    <select id="overview-scope-select" data-scope-select class="scope-select overview-scope-select" aria-label="切换监控会话">${scopeOptionsHtml}</select>
+    ${scopeAction}${scopeSwitching ? `<span class="overview-sync-pill">同步中…</span>` : ""}
+  </div>`;
+  if (groups.length === 0) {
+    const isolatedOther = Boolean(scope?.sessionId && scope.mode === "session" && scope.otherSessionsRuns > 0);
+    const otherCount = scope?.otherSessionsRuns ?? 0;
+    return `${cliHint}<div class="monitor-overview" data-monitor-overview>${sessionBar}<div class="overview-card-list fleet-rail">
+      <div class="overview-card overview-empty-card">
+        <span class="status-dot is-idle" aria-hidden="true"></span>
+        <div class="overview-empty-copy">
+          <strong>${isolatedOther ? "当前对话暂无活跃子 Agent" : "暂无活跃子 Agent"}</strong>
+          <span class="trace-muted">${isolatedOther ? `其他并行对话另有 ${otherCount} 个活跃任务已自动隔离。` : "主对话派发任务后将在此实时显示。"}</span>
+        </div>
+        ${isolatedOther ? `<button type="button" id="empty-show-all-scope" data-toggle-scope class="link-btn">查看全部 (${otherCount})</button>` : ""}
+      </div>
+    </div></div>`;
+  }
+  const cards = groups.map((group) => {
+    const run = groupHead(group);
+    const selected = group.runs.some((item) => item.run_id === activeRunId);
+    const running = groupRunning(group);
+    const baseElapsed = run.duration_sec ?? run.elapsed_sec ?? 0;
+    const startedAt = run.started_at && run.started_at > 0 ? run.started_at : null;
+    const displayDuration = running && startedAt
+      ? Math.max(0, Date.now() / 1000 - startedAt)
+      : baseElapsed;
+    const title = getRunDisplayTitle(run);
+    const model = run.observed?.model || run.model || run.effective?.model || "默认模型";
+    const metric = overviewMetric(run);
+    const alert = overviewAlert(run);
+    const durationAttr = running && startedAt ? ` data-live-started-at="${startedAt}"` : "";
+    const statusPhrase = overviewStatusPhrase(run);
+    const metaParts = [model, statusPhrase && statusPhrase !== alert ? statusPhrase : "", metric].filter(Boolean).join(" | ");
+    return `<article class="overview-card${selected ? " is-selected" : ""}" data-overview-card="${escapeHtml(run.run_id)}">
+      <button type="button" class="overview-card-main" data-open-detail-run="${escapeHtml(run.run_id)}" aria-label="打开任务 ${escapeHtml(title)}">
+        <span class="${statusDotClass(running ? "running" : run.status)}" aria-hidden="true"></span>
+        <span class="overview-card-title">${escapeHtml(title)}</span>
+        ${group.runs.length > 1 ? `<span class="badge badge-muted tabular-nums">${group.runs.length} 轮</span>` : ""}
+        <span class="overview-card-duration tabular-nums"${durationAttr}>${escapeHtml(formatDuration(running ? baseElapsed : displayDuration))}</span><span class="overview-card-arrow" aria-hidden="true">›</span>
+        <span class="overview-card-meta">${escapeHtml(metaParts)}${alert ? ` <span class="badge badge-warn">${escapeHtml(alert)}</span>` : ""}</span>
+      </button>
+      ${!running ? `<button type="button" class="icon-btn overview-card-close" data-close-run="${escapeHtml(run.run_id)}" aria-label="关闭标签 ${escapeHtml(title)}" title="关闭标签">${ICONS.closeX}</button>` : ""}
+    </article>`;
+  }).join("");
+  return `${cliHint}<div class="monitor-overview" data-monitor-overview>${sessionBar}<div class="overview-card-list fleet-rail" aria-label="子 Agent 任务总览">${cards}</div></div>`;
+}
+
 export function renderMonitorView(st: MonitorViewState): string {
   const onboarding = st.onboarding;
   const cliHint = onboarding && onboarding.status !== "ready" ? `<div class="cli-monitor-hint banner-warn">
     <span>${escapeHtml(onboarding.title)}</span>
     <button type="button" data-nav-tab="models" class="btn btn-sm">前往设置安装</button>
   </div>` : "";
+  if (st.monitorView !== "detail") {
+    return renderMonitorOverview(st.groups, st.activeRunId, st.scope, st.scopeSwitching, st.scopeOptionsHtml, cliHint);
+  }
   if (st.groups.length === 0) {
     const isolatedOther = Boolean(st.scope?.sessionId && st.scope.mode === "session" && st.scope.otherSessionsRuns > 0);
     const otherCount = st.scope?.otherSessionsRuns ?? 0;
     const scopeHeading = st.scope?.mode === "session" && st.scope.sessionId
-      ? (st.scope.sessionTitle || st.scope.sessionId)
+      ? formatSessionLabel(st.scope.sessionTitle, st.scope.sessionProject, st.scope.sessionId)
       : "等待主对话派发任务";
     return `${cliHint}<div role="tabpanel" class="monitor-tabpanel">
       <div class="trace-view is-standby">
@@ -268,6 +386,6 @@ export function renderMonitorView(st: MonitorViewState): string {
   }
 
   return `${cliHint}<div role="tabpanel" id="panel-${escapeHtml(targetRun.run_id)}" class="monitor-tabpanel">
-    ${renderTraceView(targetRun, st.traceState, { readOnly: false, group })}
+    ${renderTraceView(targetRun, st.traceState, { readOnly: false, group, compact: true, activeDetailTab: st.activeDetailTab ?? "activity" })}
   </div>`;
 }

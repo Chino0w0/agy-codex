@@ -36,10 +36,11 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 import codex_catalog  # noqa: E402
+import codex_scope  # noqa: E402
 import codex_updater  # noqa: E402
 import mcp_server  # noqa: E402
 
-SERVER_VERSION = "1.7.6"
+SERVER_VERSION = "1.8.0"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 SIDECAR_ALLOWED_TOOLS = frozenset({
@@ -48,10 +49,11 @@ SIDECAR_ALLOWED_TOOLS = frozenset({
     "toggle_exclude_orchestrator", "toggle_intercept_native_subagents", "preview_resolved_command",
     "run_doctor", "probe_model_connectivity", "start_cli_install", "get_cli_install_status",
     "start_user_task", "send_followup", "retry_run", "get_clone_draft", "close_run",
-    "reopen_run", "pin_run", "destroy_run", "cancel_run", "check_for_updates", "start_plugin_update", "get_update_status",
+    "reopen_run", "pin_run", "destroy_run", "get_run_diff_preview", "cancel_run", "check_for_updates", "start_plugin_update", "get_update_status",
     "steer_run", "start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth",
 })
 MAX_TOOL_BODY_BYTES = 256 * 1024
+_TITLE_SYNC_TOOLS = frozenset({"list_runs", "get_history", "open_codex_panel"})
 
 READY_FILENAME = "sidecar-ready.json"
 CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; "
@@ -63,7 +65,7 @@ TEXT_FIELDS = {
     "title": 140, "role": 140, "status": 32, "health": 32, "health_reason": 140,
     "model": 128, "effort": 32, "mode": 32, "parent_session_title": 140, "work_digest": 140,
     "active_turn_id": MAX_ID, "transport_state": 32, "forked_from_run_id": MAX_ID,
-    "next_action": 32, "codex_home_mode": 32, "persist_fallback_reason": 256,
+    "next_action": 32, "backend": 16, "live_phase": 32, "steer_unavailable_reason": 256, "codex_home_mode": 32, "persist_fallback_reason": 256,
 }
 
 
@@ -242,6 +244,7 @@ def _project(state: dict[str, Any], directory_name: str) -> dict[str, Any]:
     run["parent_session_id"] = run["parent_session_id"] or "default"
     run["status"] = run["status"] or "unknown"
     run["closed"] = state.get("closed") is True
+    run["ephemeral_broker"] = state.get("ephemeral_broker") is True
     for key in ("turn_index", "completed_commands", "control_seq"):
         value = state.get(key)
         run[key] = value if type(value) is int and value >= 0 else None
@@ -273,6 +276,10 @@ def _project(state: dict[str, Any], directory_name: str) -> dict[str, Any]:
         run["reverse_handoff"] = {"source": reverse["source"], "artifact_ref": safe_ref,
                                   "truncated": reverse.get("truncated") is True,
                                   "stats": mcp_server._control_text(reverse.get("stats"), 512)}
+        for key in ("added_lines", "deleted_lines", "file_count"):
+            value = reverse.get(key)
+            if type(value) is int and value >= 0:
+                run["reverse_handoff"][key] = value
         for key in ("observed_files", "model_reported_files"):
             files = reverse.get(key)
             run["reverse_handoff"][key] = [mcp_server._control_text(name, 256) for name in files[:32]
@@ -348,17 +355,37 @@ def _iter_runs(data_dir: Path, manager: mcp_server.RunManager | None = None) -> 
         return
 
 
+def _has_title_sync_env() -> bool:
+    return bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
+
+
 def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool, *,
              manager: mcp_server.RunManager | None = None) -> dict[str, Any]:
-    sessions: dict[str, str] = {}
+    runs = list(_iter_runs(data_dir, manager))
+    candidates = sorted({cid for run in runs if (cid := codex_scope._valid_conversation_id(run["parent_session_id"]))})
+    if explicit := codex_scope._valid_conversation_id(parent_session_id):
+        candidates.insert(0, explicit)
+    cached_titles = codex_scope.sync_conversation_titles(data_dir, candidates, timeout=0.4)
+    scope_meta = codex_scope.read_active_scope_meta(data_dir)
+    sessions: dict[str, tuple[float, str, str | None]] = {}
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for run in _iter_runs(data_dir, manager):
+    for run in runs:
         session = run["parent_session_id"]
         if parent_session_id is not None and session != parent_session_id:
             continue
-        title = run["parent_session_title"]
-        if session not in sessions or (title and title < sessions[session]):
-            sessions[session] = title or session
+        if cached_title := cached_titles.get(session):
+            run["parent_session_title"] = cached_title
+        title = run["parent_session_title"] or session
+        project_name = scope_meta["workspace"] if session == scope_meta["conversation_id"] else None
+        started_at = run["started_at"] if run["started_at"] is not None else -math.inf
+        if session not in sessions:
+            sessions[session] = (started_at, title, project_name)
+        else:
+            prev_ts, prev_title, prev_proj = sessions[session]
+            if started_at > prev_ts:
+                sessions[session] = (started_at, title, project_name or prev_proj)
+            elif not prev_proj and project_name:
+                sessions[session] = (prev_ts, prev_title, project_name)
         if include_closed or not run["closed"]:
             grouped.setdefault(run["thread_group_id"], []).append(run)
     groups = []
@@ -372,8 +399,14 @@ def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool
         })
     groups.sort(key=lambda group: (group["turns"][-1]["started_at"] or 0, group["thread_group_id"]), reverse=True)
     local = codex_updater.read_local_install_info(PLUGIN_ROOT)
+    session_list = []
+    for key, (_, title, proj) in sorted(sessions.items()):
+        entry: dict[str, Any] = {"id": key, "title": title}
+        if proj:
+            entry["project_name"] = proj
+        session_list.append(entry)
     payload = {
-        "groups": groups, "sessions": [{"id": key, "title": title} for key, title in sorted(sessions.items())],
+        "groups": groups, "sessions": session_list,
         "server_version": SERVER_VERSION, "server_commit": STARTUP_COMMIT,
         "disk_version": local.get("current_version"), "disk_commit": local.get("current_commit"),
     }
@@ -459,6 +492,26 @@ class SidecarHTTPServer(ThreadingHTTPServer):
                                              broker=broker)
         self.mcp_server = mcp_server.McpServer(self.manager)
         self.manager.attach_ui()
+        self._title_sync_worker = threading.Lock()
+        if _has_title_sync_env():
+            self._sync_titles_in_background()
+
+    def _sync_titles_in_background(self, conversation_ids: tuple[str, ...] = ()) -> None:
+        if not self._title_sync_worker.acquire(blocking=False):
+            return
+
+        def sync() -> None:
+            try:
+                codex_scope.sync_conversation_titles(self.data_dir, conversation_ids, timeout=0.4)
+            except Exception:
+                pass
+            finally:
+                self._title_sync_worker.release()
+
+        try:
+            threading.Thread(target=sync, name="agy-codex-title-sync", daemon=True).start()
+        except Exception:
+            self._title_sync_worker.release()
 
     def server_close(self) -> None:
         try:
@@ -656,7 +709,25 @@ class Handler(BaseHTTPRequestHandler):
             arguments = body.get("arguments", {})
             if not isinstance(arguments, dict):
                 raise ValueError("'arguments' must be an object.")
+            sync_titles = tool in _TITLE_SYNC_TOOLS
+            host_available = sync_titles and _has_title_sync_env()
+            if sync_titles:
+                active_id = codex_scope.read_active_scope(self.server.data_dir)[0] if host_available else None
+                candidates = tuple(dict.fromkeys(
+                    cid for value in (arguments.get("parent_session_id"), arguments.get("conversation_id"), active_id)
+                    if (cid := codex_scope._valid_conversation_id(value))
+                ))
+                cached_titles = codex_scope.sync_conversation_titles(self.server.data_dir, candidates, timeout=0.4)
             result = self.server.mcp_server._call_tool(tool, arguments)
+            if host_available and not result.get("isError"):
+                payload = result["structuredContent"]
+                missing = dict.fromkeys(
+                    cid for field in ("active_sessions", "sessions") for session in payload.get(field, ())
+                    if (cid := codex_scope._valid_conversation_id(session.get("session_id")))
+                    and cid not in cached_titles and cid not in candidates
+                )
+                if missing:
+                    self.server._sync_titles_in_background(tuple(missing)[:6])
         except Exception as exc:
             error = str(exc)
             result = {"isError": True, "content": [{"type": "text", "text": error}],
@@ -719,10 +790,11 @@ const groups=document.getElementById('groups'), notice=document.getElementById('
 const statusLabels={running:'运行中',queued:'排队中',done:'已完成',failed:'失败',error:'错误',cancelled:'已取消',timeout:'已超时',unknown:'未知'};
 const statusText=(status)=>Object.hasOwn(statusLabels,status)?statusLabels[status]:status;
 const el=(tag,text,klass)=>{const node=document.createElement(tag);node.textContent=text;if(klass)node.className=klass;return node;};
+const sessionLabel=(s)=>{const title=(s.title||s.id||'默认会话').trim();const proj=(s.project_name||'').trim();const prefix=proj||'Conversation';if(proj&&title.toLowerCase()===proj.toLowerCase())return title;if(title.toLowerCase().startsWith(`${prefix.toLowerCase()} / `))return title;return `${prefix} / ${title}`;};
 let generation=0;
 function render(data){
   if(!scope.value){
-    scope.replaceChildren(new Option('全部会话',''),...data.sessions.map(s=>new Option(s.title,s.id)));
+    scope.replaceChildren(new Option('全部会话',''),...data.sessions.map(s=>new Option(sessionLabel(s),s.id)));
   }
   const expanded=new Set(Array.from(groups.querySelectorAll('details[open]'),n=>n.dataset.group));
   const fragment=document.createDocumentFragment();

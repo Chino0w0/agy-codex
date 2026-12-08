@@ -13,17 +13,77 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "plugin" / "agy-codex" / "server"
 if str(SERVER) not in sys.path:
     sys.path.insert(0, str(SERVER))
 
-from codex_app_server_client import AppServerError
+import runtime_broker as rb
+from codex_app_server_client import AppServerError, AppServerPool
 from codex_catalog import ensure_private_codex_home_with_receipt
 from codex_handoff import stage_handoff_batch
 from runtime_broker import (BrokerSingletonLock, GroupControlLedger, RuntimeBroker, RuntimeBrokerClient,
                              RuntimeBrokerServer, _sanitize_control_preview)
+
+
+class _WriterTrackingClient:
+    active_writers: dict[str, "_WriterTrackingClient"] = {}
+    next_thread = 1
+
+    def __init__(self, *, fail_resume_count: int = 0, **kwargs):
+        self._closed = False
+        self._disconnected = False
+        self._broker_initialized = False
+        self._last_used = time.monotonic()
+        self.fail_resume_count = fail_resume_count
+        self.resume_calls = 0
+        self.thread_id: str | None = None
+
+    @property
+    def last_used(self):
+        return self._last_used
+
+    def initialize(self):
+        return {}
+
+    def close(self):
+        self._closed = True
+        self._disconnected = True
+        for thread_id, owner in list(self.active_writers.items()):
+            if owner is self:
+                self.active_writers.pop(thread_id, None)
+
+    def thread_start(self, *, cwd, **kwargs):
+        self.thread_id = f"writer-thread-{self.next_thread}"
+        type(self).next_thread += 1
+        self.active_writers[self.thread_id] = self
+        return {"thread": {"id": self.thread_id, "turns": []}}
+
+    def thread_resume(self, thread_id, *, cwd, **kwargs):
+        self.resume_calls += 1
+        if self.fail_resume_count:
+            self.fail_resume_count -= 1
+            raise AppServerError(
+                f"rpc_error (code=-32600): thread {thread_id} already has an active writer",
+                code=-32600, reason_code="rpc_error",
+            )
+        owner = self.active_writers.get(thread_id)
+        if owner is not None and owner is not self:
+            raise AppServerError(
+                f"rpc_error (code=-32600): thread {thread_id} already has an active writer",
+                code=-32600, reason_code="rpc_error",
+            )
+        self.thread_id = thread_id
+        self.active_writers[thread_id] = self
+        return {"thread": {"id": thread_id, "turns": []}}
+
+    def turn_start(self, thread_id, inputs, **kwargs):
+        return {"turn": {"id": f"turn-{thread_id}", "status": "inProgress"}}
+
+    def stderr_tail(self, limit=16):
+        return []
 
 
 FAKE = r'''
@@ -110,6 +170,74 @@ def eventually(condition, timeout=5.0):
         time.sleep(0.01)
     raise AssertionError("condition not observed before deadline")
 
+
+class BrokerRegressionTests(unittest.TestCase):
+    def test_matching_broker_is_reused_and_attaches_ui_once(self):
+        client = mock.Mock(server_version="1.8.0", server_commit="a" * 40)
+        with (
+            mock.patch.object(rb, "_directory", return_value=Path("data")),
+            mock.patch.object(rb, "_disk_install_identity", return_value=("1.8.0", "A" * 40)),
+            mock.patch.object(rb, "RuntimeBrokerClient", return_value=client),
+            mock.patch.object(rb.subprocess, "Popen") as spawn,
+        ):
+            self.assertIs(rb.start_or_connect_broker("data", enable_ui=True), client)
+        spawn.assert_not_called()
+        client.shutdown_if_idle.assert_not_called()
+        client.attach_ui.assert_called_once_with()
+
+    def test_activity_redaction_scrubs_paths_opaque_tokens_and_attachment_labels(self):
+        text = r'''Review "C:\private\has spaces\notes.txt" source:/home/secret/notes file:///private/notes \host\share\notes'''
+        token = "abCD12_-" * 4
+        secret = "configured-secret"
+        scrubbed = rb._redact_control_activity_text(
+            f"{text} {token} {secret} reply_token=short-secret " + "a " * 1100, secrets=(secret,),
+        )
+        self.assertEqual(len(scrubbed), 2048)
+        self.assertTrue(scrubbed.startswith("Review <path> source:<path> <path> <path>"))
+        for forbidden in (token, secret, "short-secret", "has spaces", "/home/secret", "\\host\\share"):
+            self.assertNotIn(forbidden, scrubbed)
+        readable = rb._redact_control_activity_text(
+            "Check test_accepted_controls_publish_sanitized_activity_once for 56ab975e-19ae-4cf3-8d8f-bc09aba57199"
+        )
+        self.assertIn("test_accepted_controls_publish_sanitized_activity_once", readable)
+        self.assertIn("56ab975e-19ae-4cf3-8d8f-bc09aba57199", readable)
+        self.assertEqual(rb._control_attachment_labels([r"C:\path\notes.md", "artifact:report", f"dir/{secret}.md"],
+                                                       secrets=(secret,)), ["notes.md", "artifact:report", "<redacted>"])
+        self.assertEqual(len(rb._control_attachment_labels(["f.txt"] * 9)), 8)
+
+    def test_reconcile_uses_temporary_reader_after_disconnect_or_dead_client(self):
+        for callback_delivered in (True, False):
+            with self.subTest(callback_delivered=callback_delivered):
+                group = mock.Mock(lock=threading.RLock(), head_run_id="run1")
+                dead = mock.Mock(_closed=True)
+                dead.thread_read.side_effect = AssertionError("dead client reused")
+                temp = mock.Mock()
+                temp.thread_read.return_value = {"thread": {"id": "thread1", "turns": [
+                    {"id": "turn1", "status": "completed"},
+                ]}}
+                run = rb._Run({"run_id": "run1", "group_id": "group1", "status": "running",
+                               "thread_id": "thread1", "turn_id": "turn1"},
+                              client=dead, cwd=Path("work"), transport="attached", leased=True)
+                broker = RuntimeBroker.__new__(RuntimeBroker)
+                broker._closing = broker._require_private_home = False
+                broker.pool = mock.Mock(client_factory=mock.Mock(return_value=temp), _client_alive=AppServerPool._client_alive)
+                broker._run = mock.Mock(return_value=run)
+                broker._group = mock.Mock(return_value=group)
+                broker._notify = mock.Mock()
+                broker._prepare_complete = mock.Mock(return_value={})
+                broker._collect_reverse = mock.Mock(return_value=None)
+                broker._finish_complete = mock.Mock()
+                broker._view = mock.Mock(return_value={})
+                if callback_delivered:
+                    broker._on_disconnect(group, {"client": dead})
+                    self.assertIsNone(run.client)
+                broker.reconcile_run("run1", cmd=["fake"], env={})
+                self.assertIsNone(run.client)
+                self.assertEqual(run.transport, "lost")
+                broker.pool.release_lease.assert_called_once()
+                temp.thread_read.assert_called_once_with("thread1", include_turns=True)
+                temp.close.assert_called_once_with()
+                broker._finish_complete.assert_called_once()
 
 class BrokerTests(unittest.TestCase):
     def setUp(self):
@@ -415,6 +543,55 @@ broker.steer_turn("group1", run_id="run1", expected_turn_id=run["turn_id"], prom
         self.assertEqual(broker.get_run("run1")["pending_questions"], [])
         self.assertEqual(broker.wait_for_events(["run1"], timeout=0)["wake_reason"], "timeout")
 
+    def test_accepted_controls_publish_sanitized_activity_once(self):
+        env_secret = "explicit-environment-secret"
+        self.env["TEST_API_KEY"] = env_secret
+        broker = self.broker()
+        run = self.start(broker)
+        image = self.cwd / "image.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n")
+        (self.cwd / "docs").mkdir()
+        (self.cwd / "docs" / "notes.txt").write_text("reference", encoding="utf-8")
+        artifact = self.root / "artifact.txt"
+        artifact.write_text("registered reference", encoding="utf-8")
+        bare_token = "abCD12_-" * 4
+        named_token = "short-reply-credential"
+        win_path = r"C:\private\Folder With Spaces\answer.txt"
+        posix_path = "/opt/private/answer.txt"
+        unc_path = r"\\host\share\secret.txt"
+        text = f'See {env_secret} {bare_token} reply_token={named_token} "{win_path}" {posix_path} {unc_path} '
+        options = dict(prompt=text + "x " * 1100, images=[str(image)], context_files=["docs/notes.txt", "artifact:report"],
+                       artifact_registry={"report": artifact})
+        rejected = self.steer(broker, run, **{**options, "expected_control_seq": 99, "request_id": "rejected"})
+        self.assertEqual(rejected["disposition"], "rejected")
+        first = self.steer(broker, run, **options)
+        self.assertEqual(first["disposition"], "accepted")
+        self.assertEqual(self.steer(broker, run, **options), first)
+        self.peer(broker, run).request("test/question", {})
+        pending = broker.wait_for_events(["run1"], timeout=2, after_control_seq=first["control_seq"])
+        self.assertEqual(pending["wake_reason"], "question_pending")
+        args = dict(run_id="run1", turn_id=run["turn_id"], request_id="answer", question_id="q1",
+                    answer_text=text, actor="user", expected_control_seq=pending["runs"][0]["control_seq"])
+        second = broker.answer_pending_question("group1", **args)
+        self.assertEqual(second["disposition"], "accepted")
+        self.assertEqual(broker.answer_pending_question("group1", **args), second)
+        view = broker.get_run("run1")
+        events = view["telemetry"]["activity_events"]
+        self.assertEqual([(row["kind"], row["item_id"], row["actor"]) for row in events], [
+            ("steer", f"control-{first['control_seq']}", "agent"),
+            ("question_answer", f"control-{second['control_seq']}", "user"),
+        ])
+        self.assertEqual(events[0]["attachments"], {"images": 1, "context_files": ["notes.txt", "artifact:report"]})
+        self.assertNotIn("attachments", events[1])
+        for row in events:
+            self.assertEqual(row["disposition"], "accepted")
+            self.assertTrue(row["text"].startswith("See "))
+            self.assertLessEqual(len(row["text"]), 2048)
+            self.assertGreaterEqual(row["ts"], view["started_at"])
+            self.assertNotIn("reply_token", row)
+            for forbidden in (env_secret, bare_token, named_token, "Folder With Spaces", "opt/private", "host\\share", str(image)):
+                self.assertNotIn(forbidden, str(row))
+
     def test_question_timeout_does_not_allow_late_answer(self):
         broker = self.broker(question_timeout=0.2)
         run = self.start(broker)
@@ -613,6 +790,96 @@ os._exit(75)
             got = client.get_run("big-run")
             self.assertEqual(len(got["last_agent_message"]), len(big_payload))
             self.assertLess(rb._MAX_IPC_BODY, len(big_payload))
+
+    def _finish_starting_run_for_followup(self, broker, result):
+        run = broker._run(result["run_id"])
+        self.assertIsNotNone(run)
+        group = broker._group(result["group_id"])
+        with group.lock:
+            broker._save_run(group, run, status="done", finished_at=time.time())
+        broker._release(run)
+
+    def test_group_followup_evicts_idle_client_from_different_pool_key(self):
+        _WriterTrackingClient.active_writers.clear()
+        _WriterTrackingClient.next_thread = 1
+        clients = []
+
+        def factory(*args, **kwargs):
+            client = _WriterTrackingClient()
+            clients.append(client)
+            return client
+
+        pool = AppServerPool(client_factory=factory)
+        broker = self.broker(pool=pool)
+        first_key = ("home", "mcp", "policy", "cli", "group-cross-key")
+        second_key = ("home", "sidecar", "policy", "cli", "group-cross-key")
+        first = broker.start_managed_turn(
+            "group-cross-key", run_id="cross-1", prompt="initial", pool_key=first_key, **self.launch,
+        )
+        self.assertEqual(first["status"], "running")
+        self._finish_starting_run_for_followup(broker, first)
+
+        second = broker.start_managed_turn(
+            "group-cross-key", run_id="cross-2", prompt="follow up", pool_key=second_key,
+            thread_id=first["thread_id"], **self.launch,
+        )
+        self.assertEqual(second["status"], "running", second)
+        self.assertEqual(len(clients), 2)
+        self.assertTrue(clients[0]._closed)
+        self.assertFalse(clients[1]._closed)
+        self.assertNotIn(first_key, broker._key_owners)
+        self.assertEqual(broker._key_owners.get(second_key), "group-cross-key")
+
+    def test_same_pool_key_active_writer_retries_once_after_rebuild(self):
+        _WriterTrackingClient.active_writers.clear()
+        _WriterTrackingClient.next_thread = 1
+        clients = []
+        failures = iter((1, 0))
+
+        def factory(*args, **kwargs):
+            client = _WriterTrackingClient(fail_resume_count=next(failures))
+            clients.append(client)
+            return client
+
+        pool = AppServerPool(client_factory=factory)
+        broker = self.broker(pool=pool)
+        key = ("home", "same", "policy", "cli", "group-same-key")
+        first = broker.start_managed_turn(
+            "group-same-key", run_id="same-1", prompt="initial", pool_key=key, **self.launch,
+        )
+        self._finish_starting_run_for_followup(broker, first)
+        second = broker.start_managed_turn(
+            "group-same-key", run_id="same-2", prompt="follow up", pool_key=key,
+            thread_id=first["thread_id"], **self.launch,
+        )
+        self.assertEqual(second["status"], "running", second)
+        self.assertEqual(len(clients), 2)
+        self.assertTrue(clients[0]._closed)
+        self.assertEqual(clients[1].resume_calls, 1)
+
+        _WriterTrackingClient.active_writers.clear()
+        always_conflict_clients = []
+
+        def always_conflict_factory(*args, **kwargs):
+            client = _WriterTrackingClient(fail_resume_count=1)
+            always_conflict_clients.append(client)
+            return client
+
+        retry_pool = AppServerPool(client_factory=always_conflict_factory)
+        retry_broker = RuntimeBroker(self.root / "retry-limit", pool=retry_pool)
+        self.addCleanup(retry_broker.close)
+        retry_key = ("home", "retry", "policy", "cli", "group-retry-limit")
+        retry_first = retry_broker.start_managed_turn(
+            "group-retry-limit", run_id="retry-1", prompt="initial", pool_key=retry_key, **self.launch,
+        )
+        self._finish_starting_run_for_followup(retry_broker, retry_first)
+        retry_result = retry_broker.start_managed_turn(
+            "group-retry-limit", run_id="retry-2", prompt="follow up", pool_key=retry_key,
+            thread_id=retry_first["thread_id"], **self.launch,
+        )
+        self.assertEqual(retry_result["status"], "error")
+        self.assertEqual(len(always_conflict_clients), 2)
+        self.assertEqual(sum(client.resume_calls for client in always_conflict_clients), 2)
 
     def test_broker_default_pool_supports_five_concurrent_runs_and_respects_workbench_config(self):
         broker = self.broker()
