@@ -115,6 +115,8 @@ const slotHtmlCache = new Map<string, string>();
 const traceSlotHtmlCache = new Map<string, string>();
 let mountedTraceRunId: string | null = null;
 let mountedCliHintHtml = "";
+let chatPreviewObserver: ResizeObserver | null = null;
+let observedChatBox: HTMLElement | null = null;
 let pendingDestroyRunId: string | null = null;
 let destroyFromList = false;
 let lifecycleBusy = false;
@@ -708,7 +710,7 @@ function focusTransitionRun(run: RunSnapshot): void {
   void refreshMonitorRuns(true).catch((err) => showToast(`新轮次已启动，刷新失败: ${errorText(err)}`));
 }
 function findActionRun(runId: string): RunSnapshot | undefined {
-  if (activeTab === "history") {
+  if (viewMode === "panel" && activeTab === "history") {
     if (historySelectedRunDetail?.run_id === runId) return historySelectedRunDetail;
     return visibleHistorySessions(historyPayload, historyFilter).flatMap((session) => session.runs)
       .find((run) => run.run_id === runId);
@@ -812,6 +814,56 @@ function setNarrowPickerOpen(open: boolean, restoreFocus = false): void {
   }
 }
 
+function cacheMountedTraceSlots(shell: HTMLElement): void {
+  traceSlotHtmlCache.clear();
+  mountedTraceRunId = shell.dataset.traceRun ?? null;
+  shell.querySelectorAll<HTMLElement>("[data-trace-slot]").forEach((el) => {
+    const key = el.dataset.traceSlot;
+    if (key) traceSlotHtmlCache.set(key, el.innerHTML);
+  });
+}
+
+function patchMonitorTraceSlots(shell: HTMLElement, slots: TraceSlots): HTMLElement[] {
+  const patched: HTMLElement[] = [];
+  for (const key of Object.keys(slots) as (keyof TraceSlots)[]) {
+    const nextHtml = slots[key];
+    if (traceSlotHtmlCache.get(key) === nextHtml) continue;
+    const el = shell.querySelector<HTMLElement>(`[data-trace-slot="${key}"]`);
+    if (!el) continue;
+    el.innerHTML = nextHtml;
+    traceSlotHtmlCache.set(key, nextHtml);
+    patched.push(el);
+  }
+  shell.querySelectorAll<HTMLElement>("[data-detail-panel]").forEach((panel) => {
+    if (panel.dataset.detailPanel === activeDetailTab) panel.removeAttribute("hidden");
+    else if (!panel.hasAttribute("hidden")) panel.setAttribute("hidden", "until-found");
+  });
+  return patched;
+}
+
+function isTimelineVisible(box: HTMLElement): boolean {
+  return !box.closest("[data-detail-panel][hidden]");
+}
+
+function refreshChatPreviewToggles(box: HTMLElement): void {
+  if (!isTimelineVisible(box)) return;
+  for (const button of box.querySelectorAll<HTMLButtonElement>("[data-chat-overflow-toggle]")) {
+    const text = button.previousElementSibling;
+    if (text) button.hidden = text.scrollHeight <= text.clientHeight;
+  }
+}
+
+function observeChatPreviews(box: HTMLElement | null): void {
+  if (observedChatBox === box) return;
+  chatPreviewObserver?.disconnect();
+  chatPreviewObserver = null;
+  observedChatBox = box;
+  if (box && typeof ResizeObserver !== "undefined") {
+    chatPreviewObserver = new ResizeObserver(() => refreshChatPreviewToggles(box));
+    chatPreviewObserver.observe(box);
+  }
+}
+
 function render(): void {
   if (!resourcesActive) return;
   const root = document.getElementById("root");
@@ -848,31 +900,59 @@ function render(): void {
     if (!next || next.dataset.traceRun !== trace?.dataset.traceRun || next.dataset.traceMode !== trace?.dataset.traceMode) return;
     next.querySelectorAll<HTMLDetailsElement>("[data-live-preview]").forEach((detail) => { detail.open = openPreviews.has(detail.dataset.livePreview); });
   };
-  if (existingBox && trace) {
+  const activityWasVisible = Boolean(existingBox && isTimelineVisible(existingBox));
+  const currentMonitorId = trace?.dataset.traceMode === "monitor" ? trace.dataset.traceRun : undefined;
+  const previousMessages = new Set(Array.from(existingBox?.querySelectorAll<HTMLElement>("[data-chat-message]") ?? [], (el) => el.dataset.chatMessage));
+  if (existingBox && trace && activityWasVisible) {
     if (trace.dataset.traceMode === "history" && trace.dataset.traceRun === historySelectedRunId) {
       historySavedScrollTop = existingBox.scrollTop;
-    } else if (trace.dataset.traceMode === "monitor" && trace.dataset.traceRun === activeRunId) {
+    } else if (currentMonitorId === activeRunId) {
       monitorSavedScrollTop = existingBox.scrollTop;
       monitorUserPinnedToBottom =
         existingBox.scrollHeight - existingBox.scrollTop - existingBox.clientHeight < 36;
     }
   }
+  const finishTimelinePatch = (changed: boolean) => {
+    const box = document.getElementById("timeline-box");
+    observeChatPreviews(box);
+    if (!box || !isTimelineVisible(box) || (!changed && activityWasVisible)) return;
+    refreshChatPreviewToggles(box);
+    // A native event replacing its legacy receipt has the same rendered key.
+    const sameMonitor = Boolean(currentMonitorId && currentMonitorId === box.closest<HTMLElement>('[data-trace-mode="monitor"]')?.dataset.traceRun);
+    const newMessage = sameMonitor && Array.from(box.querySelectorAll<HTMLElement>("[data-chat-message]")).some((el) => !previousMessages.has(el.dataset.chatMessage));
+    restoreTimelineScroll(box, newMessage);
+  };
 
   disconnectAllTablistObservers();
 
   root.className = viewMode === "panel" ? "app is-panel" : "app is-inline";
 
   if (viewMode === "inline") {
+    const wasPanel = panelShellMounted;
+    panelShellMounted = false;
     if (!currentRun) {
       root.innerHTML = `<div class="empty-hint" style="padding:12px">等待 Codex Worker 启动...</div>`;
-      bindInteractions();
+      finishTimelinePatch(true);
       return;
     }
-    root.innerHTML = renderTraceView(currentRun, getMonitorTraceViewState(), { inline: true, compact: true });
-    restorePreviews();
-    paintLiveTimers();
-    bindInteractions();
-    restoreTimelineScroll();
+    const state = getMonitorTraceViewState();
+    const opts = { inline: true, compact: true, activeDetailTab };
+    if (!wasPanel && trace && currentMonitorId === currentRun.run_id && mountedTraceRunId === currentRun.run_id) {
+      const patched = patchMonitorTraceSlots(trace, renderTraceSlots(currentRun, state, opts));
+      const changed = patched.some((el) => el.dataset.traceSlot === "tabActivity");
+      if (changed) restorePreviews();
+      paintLiveTimers();
+      for (const container of patched) bindInteractions(container);
+      finishTimelinePatch(changed);
+    } else {
+      root.innerHTML = renderTraceView(currentRun, state, opts);
+      const shell = root.querySelector<HTMLElement>(".trace-shell-compact");
+      if (shell) cacheMountedTraceSlots(shell);
+      restorePreviews();
+      paintLiveTimers();
+      bindInteractions();
+      finishTimelinePatch(true);
+    }
     return;
   }
 
@@ -1121,25 +1201,9 @@ function render(): void {
         compact: true,
         activeDetailTab,
       });
-      const slotKeys: (keyof TraceSlots)[] = [
-        "header", "metrics", "turns", "pendingQ", "tablist",
-        "tabActivity", "tabPrompt", "tabDiff", "tabControl", "footer",
-      ];
-      for (const key of slotKeys) {
-        const nextHtml = slots[key];
-        if (traceSlotHtmlCache.get(key) === nextHtml) continue;
-        const el = existingShell.querySelector<HTMLElement>(`[data-trace-slot="${key}"]`);
-        if (!el) continue;
-        el.innerHTML = nextHtml;
-        traceSlotHtmlCache.set(key, nextHtml);
-        patchedContainers.push(el);
-        if (key === "tabActivity") timelinePatched = true;
-      }
-      existingShell.querySelectorAll<HTMLElement>("[data-detail-panel]").forEach((panel) => {
-        const isActive = panel.getAttribute("data-detail-panel") === activeDetailTab;
-        if (isActive) panel.removeAttribute("hidden");
-        else panel.setAttribute("hidden", "until-found");
-      });
+      const tracePatched = patchMonitorTraceSlots(existingShell, slots);
+      patchedContainers.push(...tracePatched);
+      timelinePatched = tracePatched.some((el) => el.dataset.traceSlot === "tabActivity");
       slotHtmlCache.set("body", "__subslot__");
     }
   }
@@ -1152,13 +1216,9 @@ function render(): void {
       traceSlotHtmlCache.clear();
       const shell = bodySlot?.querySelector<HTMLElement>(".trace-shell-compact");
       if (shell && activeTab === "subagents" && monitorView === "detail") {
-        mountedTraceRunId = shell.dataset.traceRun ?? null;
+        cacheMountedTraceSlots(shell);
         const onboarding = workbenchData?.doctor?.onboarding;
         mountedCliHintHtml = onboarding && onboarding.status !== "ready" ? onboarding.title : "";
-        shell.querySelectorAll<HTMLElement>("[data-trace-slot]").forEach((el) => {
-          const key = el.getAttribute("data-trace-slot");
-          if (key) traceSlotHtmlCache.set(key, el.innerHTML);
-        });
       } else {
         mountedTraceRunId = null;
         mountedCliHintHtml = "";
@@ -1202,7 +1262,7 @@ function render(): void {
   }
   const newSessionList = sessionListPatched ? document.getElementById("session-accordion") : null;
   if (newSessionList) newSessionList.scrollTop = sessionListScroll;
-  if (timelinePatched) restoreTimelineScroll();
+  finishTimelinePatch(timelinePatched);
   if (narrowPickerOpen) {
     const popover = document.getElementById("narrow-agent-popover");
     if (popover) popover.scrollTop = pickerScroll;
@@ -1225,13 +1285,14 @@ function render(): void {
   }
 }
 
-function restoreTimelineScroll(): void {
-  const box = document.getElementById("timeline-box");
-  if (!box) return;
+function restoreTimelineScroll(box: HTMLElement, newMessage: boolean): void {
   if (viewMode === "panel" && activeTab === "history") {
     const displayedRunId = box.closest<HTMLElement>(".trace-shell")?.dataset.traceRun;
     box.scrollTop = displayedRunId === historySelectedRunId ? historySavedScrollTop : 0;
-  } else if (monitorUserPinnedToBottom && currentRun?.status === "running" && (viewMode === "inline" || activeTab === "subagents")) {
+  } else if (
+    monitorUserPinnedToBottom &&
+    (newMessage || (currentRun?.status === "running" && (viewMode === "inline" || activeTab === "subagents")))
+  ) {
     box.scrollTop = box.scrollHeight;
     monitorSavedScrollTop = box.scrollTop;
   } else {
@@ -1540,6 +1601,7 @@ function bindInteractions(scope: ParentNode = document): void {
   if (timelineBox && !timelineBox.dataset.scrollBound) {
     timelineBox.dataset.scrollBound = "1";
     timelineBox.addEventListener("scroll", () => {
+      if (!isTimelineVisible(timelineBox)) return;
       if (viewMode === "panel" && activeTab === "history") {
         historySavedScrollTop = timelineBox.scrollTop;
       } else {
@@ -1616,13 +1678,19 @@ function bindInteractions(scope: ParentNode = document): void {
     });
   });
 
+  const renderTraceToggle = (attr: string, key: string) => {
+    render();
+    Array.from(document.querySelectorAll<HTMLElement>(`[${attr}]`))
+      .find((button) => button.getAttribute(attr) === key)?.focus({ preventScroll: true });
+  };
+
   qAll<HTMLElement>("[data-toggle-prompt]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.getAttribute("data-toggle-prompt");
       if (!id) return;
       if (promptExpandedIds.has(id)) promptExpandedIds.delete(id);
       else promptExpandedIds.add(id);
-      render();
+      renderTraceToggle("data-toggle-prompt", id);
     });
   });
 
@@ -1642,7 +1710,7 @@ function bindInteractions(scope: ParentNode = document): void {
       if (!key) return;
       if (expandedControlPreviewKeys.has(key)) expandedControlPreviewKeys.delete(key);
       else expandedControlPreviewKeys.add(key);
-      render();
+      renderTraceToggle("data-toggle-control-preview", key);
     });
   });
 
@@ -2330,7 +2398,7 @@ function runMetricSignature(run: RunSnapshot | null): string {
 function runRecoverySignature(run: RunSnapshot | null): string {
   return JSON.stringify([run?.can_resume_next_turn, run?.resumable, run?.persist, run?.session_id,
     run?.active_turn_id, run?.can_steer_live, run?.control_seq, run?.control_events, run?.transport_state,
-    run?.pending_question, run?.live_diff_preview, run?.live_plan_preview, run?.forked_from_run_id, run?.steer_count, run?.completed_commands, run?.in_flight_command, run?.task_prompt, run?.context_files,
+    run?.pending_question, run?.reverse_handoff, run?.live_diff_preview, run?.live_plan_preview, run?.forked_from_run_id, run?.steer_count, run?.completed_commands, run?.in_flight_command, run?.task_prompt, run?.context_files,
     run?.closed, run?.expired, run?.codex_home_mode, run?.persist_effective, run?.persist_fallback_reason, run?.expires_at]);
 }
 
@@ -2632,6 +2700,7 @@ app.ontoolinput = ({ arguments: args }) => {
     suspendSettingsWork();
     stopUpdatePolling();
     narrowPickerOpen = false;
+    activeDetailTab = "activity";
     const pendingRun: RunSnapshot = {
       run_id: "pending",
       status: "running",
@@ -2828,6 +2897,7 @@ function cleanupUiResources(): void {
   }
   historySearchTimer = toastTimer = null;
   cleanupPopoverResources();
+  observeChatPreviews(null);
   disconnectSizeObserver?.();
   disconnectSizeObserver = null;
   document.getElementById("toast-bar")?.classList.add("is-hidden");

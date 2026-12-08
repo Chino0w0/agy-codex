@@ -464,14 +464,57 @@ class TestReverseHandoff(HandoffFilesystemCase):
         self.assertEqual(result["observed_files"], ["tracked.bin", "tracked.txt", "untracked.bin", "untracked.txt"])
         self.assertEqual(result["model_reported_files"], ["claimed.txt"])
         self.assertFalse(result["truncated"])
-        self.assertIn("tracked.bin", result["stats"])
+        self.assertEqual((result["added_lines"], result["deleted_lines"], result["file_count"]), (2, 1, 4))
+        self.assertEqual(result["stats"], "4 个文件 (+2 / -1)")
         patch = (self.run / result["artifact_ref"]).read_text(encoding="utf-8")
         self.assertIn("+shell-written", patch)
         self.assertIn("Binary files a/tracked.bin and b/tracked.bin differ", patch)
         self.assertIn('"untracked.bin": bytes=15, binary=yes', patch)
-        self.assertIn('"untracked.txt": bytes=9, binary=no', patch)
+        self.assertIn("--- /dev/null\n+++ b/untracked.txt\n@@ -0,0 +1,1 @@\n+list only\n", patch)
         self.assertNotIn("not serialized", patch)
         self.assertNotIn("other-person.txt", patch)
+
+    def test_untracked_only_diff_and_stats_with_redaction(self):
+        secret = "sk-proj-SYNTHETIC1234567890ABCDEF"
+        (self.work / "new.txt").write_bytes(f"first line\nkey={secret}".encode("utf-8"))
+        (self.work / "empty.txt").touch()
+        result = self.collect(self.work, {"path": str(self.work)})
+        self.assertEqual(result["observed_files"], ["empty.txt", "new.txt"])
+        self.assertEqual((result["added_lines"], result["deleted_lines"], result["file_count"]), (2, 0, 2))
+        self.assertEqual(result["stats"], "2 \u4e2a\u6587\u4ef6 (+2 / -0)")
+        self.assertFalse(result["truncated"])
+        patch = (self.run / result["artifact_ref"]).read_text(encoding="utf-8")
+        self.assertIn("diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n"
+                      "@@ -0,0 +1,2 @@\n+first line\n+key=<redacted>\n\\ No newline at end of file\n", patch)
+        self.assertIn("--- /dev/null\n+++ b/empty.txt\n", patch)
+        self.assertNotIn(secret, patch)
+
+    def test_untracked_size_binary_and_patch_budget_fallbacks(self):
+        limit = 64 * 1024
+        (self.work / "a-exact.txt").write_bytes(b"A" * (limit - 1) + b"\n")
+        (self.work / "b-large.txt").write_bytes(b"L" * (limit + 1))
+        (self.work / "c-binary.txt").write_bytes(b"B" * 8000 + b"\0 binary payload")
+        (self.work / "d-over-budget.txt").write_bytes(b"D" * 128 + b"\n")
+        budget = limit + 245
+        with mock.patch.object(handoff, "_PATCH_LIMIT", budget):
+            result = self.collect(self.work, {"path": str(self.work)})
+        self.assertTrue(result["truncated"])
+        self.assertEqual((result["added_lines"], result["deleted_lines"], result["file_count"]), (2, 0, 4))
+        patch = (self.run / result["artifact_ref"]).read_bytes()
+        self.assertLessEqual(len(patch), budget)
+        self.assertIn(b"+++ b/a-exact.txt\n", patch)
+        self.assertIn(b'# "b-large.txt": bytes=65537, binary=no\n', patch)
+        self.assertIn(b'# "c-binary.txt": bytes=8016, binary=yes\n', patch)
+        self.assertIn(b'# "d-over-budget.txt": bytes=129, binary=no\n', patch)
+        self.assertNotIn(b"binary payload", patch)
+        self.assertNotIn(b"+++ b/d-over-budget.txt", patch)
+
+    def test_clean_worktree_has_empty_stats(self):
+        result = self.collect(self.work, {"path": str(self.work)})
+        self.assertEqual(result["source"], "observed_git")
+        self.assertEqual(result["observed_files"], [])
+        self.assertEqual((result["stats"], result["added_lines"], result["deleted_lines"], result["file_count"]),
+                         ("", 0, 0, 0))
 
     def test_worktree_patch_is_byte_bounded_and_keeps_full_path_list(self):
         (self.work / "tracked.txt").write_bytes("\u00e9".encode("utf-8") * (160 * 1024) + b"\n")

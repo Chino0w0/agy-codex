@@ -8,6 +8,170 @@ except ImportError:  # pragma: no cover - supports direct test-file execution
     from _mcp_test_base import *  # noqa: F401,F403
 
 
+class TestMcpLifecycleRegressions(unittest.TestCase):
+    def test_read_only_broker_cache_is_verified_before_first_start_and_reset_on_failure(self) -> None:
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager.broker = manager.storage_error = None
+        manager._broker_guard = threading.RLock()
+        manager._broker_version_verified = manager._ui_attached = False
+        manager.data_dir = Path("test-data")
+        client_cls = mcp_server.runtime_broker.RuntimeBrokerClient
+        verified = client_cls.__new__(client_cls)
+        verified.get_run = mock.Mock(side_effect=ConnectionError("broken pipe"))
+        with (
+            mock.patch.object(Path, "is_file", return_value=True),
+            mock.patch.object(client_cls, "__init__", return_value=None),
+            mock.patch.object(client_cls, "attach_ui") as attach_ui,
+            mock.patch.object(mcp_server.runtime_broker, "start_or_connect_broker", return_value=verified) as start,
+        ):
+            manager.attach_ui()
+            unverified = manager._broker_client()
+            self.assertIsInstance(unverified, client_cls)
+            attach_ui.assert_called_once_with()
+            self.assertIs(manager._broker_client(), unverified)
+            self.assertFalse(manager._broker_version_verified)
+            start.assert_not_called()
+            self.assertIs(manager._broker_client(start=True), verified)
+            self.assertIs(manager._broker_client(start=True), verified)
+            start.assert_called_once_with(manager.data_dir, enable_ui=True)
+            self.assertEqual(manager._broker_call("get_run", "run1"), {"reason_code": "transport_lost"})
+            self.assertIsNone(manager.broker)
+            self.assertFalse(manager._broker_version_verified)
+            for injected in (mock.Mock(), mcp_server.runtime_broker.RuntimeBroker.__new__(mcp_server.runtime_broker.RuntimeBroker)):
+                manager.broker = injected
+                self.assertIs(manager._broker_client(start=True), injected)
+            self.assertEqual(start.call_count, 1)
+
+    def test_in_memory_terminal_overlay_reuses_snapshot_and_does_not_move_cursor(self) -> None:
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager._lock = threading.Lock()
+        manager.data_dir = Path("data")
+        manager.runs_dir = manager.data_dir / "runs"
+        state = mcp_server.RunState(run_id="run1", cwd="work", mode="read-only", config_mode="isolated",
+                                   model=None, provider=None, effort=None, preset=None, prompt="test", backend="broker")
+        started = {"kind": "command", "item_id": "last", "status": "in_progress", "command": "echo last"}
+        steer = {"kind": "steer", "item_id": "control-3", "actor": "user", "text": "Keep going",
+                 "disposition": "accepted", "ts": state.started_at + 1}
+        done = {**started, "status": "completed", "exit_code": 0}
+        state.events = [{**started, "seq": 1}, {**steer, "seq": 2}]
+        state.seq = 2
+        manager._runs = {state.run_id: state}
+        manager._evict_if_destroyed_on_disk = mock.Mock(return_value=False)
+        manager._load_persisted_state = mock.Mock(return_value=None)
+        manager._apply_cancellation = mock.Mock()
+        manager._with_recovery = mock.Mock()
+        manager._attach_control_summary = mock.Mock()
+        manager._broker_call = mock.Mock(return_value={"status": "done", "finished_at": state.started_at + 2,
+                                                     "telemetry": {"activity_events": [started, steer, done]}})
+        result = manager.get_run_events(state.run_id, since_seq=2)
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["latest_seq"], 2)
+        self.assertEqual([(e["item_id"], e["status"], e["seq"]) for e in result["events"]], [("last", "completed", 3)])
+        manager._broker_call.assert_called_once_with("get_run", "run1")
+
+    def test_control_conflict_and_wait_exclude_other_turns(self) -> None:
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager.data_dir = Path("data")
+        manager.runs_dir = manager.data_dir / "runs"
+        manager._read_groups = mock.Mock(return_value={"first": {"turns": ["first", "second"]}})
+        manager._read_launch_spec = mock.Mock(return_value={"backend": "broker"})
+        manager._load_persisted_state = mock.Mock(return_value={"turn_index": 2})
+        events = [{"seq": i, "kind": "steer", "actor": "user", "disposition": "accepted", **fields}
+                  for i, fields in enumerate(({}, {"run_id": "first"}, {"run_id": "second"}), 1)]
+        manager._broker_call = mock.Mock(side_effect=lambda method, *a, **kw: (
+            {"control_events": {"second": events}} if method == "wait_for_events" else
+            {"disposition": "rejected", "reason_code": "control_conflict", "control_events": events}
+        ))
+        conflict = manager.steer_run("second", "t2", "request1", 0, prompt="keep going", actor="user")
+        page = manager._control_page([{"run_id": "second", "thread_group_id": "first", "backend": "broker",
+                                       "turn_index": 2}], {"second": 0})
+        self.assertEqual(conflict["control_events"], page["control_events"]["second"])
+        self.assertEqual([(event["run_id"], event["seq"]) for event in conflict["control_events"]], [("second", 3)])
+
+    def test_scope_and_status_are_filtered_before_windowing(self) -> None:
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        bulk = [{"run_id": f"run-{i}", "parent_session_id": "other", "status": "running", "started_at": i + 5}
+                for i in range(510)]
+        target = {"run_id": "target", "parent_session_id": "wanted", "status": "done", "started_at": 1}
+        unrelated = {**target, "run_id": "newer-target", "status": "running", "started_at": 2}
+        manager.list_runs = mock.Mock(return_value=[*bulk, target, unrelated])
+        snapshot = mcp_server.McpServer(manager)._scan_runs_snapshot(status="done", scope_sid="wanted", limit=1)
+        self.assertEqual(snapshot["runs"], [target])
+        sessions = manager.summarize_active_sessions(snapshot["all_unclosed"])
+        self.assertEqual({s["session_id"]: s["total_count"] for s in sessions}, {"other": 510, "wanted": 2})
+        manager.list_runs.assert_called_once_with(limit=None, include_closed=True)
+
+    def test_reply_metadata_is_available_before_brief(self) -> None:
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager.data_dir = Path("data")
+        manager.reply_run = mock.Mock(return_value={"ok": True, "run_id": "continued", "parent_session_id": "scope"})
+        manager.record_active_scope = mock.Mock()
+        manager.active_count = mock.Mock(return_value=4)
+        manager.codex_home = None
+        with (
+            mock.patch.object(mcp_server.codex_catalog, "load_workbench_config", return_value={"mapping": {"max_concurrent_runs": 8}}),
+            mock.patch.object(mcp_server.codex_catalog, "check_sidecar_ready", return_value={"ready": False}),
+            mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "scope"}),
+        ):
+            result = mcp_server.McpServer(manager)._call_tool("reply_codex_task", {"run_id": "old", "prompt": "next", "request_id": "req1"})
+        payload = result["structuredContent"]
+        self.assertEqual((payload["active_runs"], payload["max_concurrent_runs"], payload["sidecar_ready"]), (4, 8, False))
+        self.assertIn("show_codex_progress", payload["note"])
+        self.assertIn("Sidecar is not ready", payload["note"])
+        self.assertIn("slots=4/8", result["content"][0]["text"])
+        manager.record_active_scope.assert_called_once_with("scope", None, resolve_remote_title=True)
+
+    def test_scope_resolution_looks_up_a_real_title_even_when_supplied(self) -> None:
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager.data_dir = Path("data")
+        manager.storage_error = None
+        with (
+            mock.patch.object(mcp_server.codex_scope, "read_cached_titles", None, create=True),
+            mock.patch.object(mcp_server.codex_scope, "lookup_conversation_title", side_effect=["Remote", None]) as lookup,
+            mock.patch.object(mcp_server.codex_scope, "record_active_scope", side_effect=[
+                {"conversation_title": "Remote"}, {"conversation_title": "Old guessed name"},
+            ]) as record,
+        ):
+            self.assertEqual(manager.record_active_scope("scope", "Supplied", resolve_remote_title=True)["authoritative_title"],
+                             "Remote")
+            self.assertIsNone(manager.record_active_scope("scope", "Supplied", resolve_remote_title=True)["authoritative_title"])
+        self.assertEqual([call.args[:3] for call in record.call_args_list],
+                         [(manager.data_dir, "scope", "Remote"), (manager.data_dir, "scope", "Supplied")])
+        self.assertEqual(lookup.call_count, 2)
+
+    def test_authoritative_cached_title_overrides_active_sessions_and_history_search(self) -> None:
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager.data_dir = Path("data")
+        manager.list_runs = mock.Mock(return_value=[{"run_id": "run1", "parent_session_id": "scope", "pinned": False,
+                                                    "parent_session_title": "Stale display", "started_at": 1}])
+        manager.read_active_scope = mock.Mock(return_value=("scope", "Stale active"))
+        manager.group_summaries = mock.Mock(return_value=[])
+        manager._retention_hours = mock.Mock(return_value=48)
+        with mock.patch.object(mcp_server.codex_scope, "read_cached_titles", return_value={"scope": "True Title"}, create=True):
+            history = manager.get_history(query="true title")
+            meta = mcp_server.McpServer(manager)._active_session_meta(manager.list_runs(), scope_sid="scope")
+        self.assertEqual(history["matched_runs"], 1)
+        self.assertEqual(history["sessions"][0]["title"], "True Title")
+        self.assertEqual(history["sessions"][0]["parent_session_title"], "True Title")
+        self.assertEqual(meta["active_sessions"][0]["title"], "True Title")
+        self.assertEqual(meta["latest_session_title"], "True Title")
+        with mock.patch.object(mcp_server.codex_scope, "read_cached_titles", None, create=True):
+            self.assertEqual(manager._cached_scope_titles(manager.data_dir), {})
+
+    def test_terminal_broker_merge_preserves_persisted_live_diff_preview(self) -> None:
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager._runs = {}
+        diff_text = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n"
+        merged = manager._broker_merge({
+            "run_id": "done-non-wt",
+            "backend": "broker",
+            "status": "done",
+            "finished_at": 100.0,
+            "live_diff_preview": diff_text,
+        })
+        self.assertEqual(merged["live_diff_preview"], diff_text)
+
+
 class TestMcpLifecycle(McpServerTestBase):
     def test_list_runs_tool_uses_one_disk_scan(self) -> None:
         with mock.patch.object(self.manager, "list_runs", wraps=self.manager.list_runs) as listed:
@@ -45,8 +209,16 @@ class TestMcpLifecycle(McpServerTestBase):
         completed = {**started, "status": "completed", "exit_code": 0, "output": "hello"}
         running_view = {"status": "running", "completed_commands": 0,
                         "telemetry": {"activity_events": [started]}}
+        stamp = state.started_at + 1.25
+        control = {"kind": "steer", "item_id": "control-5", "actor": "agent", "disposition": "accepted",
+                   "ts": stamp, "text": "Use reply_token=do-not-display /home/private/item",
+                   "attachments": {"images": 1, "context_files": [r"C:\private\notes.md", "artifact:report"], "reply_token": "no"}}
+        answer = {**control, "kind": "question_answer", "item_id": "control-6", "text": "Yes", "actor": "user"}
+        answer.pop("attachments")
+        answer.pop("disposition")
+        rejected = {**control, "disposition": "rejected", "item_id": "control-7"}
         finished_view = {"status": "done", "finished_at": time.time(), "completed_commands": 1,
-                         "telemetry": {"activity_events": [started, completed]}}
+                         "telemetry": {"activity_events": [started, completed, control, control, answer, rejected]}}
         replay_view = {**running_view, "telemetry": {"activity_events": [{**started, "status": " RUnNiNg "}]}}
         outcomes = mock.Mock(wraps=state.record_command_outcome)
 
@@ -81,7 +253,13 @@ class TestMcpLifecycle(McpServerTestBase):
         self.assertEqual(state.completed_commands, 1)
         outcomes.assert_called_once_with("echo hello", 0, "hello")
         rows = self.manager._read_persisted_events(state.run_id)
-        self.assertEqual([row["status"] for row in rows], ["in_progress", "completed"])
+        self.assertEqual([row["status"] for row in rows[:2]], ["in_progress", "completed"])
+        self.assertEqual([row["kind"] for row in rows], ["command", "command", "steer", "question_answer"])
+        self.assertEqual(rows[2]["attachments"], {"images": 1, "context_files": ["notes.md", "artifact:report"]})
+        for row in rows[2:]:
+            self.assertEqual((row["ts"], row["wall_ts"], row["disposition"]), (1.25, stamp, "accepted"))
+            self.assertNotIn("do-not-display", row["text"])
+            self.assertNotIn("/home/private", row["text"])
 
     def test_persisted_broker_events_backfill_without_advancing_disk_cursor(self) -> None:
         run_id = "broker-cross-process-events"
@@ -193,6 +371,16 @@ class TestMcpLifecycle(McpServerTestBase):
         self.manager._strip_sidecar_env(sidecar_env)
         self.assertEqual(self.manager._hash_payload(mcp_env), self.manager._hash_payload(sidecar_env))
         self.assertEqual(sidecar_env, {"PATH": "/usr/bin", "CODEX_HOME": "/tmp/home"})
+
+    def test_start_persists_authoritative_title_ahead_of_requested_title(self) -> None:
+        with mock.patch.object(mcp_server.codex_scope, "read_cached_titles",
+                               return_value={"session1": "Real conversation"}, create=True):
+            reply = self._call_tool_raw(1, "start_codex_task", {
+                "cwd": str(self.workdir), "prompt": "Check the display title", "conversation_id": "session1",
+                "conversation_title": "Workspace placeholder",
+            })["result"]["structuredContent"]
+        self.assertEqual(reply["parent_session_title"], "Real conversation")
+        self.assertEqual(self.manager._load_persisted_state(reply["run_id"])["parent_session_title"], "Real conversation")
 
     def test_close_codex_task_history_grouping_running_guard_and_reopen(self) -> None:
         finished_start = self._call_tool_raw(

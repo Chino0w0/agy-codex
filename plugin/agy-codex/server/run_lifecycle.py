@@ -92,6 +92,25 @@ import mcp_schemas as _mcp_schemas
 globals().update({name: getattr(_run_state, name) for name in dir(_run_state) if (name.startswith("_") and not name.startswith("__")) or name in {"RunState"}})
 globals().update({name: getattr(_mcp_schemas, name) for name in dir(_mcp_schemas) if (name.startswith("_") and not name.startswith("__")) or name in {"TOOLS_DEF", "APP_URI", "PROGRESS_URI"}})
 
+from run_execution import _BROKER_ACTIVITY_KINDS
+
+
+def _filter_control_events(events, run_id, group_id, *, turn_index=1):
+    """Include scoped events and attribute legacy unscoped events only to the first turn."""
+    result = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        raw_run_id = event.get("run_id")
+        if isinstance(raw_run_id, str) and raw_run_id.strip():
+            if raw_run_id != run_id:
+                continue
+        elif raw_run_id or (turn_index != 1 and run_id != group_id):
+            continue
+        result.append(dict(event))
+    return result
+
+
 class RunLifecycleMixin:
     """Single-responsibility methods mixed into ``mcp_server.RunManager``."""
 
@@ -378,10 +397,15 @@ class RunLifecycleMixin:
     def _clean_scope_title(value: Any, limit: int = 120) -> str | None:
         return codex_scope.clean_scope_title(value, limit)
 
+    @staticmethod
+    def _cached_scope_titles(data_dir: Path) -> dict[str, str]:
+        fn = getattr(codex_scope, "read_cached_titles", None)
+        return fn(data_dir) if callable(fn) else {}
+
     def record_active_scope(
         self, conversation_id: str | None, conversation_title: str | None = None,
-        *, resolve_remote_title: bool = False,
-    ) -> None:
+        *, resolve_remote_title: bool = False, fallback_workspace: str | None = None,
+    ) -> dict[str, Any] | None:
         if self.storage_error is not None:
             return
         path = self.data_dir / codex_scope.ACTIVE_SCOPE_FILENAME
@@ -390,10 +414,22 @@ class RunLifecycleMixin:
                 return
         except (OSError, ValueError):
             return
-        codex_scope.record_active_scope(
-            self.data_dir, conversation_id, conversation_title,
-            resolve_remote_title=resolve_remote_title, env=os.environ,
+        authoritative_title = None
+        if conversation_id and conversation_id.casefold() not in {
+            "default", "unscoped", "user-direct",
+        }:
+            # Resolve remote title first (60s TTL cache inside lookup) so renames propagate,
+            # then fall back to any cached native title when offline.
+            remote_title = (
+                codex_scope.lookup_conversation_title(self.data_dir, conversation_id, env=os.environ)
+                if resolve_remote_title else None
+            )
+            authoritative_title = remote_title or self._cached_scope_titles(self.data_dir).get(conversation_id)
+        recorded = codex_scope.record_active_scope(
+            self.data_dir, conversation_id, authoritative_title or conversation_title,
+            env=os.environ, fallback_workspace=fallback_workspace,
         )
+        return {**recorded, "authoritative_title": authoritative_title} if recorded is not None else None
 
     def read_active_scope(self) -> tuple[str | None, str | None]:
         if self.storage_error is not None:
@@ -522,6 +558,7 @@ class RunLifecycleMixin:
         all_unclosed: list[dict[str, Any]],
         *,
         extra_sessions: Iterable[tuple[str | None, str | None]] = (),
+        cached_titles: Mapping[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         buckets: dict[str, dict[str, Any]] = {}
         for run in all_unclosed:
@@ -568,6 +605,10 @@ class RunLifecycleMixin:
                 }
             elif extra_title and buckets[extra_sid]["title"] == extra_sid:
                 buckets[extra_sid]["title"] = extra_title
+        if cached_titles:
+            for sid, entry in buckets.items():
+                if title := cls._clean_scope_title(cached_titles.get(sid)):
+                    entry["title"] = title
         ordered = sorted(
             buckets.values(),
             key=lambda item: (item["latest_ts"], item["total_count"], item["session_id"]),
@@ -1041,15 +1082,7 @@ class RunLifecycleMixin:
                 cache[gid] = (signature[0], signature[1], signature[2], control_seq, events)
                 if len(cache) > 512:
                     cache.pop(next(iter(cache)))
-        filtered = []
-        for event in events:
-            raw_run_id = event.get("run_id")
-            if isinstance(raw_run_id, str) and raw_run_id.strip():
-                if raw_run_id != run_id:
-                    continue
-            elif turn_index != 1 and run_id != gid:
-                continue
-            filtered.append(dict(event))
+        filtered = _filter_control_events(events, run_id, gid, turn_index=turn_index)
         steer_count = sum(
             1 for event in filtered if event.get("kind") == "steer" and event.get("disposition") == "accepted"
         )
@@ -1082,11 +1115,8 @@ class RunLifecycleMixin:
             gid = summary.get("thread_group_id") or rid
             turn_index = summary.get("turn_index") if type(summary.get("turn_index")) is int else 1
             filtered_pages[rid] = [
-                item for raw in events[:32]
-                if isinstance(raw, dict)
-                and ((isinstance(raw.get("run_id"), str) and raw.get("run_id") == rid)
-                     or (not raw.get("run_id") and (turn_index == 1 or rid == gid)))
-                and (item := _control_event(raw))
+                item for raw in _filter_control_events(events[:32], rid, gid, turn_index=turn_index)
+                if (item := _control_event(raw))
             ]
         return {"wake_reason": view.get("wake_reason"),
                 "control_events": filtered_pages,
@@ -1123,8 +1153,14 @@ class RunLifecycleMixin:
                                   **{turn_key: expected_turn_id}, **payload)
         if "disposition" not in reply:
             return {"ok": False, "run_id": run_id, "disposition": "unknown", "reason_code": "delivery_unknown"}
-        if "control_events" in reply:
-            reply["control_events"] = [item for raw in reply["control_events"][:32] if (item := _control_event(raw))]
+        if isinstance(reply.get("control_events"), list):
+            turn_index = (self._load_persisted_state(run_id) or {}).get("turn_index")
+            if type(turn_index) is not int or turn_index < 1:
+                turn_index = group["turns"].index(run_id) + 1
+            reply["control_events"] = [
+                item for raw in _filter_control_events(reply["control_events"][:32], run_id, gid, turn_index=turn_index)
+                if (item := _control_event(raw))
+            ]
         reply["ok"] = reply.get("disposition") == "accepted"
         return reply
 
@@ -1331,6 +1367,24 @@ class RunLifecycleMixin:
                 pass
         return []
 
+    def _run_event_overlay(self, all_events, broker_view, *, started_at, since_seq, latest_seq):
+        events = [ev for ev in all_events if int(ev.get("seq", 0)) > since_seq]
+        if broker_view is None:
+            return events
+        covered = {self._broker_activity_key(ev) for ev in all_events if ev.get("kind") in _BROKER_ACTIVITY_KINDS}
+        finished = {(kind, item_id) for kind, item_id, status in covered
+                    if kind in ("command", "file_change") and item_id and status != "in_progress"}
+        display_seq = latest_seq
+        for ev in self._broker_activity_events(broker_view, started_at=started_at):
+            key = self._broker_activity_key(ev)
+            if key in covered or (ev.get("status") == "in_progress" and key[:2] in finished):
+                continue
+            covered.add(key)
+            display_seq += 1
+            if display_seq > since_seq:
+                events.append({**ev, "seq": display_seq})
+        return events
+
     def get_run_events(self, run_id: str, since_seq: int = 0) -> dict[str, Any]:
         run_id = self._validate_run_id(run_id)
         if self._evict_if_destroyed_on_disk(run_id):
@@ -1339,11 +1393,12 @@ class RunLifecycleMixin:
             state = self._runs.get(run_id)
         if state is not None:
             with state.lock:
-                summary = self._live_summary(state)
+                summary, broker_view = self._live_summary_with_broker(state)
                 summary["prompt"] = state.prompt
                 self._attach_control_summary(summary)
-                events = [ev for ev in state.events if int(ev.get("seq", 0)) > since_seq]
                 latest_seq = state.seq
+                events = self._run_event_overlay(state.events, broker_view, started_at=state.started_at,
+                                                 since_seq=since_seq, latest_seq=latest_seq)
             summary["events"] = events
             summary["latest_seq"] = latest_seq
             return summary
@@ -1376,22 +1431,8 @@ class RunLifecycleMixin:
         all_events = self._read_persisted_events(run_id)
         max_event_seq = max((int(ev.get("seq", i)) for i, ev in enumerate(all_events, 1)), default=0)
         max_disk_seq = max(int(persisted.pop("seq", 0) or 0), max_event_seq)
-        events = [ev for ev in all_events if int(ev.get("seq", 0)) > since_seq]
-        if broker_view is not None:
-            covered = {self._broker_activity_key(ev) for ev in all_events
-                       if ev.get("kind") in ("command", "file_change", "commentary")}
-            finished = {(kind, item_id) for kind, item_id, status in covered
-                        if kind in ("command", "file_change") and item_id and status != "in_progress"}
-            display_seq = max_disk_seq
-            for ev in self._broker_activity_events(broker_view, started_at=persisted.get("started_at")):
-                key = self._broker_activity_key(ev)
-                if key in covered or (ev.get("status") == "in_progress" and key[:2] in finished):
-                    continue
-                covered.add(key)
-                display_seq += 1
-                if display_seq > since_seq:
-                    events.append({**ev, "seq": display_seq})
-        persisted["events"] = events
+        persisted["events"] = self._run_event_overlay(all_events, broker_view, started_at=persisted.get("started_at"),
+                                                      since_seq=since_seq, latest_seq=max_disk_seq)
         # A live overlay must not advance the durable polling cursor. When the mirror
         # catches up, the client fetches the real events and replaces them by item_id.
         persisted["latest_seq"] = max_disk_seq
@@ -2342,6 +2383,7 @@ class RunLifecycleMixin:
         elif fmode == "issue":
             items = [r for r in items if r.get("status") in _ISSUE_STATUSES]
 
+        cached_titles = self._cached_scope_titles(self.data_dir)
         q = query.strip().lower()
         if q:
             items = [
@@ -2356,6 +2398,7 @@ class RunLifecycleMixin:
                 or q in str(r.get("run_id") or "").lower()
                 or q in str(r.get("parent_session_id") or "").lower()
                 or q in str(r.get("parent_session_title") or "").lower()
+                or q in str(cached_titles.get(self._run_parent_session_id(r)) or "").lower()
                 or q in str(r.get("error") or "").lower()
                 or q in str(r.get("cwd") or "").lower()
             ]
@@ -2366,7 +2409,7 @@ class RunLifecycleMixin:
         grouped: dict[str, dict[str, Any]] = {}
         for r in sliced:
             pid = self._run_parent_session_id(r)
-            ptitle = str(r.get("parent_session_title") or pid)
+            ptitle = self._clean_scope_title(cached_titles.get(pid)) or str(r.get("parent_session_title") or pid)
             cwd_str = str(r.get("cwd") or "")
             grp = grouped.get(pid)
             if grp is None:

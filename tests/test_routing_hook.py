@@ -78,6 +78,26 @@ class TestRoutingHook(unittest.TestCase):
             "lastUserInput": user_input,
         }
 
+    def test_all_scope_hooks_resolve_authoritative_title_over_supplied_title(self) -> None:
+        payload = {
+            "conversationId": "cid", "conversationTitle": "Agent title",
+            "workspacePaths": [str(self.root / "workspace")],
+        }
+        codex_catalog.save_workbench_config({"enabled": False}, self.data_dir)
+        handlers = (
+            lambda: routing_hook.handle_pre_invocation(payload, self.data_dir),
+            lambda: routing_hook.handle_session_start(payload, self.codex_home, self.data_dir),
+            lambda: routing_hook.handle_pre_tool_use(payload, self.codex_home, self.data_dir),
+        )
+        for index, handler in enumerate(handlers):
+            native_title = f"Native title {index}"
+            with self.subTest(hook=index), mock.patch.object(
+                routing_hook.codex_scope, "lookup_conversation_title", return_value=native_title,
+            ) as lookup:
+                handler()
+                lookup.assert_called_once_with(self.data_dir, "cid", env=None)
+                self.assertEqual(routing_hook.codex_scope.read_active_scope(self.data_dir), ("cid", native_title))
+
     def test_1_fresh_install_defaults_redirect_general_subagent(self) -> None:
         # No workbench-config.json yet; config.toml has compliant model gpt-5.4
         res = routing_hook.handle_pre_tool_use(

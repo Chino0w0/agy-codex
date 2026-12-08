@@ -36,11 +36,29 @@ export interface ErrorEvent {
   text?: string;
 }
 
+export interface SteerAttachments {
+  images?: number;
+  context_files?: string[];
+}
+
+export interface SteerTimelineEvent {
+  seq?: number;
+  kind: "steer" | "question_answer";
+  item_id?: string;
+  actor: "agent" | "user" | "broker" | string;
+  disposition?: "accepted" | "rejected" | "unknown" | string;
+  text: string;
+  attachments?: SteerAttachments;
+  ts?: number;      // Seconds relative to run.started_at.
+  wall_ts?: number; // Epoch seconds, when available.
+}
+
 export type TimelineEvent =
   | CommandEvent
   | FileChangeEvent
   | CommentaryEvent
   | ErrorEvent
+  | SteerTimelineEvent
   | {
       seq: number;
       kind: string;
@@ -71,6 +89,9 @@ export interface ReverseHandoff {
   truncated?: boolean;
   observed_files?: string[];
   model_reported_files?: string[];
+  added_lines?: number;
+  deleted_lines?: number;
+  file_count?: number;
 }
 
 export interface NativeReviewResult {

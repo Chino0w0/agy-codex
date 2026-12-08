@@ -483,6 +483,7 @@ class RunState:
     backend: str = "exec"
     ephemeral_broker: bool = False
     live_phase: str | None = None
+    live_diff_preview: str = ""
     search: bool = False
     add_dir: list[str] = field(default_factory=list)
     forked_from_run_id: str | None = None
@@ -721,6 +722,7 @@ class RunState:
             "live_phase": self.live_phase or codex_broker_telemetry.compute_live_phase(
                 self.status, in_flight_command=self.in_flight_command,
                 completed_commands=self.completed_commands, saw_any_event=bool(self.events)),
+            **({"live_diff_preview": _control_text(self.live_diff_preview, 8192)} if self.live_diff_preview else {}),
             **({"forked_from_run_id": self.forked_from_run_id} if self.forked_from_run_id else {}),
             "launch_confirmed": self.launch_confirmed,
             "launch_rolled_back": self.launch_rolled_back,

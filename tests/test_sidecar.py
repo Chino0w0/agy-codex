@@ -136,8 +136,9 @@ class TestWorkbenchUiContract(unittest.TestCase):
 
     def test_broker_attention_and_control_receipts_are_visible(self) -> None:
         for marker in ('pending-question-strip', '等待主 Agent 回答盘中提问', '正在重连核对', '连接已断开',
-                       '主 Agent', '用户', '已送达', '已拒绝', '状态未知', '实时 diff 预览', '实时计划预览'):
+                       '主 Agent', '用户', '已送达', '已拒绝', '状态未知', '实时计划预览'):
             self.assertIn(marker, self.app)
+        self.assertIn('实时 diff 预览', self.app.lower())
         self.assertIn('renderPendingQuestionStrip(run)', self.trace)
         self.assertIn('pq.question', self.trace)
         self.assertIn('formatPlanPreview(run.live_plan_preview)', self.trace)
@@ -145,6 +146,50 @@ class TestWorkbenchUiContract(unittest.TestCase):
         for marker in ('轮内插话与控制记录', '同线程上下文连续', '参考文件 ('):
             self.assertIn(marker, self.app)
         self.assertIn('if (run.pending_question)', (self.source / 'views' / 'monitor.ts').read_text(encoding='utf-8'))
+
+    def test_trace_submit_handlers_read_the_current_snapshot(self) -> None:
+        for name in ("Steer", "Followup"):
+            with self.subTest(action=name):
+                binding = self.run_actions.split(f"function bind{name}(", 1)[1]
+                submit = binding.split('form.addEventListener("submit", (event) => {', 1)[1].split("});", 1)[0]
+                self.assertRegex(submit, rf"const latest = ctx\.findActionRun\(runId\) \?\? run;\s+void submit{name}\(latest,")
+        self.assertIn("runId: latest.run_id, error: ctx.errorText(err)", self.run_actions)
+
+    def test_trace_chat_slots_keep_audit_out_of_activity(self) -> None:
+        utils = (self.source / "utils.ts").read_text(encoding="utf-8")
+        blocks = utils.split("export function buildTimelineBlocks(", 1)[1].split("export function", 1)[0]
+        self.assertIn('if (ev.disposition !== undefined && ev.disposition !== "accepted") continue;', blocks)
+        self.assertRegex(blocks, r'flushGroup\(\);\s+blocks\.push\(\{ type: "message"')
+        self.assertIn("buildTimelineBlocks(mergeTimelineWithLegacyControls(events, run))", self.trace)
+        self.assertIn('if (seen.has(id)) continue;', self.trace)
+        self.assertIn('wall_ts: ce.ts', self.trace)
+        self.assertIn('return merged.sort((a, b) => time(a) - time(b));', self.trace)
+        self.assertIn('Array.from(text).length > 280 || lines.length > 6', self.trace)
+        self.assertIn('renderContextNameChips(names)', self.trace)
+        activity = self.trace.split("const activityHtml =", 1)[1].split(";", 1)[0]
+        self.assertRegex(activity, r'^ `\$\{renderDispatchBubble\(run, promptBodyText, promptOpen\)\}\$\{pendingQuestionHtml\}')
+        self.assertNotIn("renderControlEvents", activity)
+        self.assertNotIn("auditReceiptHtml", activity)
+        self.assertIn('tabControl: `${auditReceiptHtml}${renderControlEvents(run, st)}`', self.trace)
+        self.assertIn('data-chat-message=', self.trace)
+        self.assertIn('data-toggle-prompt=', self.trace)
+        self.assertIn('data-toggle-control-preview=', self.trace)
+        self.assertIn('monitorUserPinnedToBottom &&', self.main)
+        self.assertIn('(newMessage || (currentRun?.status === "running"', self.main)
+        self.assertIn('!previousMessages.has(el.dataset.chatMessage)', self.main)
+        css = (self.source / "styles.css").read_text(encoding="utf-8")
+        self.assertIn('width: calc(100% - 16px); margin-left: 16px;', css)
+        self.assertIn('--chat-clamp-lines: 3', css)
+
+    def test_trace_diff_counts_live_fallback_and_read_only_empty_state(self) -> None:
+        handoff = (self.source / "views" / "handoff_cards.ts").read_text(encoding="utf-8")
+        for marker in ('countUnifiedDiffLines', 'line.startsWith("diff --git ")', 'stats.added++', 'stats.deleted++'):
+            self.assertIn(marker, handoff)
+        for marker in ('diffCount(handoff?.added_lines) ?? live?.added', 'diffCount(handoff?.deleted_lines) ?? live?.deleted',
+                       'diffCount(handoff?.file_count) ?? live?.files', 'run.status === "running" || !hasDiffPatch(run)',
+                       'renderDiffLines(liveDiff)', 'diff-stat-add', 'diff-stat-del',
+                       '只读模式：禁止修改工作区文件，本次无代码改动。'):
+            self.assertIn(marker, self.trace)
 
     def test_private_oauth_card_is_gated_and_uses_https(self) -> None:
         for marker in ('为插件独立登录', '私有独立登录已就绪', '刷新状态', '取消登录', '退出私有登录',

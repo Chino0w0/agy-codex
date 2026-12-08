@@ -152,6 +152,7 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         enable_broker: bool | None = None,
     ) -> None:
         self.broker = broker
+        self._broker_version_verified = False
         self.enable_broker = (os.environ.get("AGY_CODEX_DISABLE_BROKER") != "1") if enable_broker is None else bool(enable_broker)
         self._broker_guard = threading.RLock()
         self._ui_attached = False
@@ -341,11 +342,19 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         return True
 
     def _live_summary(self, state: RunState, *, include_recovery: bool = True) -> dict[str, Any]:
+        return self._live_summary_with_broker(state, include_recovery=include_recovery)[0]
+
+    def _live_summary_with_broker(self, state: RunState, *, include_recovery: bool = True):
         data = state.to_summary_dict()
         self._apply_cancellation(data, state.run_id)
         if persisted := self._load_persisted_state(state.run_id):
             data.update(_pin_fields(persisted))
-        return self._summary_recovery(data, retention_hours=state.retention_hours) if include_recovery else self._broker_merge(data)
+        broker_view = self._broker_summary_view(data)
+        if include_recovery:
+            summary = self._summary_recovery(data, broker_view=broker_view, retention_hours=state.retention_hours)
+        else:
+            summary = self._broker_merge(data, view=broker_view)
+        return summary, broker_view
 
     def _retention_hours(self) -> int:
         wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
@@ -673,8 +682,21 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
             parent_session_id = (codex_catalog._clean_optional_str(params.get("conversation_id"))
                                  or trusted_id or ("user-direct" if origin == "user" else "unscoped"))
             scope_unknown = parent_session_id == "unscoped"
-            parent_session_title = ("未绑定会话" if scope_unknown else
-                (codex_catalog._clean_optional_str(params.get("conversation_title")) or initial_cwd.name))
+            requested_scope_title = self._clean_scope_title(params.get("conversation_title"))
+            workspace_title = initial_cwd.name
+            authoritative_title = None
+            if not scope_unknown and parent_session_id.casefold() not in {"default", "user-direct"}:
+                scope = self.record_active_scope(
+                    parent_session_id, requested_scope_title or workspace_title, resolve_remote_title=True,
+                    fallback_workspace=workspace_title,
+                )
+                authoritative_title = self._clean_scope_title(
+                    (scope or {}).get("authoritative_title")
+                    or self._cached_scope_titles(self.data_dir).get(parent_session_id)
+                )
+            parent_session_title = (
+                "未绑定会话" if scope_unknown else (authoritative_title or requested_scope_title or workspace_title)
+            )
             group_id = transition["group_id"] if transition else run_id
             parent_run_id = transition.get("parent_run_id") if transition else None
             turn_index = transition["turn_index"] if transition else 1
@@ -941,7 +963,7 @@ class McpServer:
         all_unclosed = [r for r in all_disk if not r.get("closed")]
         all_unclosed.sort(key=lambda r: (0 if r.get("status") == "running" else 1,
                                          -float(r.get("started_at") or 0)))
-        all_unclosed = all_unclosed[:500]
+        # Keep the internal population whole for scoped lists, counts and bulk operations.
         source = all_disk if include_closed else all_unclosed
         if scope_sid:
             source = [r for r in source if self.manager._run_parent_session_id(r) == scope_sid]
@@ -950,9 +972,7 @@ class McpServer:
         source = list(source)
         if include_closed:
             source.sort(key=lambda r: -float(r.get("started_at") or 0))
-        else:
-            source.sort(key=lambda r: (0 if r.get("status") == "running" else 1,
-                                       -float(r.get("started_at") or 0)))
+        # An unclosed source (including filtered subsets) is already sorted.
         runs = source if limit is None else source[:limit]
         return {
             "all_disk": all_disk,
@@ -1051,7 +1071,7 @@ class McpServer:
                     sid = inferred
                     title = title or codex_catalog._clean_optional_str(payload.get("parent_session_title"))
             if sid:
-                self.manager.record_active_scope(sid, title, resolve_remote_title=not bool(title))
+                self.manager.record_active_scope(sid, title, resolve_remote_title=True)
 
         if name == "list_codex_models":
             payload = dict(
@@ -1121,6 +1141,7 @@ class McpServer:
             )
             refresh_scope(payload, allow_payload_inference=True)
             if payload.get("ok") and payload.get("run_id"):
+                self._add_start_metadata(payload)
                 brief = format_start_brief(payload)
             else:
                 reason = payload.get("reason_code") or "rejected"
@@ -1160,14 +1181,9 @@ class McpServer:
             self.manager.record_active_scope(
                 summary.get("parent_session_id") or arguments.get("conversation_id"),
                 summary.get("parent_session_title") or arguments.get("conversation_title"),
+                resolve_remote_title=True,
             )
-            wb_cfg = codex_catalog.load_workbench_config(ddir)
-            summary["active_runs"] = self.manager.active_count()
-            summary["max_concurrent_runs"] = int(
-                (wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5)
-            )
-            summary["sidecar_ready"] = bool(codex_catalog.check_sidecar_ready(ddir, pid_alive_fn=codex_run.is_pid_alive)["ready"])
-            summary["note"] = _start_progress_note(summary["run_id"], summary["sidecar_ready"])
+            self._add_start_metadata(summary)
             brief = format_start_brief(summary)
             return self._tool_ok(summary, text=brief)
 
@@ -1262,12 +1278,9 @@ class McpServer:
 
             snapshot = self._scan_runs_snapshot(include_closed=False, scope_sid=scope_sid)
             all_unclosed = snapshot["all_unclosed"]
-            if scope_sid:
-                runs = [r for r in all_unclosed if self.manager._run_parent_session_id(r) == scope_sid][:40]
-                if not scope_title and runs:
-                    scope_title = codex_catalog._clean_optional_str(runs[0].get("parent_session_title"))
-            else:
-                runs = all_unclosed[:40]
+            runs = snapshot["runs"]
+            if scope_sid and not scope_title and runs:
+                scope_title = codex_catalog._clean_optional_str(runs[0].get("parent_session_title"))
             runs = self.manager.redact_model_recovery(runs, reply_token=arguments.get("reply_token"))
             all_disk = snapshot["all_disk"]
             closed_24h = snapshot["closed_24h"]
@@ -1277,7 +1290,7 @@ class McpServer:
             wb_cfg = codex_catalog.load_workbench_config(ddir)
             total_unclosed = len(all_unclosed)
             global_active = sum(1 for r in all_unclosed if r.get("status") == "running")
-            other_sessions = max(0, total_unclosed - len(runs)) if scope_sid else 0
+            other_sessions = sum(self.manager._run_parent_session_id(r) != scope_sid for r in all_unclosed) if scope_sid else 0
             payload = {
                 **_runtime_version_meta(self.manager),
                 **self.manager.persistence_meta(chome, wb_cfg),
@@ -1333,17 +1346,14 @@ class McpServer:
             )
             state = self.manager.start_run(user_args, bypass_enabled_check=True)
             wb_cfg = codex_catalog.load_workbench_config(ddir)
-            all_unclosed = self.manager.list_runs(limit=500, include_closed=False)
-            scoped_runs = (
-                [r for r in all_unclosed if self.manager._run_parent_session_id(r) == conv_id][:40]
-                if conv_id
-                else all_unclosed[:40]
-            )
+            snapshot = self._scan_runs_snapshot(scope_sid=conv_id)
+            all_unclosed = snapshot["all_unclosed"]
+            scoped_runs = snapshot["runs"]
             return self._tool_ok({
                 **self.manager._live_summary(state),
                 "scope_session_id": conv_id,
                 "total_unclosed_runs": len(all_unclosed),
-                "other_sessions_runs": max(0, len(all_unclosed) - len(scoped_runs)) if conv_id else 0,
+                "other_sessions_runs": sum(self.manager._run_parent_session_id(r) != conv_id for r in all_unclosed) if conv_id else 0,
                 "global_active_runs": sum(1 for r in all_unclosed if r.get("status") == "running"),
                 "active_runs": sum(1 for r in scoped_runs if r.get("status") == "running"),
                 "max_concurrent_runs": int((wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5)),
@@ -1475,7 +1485,7 @@ class McpServer:
             res.update(
                 **self._active_session_meta(all_unclosed, scope_sid=scope_sid),
                 runs=runs, groups=self.manager.group_summaries(runs), scope_session_id=scope_sid,
-                other_sessions_runs=max(0, len(all_unclosed) - len(runs)) if scope_sid else 0,
+                other_sessions_runs=sum(self.manager._run_parent_session_id(r) != scope_sid for r in all_unclosed) if scope_sid else 0,
                 total_unclosed_runs=len(all_unclosed),
                 global_active_runs=sum(r.get("status") == "running" for r in all_unclosed),
                 active_runs=sum(r.get("status") == "running" for r in runs),
@@ -1523,7 +1533,7 @@ class McpServer:
             res["groups"] = self.manager.group_summaries(runs)
             res["scope_session_id"] = scope_sid
             res["total_unclosed_runs"] = len(all_unclosed)
-            res["other_sessions_runs"] = max(0, len(all_unclosed) - len(runs)) if scope_sid else 0
+            res["other_sessions_runs"] = sum(self.manager._run_parent_session_id(r) != scope_sid for r in all_unclosed) if scope_sid else 0
             res["global_active_runs"] = sum(1 for r in all_unclosed if r.get("status") == "running")
             res["active_runs"] = sum(1 for r in runs if r.get("status") == "running")
             res["closed_24h_count"] = closed_24h
@@ -1707,6 +1717,16 @@ class McpServer:
             "default_cwd": self.manager.infer_default_cwd(parent_session_id) if parent_session_id else "",
         }
 
+    def _add_start_metadata(self, summary: dict[str, Any]) -> None:
+        data_dir = self.manager.data_dir
+        wb_cfg = codex_catalog.load_workbench_config(data_dir)
+        summary["active_runs"] = self.manager.active_count()
+        summary["max_concurrent_runs"] = int((wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5))
+        summary["sidecar_ready"] = bool(codex_catalog.check_sidecar_ready(data_dir, pid_alive_fn=codex_run.is_pid_alive)["ready"])
+        summary["note"] = _start_progress_note(summary["run_id"], summary["sidecar_ready"])
+        if not summary["sidecar_ready"]:
+            summary["note"] += " Sidecar is not ready."
+
     def _active_session_meta(
         self,
         all_unclosed: list[dict[str, Any]],
@@ -1715,10 +1735,14 @@ class McpServer:
         scope_title: str | None = None,
     ) -> dict[str, Any]:
         latest_sid, latest_title = self.manager.read_active_scope()
+        cached_titles = self.manager._cached_scope_titles(self.manager.data_dir)
         sessions = self.manager.summarize_active_sessions(
             all_unclosed,
             extra_sessions=((scope_sid, scope_title), (latest_sid, latest_title)),
+            cached_titles=cached_titles,
         )
+        if latest_sid:
+            latest_title = self.manager._clean_scope_title(cached_titles.get(latest_sid)) or latest_title
         if not latest_sid:
             first_real = next((s for s in sessions if s["session_id"] != "default"), None)
             if first_real is not None:

@@ -298,7 +298,7 @@ def handle_pre_tool_use(
     data_dir: Path,
 ) -> dict[str, Any]:
     """Intercept general `invoke_subagent` calls when Codex default routing is active."""
-    _sync_scope_from_payload(payload, data_dir)
+    _sync_scope_from_payload(payload, data_dir, resolve_remote_title=True)
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         return {"decision": "allow"}

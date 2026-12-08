@@ -15,6 +15,7 @@ if str(SERVER) not in sys.path:
 
 import codex_scope  # noqa: E402
 import routing_hook  # noqa: E402
+import sidecar_server  # noqa: E402
 
 
 class TestCodexScope(unittest.TestCase):
@@ -35,7 +36,10 @@ class TestCodexScope(unittest.TestCase):
             response = mock.Mock()
             response.__enter__ = lambda self: self
             response.__exit__ = lambda *args: None
-            response.read.return_value = json.dumps({"conversation": {"annotations": {"title": "真实标题"}}}).encode()
+            response.read.return_value = json.dumps({
+                "conversation": {"annotations": {"title": "真实标题"}},
+                "state": {"summary": "Must not override annotations"},
+            }).encode()
             fake_opener = mock.Mock()
             fake_opener.open.return_value = response
             with mock.patch("codex_scope.urllib.request.build_opener", return_value=fake_opener):
@@ -48,6 +52,118 @@ class TestCodexScope(unittest.TestCase):
                 self.assertEqual(codex_scope.lookup_conversation_title(data, "cid", env={}), "真实标题")
                 fake_opener.open.assert_called_once()
                 response.read.assert_called_once_with(262144)
+
+    def test_title_cache_refreshes_after_sixty_seconds(self) -> None:
+        with TemporaryDirectory(dir=Path.cwd()) as root:
+            data = Path(root)
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.read.side_effect = [
+                b'{"state":{"summary":"Original"}}',
+                b'{"annotations":{"title":"Renamed"}}',
+            ]
+            opener = mock.Mock()
+            opener.open.return_value = response
+            env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1234", "ANTIGRAVITY_CSRF_TOKEN": "token"}
+            with mock.patch("codex_scope.urllib.request.build_opener", return_value=opener), \
+                    mock.patch("codex_scope.time.time") as now:
+                now.return_value = 100.0
+                self.assertEqual(codex_scope.lookup_conversation_title(data, "cid", env=env), "Original")
+                req = opener.open.call_args.args[0]
+                self.assertEqual({key.lower(): value for key, value in req.header_items()}, {
+                    "content-type": "application/json",
+                    "connect-protocol-version": "1",
+                    "x-antigravity-csrf-token": "token",
+                })
+                now.return_value = 159.0
+                self.assertEqual(codex_scope.lookup_conversation_title(data, "cid", env=env), "Original")
+                opener.open.assert_called_once()
+                now.return_value = 161.0
+                self.assertEqual(codex_scope.lookup_conversation_title(data, "cid", env=env), "Renamed")
+                self.assertEqual(opener.open.call_count, 2)
+                self.assertEqual(codex_scope.read_cached_titles(data), {"cid": "Renamed"})
+
+    def test_read_cached_titles_filters_unusable_records(self) -> None:
+        with TemporaryDirectory(dir=Path.cwd()) as root:
+            data = Path(root)
+            path = data / codex_scope.TITLE_CACHE_FILENAME
+            uuid_title = "fbc6957c-7cb0-4fb2-a48a-91f6e7095112"
+            path.write_text(json.dumps({
+                "real": {"title": "  Real title\n"},
+                "empty": {"title": "\n"},
+                "raw": {"title": "raw"},
+                uuid_title: {"title": uuid_title},
+                "bad-value": ["invalid"],
+            }), encoding="utf-8")
+            self.assertEqual(codex_scope.read_cached_titles(data), {"real": "Real title"})
+            with mock.patch.object(codex_scope, "_is_link", side_effect=lambda p: p == path):
+                self.assertEqual(codex_scope.read_cached_titles(data), {})
+            path.write_text("[]", encoding="utf-8")
+            self.assertEqual(codex_scope.read_cached_titles(data), {})
+
+    def test_record_scope_uses_remote_cache_argument_then_workspace(self) -> None:
+        with TemporaryDirectory(dir=Path.cwd()) as root:
+            data = Path(root)
+            (data / codex_scope.TITLE_CACHE_FILENAME).write_text(
+                json.dumps({"cid": {"title": "Cached title", "updated_at": 0}}), encoding="utf-8",
+            )
+            cases = [
+                ("cid", "Live title", "Agent title", "Live title"),
+                ("cid", None, "Agent title", "Cached title"),
+                ("not-cached", None, "Agent title", "Agent title"),
+                ("not-cached", None, None, "Workspace"),
+            ]
+            for cid, remote, title, expected in cases:
+                with self.subTest(cid=cid, remote=remote, title=title), mock.patch.object(
+                    codex_scope, "lookup_conversation_title", return_value=remote,
+                ) as lookup:
+                    result = codex_scope.record_active_scope(
+                        data, cid, title, resolve_remote_title=True, env={}, fallback_workspace="Workspace",
+                    )
+                    lookup.assert_called_once_with(data, cid, env={})
+                    self.assertEqual(result["conversation_title"], expected)
+            cached_without_lookup = codex_scope.record_active_scope(data, "cid", "Agent title")
+            self.assertEqual(cached_without_lookup["conversation_title"], "Cached title")
+
+    def test_snapshot_uses_cached_titles_and_latest_started_at(self) -> None:
+        with TemporaryDirectory(dir=Path.cwd()) as root:
+            data = Path(root)
+            (data / codex_scope.TITLE_CACHE_FILENAME).write_text(
+                json.dumps({"cached": {"title": "Native name"}}), encoding="utf-8",
+            )
+            for session in ("cached", "uncached"):
+                for turn, title, started_at in ((1, "A older run", 1), (2, "Z newer run", 2)):
+                    run_dir = data / "runs" / f"{session}-{turn}"
+                    run_dir.mkdir(parents=True)
+                    (run_dir / "state.json").write_text(json.dumps({
+                        "thread_group_id": session, "turn_index": turn, "started_at": started_at,
+                        "parent_session_id": session, "parent_session_title": title,
+                    }), encoding="utf-8")
+            result = sidecar_server.snapshot(data, None, False)
+            self.assertEqual(result["sessions"], [
+                {"id": "cached", "title": "Native name"}, {"id": "uncached", "title": "Z newer run"},
+            ])
+            runs_by_group = {group["thread_group_id"]: group["turns"] for group in result["groups"]}
+            self.assertEqual([run["parent_session_title"] for run in runs_by_group["cached"]],
+                             ["Native name", "Native name"])
+            self.assertEqual([run["parent_session_title"] for run in runs_by_group["uncached"]],
+                             ["A older run", "Z newer run"])
+
+    def test_snapshot_projection_keeps_nonnegative_diff_counts_without_prompt_preview(self) -> None:
+        run = sidecar_server._project({
+            "reverse_handoff": {
+                "source": "observed_git", "added_lines": 2, "deleted_lines": 0, "file_count": 1,
+                "prompt_preview": "hidden",
+            },
+            "prompt_preview": "hidden",
+        }, "run")
+        self.assertEqual({key: run["reverse_handoff"][key] for key in ("added_lines", "deleted_lines", "file_count")},
+                         {"added_lines": 2, "deleted_lines": 0, "file_count": 1})
+        self.assertNotIn("prompt_preview", json.dumps(run))
+        invalid = sidecar_server._project({"reverse_handoff": {
+            "source": "observed_git", "added_lines": True, "deleted_lines": -1, "file_count": "2",
+        }}, "run")["reverse_handoff"]
+        self.assertFalse({"added_lines", "deleted_lines", "file_count"} & invalid.keys())
 
     def test_non_loopback_rejected(self) -> None:
         with TemporaryDirectory(dir=Path.cwd()) as root:

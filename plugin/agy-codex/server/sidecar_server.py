@@ -36,6 +36,7 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 import codex_catalog  # noqa: E402
+import codex_scope  # noqa: E402
 import codex_updater  # noqa: E402
 import mcp_server  # noqa: E402
 
@@ -274,6 +275,10 @@ def _project(state: dict[str, Any], directory_name: str) -> dict[str, Any]:
         run["reverse_handoff"] = {"source": reverse["source"], "artifact_ref": safe_ref,
                                   "truncated": reverse.get("truncated") is True,
                                   "stats": mcp_server._control_text(reverse.get("stats"), 512)}
+        for key in ("added_lines", "deleted_lines", "file_count"):
+            value = reverse.get(key)
+            if type(value) is int and value >= 0:
+                run["reverse_handoff"][key] = value
         for key in ("observed_files", "model_reported_files"):
             files = reverse.get(key)
             run["reverse_handoff"][key] = [mcp_server._control_text(name, 256) for name in files[:32]
@@ -351,15 +356,19 @@ def _iter_runs(data_dir: Path, manager: mcp_server.RunManager | None = None) -> 
 
 def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool, *,
              manager: mcp_server.RunManager | None = None) -> dict[str, Any]:
-    sessions: dict[str, str] = {}
+    cached_titles = codex_scope.read_cached_titles(data_dir)
+    sessions: dict[str, tuple[float, str]] = {}
     grouped: dict[str, list[dict[str, Any]]] = {}
     for run in _iter_runs(data_dir, manager):
         session = run["parent_session_id"]
         if parent_session_id is not None and session != parent_session_id:
             continue
-        title = run["parent_session_title"]
-        if session not in sessions or (title and title < sessions[session]):
-            sessions[session] = title or session
+        if cached_title := cached_titles.get(session):
+            run["parent_session_title"] = cached_title
+        title = run["parent_session_title"] or session
+        started_at = run["started_at"] if run["started_at"] is not None else -math.inf
+        if session not in sessions or started_at > sessions[session][0]:
+            sessions[session] = (started_at, title)
         if include_closed or not run["closed"]:
             grouped.setdefault(run["thread_group_id"], []).append(run)
     groups = []
@@ -374,7 +383,7 @@ def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool
     groups.sort(key=lambda group: (group["turns"][-1]["started_at"] or 0, group["thread_group_id"]), reverse=True)
     local = codex_updater.read_local_install_info(PLUGIN_ROOT)
     payload = {
-        "groups": groups, "sessions": [{"id": key, "title": title} for key, title in sorted(sessions.items())],
+        "groups": groups, "sessions": [{"id": key, "title": title} for key, (_, title) in sorted(sessions.items())],
         "server_version": SERVER_VERSION, "server_commit": STARTUP_COMMIT,
         "disk_version": local.get("current_version"), "disk_commit": local.get("current_commit"),
     }

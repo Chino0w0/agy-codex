@@ -85,6 +85,63 @@ _ACTIVITY_NOTIFICATIONS = frozenset({
 })
 SERVER_VERSION = "1.8.0"
 
+# A reply token is token_urlsafe(24); its value may be pasted without a field name.
+_CONTROL_OPAQUE_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,}")
+_CONTROL_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+_CONTROL_PATH_PREFIX = r"(?:file:(?=[\\/])|[a-z]:[\\/]|[\\/]{2}|/|~[\\/]|\\(?=[^\s\\]))"
+_CONTROL_ABSOLUTE_PATH = re.compile(
+    rf"""
+    "{_CONTROL_PATH_PREFIX}[^"\r\n]*" | '{_CONTROL_PATH_PREFIX}[^'\r\n]*'
+    | (?:(?<![\w:/\\]){_CONTROL_PATH_PREFIX}|(?<=:)/(?!/))[^\s<>"'`|]*
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _redact_opaque_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    if _CONTROL_UUID_RE.fullmatch(token) or token.islower() or token.isupper():
+        return token
+    if any(ch.isdigit() for ch in token) and any(ch.islower() for ch in token) and any(ch.isupper() for ch in token):
+        return "<redacted>"
+    return token
+
+
+def _redact_control_activity_text(text: str, *, secrets: Sequence[str] = (),
+                                  paths: Sequence[str] = (), limit: int = 2048) -> str:
+    if not isinstance(text, str):
+        return ""
+    # Remove known references before generic path matching, including unquoted names with spaces.
+    text = text.replace("\x00", "")
+    variants = {variant for path in paths if path for variant in
+                (path, path.replace("\\", "/"), path.replace("/", "\\"))}
+    for path in sorted(variants, key=len, reverse=True):
+        text = text.replace(path, "<path>")
+    # Scrub secrets before removing paths so a secret that contains path separators is not split.
+    text = redact_diagnostic_text(text, secrets, limit=len(text) * 10 + 64)
+    text = _CONTROL_ABSOLUTE_PATH.sub("<path>", text)
+    text = _CONTROL_OPAQUE_TOKEN.sub(_redact_opaque_token, text)
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _control_attachment_labels(paths: Sequence[str], *, secrets: Sequence[str] = ()) -> list[str]:
+    labels = []
+    for path in paths[:8]:
+        if not isinstance(path, str):
+            continue
+        prefix, _, label = path.rpartition(":")
+        if prefix != "artifact" or not re.fullmatch(r"[A-Za-z0-9_.-]+", label):
+            prefix = ""
+            label = path.replace("\\", "/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+        # Redact before splitting too: a known secret may contain separators.
+        if any(secret and secret in path for secret in secrets):
+            label, prefix = "<redacted>", ""
+        label = _redact_control_activity_text(label, secrets=secrets, limit=111 if prefix else 120)
+        if label and label not in (".", ".."):
+            labels.append(f"artifact:{label}" if prefix and re.fullmatch(r"[A-Za-z0-9_.-]+", label) else label)
+    return labels
+
+
 @dataclass
 class _QuestionRPC:
     rpc_id: int | str
@@ -741,6 +798,7 @@ class RuntimeBroker:
                 run.transport = "lost"
                 self._close_questions(group, run, "question_disconnected")
                 self._release(run)
+                run.client = None
                 self._notify()
 
     def _check_control(self, group: GroupControlLedger, *, run_id: str, turn_id: str, request_id: str,
@@ -794,6 +852,30 @@ class RuntimeBroker:
         result = group.finish(receipt["actor"], receipt["request_id"], disposition, reason)
         self._notify()
         return result
+
+    @staticmethod
+    def _append_control_activity(run: _Run, outcome: Mapping[str, Any], kind: str, text: str,
+                                 *, images: Sequence[str] = (), context_files: Sequence[str] = ()) -> None:
+        if outcome.get("disposition") != "accepted":
+            return
+        item_id = f"control-{outcome['control_seq']}"
+        if any(event.get("item_id") == item_id for event in run.activity_events):
+            return
+        event = {
+            "kind": kind, "item_id": item_id, "actor": outcome["actor"], "disposition": "accepted",
+            "text": text, "ts": time.time(),
+        }
+        if images or context_files:
+            event["attachments"] = {}
+            if images:
+                event["attachments"]["images"] = len(images)
+            if context_files:
+                event["attachments"]["context_files"] = _control_attachment_labels(
+                    context_files, secrets=run.env_secrets,
+                )
+        run.activity_events.append(event)
+        run.activity_events[:] = run.activity_events[-128:]
+        run.telemetry["activity_events"] = list(run.activity_events)
 
     def steer_turn(self, group_id: str, *, run_id: str, expected_turn_id: str, prompt: str, request_id: str,
                    expected_control_seq: int, actor: str, images: Sequence[str] = (), context_files: Sequence[str] = (),
@@ -862,10 +944,9 @@ class RuntimeBroker:
                 if ack.get("turnId", expected_turn_id) != expected_turn_id:
                     raise AppServerError("steer ACK did not identify the expected turn", reason_code="delivery_unknown")
 
-            outcome = self._commit_call(
-                group, receipt, digest, "steer", send, reject=reject,
-                prompt_preview=_sanitize_control_preview(prompt, secrets=run.env_secrets, image_paths=images),
-            )
+            text = _redact_control_activity_text(prompt, secrets=run.env_secrets, paths=(*images, *context_files))
+            outcome = self._commit_call(group, receipt, digest, "steer", send, reject=reject, prompt_preview=text[:240])
+            self._append_control_activity(run, outcome, "steer", text, images=images, context_files=context_files)
         if late_complete:
             prepared = late_complete[0]
             reverse = self._collect_reverse(prepared)
@@ -1007,12 +1088,13 @@ class RuntimeBroker:
                                                        result={"answers": {qid: {"answers": [text]} for qid, text in answers.items()}})
 
             run.last_activity_at = time.time()
+            text = _redact_control_activity_text(answer_text, secrets=run.env_secrets)
             result = self._commit_call(
                 group, receipt, digest, "question_answer", send,
-                ambiguous_reason="question_disconnected",
-                prompt_preview=_sanitize_control_preview(answer_text, secrets=run.env_secrets),
+                ambiguous_reason="question_disconnected", prompt_preview=text[:240],
             )
-            if result["disposition"] == "accepted":
+            if result.get("disposition") == "accepted":
+                self._append_control_activity(run, result, "question_answer", text)
                 batch.answers = answers
                 if final_answer:
                     batch.state = "question_already_answered"
@@ -1080,6 +1162,9 @@ class RuntimeBroker:
             if run.completing:
                 return self._view(group, run)
             run.transport = "reconciling"
+            if run.client is not None and not self.pool._client_alive(run.client):
+                self._release(run)
+                run.client = None
             temp_client: AppServerClient | None = None
             verified_read = False
             try:
@@ -1106,14 +1191,16 @@ class RuntimeBroker:
                     with suppress(Exception):
                         temp_client.close()
             if turn and turn.get("status") in _ACTIVE_REMOTE:
-                if run.client is not None:
+                if run.client is not None and self.pool._client_alive(run.client):
                     run.transport = "attached"
                     if run.record.get("turn_id") is None and isinstance(turn.get("id"), str):
                         self._save_run(group, run, turn_id=turn["id"], status="running")
                         self._arm_timeout(run)
                 else:
-                    # Remote turn is still active, but no live stdio pipe is attached to this broker.
-                    # Never fabricate terminal error while remote work is verified active.
+                    # Remote work is active, but this broker no longer owns a live pipe.
+                    if run.client is not None:
+                        self._release(run)
+                        run.client = None
                     run.transport = "lost"
             elif turn and turn.get("status") in _END_REMOTE:
                 if run.record.get("turn_id") is None and isinstance(turn.get("id"), str):
@@ -1131,6 +1218,7 @@ class RuntimeBroker:
                     self._close_questions(group, run, "question_disconnected")
                     if run.client is not None:
                         self._release(run)
+                        run.client = None
             if pending_complete is None:
                 self._notify()
                 view = self._view(group, run)
@@ -1365,6 +1453,9 @@ def start_or_connect_broker(data_dir: Path | str, *, enable_ui: bool = False,
                 client.version_mismatch = True
                 client.version_mismatch_detail = detail
                 return client
+        else:
+            # connect() already attaches the UI when requested.
+            return client
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--serve", str(root)]
     isolation = (windows_no_window_popen_kwargs(new_process_group=True)
                  if os.name == "nt" else {"start_new_session": True})

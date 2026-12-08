@@ -13,12 +13,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "plugin" / "agy-codex" / "server"
 if str(SERVER) not in sys.path:
     sys.path.insert(0, str(SERVER))
 
+import runtime_broker as rb
 from codex_app_server_client import AppServerError, AppServerPool
 from codex_catalog import ensure_private_codex_home_with_receipt
 from codex_handoff import stage_handoff_batch
@@ -168,6 +170,74 @@ def eventually(condition, timeout=5.0):
         time.sleep(0.01)
     raise AssertionError("condition not observed before deadline")
 
+
+class BrokerRegressionTests(unittest.TestCase):
+    def test_matching_broker_is_reused_and_attaches_ui_once(self):
+        client = mock.Mock(server_version="1.8.0", server_commit="a" * 40)
+        with (
+            mock.patch.object(rb, "_directory", return_value=Path("data")),
+            mock.patch.object(rb, "_disk_install_identity", return_value=("1.8.0", "A" * 40)),
+            mock.patch.object(rb, "RuntimeBrokerClient", return_value=client),
+            mock.patch.object(rb.subprocess, "Popen") as spawn,
+        ):
+            self.assertIs(rb.start_or_connect_broker("data", enable_ui=True), client)
+        spawn.assert_not_called()
+        client.shutdown_if_idle.assert_not_called()
+        client.attach_ui.assert_called_once_with()
+
+    def test_activity_redaction_scrubs_paths_opaque_tokens_and_attachment_labels(self):
+        text = r'''Review "C:\private\has spaces\notes.txt" source:/home/secret/notes file:///private/notes \host\share\notes'''
+        token = "abCD12_-" * 4
+        secret = "configured-secret"
+        scrubbed = rb._redact_control_activity_text(
+            f"{text} {token} {secret} reply_token=short-secret " + "a " * 1100, secrets=(secret,),
+        )
+        self.assertEqual(len(scrubbed), 2048)
+        self.assertTrue(scrubbed.startswith("Review <path> source:<path> <path> <path>"))
+        for forbidden in (token, secret, "short-secret", "has spaces", "/home/secret", "\\host\\share"):
+            self.assertNotIn(forbidden, scrubbed)
+        readable = rb._redact_control_activity_text(
+            "Check test_accepted_controls_publish_sanitized_activity_once for 56ab975e-19ae-4cf3-8d8f-bc09aba57199"
+        )
+        self.assertIn("test_accepted_controls_publish_sanitized_activity_once", readable)
+        self.assertIn("56ab975e-19ae-4cf3-8d8f-bc09aba57199", readable)
+        self.assertEqual(rb._control_attachment_labels([r"C:\path\notes.md", "artifact:report", f"dir/{secret}.md"],
+                                                       secrets=(secret,)), ["notes.md", "artifact:report", "<redacted>"])
+        self.assertEqual(len(rb._control_attachment_labels(["f.txt"] * 9)), 8)
+
+    def test_reconcile_uses_temporary_reader_after_disconnect_or_dead_client(self):
+        for callback_delivered in (True, False):
+            with self.subTest(callback_delivered=callback_delivered):
+                group = mock.Mock(lock=threading.RLock(), head_run_id="run1")
+                dead = mock.Mock(_closed=True)
+                dead.thread_read.side_effect = AssertionError("dead client reused")
+                temp = mock.Mock()
+                temp.thread_read.return_value = {"thread": {"id": "thread1", "turns": [
+                    {"id": "turn1", "status": "completed"},
+                ]}}
+                run = rb._Run({"run_id": "run1", "group_id": "group1", "status": "running",
+                               "thread_id": "thread1", "turn_id": "turn1"},
+                              client=dead, cwd=Path("work"), transport="attached", leased=True)
+                broker = RuntimeBroker.__new__(RuntimeBroker)
+                broker._closing = broker._require_private_home = False
+                broker.pool = mock.Mock(client_factory=mock.Mock(return_value=temp), _client_alive=AppServerPool._client_alive)
+                broker._run = mock.Mock(return_value=run)
+                broker._group = mock.Mock(return_value=group)
+                broker._notify = mock.Mock()
+                broker._prepare_complete = mock.Mock(return_value={})
+                broker._collect_reverse = mock.Mock(return_value=None)
+                broker._finish_complete = mock.Mock()
+                broker._view = mock.Mock(return_value={})
+                if callback_delivered:
+                    broker._on_disconnect(group, {"client": dead})
+                    self.assertIsNone(run.client)
+                broker.reconcile_run("run1", cmd=["fake"], env={})
+                self.assertIsNone(run.client)
+                self.assertEqual(run.transport, "lost")
+                broker.pool.release_lease.assert_called_once()
+                temp.thread_read.assert_called_once_with("thread1", include_turns=True)
+                temp.close.assert_called_once_with()
+                broker._finish_complete.assert_called_once()
 
 class BrokerTests(unittest.TestCase):
     def setUp(self):
@@ -472,6 +542,55 @@ broker.steer_turn("group1", run_id="run1", expected_turn_id=run["turn_id"], prom
                          [{"id": "server-rpc-1", "jsonrpc": "2.0", "result": {"answers": {"q1": {"answers": ["choice"]}}}}])
         self.assertEqual(broker.get_run("run1")["pending_questions"], [])
         self.assertEqual(broker.wait_for_events(["run1"], timeout=0)["wake_reason"], "timeout")
+
+    def test_accepted_controls_publish_sanitized_activity_once(self):
+        env_secret = "explicit-environment-secret"
+        self.env["TEST_API_KEY"] = env_secret
+        broker = self.broker()
+        run = self.start(broker)
+        image = self.cwd / "image.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n")
+        (self.cwd / "docs").mkdir()
+        (self.cwd / "docs" / "notes.txt").write_text("reference", encoding="utf-8")
+        artifact = self.root / "artifact.txt"
+        artifact.write_text("registered reference", encoding="utf-8")
+        bare_token = "abCD12_-" * 4
+        named_token = "short-reply-credential"
+        win_path = r"C:\private\Folder With Spaces\answer.txt"
+        posix_path = "/opt/private/answer.txt"
+        unc_path = r"\\host\share\secret.txt"
+        text = f'See {env_secret} {bare_token} reply_token={named_token} "{win_path}" {posix_path} {unc_path} '
+        options = dict(prompt=text + "x " * 1100, images=[str(image)], context_files=["docs/notes.txt", "artifact:report"],
+                       artifact_registry={"report": artifact})
+        rejected = self.steer(broker, run, **{**options, "expected_control_seq": 99, "request_id": "rejected"})
+        self.assertEqual(rejected["disposition"], "rejected")
+        first = self.steer(broker, run, **options)
+        self.assertEqual(first["disposition"], "accepted")
+        self.assertEqual(self.steer(broker, run, **options), first)
+        self.peer(broker, run).request("test/question", {})
+        pending = broker.wait_for_events(["run1"], timeout=2, after_control_seq=first["control_seq"])
+        self.assertEqual(pending["wake_reason"], "question_pending")
+        args = dict(run_id="run1", turn_id=run["turn_id"], request_id="answer", question_id="q1",
+                    answer_text=text, actor="user", expected_control_seq=pending["runs"][0]["control_seq"])
+        second = broker.answer_pending_question("group1", **args)
+        self.assertEqual(second["disposition"], "accepted")
+        self.assertEqual(broker.answer_pending_question("group1", **args), second)
+        view = broker.get_run("run1")
+        events = view["telemetry"]["activity_events"]
+        self.assertEqual([(row["kind"], row["item_id"], row["actor"]) for row in events], [
+            ("steer", f"control-{first['control_seq']}", "agent"),
+            ("question_answer", f"control-{second['control_seq']}", "user"),
+        ])
+        self.assertEqual(events[0]["attachments"], {"images": 1, "context_files": ["notes.txt", "artifact:report"]})
+        self.assertNotIn("attachments", events[1])
+        for row in events:
+            self.assertEqual(row["disposition"], "accepted")
+            self.assertTrue(row["text"].startswith("See "))
+            self.assertLessEqual(len(row["text"]), 2048)
+            self.assertGreaterEqual(row["ts"], view["started_at"])
+            self.assertNotIn("reply_token", row)
+            for forbidden in (env_secret, bare_token, named_token, "Folder With Spaces", "opt/private", "host\\share", str(image)):
+                self.assertNotIn(forbidden, str(row))
 
     def test_question_timeout_does_not_allow_late_answer(self):
         broker = self.broker(question_timeout=0.2)

@@ -10,7 +10,6 @@ import stat
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -20,6 +19,7 @@ from typing import Any, Mapping
 ACTIVE_SCOPE_FILENAME = "active-scope.json"
 TITLE_CACHE_FILENAME = "scope-title-cache.json"
 SCOPE_LOCK_FILENAME = ".scope.lock"
+_TITLE_CACHE_LIMIT = 256 * 1024
 _THREAD_LOCK = threading.RLock()
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
 _DEFAULT_TITLE_RE = re.compile(r"^(?:conversation|session|chat)(?:[-_ ]?(?:id|default))?$", re.I)
@@ -208,23 +208,60 @@ def _title_from_response(data: Any) -> str | None:
     return None
 
 
-def lookup_conversation_title(data_dir: Path, conversation_id: str, *, env: Mapping[str, str] | None = None, timeout: float = 0.3, cache_ttl_sec: float = 300.0) -> str | None:
+def _read_title_cache(data_dir: Path) -> dict[str, Any]:
+    if not _safe_root(data_dir):
+        return {}
+    path = Path(data_dir).expanduser() / TITLE_CACHE_FILENAME
+    try:
+        with _THREAD_LOCK:
+            if _is_link(path):
+                return {}
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _TITLE_CACHE_LIMIT:
+                return {}
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(path, flags), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if _is_link(path) or not os.path.samestat(info, opened) or not stat.S_ISREG(opened.st_mode):
+                    return {}
+                raw = stream.read(_TITLE_CACHE_LIMIT + 1)
+        value = json.loads(raw.decode("utf-8")) if len(raw) <= _TITLE_CACHE_LIMIT else None
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _cached_title(conversation_id: str, entry: Any) -> str | None:
+    title = clean_scope_title(entry.get("title")) if isinstance(entry, dict) else None
+    if title and title != conversation_id and not _UUID_RE.fullmatch(title):
+        return title
+    return None
+
+
+def read_cached_titles(data_dir: Path) -> dict[str, str]:
+    """Safely read native conversation titles, including stale entries for offline display."""
+    return {
+        cid: title for cid, entry in _read_title_cache(data_dir).items()
+        if cid.strip() and (title := _cached_title(cid, entry))
+    }
+
+
+def _cache_timestamp(entry: Any) -> float:
+    try:
+        return float(entry.get("updated_at", 0)) if isinstance(entry, dict) else 0.0
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def lookup_conversation_title(data_dir: Path, conversation_id: str, *, env: Mapping[str, str] | None = None, timeout: float = 0.3, cache_ttl_sec: float = 60.0) -> str | None:
     """Resolve a real title from the loopback ConversationService, with a short safe cache."""
     if not conversation_id or not _safe_root(data_dir):
         return None
-    cache_path = Path(data_dir) / TITLE_CACHE_FILENAME
+    cache_path = Path(data_dir).expanduser() / TITLE_CACHE_FILENAME
     now = time.time()
-    try:
-        with _THREAD_LOCK:
-            if not _is_link(cache_path) and cache_path.is_file():
-                cached = json.loads(cache_path.read_text(encoding="utf-8"))
-                entry = cached.get(conversation_id) if isinstance(cached, dict) else None
-                if isinstance(entry, dict) and now - float(entry.get("updated_at", 0)) <= cache_ttl_sec:
-                    title = clean_scope_title(entry.get("title"))
-                    if title:
-                        return title
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        pass
+    entry = _read_title_cache(data_dir).get(conversation_id)
+    if now - _cache_timestamp(entry) <= cache_ttl_sec and (title := _cached_title(conversation_id, entry)):
+        return title
     environment = os.environ if env is None else env
     address = _loopback_address(str(environment.get("ANTIGRAVITY_LS_ADDRESS", "")))
     token = str(environment.get("ANTIGRAVITY_CSRF_TOKEN", ""))
@@ -234,29 +271,25 @@ def lookup_conversation_title(data_dir: Path, conversation_id: str, *, env: Mapp
         req = urllib.request.Request(
             f"http://{address}/product.v1.ConversationService/GetConversation",
             data=json.dumps({"conversationId": conversation_id}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-Codeium-Csrf-Token": token},
+            headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1", "x-antigravity-csrf-token": token},
             method="POST",
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=max(0.001, float(timeout))) as response:
             title = _title_from_response(json.loads(response.read(262144).decode("utf-8")))
-        if not title:
-            return None
-        with _scope_lock(Path(data_dir)):
-            records: dict[str, Any] = {}
-            try:
-                if not _is_link(cache_path) and cache_path.is_file():
-                    loaded = json.loads(cache_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        records = loaded
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                records = {}
-            records[conversation_id] = {"title": title, "updated_at": now}
-            records = dict(sorted(records.items(), key=lambda item: float(item[1].get("updated_at", 0)) if isinstance(item[1], dict) else 0, reverse=True)[:64])
-            _atomic_json(cache_path, records)
-        return title
-    except Exception:
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
+    if not title:
+        return None
+    try:
+        with _scope_lock(Path(data_dir)):
+            records = _read_title_cache(data_dir)
+            records[conversation_id] = {"title": title, "updated_at": now}
+            records = dict(sorted(records.items(), key=lambda item: _cache_timestamp(item[1]), reverse=True)[:64])
+            _atomic_json(cache_path, records)
+    except (OSError, ValueError):
+        pass  # A valid service response still wins if the cache can't be updated.
+    return title
 
 
 def record_active_scope(data_dir: Path, conversation_id: str | None, conversation_title: str | None = None, *, resolve_remote_title: bool = False, env: Mapping[str, str] | None = None, fallback_workspace: str | None = None) -> dict[str, Any] | None:
@@ -270,9 +303,7 @@ def record_active_scope(data_dir: Path, conversation_id: str | None, conversatio
         path = Path(data_dir) / ACTIVE_SCOPE_FILENAME
         title = clean_scope_title(conversation_title)
         workspace = clean_scope_title(fallback_workspace)
-        remote_title: str | None = None
-        if resolve_remote_title and (not title or is_raw_session_id_title(title, cid) or (workspace and title == workspace)):
-            remote_title = lookup_conversation_title(Path(data_dir), cid, env=env)
+        remote_title = lookup_conversation_title(Path(data_dir), cid, env=env) if resolve_remote_title else None
         with _scope_lock(Path(data_dir)):
             old: dict[str, Any] = {}
             try:
@@ -282,12 +313,7 @@ def record_active_scope(data_dir: Path, conversation_id: str | None, conversatio
                         old = loaded
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 old = {}
-            old_title = clean_scope_title(old.get("conversation_title")) if old.get("conversation_id") == cid else None
-            resolved_title = remote_title or title
-            if old_title and (not resolved_title or (is_raw_session_id_title(resolved_title, cid) and not is_raw_session_id_title(old_title, cid))):
-                resolved_title = old_title
-            if not resolved_title and workspace:
-                resolved_title = workspace
+            resolved_title = remote_title or read_cached_titles(data_dir).get(cid) or title or workspace
             old_seq = old.get("seq")
             next_seq = (old_seq + 1) if type(old_seq) is int and old_seq >= 0 else 1
             result = {

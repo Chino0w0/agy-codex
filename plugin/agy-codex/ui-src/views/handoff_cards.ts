@@ -90,20 +90,64 @@ export function buildMainAgentCopyPrompt(
   return `请协助处理子 Agent 任务「${title}」（run_id=${run.run_id}，${reasonParts.join("，")}）。请结合运行日志、最近报错和当前改动定位根因并决定续跑或接管。`;
 }
 
-function renderDiffLines(diff: string): string {
-  return diff
-    .split(/\r?\n/)
-    .map((line) => {
-      const cls = line.startsWith("+") && !line.startsWith("+++")
-        ? "is-add"
-        : line.startsWith("-") && !line.startsWith("---")
-          ? "is-delete"
-          : line.startsWith("@@")
-            ? "is-hunk"
-            : "";
-      return `<span class="diff-line ${cls}">${escapeHtml(line)}</span>`;
-    })
-    .join("\n");
+export interface UnifiedDiffStats {
+  added: number;
+  deleted: number;
+  files: number;
+}
+
+function diffLines(diff: string): Array<{ line: string; kind: string }> {
+  const lines = diff.split(/\r?\n/);
+  if (lines[lines.length - 1] === "") lines.pop();
+  let oldRemaining = 0;
+  let newRemaining = 0;
+  return lines.map((line) => {
+    if (line.startsWith("diff --git ")) {
+      oldRemaining = newRemaining = 0;
+      return { line, kind: "file" };
+    }
+    if (line.startsWith("@@")) {
+      const range = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+      oldRemaining = range ? Number(range[1] ?? 1) : 0;
+      newRemaining = range ? Number(range[2] ?? 1) : 0;
+      return { line, kind: "hunk" };
+    }
+    // Header-like source lines can be real changes within a hunk.
+    const inHunk = oldRemaining > 0 || newRemaining > 0;
+    if (line.startsWith("+") && (inHunk || !/^\+\+\+(?:\s|$)/.test(line))) {
+      newRemaining--;
+      return { line, kind: "add" };
+    }
+    if (line.startsWith("-") && (inHunk || !/^---(?:\s|$)/.test(line))) {
+      oldRemaining--;
+      return { line, kind: "delete" };
+    }
+    if (line.startsWith(" ")) {
+      oldRemaining--;
+      newRemaining--;
+    }
+    return { line, kind: "" };
+  });
+}
+
+export function countUnifiedDiffLines(diffText: string): UnifiedDiffStats {
+  const stats = { added: 0, deleted: 0, files: 0 };
+  for (const { kind } of diffLines(diffText)) {
+    if (kind === "add") stats.added++;
+    else if (kind === "delete") stats.deleted++;
+    else if (kind === "file") stats.files++;
+  }
+  return stats;
+}
+
+export function hasDiffPatch(run: RunSnapshot): boolean {
+  return /(?:^|[:/])artifacts\/diff\.patch$/.test(run.reverse_handoff?.artifact_ref ?? "");
+}
+
+export function renderDiffLines(diff: string): string {
+  return diffLines(diff)
+    .map(({ line, kind }) => `<span class="diff-line${kind ? ` is-${kind}` : ""}">${escapeHtml(line)}</span>`)
+    .join("");
 }
 
 export function renderDiffPreviewPanel(
@@ -111,7 +155,7 @@ export function renderDiffPreviewPanel(
   state: DiffPreviewState,
 ): string {
   if (run.status === "running") return "";
-  const hasDiffArtifact = Boolean(run.reverse_handoff?.artifact_ref);
+  const hasDiffArtifact = hasDiffPatch(run);
   const hasWorktree = Boolean(run.worktree?.branch);
   if (!hasDiffArtifact && !hasWorktree) return "";
 
@@ -128,7 +172,7 @@ export function renderDiffPreviewPanel(
     if (!payload.available || !payload.diff.trim()) {
       bodyHtml = `<div class="trace-muted">当前任务未生成独立 Diff 补丁。</div>`;
     } else {
-      bodyHtml = `<pre class="diff-preview-pre">${renderDiffLines(payload.diff)}${payload.truncated ? "\n[Diff 已截断]" : ""}</pre>`;
+      bodyHtml = `<pre class="diff-preview-pre">${renderDiffLines(payload.diff)}${payload.truncated ? '<span class="diff-line">[Diff 已截断]</span>' : ""}</pre>`;
     }
   }
 

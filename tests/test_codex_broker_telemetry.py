@@ -263,7 +263,9 @@ class CodexBrokerTelemetryTests(unittest.TestCase):
                 after = broker.get_run("20261206-000001-abcdef")
                 self.assertEqual(after["completed_commands"], 1)
                 self.assertEqual(after["live_phase"], "thinking")
-                self.assertEqual(len(after["telemetry"]["activity_events"]), 2)
+                self.assertEqual([ev["kind"] for ev in after["telemetry"]["activity_events"]], ["steer", "command", "command"])
+                self.assertEqual(after["telemetry"]["activity_events"][0]["actor"], "user")
+                self.assertEqual(after["telemetry"]["activity_events"][0]["disposition"], "accepted")
                 self.assertEqual(after["telemetry"]["thread/tokenUsage/updated"]["tokenUsage"]["last"]["input_tokens"], 2500)
 
                 # Recovery keeps can_steer_live independent of persist_effective

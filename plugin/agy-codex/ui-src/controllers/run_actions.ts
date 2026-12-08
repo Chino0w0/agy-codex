@@ -339,7 +339,7 @@ export function createRunActionsController(ctx: RunActionsContext) {
     const form = scope.querySelector<HTMLFormElement>("[data-steer-form]");
     const runId = form?.dataset.steerForm;
     const run = runId ? ctx.findActionRun(runId) : undefined;
-    if (!form || !run) return;
+    if (!form || !runId || !run) return;
     const key = runThreadId(run);
     const prompt = form.querySelector<HTMLInputElement>("[data-steer-input]");
     if (!prompt) return;
@@ -352,7 +352,8 @@ export function createRunActionsController(ctx: RunActionsContext) {
       const draft = ctx.followupDrafts.get(key) ?? { prompt: prompt.value, images: [] };
       const next = { ...draft, prompt: prompt.value };
       ctx.followupDrafts.set(key, next);
-      void submitSteer(run, next);
+      const latest = ctx.findActionRun(runId) ?? run;
+      void submitSteer(latest, next);
     });
   }
 
@@ -360,7 +361,7 @@ export function createRunActionsController(ctx: RunActionsContext) {
     const form = scope.querySelector<HTMLFormElement>("[data-followup-form]");
     const runId = form?.dataset.followupForm;
     const run = runId ? ctx.findActionRun(runId) : undefined;
-    if (!form || !run) return;
+    if (!form || !runId || !run) return;
     const key = runThreadId(run);
     const saveDraft = (update: Partial<FollowupDraft>) => {
       const draft = ctx.followupDrafts.get(key) ?? { prompt: "", images: [] };
@@ -372,7 +373,8 @@ export function createRunActionsController(ctx: RunActionsContext) {
     prompt.addEventListener("input", () => saveDraft({ prompt: prompt.value }));
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      void submitFollowup(run, saveDraft({ prompt: prompt.value }));
+      const latest = ctx.findActionRun(runId) ?? run;
+      void submitFollowup(latest, saveDraft({ prompt: prompt.value }));
     });
     const imageInput = form.querySelector<HTMLInputElement>("#followup-image-input");
     imageInput?.addEventListener("input", () => saveDraft({ imageInput: imageInput.value }));
@@ -387,7 +389,8 @@ export function createRunActionsController(ctx: RunActionsContext) {
         saveDraft({ images: addRunImage(ctx.followupDrafts.get(key)?.images ?? [], imageInput.value), imageInput: "" });
         ctx.transitionFeedback = null;
       } catch (err) {
-        ctx.transitionFeedback = { runId: run.run_id, error: ctx.errorText(err) };
+        const latest = ctx.findActionRun(runId) ?? run;
+        ctx.transitionFeedback = { runId: latest.run_id, error: ctx.errorText(err) };
       }
       ctx.render();
       document.getElementById("followup-image-input")?.focus();

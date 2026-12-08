@@ -1032,7 +1032,8 @@ class TestReleaseGateOfflineE2E(unittest.TestCase):
         # Zero Unicode middle dot (U+00B7) across all UI sources and built assets.
         ui_root = PLUGIN_ROOT / "ui-src"
         for ui_file in (
-            *ui_root.glob("*.ts"), *ui_root.glob("views/*.ts"), *ui_root.glob("*.html"),
+            *ui_root.glob("*.ts"), *ui_root.glob("views/*.ts"), *ui_root.glob("controllers/*.ts"),
+            *ui_root.glob("*.html"), ui_root / "styles.css",
             PLUGIN_ROOT / "assets" / "app.html", PLUGIN_ROOT / "assets" / "progress.html",
         ):
             self.assertNotIn("\u00b7", ui_file.read_text(encoding="utf-8"), f"Found U+00B7 in {ui_file}")
@@ -1129,6 +1130,15 @@ class TestReleaseGateOfflineE2E(unittest.TestCase):
             actor="agent",
         )
         self.assertTrue(steer_res["ok"])
+        steer_events = [
+            ev for ev in (client.call("get_run", run_id=rid1).get("telemetry") or {}).get("activity_events", [])
+            if ev.get("kind") == "steer"
+        ]
+        self.assertEqual(len(steer_events), 1)
+        self.assertEqual(steer_events[0]["disposition"], "accepted")
+        self.assertIn("Check edge case", steer_events[0]["text"])
+        self.assertNotIn("sk-live-secret-9876543210", steer_events[0]["text"])
+        self.assertNotIn("tok-leak-0001", steer_events[0]["text"])
         live1.client.request(
             "test/complete",
             {
@@ -1234,6 +1244,11 @@ class TestReleaseGateOfflineE2E(unittest.TestCase):
         def fake_popen(cmd, **kwargs):
             spawned.append(list(cmd))
             raise _HandoffTriggered("new broker spawned")
+
+        with mock.patch.object(runtime_broker.subprocess, "Popen", side_effect=fake_popen):
+            reused = runtime_broker.start_or_connect_broker(data_dir, expected_version="1.7.4", expected_commit="a" * 40)
+            reused.close()
+        self.assertEqual(len(spawned), 0, "Matching broker version/commit must not spawn a redundant subprocess")
 
         with mock.patch.object(runtime_broker.subprocess, "Popen", side_effect=fake_popen):
             with self.assertRaises(_HandoffTriggered):
@@ -1348,6 +1363,12 @@ class TestOptionalLiveModelSmoke(unittest.TestCase):
         diff_sc = diff_resp["result"]["structuredContent"]
         self.assertTrue(diff_sc["available"])
         self.assertIn("smoke_proof.txt", diff_sc["diff"])
+        self.assertIn("--- /dev/null", diff_sc["diff"])
+        self.assertIn("+LIVE_SMOKE_OK", diff_sc["diff"])
+        rh = run_summary.get("reverse_handoff") or {}
+        self.assertGreaterEqual(int(rh.get("added_lines") or 0), 1, rh)
+        self.assertGreaterEqual(int(rh.get("file_count") or 0), 1, rh)
+        self.assertTrue(str(rh.get("stats") or "").strip(), rh)
 
     def test_live_ephemeral_readonly_broker_steer_and_telemetry(self) -> None:
         model = os.environ.get("AGY_CODEX_LIVE_MODEL", "axon/deepseek-flash").strip() or "axon/deepseek-flash"

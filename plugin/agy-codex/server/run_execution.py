@@ -97,21 +97,30 @@ import mcp_schemas as _mcp_schemas
 globals().update({name: getattr(_run_state, name) for name in dir(_run_state) if (name.startswith("_") and not name.startswith("__")) or name in {"RunState"}})
 globals().update({name: getattr(_mcp_schemas, name) for name in dir(_mcp_schemas) if (name.startswith("_") and not name.startswith("__")) or name in {"TOOLS_DEF", "APP_URI", "PROGRESS_URI"}})
 
+_BROKER_ACTIVITY_KINDS = ("command", "file_change", "commentary", "steer", "question_answer")
+
+
 class RunExecutionMixin:
     """Single-responsibility methods mixed into ``mcp_server.RunManager``."""
 
     def _broker_client(self, *, start: bool = False) -> Any:
         with self._broker_guard:
-            if self.broker is None and self.storage_error is None:
+            if self.storage_error is None:
                 try:
-                    if start:
+                    if start and (self.broker is None or (
+                        isinstance(self.broker, runtime_broker.RuntimeBrokerClient)
+                        and not getattr(self, "_broker_version_verified", False)
+                    )):
                         self.broker = runtime_broker.start_or_connect_broker(self.data_dir, enable_ui=self._ui_attached)
-                    elif (self.data_dir / "runtime-broker.json").is_file():
+                        self._broker_version_verified = True
+                    elif self.broker is None and (self.data_dir / "runtime-broker.json").is_file():
                         self.broker = runtime_broker.RuntimeBrokerClient(self.data_dir)
+                        self._broker_version_verified = False
                         if self._ui_attached:
                             self.broker.attach_ui()
                 except _BROKER_ERRORS:
                     self.broker = None
+                    self._broker_version_verified = False
             return self.broker
 
     def broker_version_mismatch_info(self) -> dict[str, Any] | None:
@@ -136,6 +145,7 @@ class RunExecutionMixin:
                     with self._broker_guard:
                         if self.broker is client:
                             self.broker = None
+                            self._broker_version_verified = False
         return {"reason_code": "transport_lost"}
 
     def attach_ui(self) -> None:
@@ -318,7 +328,10 @@ class RunExecutionMixin:
                     active_turn_id=view.get("turn_id") if active else None, transport_state=view.get("transport"),
                     control_seq=view.get("control_seq", 0), pending_question=_pending_question(pending[0]) if pending else None,
                     can_steer_live=recovery.get("can_steer_live", False),
-                    live_diff_preview=_control_text((telemetry.get("turn/diff/updated") or {}).get("diff"), 8192),
+                    live_diff_preview=(
+                        _control_text((telemetry.get("turn/diff/updated") or {}).get("diff"), 8192)
+                        or _control_text(data.get("live_diff_preview"), 8192)
+                    ),
                     live_plan_preview=[{"step": _control_text(x.get("step"), 256), "status": _control_text(x.get("status"), 32)}
                                        for x in (plan[:20] if isinstance(plan, list) else []) if isinstance(x, dict)])
         broker_commands = view.get("completed_commands")
@@ -396,7 +409,7 @@ class RunExecutionMixin:
     def _broker_activity_key(event):
         kind = event.get("kind")
         item_id = str(event.get("item_id") or "")
-        if kind == "commentary":
+        if kind in ("commentary", "steer", "question_answer"):
             detail = _control_text(_clean_error_text(event.get("text")), 120)
         else:
             detail = codex_broker_telemetry.normalize_item_status(event.get("status"), started=False)
@@ -437,6 +450,23 @@ class RunExecutionMixin:
                 ])
             elif kind == "commentary":
                 event["text"] = _control_text(_clean_error_text(raw.get("text")), 2000)
+            elif kind in ("steer", "question_answer"):
+                if raw.get("disposition", "accepted") != "accepted":
+                    continue
+                event.update(actor=_control_text(raw.get("actor"), 32), disposition="accepted",
+                             text=_control_text(runtime_broker._redact_control_activity_text(
+                                 _clean_error_text(raw.get("text"))), 2048))
+                attachments = raw.get("attachments")
+                if isinstance(attachments, Mapping):
+                    safe_attachments = {}
+                    images = attachments.get("images")
+                    if type(images) is int and images >= 0:
+                        safe_attachments["images"] = images
+                    labels = attachments.get("context_files")
+                    if isinstance(labels, list):
+                        safe_attachments["context_files"] = runtime_broker._control_attachment_labels(labels)
+                    if safe_attachments:
+                        event["attachments"] = safe_attachments
             else:
                 continue
             stamp = raw.get("ts")
@@ -444,8 +474,11 @@ class RunExecutionMixin:
                 # The broker buffer can slide between polls, so its list index is not an identity.
                 sig = json.dumps([stamp, event], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
                 event["item_id"] = "broker-live-" + hashlib.sha256(sig.encode("ascii")).hexdigest()[:24]
-            if type(stamp) in (int, float) and math.isfinite(stamp) and type(started_at) in (int, float):
-                event["ts"] = round(max(0, stamp - started_at), 2)
+            if type(stamp) in (int, float) and math.isfinite(stamp):
+                if type(started_at) in (int, float) and math.isfinite(started_at):
+                    event["ts"] = round(max(0, stamp - started_at), 2)
+                if kind in ("steer", "question_answer"):
+                    event["wall_ts"] = float(stamp)
             yield event
 
     def _append_event(self, state: RunState, event_payload: dict[str, Any]) -> None:
@@ -547,12 +580,14 @@ class RunExecutionMixin:
             return
         prev_sig = None
         seen_broker_events = {self._broker_activity_key(event) for event in state.events
-                              if event.get("kind") in ("command", "file_change", "commentary")}
+                              if event.get("kind") in _BROKER_ACTIVITY_KINDS}
         while not self._broker_stop.is_set():
             with state.lock:
                 restored = self._broker_merge(state.to_summary_dict(), view=view)
                 for field in ("status", "session_id", "result", "exit_code", "error", "finished_at", "reverse_handoff", "handoff_failure_reason", "diagnostic_output", "live_phase", "ephemeral_broker"):
                     setattr(state, field, restored.get(field))
+                if restored.get("live_diff_preview"):
+                    state.live_diff_preview = str(restored["live_diff_preview"])
                 if isinstance(restored.get("observed"), dict):
                     state.observed.update({k: restored["observed"].get(k) for k in ("model", "effort") if restored["observed"].get(k)})
                 if restored.get("context_window"):
