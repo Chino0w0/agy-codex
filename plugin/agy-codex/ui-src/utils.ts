@@ -99,6 +99,26 @@ export function escapeHtml(text: string): string {
     .replace(/'/g, "&#39;");
 }
 
+export function formatSessionLabel(
+  title?: string | null,
+  projectName?: string | null,
+  fallbackId?: string | null,
+): string {
+  const rawTitle = (title || "").trim();
+  const cleanTitle = rawTitle && rawTitle !== "default"
+    ? rawTitle
+    : (fallbackId && fallbackId !== "default" ? fallbackId.trim() : "默认会话");
+  const cleanProject = (projectName || "").trim();
+  const prefix = cleanProject || "Conversation";
+  if (cleanProject && cleanTitle.toLowerCase() === cleanProject.toLowerCase()) {
+    return cleanTitle;
+  }
+  if (cleanTitle.toLowerCase().startsWith(`${prefix.toLowerCase()} / `)) {
+    return cleanTitle;
+  }
+  return `${prefix} / ${cleanTitle}`;
+}
+
 export function formatInlineMarkdown(text: string): string {
   const escaped = escapeHtml(text);
   return escaped

@@ -1184,6 +1184,7 @@ class McpServer:
                 summary.get("parent_session_id") or arguments.get("conversation_id"),
                 summary.get("parent_session_title") or arguments.get("conversation_title"),
                 resolve_remote_title=True,
+                fallback_workspace=self.manager._run_project_name(summary),
             )
             self._add_start_metadata(summary)
             brief = format_start_brief(summary)
@@ -1296,11 +1297,22 @@ class McpServer:
             total_unclosed = len(all_unclosed)
             global_active = sum(1 for r in all_unclosed if r.get("status") == "running")
             other_sessions = sum(self.manager._run_parent_session_id(r) != scope_sid for r in all_unclosed) if scope_sid else 0
+            session_meta = self._active_session_meta(
+                all_unclosed, scope_sid=scope_sid, scope_title=scope_title, cached_titles=cached_titles,
+            )
+            scope_project = None
+            if scope_sid:
+                matched_scope = next(
+                    (s for s in session_meta["active_sessions"] if s["session_id"] == scope_sid),
+                    None,
+                )
+                scope_project = (matched_scope or {}).get("project_name")
+                if not scope_project and scope_sid == session_meta["latest_session_id"]:
+                    scope_project = session_meta.get("latest_session_project")
             payload = {
                 **_runtime_version_meta(self.manager),
                 **self.manager.persistence_meta(chome, wb_cfg),
-                **self._active_session_meta(all_unclosed, scope_sid=scope_sid, scope_title=scope_title,
-                                            cached_titles=cached_titles),
+                **session_meta,
                 "view": "panel",
                 "tab": tab,
                 "runs": runs,
@@ -1310,6 +1322,7 @@ class McpServer:
                 "selected_run_id": selected,
                 "scope_session_id": scope_sid,
                 "scope_session_title": scope_title,
+                "scope_session_project": scope_project,
                 "scope_mode": "session" if scope_sid else "all",
                 "total_unclosed_runs": total_unclosed,
                 "other_sessions_runs": other_sessions,
@@ -1744,11 +1757,14 @@ class McpServer:
         cached_titles: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         latest_sid, latest_title = self.manager.read_active_scope()
+        scope_meta = self.manager.read_active_scope_meta()
+        latest_project = scope_meta["workspace"] if latest_sid and scope_meta["conversation_id"] == latest_sid else None
+        latest_seq = scope_meta["seq"] if latest_sid and scope_meta["conversation_id"] == latest_sid else None
         if cached_titles is None:
             cached_titles = self.manager._cached_scope_titles(self.manager.data_dir)
         sessions = self.manager.summarize_active_sessions(
             all_unclosed,
-            extra_sessions=((scope_sid, scope_title), (latest_sid, latest_title)),
+            extra_sessions=((scope_sid, scope_title, None), (latest_sid, latest_title, latest_project)),
             cached_titles=cached_titles,
         )
         if latest_sid:
@@ -1758,14 +1774,20 @@ class McpServer:
             if first_real is not None:
                 latest_sid = first_real["session_id"]
                 latest_title = first_real["title"]
-        elif not latest_title:
+                latest_project = first_real.get("project_name")
+        else:
             matched = next((s for s in sessions if s["session_id"] == latest_sid), None)
             if matched is not None:
-                latest_title = matched["title"]
+                if not latest_title:
+                    latest_title = matched["title"]
+                if not latest_project:
+                    latest_project = matched.get("project_name")
         return {
             "active_sessions": sessions,
             "latest_session_id": latest_sid,
             "latest_session_title": latest_title,
+            "latest_session_project": latest_project,
+            "latest_session_seq": latest_seq,
         }
 
     def _tool_ok(self, payload: dict[str, Any], *, text: str | None = None) -> dict[str, Any]:

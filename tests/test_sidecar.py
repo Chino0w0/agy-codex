@@ -111,10 +111,11 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertNotIn('data-steer-form=', terminal)
         for marker in (
             'data-steer-form=', 'data-followup-form=', '开下一轮（同线程）', '盘中插话', 'btn-danger-ghost',
-            'data-toggle-auto-follow', 'fleet-rail', 'attention-queue-bar', 'data-toggle-diff-preview',
-            'data-prefill-decision',
+            'trace-composer', 'trace-composer-toolbar', 'Conversation', 'fleet-rail', 'attention-queue-bar',
+            'data-toggle-diff-preview', 'data-prefill-decision',
         ):
             self.assertIn(marker, self.app)
+        self.assertNotIn('data-toggle-auto-follow', self.app)
         self.assertNotIn('cleanup_worktree', self.app)
 
     def test_steer_late_rejection_keeps_draft_and_requires_explicit_next_turn(self) -> None:

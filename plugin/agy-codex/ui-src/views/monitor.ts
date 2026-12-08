@@ -7,6 +7,7 @@ import {
   escapeHtml,
   formatDuration,
   formatNumber,
+  formatSessionLabel,
   getRunDisplayTitle,
   getRunRole,
   getRunShortTitle,
@@ -18,6 +19,7 @@ import { renderPersistenceBadge, renderTraceView, type TraceViewState } from "./
 export interface MonitorScopeInfo {
   sessionId: string | null;
   sessionTitle: string | null;
+  sessionProject?: string | null;
   mode: "session" | "all";
   otherSessionsRuns: number;
   totalUnclosedRuns: number;
@@ -37,10 +39,9 @@ export interface MonitorViewState {
   activeDetailTab?: "activity" | "prompt" | "diff" | "control";
   scopeSwitching?: boolean;
   scopeOptionsHtml?: string;
-  followButtonHtml?: string;
 }
 
-function shortScopeTitle(title: string, maxLen = 22): string {
+function shortScopeTitle(title: string, maxLen = 34): string {
   const clean = title.trim();
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
 }
@@ -55,13 +56,21 @@ export function renderScopeSelectOptions(scope?: MonitorScopeInfo): string {
   const hasSelected = Boolean(selectedId && sessions.some((s) => s.session_id === selectedId));
   const items: ActiveSessionSummary[] = hasSelected || !selectedId
     ? sessions
-    : [{ session_id: selectedId, title: scope?.sessionTitle || selectedId, running_count: 0, total_count: 0, group_count: 0 }, ...sessions];
+    : [{
+      session_id: selectedId,
+      title: scope?.sessionTitle || selectedId,
+      project_name: scope?.sessionProject ?? null,
+      running_count: 0,
+      total_count: 0,
+      group_count: 0,
+    }, ...sessions];
   const sessionOptions = items
     .map((session) => {
       const counts = session.running_count > 0
         ? `${session.group_count} 线程, ${session.running_count} 运行中`
         : `${session.group_count} 线程`;
-      const label = `${shortScopeTitle(session.title || session.session_id)} (${counts})`;
+      const fullLabel = formatSessionLabel(session.title, session.project_name, session.session_id);
+      const label = `${shortScopeTitle(fullLabel)} (${counts})`;
       return `<option value="${escapeHtml(session.session_id)}"${selectedId === session.session_id ? " selected" : ""}>${escapeHtml(label)}</option>`;
     })
     .join("");
@@ -138,7 +147,7 @@ export function renderNarrowAgentSwitcher(
     ? `<span class="switcher-alert-dot${hasError ? " is-error" : ""}" role="img" aria-label="其他任务需要关注" title="其他任务需要关注"></span>`
     : "";
   const scopeLabel = scope?.mode === "session" && scope?.sessionId
-    ? `对话: ${shortScopeTitle(scope.sessionTitle || scope.sessionId, 16)}`
+    ? `对话: ${shortScopeTitle(formatSessionLabel(scope.sessionTitle, scope.sessionProject, scope.sessionId), 24)}`
     : "全部对话子 Agent";
   const canToggleScope = Boolean(scope?.sessionId || scope?.latestSessionId || (scope?.sessions.length ?? 0) > 0);
   const scopeActionBtn = canToggleScope
@@ -180,8 +189,11 @@ export function renderNarrowAgentSwitcher(
           const model = run.observed?.model || run.model || run.effective?.model || "默认模型";
           const effort = run.observed?.effort || run.effort || run.effective?.effort || "默认";
           const alert = group.runs.map(getRunAlert).sort((a, b) => Number(b?.badgeClass === "badge-err") - Number(a?.badgeClass === "badge-err")).find(Boolean);
+          const sessionMeta = showSessionTag
+            ? scope?.sessions.find((s) => s.session_id === (run.parent_session_id || "default"))
+            : undefined;
           const sessionPrefix = showSessionTag
-            ? `${shortScopeTitle(run.parent_session_title || run.parent_session_id || "默认会话", 14)} | `
+            ? `${shortScopeTitle(formatSessionLabel(run.parent_session_title || sessionMeta?.title, sessionMeta?.project_name, run.parent_session_id || "default"), 20)} | `
             : "";
           const meta = `${sessionPrefix}${model} | ${effort} | ${isRunning ? "已运行" : "用时"} ${formatDuration(run.duration_sec ?? run.elapsed_sec ?? 0)}`;
           return `<div class="switcher-option-row${selected ? " is-selected" : ""}" role="presentation">
@@ -248,7 +260,6 @@ export function renderMonitorOverview(
   scope?: MonitorScopeInfo,
   scopeSwitching = false,
   scopeOptionsHtml = "",
-  followButtonHtml = "",
   cliHint = "",
 ): string {
   const scopeAction = scope?.mode === "session" && (scope.otherSessionsRuns ?? 0) > 0
@@ -259,7 +270,7 @@ export function renderMonitorOverview(
   const sessionBar = `<div class="overview-session-bar${scopeSwitching ? " is-switching" : ""}">
     <label class="scope-bar-label" for="overview-scope-select">会话</label>
     <select id="overview-scope-select" data-scope-select class="scope-select overview-scope-select" aria-label="切换监控会话">${scopeOptionsHtml}</select>
-    ${scopeAction}${followButtonHtml}${scopeSwitching ? `<span class="overview-sync-pill">同步中…</span>` : ""}
+    ${scopeAction}${scopeSwitching ? `<span class="overview-sync-pill">同步中…</span>` : ""}
   </div>`;
   if (groups.length === 0) {
     const isolatedOther = Boolean(scope?.sessionId && scope.mode === "session" && scope.otherSessionsRuns > 0);
@@ -312,13 +323,13 @@ export function renderMonitorView(st: MonitorViewState): string {
     <button type="button" data-nav-tab="models" class="btn btn-sm">前往设置安装</button>
   </div>` : "";
   if (st.monitorView !== "detail") {
-    return renderMonitorOverview(st.groups, st.activeRunId, st.scope, st.scopeSwitching, st.scopeOptionsHtml, st.followButtonHtml, cliHint);
+    return renderMonitorOverview(st.groups, st.activeRunId, st.scope, st.scopeSwitching, st.scopeOptionsHtml, cliHint);
   }
   if (st.groups.length === 0) {
     const isolatedOther = Boolean(st.scope?.sessionId && st.scope.mode === "session" && st.scope.otherSessionsRuns > 0);
     const otherCount = st.scope?.otherSessionsRuns ?? 0;
     const scopeHeading = st.scope?.mode === "session" && st.scope.sessionId
-      ? (st.scope.sessionTitle || st.scope.sessionId)
+      ? formatSessionLabel(st.scope.sessionTitle, st.scope.sessionProject, st.scope.sessionId)
       : "等待主对话派发任务";
     return `${cliHint}<div role="tabpanel" class="monitor-tabpanel">
       <div class="trace-view is-standby">

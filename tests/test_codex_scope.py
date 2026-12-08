@@ -405,10 +405,26 @@ class TestCodexScope(unittest.TestCase):
                 self.assertEqual(cache[f"cid-{idx:02d}"]["title"], f"会话标题-cid-{idx:02d}")
 
             # Monotonic seq increments cleanly across sequential/concurrent record_active_scope writes.
-            r1 = codex_scope.record_active_scope(data, "conv-a", "A")
-            r2 = codex_scope.record_active_scope(data, "conv-b", "B")
+            r1 = codex_scope.record_active_scope(data, "conv-a", "A", fallback_workspace="agy-codex")
+            r2 = codex_scope.record_active_scope(data, "conv-a")
             self.assertEqual(r1["seq"], 1)
             self.assertEqual(r2["seq"], 2)
+            self.assertEqual(r2["workspace"], "agy-codex")
+            self.assertEqual(codex_scope.read_active_scope_meta(data), {
+                "conversation_id": "conv-a",
+                "conversation_title": "A",
+                "workspace": "agy-codex",
+                "seq": 2,
+            })
+            r3 = codex_scope.record_active_scope(data, "conv-b", "B")
+            self.assertEqual(r3["seq"], 3)
+            self.assertIsNone(r3["workspace"])
+            self.assertEqual(codex_scope.read_active_scope_meta(data), {
+                "conversation_id": "conv-b",
+                "conversation_title": "B",
+                "workspace": None,
+                "seq": 3,
+            })
 
 
 if __name__ == "__main__":

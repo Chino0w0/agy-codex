@@ -366,7 +366,8 @@ def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool
     if explicit := codex_scope._valid_conversation_id(parent_session_id):
         candidates.insert(0, explicit)
     cached_titles = codex_scope.sync_conversation_titles(data_dir, candidates, timeout=0.4)
-    sessions: dict[str, tuple[float, str]] = {}
+    scope_meta = codex_scope.read_active_scope_meta(data_dir)
+    sessions: dict[str, tuple[float, str, str | None]] = {}
     grouped: dict[str, list[dict[str, Any]]] = {}
     for run in runs:
         session = run["parent_session_id"]
@@ -375,9 +376,16 @@ def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool
         if cached_title := cached_titles.get(session):
             run["parent_session_title"] = cached_title
         title = run["parent_session_title"] or session
+        project_name = scope_meta["workspace"] if session == scope_meta["conversation_id"] else None
         started_at = run["started_at"] if run["started_at"] is not None else -math.inf
-        if session not in sessions or started_at > sessions[session][0]:
-            sessions[session] = (started_at, title)
+        if session not in sessions:
+            sessions[session] = (started_at, title, project_name)
+        else:
+            prev_ts, prev_title, prev_proj = sessions[session]
+            if started_at > prev_ts:
+                sessions[session] = (started_at, title, project_name or prev_proj)
+            elif not prev_proj and project_name:
+                sessions[session] = (prev_ts, prev_title, project_name)
         if include_closed or not run["closed"]:
             grouped.setdefault(run["thread_group_id"], []).append(run)
     groups = []
@@ -391,8 +399,14 @@ def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool
         })
     groups.sort(key=lambda group: (group["turns"][-1]["started_at"] or 0, group["thread_group_id"]), reverse=True)
     local = codex_updater.read_local_install_info(PLUGIN_ROOT)
+    session_list = []
+    for key, (_, title, proj) in sorted(sessions.items()):
+        entry: dict[str, Any] = {"id": key, "title": title}
+        if proj:
+            entry["project_name"] = proj
+        session_list.append(entry)
     payload = {
-        "groups": groups, "sessions": [{"id": key, "title": title} for key, (_, title) in sorted(sessions.items())],
+        "groups": groups, "sessions": session_list,
         "server_version": SERVER_VERSION, "server_commit": STARTUP_COMMIT,
         "disk_version": local.get("current_version"), "disk_commit": local.get("current_commit"),
     }
@@ -776,10 +790,11 @@ const groups=document.getElementById('groups'), notice=document.getElementById('
 const statusLabels={running:'运行中',queued:'排队中',done:'已完成',failed:'失败',error:'错误',cancelled:'已取消',timeout:'已超时',unknown:'未知'};
 const statusText=(status)=>Object.hasOwn(statusLabels,status)?statusLabels[status]:status;
 const el=(tag,text,klass)=>{const node=document.createElement(tag);node.textContent=text;if(klass)node.className=klass;return node;};
+const sessionLabel=(s)=>{const title=(s.title||s.id||'默认会话').trim();const proj=(s.project_name||'').trim();const prefix=proj||'Conversation';if(proj&&title.toLowerCase()===proj.toLowerCase())return title;if(title.toLowerCase().startsWith(`${prefix.toLowerCase()} / `))return title;return `${prefix} / ${title}`;};
 let generation=0;
 function render(data){
   if(!scope.value){
-    scope.replaceChildren(new Option('全部会话',''),...data.sessions.map(s=>new Option(s.title,s.id)));
+    scope.replaceChildren(new Option('全部会话',''),...data.sessions.map(s=>new Option(sessionLabel(s),s.id)));
   }
   const expanded=new Set(Array.from(groups.querySelectorAll('details[open]'),n=>n.dataset.group));
   const fragment=document.createDocumentFragment();

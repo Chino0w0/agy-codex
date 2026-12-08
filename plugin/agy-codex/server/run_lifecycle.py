@@ -431,16 +431,65 @@ class RunLifecycleMixin:
         )
         return {**recorded, "authoritative_title": authoritative_title} if recorded is not None else None
 
-    def read_active_scope(self) -> tuple[str | None, str | None]:
-        if self.storage_error is not None:
-            return None, None
+    def read_active_scope_meta(self) -> dict[str, Any]:
+        empty: dict[str, Any] = {
+            "conversation_id": None,
+            "conversation_title": None,
+            "workspace": None,
+            "seq": None,
+        }
+        if getattr(self, "storage_error", None) is not None:
+            return empty
         path = self.data_dir / codex_scope.ACTIVE_SCOPE_FILENAME
         try:
             if _data_path_is_link(self.data_dir) or _data_path_is_link(path):
-                return None, None
+                return empty
         except (OSError, ValueError):
-            return None, None
-        return codex_scope.read_active_scope(self.data_dir)
+            return empty
+        return codex_scope.read_active_scope_meta(self.data_dir)
+
+    def read_active_scope(self) -> tuple[str | None, str | None]:
+        meta = self.read_active_scope_meta()
+        return meta["conversation_id"], meta["conversation_title"]
+
+    @classmethod
+    def _project_name_from_path(cls, raw: Any, *, reject_worktree_dir: bool = False) -> str | None:
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        normalized = cleaned.replace("\\", "/").rstrip("/")
+        if not normalized:
+            return None
+        if reject_worktree_dir:
+            lowered = normalized.lower()
+            if "/plugin_data/agy-codex/worktrees/" in lowered or "/.agy-codex/worktrees/" in lowered:
+                return None
+        parts = [part for part in normalized.split("/") if part]
+        if not parts:
+            return None
+        leaf = parts[-1]
+        if leaf in {".", ".."} or leaf.endswith(":"):
+            return None
+        return cls._clean_scope_title(leaf)
+
+    @classmethod
+    def _run_project_name(cls, run: Mapping[str, Any]) -> str | None:
+        worktree = run.get("worktree")
+        if isinstance(worktree, Mapping):
+            if name := cls._project_name_from_path(worktree.get("base_repo")):
+                return name
+            git_common = worktree.get("git_common_dir")
+            if isinstance(git_common, str) and git_common.strip():
+                normalized = git_common.strip().replace("\\", "/").rstrip("/")
+                parts = [part for part in normalized.split("/") if part]
+                if parts and parts[-1].lower() == ".git":
+                    parts = parts[:-1]
+                if parts:
+                    if name := cls._project_name_from_path("/".join(parts)):
+                        return name
+        return cls._project_name_from_path(run.get("cwd"), reject_worktree_dir=True)
 
     @classmethod
     def summarize_attention_runs(cls, all_unclosed: list[dict[str, Any]], *, limit: int = 12) -> list[dict[str, Any]]:
@@ -483,6 +532,7 @@ class RunLifecycleMixin:
                     "thread_group_id": clean(run.get("thread_group_id") or rid, 128),
                     "parent_session_id": clean(run.get("parent_session_id") or "default", 128),
                     "parent_session_title": clean(run.get("parent_session_title"), 140),
+                    "project_name": cls._run_project_name(run),
                     "title": clean(run.get("title") or rid, 140),
                     "role": clean(run.get("role"), 140),
                     "kind": kind,
@@ -570,13 +620,14 @@ class RunLifecycleMixin:
         cls,
         all_unclosed: list[dict[str, Any]],
         *,
-        extra_sessions: Iterable[tuple[str | None, str | None]] = (),
+        extra_sessions: Iterable[tuple[Any, ...]] = (),
         cached_titles: Mapping[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         buckets: dict[str, dict[str, Any]] = {}
         for run in all_unclosed:
             sid = cls._run_parent_session_id(run)
             title = cls._clean_scope_title(run.get("parent_session_title"))
+            project_name = cls._run_project_name(run)
             gid = str(run.get("thread_group_id") or run.get("run_id") or "")
             ts = max(
                 float(v) for v in (run.get("updated_at"), run.get("started_at"))
@@ -587,6 +638,8 @@ class RunLifecycleMixin:
                 entry = {
                     "session_id": sid,
                     "title": title or ("默认会话" if sid == "default" else sid),
+                    "project_name": project_name,
+                    "_project_ts": ts if project_name else -1.0,
                     "running_count": 0,
                     "total_count": 0,
                     "latest_ts": ts,
@@ -595,6 +648,9 @@ class RunLifecycleMixin:
                 buckets[sid] = entry
             if title and (entry["title"] in (sid, "默认会话") or ts >= entry["latest_ts"]):
                 entry["title"] = title
+            if project_name and (not entry["project_name"] or ts >= entry["_project_ts"]):
+                entry["project_name"] = project_name
+                entry["_project_ts"] = ts
             entry["total_count"] += 1
             if run.get("status") == "running":
                 entry["running_count"] += 1
@@ -602,22 +658,31 @@ class RunLifecycleMixin:
                 entry["_groups"].add(gid)
             if ts > entry["latest_ts"]:
                 entry["latest_ts"] = ts
-        for raw_sid, raw_title in extra_sessions:
+        for extra in extra_sessions:
+            raw_sid = extra[0] if len(extra) > 0 else None
+            raw_title = extra[1] if len(extra) > 1 else None
+            raw_project = extra[2] if len(extra) > 2 else None
             extra_sid = codex_catalog._clean_optional_str(raw_sid)
             if not extra_sid or extra_sid == "default":
                 continue
             extra_title = cls._clean_scope_title(raw_title)
+            extra_project = cls._clean_scope_title(raw_project)
             if extra_sid not in buckets:
                 buckets[extra_sid] = {
                     "session_id": extra_sid,
                     "title": extra_title or extra_sid,
+                    "project_name": extra_project,
+                    "_project_ts": 0.0 if extra_project else -1.0,
                     "running_count": 0,
                     "total_count": 0,
                     "latest_ts": 0.0,
                     "_groups": set(),
                 }
-            elif extra_title and buckets[extra_sid]["title"] == extra_sid:
-                buckets[extra_sid]["title"] = extra_title
+            else:
+                if extra_title and buckets[extra_sid]["title"] == extra_sid:
+                    buckets[extra_sid]["title"] = extra_title
+                if extra_project and not buckets[extra_sid]["project_name"]:
+                    buckets[extra_sid]["project_name"] = extra_project
         if cached_titles:
             for sid, entry in buckets.items():
                 if title := cls._clean_scope_title(cached_titles.get(sid)):
@@ -631,6 +696,7 @@ class RunLifecycleMixin:
             {
                 "session_id": item["session_id"],
                 "title": item["title"],
+                "project_name": item["project_name"],
                 "running_count": item["running_count"],
                 "total_count": item["total_count"],
                 "group_count": len(item["_groups"]) or item["total_count"],
@@ -2403,6 +2469,7 @@ class RunLifecycleMixin:
             items = [r for r in items if r.get("status") in _ISSUE_STATUSES]
 
         cached_titles = self._cached_scope_titles(self.data_dir)
+        scope_meta = self.read_active_scope_meta()
         q = query.strip().lower()
         if q:
             items = [
@@ -2418,6 +2485,7 @@ class RunLifecycleMixin:
                 or q in str(r.get("parent_session_id") or "").lower()
                 or q in str(r.get("parent_session_title") or "").lower()
                 or q in str(cached_titles.get(self._run_parent_session_id(r)) or "").lower()
+                or q in str(self._run_project_name(r) or "").lower()
                 or q in str(r.get("error") or "").lower()
                 or q in str(r.get("cwd") or "").lower()
             ]
@@ -2430,15 +2498,18 @@ class RunLifecycleMixin:
         for r in sliced:
             pid = self._run_parent_session_id(r)
             ptitle = str(r.get("parent_session_title") or pid)
-            cwd_str = str(r.get("cwd") or "")
+            proj = self._run_project_name(r)
+            if not proj and pid == scope_meta["conversation_id"]:
+                proj = scope_meta["workspace"]
             grp = grouped.get(pid)
             if grp is None:
                 grp = {
                     "session_id": pid,
                     "title": ptitle,
+                    "project_name": proj,
                     "parent_session_id": pid,
                     "parent_session_title": ptitle,
-                    "workspace": Path(cwd_str).name if cwd_str else ptitle,
+                    "workspace": proj or "",
                     "updated_at": float(r.get("started_at") or 0),
                     "latest_started_at": float(r.get("started_at") or 0),
                     "run_count": 0,
@@ -2465,12 +2536,18 @@ class RunLifecycleMixin:
                 grp["issue_count"] += 1
             grp["total_tokens"] += int(r.get("tokens_used") or 0)
             ts = float(r.get("started_at") or 0)
+            if proj and not grp["project_name"]:
+                grp["project_name"] = proj
+                grp["workspace"] = proj
             if ts > grp["latest_started_at"]:
                 grp["latest_started_at"] = ts
                 grp["updated_at"] = ts
                 if ptitle:
                     grp["parent_session_title"] = ptitle
                     grp["title"] = ptitle
+                if proj:
+                    grp["project_name"] = proj
+                    grp["workspace"] = proj
 
         sessions = sorted(grouped.values(), key=lambda g: g["latest_started_at"], reverse=True)
         for sess in sessions:

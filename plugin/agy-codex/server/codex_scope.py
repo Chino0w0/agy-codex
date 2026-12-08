@@ -419,12 +419,15 @@ def record_active_scope(data_dir: Path, conversation_id: str | None, conversatio
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 old = {}
             old_title = clean_scope_title(old.get("conversation_title")) if old.get("conversation_id") == cid else None
+            old_workspace = clean_scope_title(old.get("workspace")) if old.get("conversation_id") == cid else None
+            resolved_workspace = workspace or old_workspace
             resolved_title = remote_title or read_cached_titles(data_dir).get(cid) or title or old_title or workspace
             old_seq = old.get("seq")
             next_seq = (old_seq + 1) if type(old_seq) is int and old_seq >= 0 else 1
             result = {
                 "conversation_id": cid,
                 "conversation_title": resolved_title,
+                "workspace": resolved_workspace,
                 "updated_at": time.time(),
                 "seq": next_seq,
             }
@@ -434,18 +437,38 @@ def record_active_scope(data_dir: Path, conversation_id: str | None, conversatio
         return None
 
 
-def read_active_scope(data_dir: Path) -> tuple[str | None, str | None]:
+def read_active_scope_meta(data_dir: Path) -> dict[str, Any]:
+    empty: dict[str, Any] = {
+        "conversation_id": None,
+        "conversation_title": None,
+        "workspace": None,
+        "seq": None,
+    }
     try:
         if not _safe_root(data_dir):
-            return None, None
+            return empty
         path = Path(data_dir) / ACTIVE_SCOPE_FILENAME
         with _THREAD_LOCK:
             if _is_link(path) or not path.is_file():
-                return None, None
+                return empty
             value = json.loads(path.read_text(encoding="utf-8"))
-        cid = str(value.get("conversation_id") or "").strip() if isinstance(value, dict) else ""
+        if not isinstance(value, dict):
+            return empty
+        cid = str(value.get("conversation_id") or "").strip()
         if not cid or cid.lower() == "default":
-            return None, None
-        return cid, clean_scope_title(value.get("conversation_title"))
+            return empty
+        raw_seq = value.get("seq")
+        seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else None
+        return {
+            "conversation_id": cid,
+            "conversation_title": clean_scope_title(value.get("conversation_title")),
+            "workspace": clean_scope_title(value.get("workspace")),
+            "seq": seq,
+        }
     except Exception:
-        return None, None
+        return empty
+
+
+def read_active_scope(data_dir: Path) -> tuple[str | None, str | None]:
+    meta = read_active_scope_meta(data_dir)
+    return meta["conversation_id"], meta["conversation_title"]

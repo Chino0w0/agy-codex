@@ -317,6 +317,7 @@ export type SendFollowupPayload =
 export interface HistorySessionGroup {
   session_id: string;
   title: string;
+  project_name?: string | null;
   workspace?: string;
   updated_at?: number | string | null;
   active_count: number;
@@ -361,6 +362,7 @@ export interface PrivatePersistence {
 export interface ActiveSessionSummary {
   session_id: string;
   title: string;
+  project_name?: string | null;
   running_count: number;
   total_count: number;
   group_count: number;
@@ -372,6 +374,7 @@ export interface AttentionRunItem {
   thread_group_id: string;
   parent_session_id: string;
   parent_session_title: string;
+  project_name?: string | null;
   title: string;
   role: string;
   kind: "question_pending" | "blocked" | "stalled" | "loop_warning" | "error" | "transport_lost";
@@ -396,10 +399,13 @@ export interface ListRunsPayload extends RuntimeVersion, PrivatePersistence {
   runs: RunSnapshot[];
   scope_session_id?: string | null;
   scope_session_title?: string | null;
+  scope_session_project?: string | null;
   scope_mode?: "session" | "all";
   active_sessions?: ActiveSessionSummary[];
   latest_session_id?: string | null;
   latest_session_title?: string | null;
+  latest_session_project?: string | null;
+  latest_session_seq?: number | null;
   total_unclosed_runs?: number;
   other_sessions_runs?: number;
   global_active_runs?: number;
@@ -421,6 +427,8 @@ export interface CloseRunPayload {
   active_sessions?: ActiveSessionSummary[];
   latest_session_id?: string | null;
   latest_session_title?: string | null;
+  latest_session_project?: string | null;
+  latest_session_seq?: number | null;
   total_unclosed_runs?: number;
   other_sessions_runs?: number;
   global_active_runs?: number;

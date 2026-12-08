@@ -158,6 +158,61 @@ class TestMcpLifecycleRegressions(unittest.TestCase):
         with mock.patch.object(mcp_server.codex_scope, "read_cached_titles", None, create=True):
             self.assertEqual(manager._cached_scope_titles(manager.data_dir), {})
 
+    def test_project_name_and_active_scope_seq_metadata(self) -> None:
+        wt_run = {
+            "run_id": "r-wt",
+            "parent_session_id": "conv-proj",
+            "parent_session_title": "插件测试专员",
+            "started_at": 20.0,
+            "cwd": r"C:\Users\Administrator\.gemini\antigravity\plugin_data\agy-codex\worktrees\wt-feature",
+            "worktree": {"base_repo": r"E:\Projects\02_AI_Apps\agy-codex"},
+            "pinned": False,
+        }
+        git_common_run = {
+            "run_id": "r-gc",
+            "parent_session_id": "conv-gc",
+            "parent_session_title": "仓库审查",
+            "started_at": 15.0,
+            "cwd": r"C:\Users\Administrator\.gemini\antigravity\plugin_data\agy-codex\worktrees\wt-only",
+            "worktree": {"git_common_dir": r"E:\Projects\02_AI_Apps\MemoryChat\.git"},
+            "pinned": False,
+        }
+        empty_run = {
+            "run_id": "r-none",
+            "parent_session_id": "conv-none",
+            "parent_session_title": "日常问答",
+            "started_at": 10.0,
+            "cwd": "",
+            "pinned": False,
+        }
+        self.assertEqual(mcp_server.RunManager._run_project_name(wt_run), "agy-codex")
+        self.assertEqual(mcp_server.RunManager._run_project_name(git_common_run), "MemoryChat")
+        self.assertIsNone(mcp_server.RunManager._run_project_name(empty_run))
+        self.assertIsNone(mcp_server.RunManager._run_project_name({
+            "cwd": r"C:\Users\Administrator\.gemini\antigravity\plugin_data\agy-codex\worktrees\wt-orphan",
+        }))
+        sessions = mcp_server.RunManager.summarize_active_sessions(
+            [wt_run, git_common_run, empty_run],
+            extra_sessions=(("conv-fresh", "空白主会话", "alpha-app"),),
+        )
+        by_id = {s["session_id"]: s for s in sessions}
+        self.assertEqual(by_id["conv-proj"]["project_name"], "agy-codex")
+        self.assertEqual(by_id["conv-gc"]["project_name"], "MemoryChat")
+        self.assertIsNone(by_id["conv-none"]["project_name"])
+        self.assertEqual(by_id["conv-fresh"]["project_name"], "alpha-app")
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as root:
+            data = Path(root)
+            mcp_server.codex_scope.record_active_scope(data, "conv-fresh", "空白主会话", fallback_workspace="alpha-app")
+            manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+            manager.data_dir = data
+            manager.storage_error = None
+            meta = mcp_server.McpServer(manager)._active_session_meta([wt_run, empty_run])
+            self.assertEqual(meta["latest_session_id"], "conv-fresh")
+            self.assertEqual(meta["latest_session_title"], "空白主会话")
+            self.assertEqual(meta["latest_session_project"], "alpha-app")
+            self.assertEqual(meta["latest_session_seq"], 1)
+
     def test_terminal_broker_merge_preserves_persisted_live_diff_preview(self) -> None:
         manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
         manager._runs = {}

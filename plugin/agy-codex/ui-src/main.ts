@@ -26,7 +26,7 @@ import type {
   WorkbenchConfig,
   WorkbenchPayload,
 } from "./types";
-import { buildThreadGroups, createClientRequestId, escapeHtml, formatDuration, getRunShortTitle, groupHead, groupRunning, MAX_RUN_IMAGES, renderCodexToggleButton, runThreadId } from "./utils";
+import { buildThreadGroups, createClientRequestId, escapeHtml, formatDuration, formatSessionLabel, getRunShortTitle, groupHead, groupRunning, MAX_RUN_IMAGES, renderCodexToggleButton, runThreadId } from "./utils";
 import { renderHistoryView, visibleHistorySessions, type HistoryFilter } from "./views/history";
 import { isBuiltinPreset, isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning, visibleCatalogModels } from "./views/models";
 import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, renderScopeSelectOptions } from "./views/monitor";
@@ -62,10 +62,13 @@ let otherSessionsRuns = 0;
 let activeSessions: ActiveSessionSummary[] = [];
 let latestSessionId: string | null = null;
 let latestSessionTitle: string | null = null;
+let latestSessionProject: string | null = null;
+let latestSessionSeq: number | null = null;
 let scopeSessionId: string | null = null;
 let scopeSessionTitle: string | null = null;
+let scopeSessionProject: string | null = null;
 let scopeMode: "session" | "all" = "all";
-let autoFollowScope = true;
+let manualScopeOverride = false;
 let panelScopeInitialized = false;
 let attentionRuns: AttentionRunItem[] = [];
 const diffPreviewByRunId = new Map<string, { loading: boolean; error: string | null; payload: DiffPreviewPayload | null; expanded: boolean }>();
@@ -275,7 +278,23 @@ function showToast(msg: string, actionLabel?: string, actionCb?: () => void): vo
 
 // 每次替换监控目标都使上一代请求失效，即使后来又切回同一任务。
 
+function resolveSessionMeta(sid: string | null): { title: string | null; project: string | null } {
+  if (!sid) return { title: null, project: null };
+  const matched = activeSessions.find((s) => s.session_id === sid);
+  const title = matched?.title
+    ?? (sid === latestSessionId ? latestSessionTitle : null)
+    ?? (sid === scopeSessionId ? scopeSessionTitle : null)
+    ?? null;
+  const project = matched?.project_name
+    ?? (sid === latestSessionId ? latestSessionProject : null)
+    ?? (sid === scopeSessionId ? scopeSessionProject : null)
+    ?? null;
+  return { title, project };
+}
+
 function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configReadSeq?: number): boolean {
+  const prevLatestId = latestSessionId;
+  const prevLatestSeq = latestSessionSeq;
   if (Array.isArray(data.active_sessions)) {
     activeSessions = data.active_sessions;
   }
@@ -286,6 +305,14 @@ function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configRea
   if ("latest_session_title" in data) {
     latestSessionTitle = typeof data.latest_session_title === "string" && data.latest_session_title.trim()
       ? data.latest_session_title.trim() : null;
+  }
+  if ("latest_session_project" in data) {
+    latestSessionProject = typeof data.latest_session_project === "string" && data.latest_session_project.trim()
+      ? data.latest_session_project.trim() : null;
+  }
+  if ("latest_session_seq" in data) {
+    latestSessionSeq = typeof data.latest_session_seq === "number" && Number.isFinite(data.latest_session_seq)
+      ? data.latest_session_seq : null;
   }
   if (typeof data.global_active_runs === "number") {
     globalActiveRuns = data.global_active_runs;
@@ -305,17 +332,29 @@ function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configRea
   if ("retention_hours" in data && typeof data.retention_hours === "number") {
     retentionHours = data.retention_hours;
   }
-  if (isSidecarSurface && autoFollowScope && latestSessionId && latestSessionId !== scopeSessionId) {
+  const hostScopeChanged = Boolean(
+    latestSessionId && (
+      latestSessionId !== prevLatestId
+      || (latestSessionSeq !== null && latestSessionSeq !== prevLatestSeq)
+    ),
+  );
+  if (hostScopeChanged) {
+    manualScopeOverride = false;
+  }
+  if (latestSessionId && !manualScopeOverride && (scopeMode !== "session" || scopeSessionId !== latestSessionId)) {
     scopeSessionId = latestSessionId;
-    scopeSessionTitle = latestSessionTitle ?? activeSessions.find((s) => s.session_id === latestSessionId)?.title ?? null;
+    const meta = resolveSessionMeta(latestSessionId);
+    scopeSessionTitle = meta.title;
+    scopeSessionProject = meta.project;
     scopeMode = "session";
     // Discard runs belonging to the previous scope before re-fetching for the newly active conversation.
     clearMonitorForScopeSwitch();
     return true;
   }
   if (scopeSessionId) {
-    const matched = activeSessions.find((s) => s.session_id === scopeSessionId);
-    if (matched?.title) scopeSessionTitle = matched.title;
+    const meta = resolveSessionMeta(scopeSessionId);
+    if (meta.title) scopeSessionTitle = meta.title;
+    scopeSessionProject = meta.project;
   }
   if (Array.isArray(data.attention_runs)) attentionRuns = data.attention_runs;
   if (Array.isArray(data.runs)) {
@@ -984,17 +1023,11 @@ function render(): void {
         ? `<button type="button" id="wide-scope-toggle" data-toggle-scope class="scope-pill-btn" title="切回仅看当前对话">仅本对话</button>`
         : "")
     : "";
-  const followBtn = isMonitor
-    ? (autoFollowScope
-      ? `<button type="button" class="follow-toggle-btn is-active" data-toggle-auto-follow title="自动跟随活跃 Antigravity 大会话；点击固定当前视图">跟随</button>`
-      : `<button type="button" class="follow-toggle-btn" data-toggle-auto-follow title="当前已手动固定视图；点击恢复自动跟随活跃大会话">已固定</button>`)
-    : "";
   const narrowScopeBarHtml = isMonitor && monitorView === "detail"
     ? `<div id="narrow-scope-bar" class="narrow-only-nav monitor-scope-bar">
         <label class="scope-bar-label" for="monitor-scope-select">会话</label>
         <select id="monitor-scope-select" data-scope-select class="scope-select" aria-label="按 Antigravity 大对话隔离子 Agent">${scopeSelectOptionsHtml}</select>
         ${narrowScopePillHtml}
-        ${followBtn}
       </div>`
     : "";
   const slotTooltip = scopeSessionId && scopeMode === "session"
@@ -1075,7 +1108,6 @@ function render(): void {
         <div class="wide-subagent-right">
           <select id="wide-scope-select" data-scope-select class="scope-select" aria-label="按 Antigravity 大对话隔离子 Agent">${scopeSelectOptionsHtml}</select>
           ${wideScopePillHtml}
-          ${followBtn}
         </div>
       </div>`
     : "";
@@ -1095,7 +1127,6 @@ function render(): void {
       activeDetailTab,
       scopeSwitching,
       scopeOptionsHtml: scopeSelectOptionsHtml,
-      followButtonHtml: followBtn,
     });
     bodyHtml = fleetHtml + bodyHtml;
   } else if (activeTab === "history") {
@@ -1424,39 +1455,24 @@ function bindInteractions(scope: ParentNode = document): void {
       if (!value || value === "__current__") return;
       if (value === "__all__") {
         scopeMode = "all";
-        autoFollowScope = false;
+        manualScopeOverride = true;
       } else {
         scopeSessionId = value;
-        scopeSessionTitle = activeSessions.find((s) => s.session_id === value)?.title ?? value;
+        const meta = resolveSessionMeta(value);
+        scopeSessionTitle = meta.title ?? value;
+        scopeSessionProject = meta.project;
         scopeMode = "session";
-        autoFollowScope = false;
+        manualScopeOverride = value !== latestSessionId;
       }
       clearMonitorForScopeSwitch();
       syncPollingTimers();
       render();
       void refreshMonitorRuns(true).then(() => {
         const label = scopeMode === "session"
-          ? `已固定至对话「${scopeSessionTitle || scopeSessionId}」(${getMonitorGroups().length} 个线程)，点「已固定」可恢复跟随`
-          : `已切换为显示全部并行对话 (${getMonitorGroups().length} 个线程)，点「已固定」可恢复跟随`;
+          ? `已切换至对话「${formatSessionLabel(scopeSessionTitle, scopeSessionProject, scopeSessionId)}」(${getMonitorGroups().length} 个线程)`
+          : `已切换为显示全部并行对话 (${getMonitorGroups().length} 个线程)`;
         showToast(label);
       }).catch((err) => showToast(`切换会话过滤失败: ${errorText(err)}`));
-    });
-  });
-
-  qAll<HTMLElement>("[data-toggle-auto-follow]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      autoFollowScope = !autoFollowScope;
-      if (autoFollowScope && latestSessionId) {
-        scopeSessionId = latestSessionId;
-        scopeSessionTitle = latestSessionTitle ?? activeSessions.find((s) => s.session_id === latestSessionId)?.title ?? latestSessionId;
-        scopeMode = "session";
-        clearMonitorForScopeSwitch();
-      }
-      syncPollingTimers();
-      render();
-      void refreshMonitorRuns(true).then(() => {
-        showToast(autoFollowScope ? "已开启自动跟随活跃 Antigravity 大会话" : "已固定当前会话视图");
-      });
     });
   });
 
@@ -1473,9 +1489,11 @@ function bindInteractions(scope: ParentNode = document): void {
       const sid = btn.getAttribute("data-jump-attention-session");
       if (sid && (scopeMode !== "session" || sid !== scopeSessionId)) {
         scopeSessionId = sid;
-        scopeSessionTitle = activeSessions.find((s) => s.session_id === sid)?.title ?? sid;
+        const meta = resolveSessionMeta(sid);
+        scopeSessionTitle = meta.title ?? sid;
+        scopeSessionProject = meta.project;
         scopeMode = "session";
-        autoFollowScope = false;
+        manualScopeOverride = sid !== latestSessionId;
         clearMonitorForScopeSwitch();
         syncPollingTimers();
         render();
@@ -1490,16 +1508,16 @@ function bindInteractions(scope: ParentNode = document): void {
     btn.addEventListener("click", () => {
       if (scopeMode === "session") {
         scopeMode = "all";
-        autoFollowScope = false;
+        manualScopeOverride = true;
       } else {
-        const targetSid = scopeSessionId || latestSessionId || activeSessions[0]?.session_id || null;
+        const targetSid = latestSessionId || scopeSessionId || activeSessions[0]?.session_id || null;
         if (!targetSid) return;
         scopeSessionId = targetSid;
-        scopeSessionTitle = activeSessions.find((s) => s.session_id === targetSid)?.title
-          ?? (targetSid === latestSessionId ? latestSessionTitle : null)
-          ?? targetSid;
+        const meta = resolveSessionMeta(targetSid);
+        scopeSessionTitle = meta.title ?? targetSid;
+        scopeSessionProject = meta.project;
         scopeMode = "session";
-        autoFollowScope = false;
+        manualScopeOverride = targetSid !== latestSessionId;
       }
       clearMonitorForScopeSwitch();
       syncPollingTimers();
@@ -2374,7 +2392,7 @@ function scheduleNextMonitorListRefresh(): void {
     panelRefreshTimer = null;
   }
   if (!canPollMonitorList() || listInFlight) return;
-  const delayMs = activeRunsCount > 0 || globalActiveRuns > 0 ? 2500 : (autoFollowScope && isSidecarSurface ? 3000 : 8000);
+  const delayMs = activeRunsCount > 0 || globalActiveRuns > 0 ? 2500 : (isSidecarSurface ? 3000 : 8000);
   panelRefreshTimer = window.setTimeout(() => {
     panelRefreshTimer = null;
     void refreshMonitorRuns();
@@ -2412,10 +2430,11 @@ function activeScopeParentSessionId(): string | undefined {
 }
 
 function getMonitorScopeInfo() {
-  const matched = scopeSessionId ? activeSessions.find((s) => s.session_id === scopeSessionId) : undefined;
+  const meta = resolveSessionMeta(scopeSessionId);
   return {
     sessionId: scopeSessionId,
-    sessionTitle: matched?.title || scopeSessionTitle || (scopeSessionId && scopeSessionId === latestSessionId ? latestSessionTitle : null),
+    sessionTitle: meta.title,
+    sessionProject: meta.project,
     mode: scopeMode,
     otherSessionsRuns,
     totalUnclosedRuns,
@@ -2436,8 +2455,8 @@ function computeMonitorSnapshotSig(): string {
     })
     .join(",");
   const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}:${g.pinned}:${g.total_tokens}:${g.total_duration_sec}`).join(",");
-  const sessSig = activeSessions.map((s) => `${s.session_id}:${s.group_count}:${s.running_count}:${s.title}`).join(",");
-  return `${runsSig}|att=${attentionRuns.map((item) => `${item.run_id}:${item.kind}:${item.updated_at ?? 0}`).join(",")}|g=${groupSig}|sess=${sessSig}|ls=${latestSessionId ?? ""}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
+  const sessSig = activeSessions.map((s) => `${s.session_id}:${s.group_count}:${s.running_count}:${s.project_name ?? ""}:${s.title}`).join(",");
+  return `${runsSig}|att=${attentionRuns.map((item) => `${item.run_id}:${item.kind}:${item.updated_at ?? 0}`).join(",")}|g=${groupSig}|sess=${sessSig}|ls=${latestSessionId ?? ""}:${latestSessionSeq ?? ""}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
 }
 
 function preserveControlCursor(data: RunSnapshot, previous: RunSnapshot | null): RunSnapshot {
@@ -2732,31 +2751,48 @@ function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
       ? sc.tab
       : "subagents";
   monitorRunMutationSeq++;
+  const prevLatestId = latestSessionId;
+  const prevLatestSeq = latestSessionSeq;
   activeSessions = Array.isArray(sc.active_sessions) ? (sc.active_sessions as ActiveSessionSummary[]) : [];
   latestSessionId = typeof sc.latest_session_id === "string" && sc.latest_session_id.trim()
     ? sc.latest_session_id.trim() : null;
   latestSessionTitle = typeof sc.latest_session_title === "string" && sc.latest_session_title.trim()
     ? sc.latest_session_title.trim() : null;
+  latestSessionProject = typeof sc.latest_session_project === "string" && sc.latest_session_project.trim()
+    ? sc.latest_session_project.trim() : null;
+  latestSessionSeq = typeof sc.latest_session_seq === "number" && Number.isFinite(sc.latest_session_seq)
+    ? sc.latest_session_seq : null;
   const rawRuns = Array.isArray(sc.runs) ? (sc.runs as RunSnapshot[]) : [];
   const incomingScopeId = typeof sc.scope_session_id === "string" && sc.scope_session_id.trim()
     ? sc.scope_session_id.trim() : null;
   const incomingScopeTitle = typeof sc.scope_session_title === "string" && sc.scope_session_title.trim()
     ? sc.scope_session_title.trim() : null;
+  const incomingScopeProject = typeof sc.scope_session_project === "string" && sc.scope_session_project.trim()
+    ? sc.scope_session_project.trim() : null;
   if (Array.isArray(sc.attention_runs)) {
     attentionRuns = sc.attention_runs as AttentionRunItem[];
   }
-  const preserveManualScope = panelScopeInitialized && !autoFollowScope;
+  const hostScopeChanged = Boolean(
+    latestSessionId && (
+      latestSessionId !== prevLatestId
+      || (latestSessionSeq !== null && latestSessionSeq !== prevLatestSeq)
+    ),
+  );
+  if (hostScopeChanged) {
+    manualScopeOverride = false;
+  }
+  const preserveManualScope = panelScopeInitialized && manualScopeOverride;
   if (!panelScopeInitialized) {
     monitorView = typeof sc.selected_run_id === "string" && Boolean(sc.selected_run_id) ? "detail" : "overview";
     activeDetailTab = "activity";
   }
   panelScopeInitialized = true;
-  const sidecarAutoScoped = Boolean(!preserveManualScope && isSidecarSurface && !incomingScopeId && latestSessionId);
+  const autoScoped = Boolean(!preserveManualScope && !incomingScopeId && latestSessionId);
   if (preserveManualScope) {
     if (scopeMode === "session" && scopeSessionId) {
-      scopeSessionTitle = activeSessions.find((s) => s.session_id === scopeSessionId)?.title
-        ?? (scopeSessionId === latestSessionId ? latestSessionTitle : null)
-        ?? scopeSessionTitle;
+      const meta = resolveSessionMeta(scopeSessionId);
+      scopeSessionTitle = meta.title ?? scopeSessionTitle;
+      scopeSessionProject = meta.project;
       panelRuns = rawRuns.filter((r) => String(r.parent_session_id || "") === scopeSessionId);
       monitorServerGroups = undefined;
     } else {
@@ -2766,33 +2802,38 @@ function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
     }
   } else if (incomingScopeId) {
     scopeSessionId = incomingScopeId;
-    scopeSessionTitle = incomingScopeTitle ?? activeSessions.find((s) => s.session_id === incomingScopeId)?.title ?? null;
+    const meta = resolveSessionMeta(incomingScopeId);
+    scopeSessionTitle = incomingScopeTitle ?? meta.title ?? null;
+    scopeSessionProject = incomingScopeProject ?? meta.project;
     scopeMode = sc.scope_mode !== "all" ? "session" : "all";
-    autoFollowScope = true;
+    manualScopeOverride = false;
     panelRuns = rawRuns;
     monitorServerGroups = Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined;
-  } else if (sidecarAutoScoped) {
+  } else if (autoScoped) {
     scopeSessionId = latestSessionId;
-    scopeSessionTitle = latestSessionTitle ?? activeSessions.find((s) => s.session_id === latestSessionId)?.title ?? null;
+    const meta = resolveSessionMeta(latestSessionId);
+    scopeSessionTitle = meta.title;
+    scopeSessionProject = meta.project;
     scopeMode = "session";
-    autoFollowScope = true;
+    manualScopeOverride = false;
     panelRuns = rawRuns.filter((r) => String(r.parent_session_id || "") === latestSessionId);
     monitorServerGroups = undefined;
   } else {
     scopeSessionId = null;
     scopeSessionTitle = null;
+    scopeSessionProject = null;
     scopeMode = "all";
-    autoFollowScope = true;
+    manualScopeOverride = false;
     panelRuns = rawRuns;
     monitorServerGroups = Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined;
   }
   const locallyFiltered = preserveManualScope && scopeMode === "session" && Boolean(scopeSessionId);
   totalUnclosedRuns = Number(sc.total_unclosed_runs ?? rawRuns.length);
-  activeRunsCount = sidecarAutoScoped || locallyFiltered
+  activeRunsCount = autoScoped || locallyFiltered
     ? panelRuns.filter((r) => r.status === "running").length
     : Number(sc.active_runs ?? panelRuns.filter((r) => r.status === "running").length);
   globalActiveRuns = Number(sc.global_active_runs ?? activeRunsCount);
-  otherSessionsRuns = sidecarAutoScoped || locallyFiltered
+  otherSessionsRuns = autoScoped || locallyFiltered
     ? Math.max(0, totalUnclosedRuns - panelRuns.length)
     : Number(sc.other_sessions_runs ?? 0);
   closed24hCount = Number(sc.closed_24h_count ?? closed24hCount);
@@ -2804,9 +2845,17 @@ function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
     preserveManualScope && activeRunId && panelRuns.some((r) => r.run_id === activeRunId)
       ? activeRunId
       : null;
-  const explicitSelectedId = typeof sc.selected_run_id === "string" && sc.selected_run_id ? sc.selected_run_id : null;
-  const targetId = preservedRunId ?? explicitSelectedId ?? (monitorView === "detail" ? getMonitorGroups()[0]?.head_run_id ?? null : null);
-  if (explicitSelectedId) monitorView = "detail";
+  const rawExplicitSelectedId = typeof sc.selected_run_id === "string" && sc.selected_run_id ? sc.selected_run_id : null;
+  const explicitSelectedId = rawExplicitSelectedId && (
+    !(autoScoped || locallyFiltered) || panelRuns.some((r) => r.run_id === rawExplicitSelectedId)
+  ) ? rawExplicitSelectedId : null;
+  const fallbackHeadId = getMonitorGroups()[0]?.head_run_id ?? null;
+  if (explicitSelectedId) {
+    monitorView = "detail";
+  } else if ((autoScoped || locallyFiltered) && !preservedRunId && !fallbackHeadId) {
+    monitorView = "overview";
+  }
+  const targetId = preservedRunId ?? explicitSelectedId ?? (monitorView === "detail" ? fallbackHeadId : null);
   resetMonitorSelection(targetId, panelRuns.find((r) => r.run_id === targetId) ?? null);
   if (activeTab === "history") {
     newArchiveBadge = false;
@@ -2828,7 +2877,7 @@ function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
       syncPollingTimers();
       render();
     }
-    if (sidecarAutoScoped || locallyFiltered) {
+    if (autoScoped || locallyFiltered) {
       void refreshMonitorRuns(true);
     }
   }
