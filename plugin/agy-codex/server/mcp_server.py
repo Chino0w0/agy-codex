@@ -960,6 +960,7 @@ class McpServer:
         scope_sid: str | None = None,
     ) -> dict[str, Any]:
         all_disk = self.manager.list_runs(limit=None, include_closed=True)
+        cached_titles = self.manager._apply_cached_session_titles(all_disk)
         all_unclosed = [r for r in all_disk if not r.get("closed")]
         all_unclosed.sort(key=lambda r: (0 if r.get("status") == "running" else 1,
                                          -float(r.get("started_at") or 0)))
@@ -977,6 +978,7 @@ class McpServer:
         return {
             "all_disk": all_disk,
             "all_unclosed": all_unclosed,
+            "cached_titles": cached_titles,
             "runs": runs,
             "closed_24h": sum(1 for r in all_disk if (r.get("closed") or r.get("closed_at"))),
         }
@@ -1279,6 +1281,9 @@ class McpServer:
             snapshot = self._scan_runs_snapshot(include_closed=False, scope_sid=scope_sid)
             all_unclosed = snapshot["all_unclosed"]
             runs = snapshot["runs"]
+            cached_titles = snapshot["cached_titles"]
+            if scope_sid:
+                scope_title = cached_titles.get(scope_sid) or scope_title
             if scope_sid and not scope_title and runs:
                 scope_title = codex_catalog._clean_optional_str(runs[0].get("parent_session_title"))
             runs = self.manager.redact_model_recovery(runs, reply_token=arguments.get("reply_token"))
@@ -1294,12 +1299,14 @@ class McpServer:
             payload = {
                 **_runtime_version_meta(self.manager),
                 **self.manager.persistence_meta(chome, wb_cfg),
-                **self._active_session_meta(all_unclosed, scope_sid=scope_sid, scope_title=scope_title),
+                **self._active_session_meta(all_unclosed, scope_sid=scope_sid, scope_title=scope_title,
+                                            cached_titles=cached_titles),
                 "view": "panel",
                 "tab": tab,
                 "runs": runs,
                 "attention_runs": self.manager.summarize_attention_runs(all_unclosed),
-                "groups": self.manager.group_summaries(runs, model_visible=True, reply_token=arguments.get("reply_token")),
+                "groups": self.manager.group_summaries(runs, model_visible=True, reply_token=arguments.get("reply_token"),
+                                                       cached_titles=cached_titles),
                 "selected_run_id": selected,
                 "scope_session_id": scope_sid,
                 "scope_session_title": scope_title,
@@ -1358,7 +1365,7 @@ class McpServer:
                 "active_runs": sum(1 for r in scoped_runs if r.get("status") == "running"),
                 "max_concurrent_runs": int((wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5)),
                 "runs": scoped_runs,
-                "groups": self.manager.group_summaries(scoped_runs),
+                "groups": self.manager.group_summaries(scoped_runs, cached_titles=snapshot["cached_titles"]),
             })
 
         if name == "check_for_updates":
@@ -1435,10 +1442,10 @@ class McpServer:
                 {
                     **_runtime_version_meta(self.manager),
                     **self.manager.persistence_meta(chome, wb_cfg),
-                    **self._active_session_meta(all_unclosed, scope_sid=scope_sid),
+                    **self._active_session_meta(all_unclosed, scope_sid=scope_sid, cached_titles=snapshot["cached_titles"]),
                     "runs": runs,
                     "attention_runs": self.manager.summarize_attention_runs(all_unclosed),
-                    "groups": self.manager.group_summaries(runs),
+                    "groups": self.manager.group_summaries(runs, cached_titles=snapshot["cached_titles"]),
                     "scope_session_id": scope_sid,
                     "total_unclosed_runs": total_unclosed,
                     "other_sessions_runs": other_sessions,
@@ -1483,8 +1490,9 @@ class McpServer:
                 else all_unclosed[:40]
             )
             res.update(
-                **self._active_session_meta(all_unclosed, scope_sid=scope_sid),
-                runs=runs, groups=self.manager.group_summaries(runs), scope_session_id=scope_sid,
+                **self._active_session_meta(all_unclosed, scope_sid=scope_sid, cached_titles=snapshot["cached_titles"]),
+                runs=runs, groups=self.manager.group_summaries(runs, cached_titles=snapshot["cached_titles"]),
+                scope_session_id=scope_sid,
                 other_sessions_runs=sum(self.manager._run_parent_session_id(r) != scope_sid for r in all_unclosed) if scope_sid else 0,
                 total_unclosed_runs=len(all_unclosed),
                 global_active_runs=sum(r.get("status") == "running" for r in all_unclosed),
@@ -1528,9 +1536,9 @@ class McpServer:
             )
             all_disk = snapshot["all_disk"]
             closed_24h = snapshot["closed_24h"]
-            res.update(self._active_session_meta(all_unclosed, scope_sid=scope_sid))
+            res.update(self._active_session_meta(all_unclosed, scope_sid=scope_sid, cached_titles=snapshot["cached_titles"]))
             res["runs"] = runs
-            res["groups"] = self.manager.group_summaries(runs)
+            res["groups"] = self.manager.group_summaries(runs, cached_titles=snapshot["cached_titles"])
             res["scope_session_id"] = scope_sid
             res["total_unclosed_runs"] = len(all_unclosed)
             res["other_sessions_runs"] = sum(self.manager._run_parent_session_id(r) != scope_sid for r in all_unclosed) if scope_sid else 0
@@ -1733,9 +1741,11 @@ class McpServer:
         *,
         scope_sid: str | None = None,
         scope_title: str | None = None,
+        cached_titles: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         latest_sid, latest_title = self.manager.read_active_scope()
-        cached_titles = self.manager._cached_scope_titles(self.manager.data_dir)
+        if cached_titles is None:
+            cached_titles = self.manager._cached_scope_titles(self.manager.data_dir)
         sessions = self.manager.summarize_active_sessions(
             all_unclosed,
             extra_sessions=((scope_sid, scope_title), (latest_sid, latest_title)),

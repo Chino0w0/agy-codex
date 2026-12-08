@@ -14,9 +14,11 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -27,6 +29,7 @@ SERVER = Path(__file__).resolve().parents[1] / "plugin" / "agy-codex" / "server"
 PORT_ENV = "ANTIGRAVITY_SIDECAR_WEB_PORT"
 TOKEN_ENV = "ANTIGRAVITY_SIDECAR_UI_TOKEN"
 TOKEN = "host-secret+x/y&z"
+LS_ENV = ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN")
 # Windows TerminateProcess 不派发 Python SIGTERM；以 stdin 触发真实 SIGINT 处理器。
 RUN_WITH_INTERRUPT = """
 import _thread, runpy, sys, threading
@@ -261,7 +264,7 @@ class TestSidecar(unittest.TestCase):
         self.ready = self.data / "sidecar-ready.json"
         self.codex_home = self.root / "codex-home"
         self.codex_home.mkdir()
-        self.env = {k: v for k, v in os.environ.items() if k not in {PORT_ENV, TOKEN_ENV, "AGY_CODEX_DATA_DIR"}}
+        self.env = {k: v for k, v in os.environ.items() if k not in {PORT_ENV, TOKEN_ENV, "AGY_CODEX_DATA_DIR", *LS_ENV}}
 
     def _request(self, method: str, path: str, headers: dict | None = None,
                  body: bytes | None = None) -> tuple[int, dict, bytes]:
@@ -390,6 +393,141 @@ class TestSidecar(unittest.TestCase):
         payload = json.loads(body)
         self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.8.0", "a" * 40))
         self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.9.0", "b" * 40))
+
+    def test_sidecar_alone_syncs_native_titles_for_snapshots_tools_and_mcp_starts(self) -> None:
+        if str(SERVER.parent) not in sys.path:
+            sys.path.insert(0, str(SERVER.parent))
+        import codex_scope
+        import mcp_server
+        import routing_hook
+
+        cid, archived, active_only = "native-conv", "archived-conv", "active-only-conv"
+        titles = {cid: "Native conversation", archived: "Archived conversation", active_only: "Active conversation"}
+        ls_calls = []
+
+        class ConversationService(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                method = self.path.removeprefix("/product.v1.ConversationService/")
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                ls_calls.append((method, body, self.headers.get("Connect-Protocol-Version"),
+                                 self.headers.get("x-antigravity-csrf-token")))
+                if method == "ListConversations":
+                    payload = {"conversations": [
+                        {"id": cid, "annotations": {"title": titles[cid]}, "state": {"summary": "Not the title"}},
+                    ]}
+                else:
+                    payload = {"conversation": {"annotations": {"title": titles.get(body.get("conversationId"))}}}
+                encoded = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        ls = HTTPServer(("127.0.0.1", 0), ConversationService)
+        self.addCleanup(ls.server_close)
+        threading.Thread(target=ls.serve_forever, daemon=True).start()
+        self.addCleanup(ls.shutdown)
+        self.env.update({LS_ENV[0]: f"http://127.0.0.1:{ls.server_port}", LS_ENV[1]: "fixture-ls-token"})
+
+        def run_hook(conversation_id):
+            with mock.patch.dict(os.environ):
+                for key in LS_ENV:
+                    os.environ.pop(key, None)
+                routing_hook.handle_pre_invocation({
+                    "conversationId": conversation_id, "conversationTitle": "Hook fallback",
+                }, self.data)
+
+        run_hook(cid)
+        cache_path = self.data / codex_scope.TITLE_CACHE_FILENAME
+        self.assertFalse(cache_path.exists())
+        self.assertEqual(codex_scope.read_active_scope(self.data), (cid, "Hook fallback"))
+        for run_id, session in (("old-native-run", cid), ("old-archived-run", archived)):
+            write_json(self.data / "runs" / run_id / "state.json", {
+                "run_id": run_id, "thread_group_id": run_id, "turn_index": 1, "status": "done",
+                "started_at": time.time(), "cwd": str(self.root),
+                "parent_session_id": session, "parent_session_title": "Old run title",
+            })
+
+        self._launch()
+        deadline = time.monotonic() + 5
+        while not cache_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(codex_scope.read_cached_titles(self.data), {cid: titles[cid]})
+
+        code, _, raw = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
+        self.assertEqual(code, 200, raw)
+        snapshot = json.loads(raw)
+        self.assertEqual({s["id"]: s["title"] for s in snapshot["sessions"]}, {sid: titles[sid] for sid in (cid, archived)})
+        self.assertEqual({r["parent_session_id"]: r["parent_session_title"]
+                          for g in snapshot["groups"] for r in g["turns"]}, {sid: titles[sid] for sid in (cid, archived)})
+
+        run_hook(active_only)  # Still uncached: the tool request must use the Sidecar's active-scope candidate.
+        headers = {"Authorization": "Bearer " + TOKEN, "Origin": f"http://127.0.0.1:{self.port}",
+                   "Content-Type": "application/json"}
+
+        def tool(name, **arguments):
+            raw = json.dumps({"name": name, "arguments": arguments}).encode()
+            code, _, body = self._request("POST", "/api/tool", headers, raw)
+            self.assertEqual(code, 200, body)
+            response = json.loads(body)
+            self.assertFalse(response.get("isError"), response)
+            return response["structuredContent"]
+
+        def check_projection(payload):
+            for key in ("runs", "groups"):
+                self.assertTrue(payload[key], key)
+                for item in payload[key]:
+                    self.assertEqual(item["parent_session_title"], titles[item["parent_session_id"]])
+            for group in payload["groups"]:
+                for run in group["runs"]:
+                    self.assertEqual(run["parent_session_title"], group["parent_session_title"])
+
+        listed = tool("list_runs")
+        check_projection(listed)
+        self.assertEqual({s["session_id"]: s["title"] for s in listed["active_sessions"]}, titles)
+        self.assertEqual(listed["latest_session_title"], titles[active_only])
+        panel = tool("open_codex_panel", run_id="old-native-run")
+        self.assertEqual(panel["scope_session_title"], titles[cid])
+        self.assertEqual({s["session_id"]: s["title"] for s in panel["active_sessions"]}, titles)
+        self.assertEqual(tool("get_run_events", run_id="old-native-run")["parent_session_title"], titles[cid])
+        history = tool("get_history")
+        check_projection(history)
+        self.assertEqual({s["session_id"]: s["title"] for s in history["sessions"]}, {sid: titles[sid] for sid in (cid, archived)})
+        for session in history["sessions"]:
+            check_projection(session)
+
+        def launch_stub(state, *_args):
+            state.launch_confirmed = True
+            state.status = "done"
+            state.done_event.set()
+            state.launch_event.set()
+
+        manager = mcp_server.RunManager(self.data, self.codex_home, enable_broker=False)
+        self.addCleanup(manager.shutdown)
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(mcp_server.codex_run, "find_codex_bin", return_value=sys.executable),
+              mock.patch.object(mcp_server.codex_run, "probe_cli_capabilities", return_value={
+                  "probed": True, "flags": {"sandbox", "ignore_user_config", "json", "ephemeral", "thread_source"},
+              }), mock.patch.object(manager, "_execute_worker", side_effect=launch_stub)):
+            for key in LS_ENV:
+                os.environ.pop(key, None)
+            started = mcp_server.McpServer(manager)._call_tool("start_codex_task", {
+                "cwd": str(self.root), "prompt": "Inspect the workspace", "conversation_id": cid,
+                "conversation_title": "MCP fallback", "mode": "read-only", "raw": True, "persist": False,
+            })["structuredContent"]
+        self.assertEqual(started["parent_session_title"], titles[cid])
+        self.assertEqual(manager.get_run_events(started["run_id"])["parent_session_title"], titles[cid])
+        self.assertEqual(codex_scope.read_active_scope(self.data), (cid, titles[cid]))
+        self.assertEqual(codex_scope.read_cached_titles(self.data), titles)
+        self.assertEqual(ls_calls, [
+            ("ListConversations", {"pageSize": 50, "includeArchived": False}, "1", "fixture-ls-token"),
+            ("GetConversation", {"conversationId": archived}, "1", "fixture-ls-token"),
+            ("GetConversation", {"conversationId": active_only}, "1", "fixture-ls-token"),
+        ])
 
     def test_authenticated_sidecar_can_pin_and_destroy_runs(self) -> None:
         run_dir = self.data / "runs" / "retained-run"

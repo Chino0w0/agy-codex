@@ -111,7 +111,8 @@ class TestCodexScope(unittest.TestCase):
                 ("cid", "Live title", "Agent title", "Live title"),
                 ("cid", None, "Agent title", "Cached title"),
                 ("not-cached", None, "Agent title", "Agent title"),
-                ("not-cached", None, None, "Workspace"),
+                ("not-cached", None, None, "Agent title"),
+                ("not-cached-fresh", None, None, "Workspace"),
             ]
             for cid, remote, title, expected in cases:
                 with self.subTest(cid=cid, remote=remote, title=title), mock.patch.object(
@@ -124,6 +125,123 @@ class TestCodexScope(unittest.TestCase):
                     self.assertEqual(result["conversation_title"], expected)
             cached_without_lookup = codex_scope.record_active_scope(data, "cid", "Agent title")
             self.assertEqual(cached_without_lookup["conversation_title"], "Cached title")
+
+    def test_record_scope_preserves_title_only_for_same_conversation(self) -> None:
+        with TemporaryDirectory(dir=Path.cwd()) as root:
+            data = Path(root)
+            codex_scope.record_active_scope(data, "cid", "Previous title")
+            result = codex_scope.record_active_scope(data, "cid")
+            self.assertEqual(result["conversation_title"], "Previous title")
+            self.assertEqual(result["seq"], 2)
+            self.assertEqual(codex_scope.read_active_scope(data), ("cid", "Previous title"))
+            result = codex_scope.record_active_scope(data, "other", fallback_workspace="Workspace")
+            self.assertEqual(result["conversation_title"], "Workspace")
+
+    def test_loopback_accepts_http_prefix_without_weakening_address_checks(self) -> None:
+        with mock.patch.object(codex_scope.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 8080))]):
+            for address, expected in (
+                ("hTtP://127.0.0.1:8080", "127.0.0.1:8080"),
+                ("http://localhost:8080", "127.0.0.1:8080"),
+                ("http://[::1]:8080", "[::1]:8080"),
+                ("https://127.0.0.1:80", None),
+                ("http://127.0.0.1:80/x", None),
+                ("http://user@127.0.0.1:80", None),
+                ("http://127.0.0.1:80?x", None),
+                ("http:// 127.0.0.1:80", None),
+                ("http://192.0.2.9:80", None),
+            ):
+                with self.subTest(address=address):
+                    self.assertEqual(codex_scope._loopback_address(address), expected)
+
+    def test_sync_lists_valid_titles_then_fetches_six_unique_stale_or_missing_ids(self) -> None:
+        uuid_title = "fbc6957c-7cb0-4fb2-a48a-91f6e7095112"
+        env = {"ANTIGRAVITY_LS_ADDRESS": "http://127.0.0.1:1234", "ANTIGRAVITY_CSRF_TOKEN": "token"}
+        calls = []
+
+        def open_request(req, *, timeout):
+            method = req.full_url.rsplit("/", 1)[-1]
+            body = json.loads(req.data)
+            self.assertEqual(req.get_method(), "POST")
+            self.assertEqual({key.lower(): value for key, value in req.header_items()}, {
+                "content-type": "application/json", "connect-protocol-version": "1", "x-antigravity-csrf-token": "token",
+            })
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 0.4)
+            calls.append((method, body))
+            if method == "ListConversations":
+                data = {"conversations": [
+                    {"id": "list", "annotations": {"title": "Native name"}, "state": {"summary": "Not selected"}},
+                    {"conversationId": "summary", "state": {"summary": "Summary fallback"}},
+                    {"id": "raw", "annotations": {"title": "raw"}},
+                    {"id": "uuid-title", "annotations": {"title": uuid_title}},
+                    {"id": "  ", "annotations": {"title": "Missing ID"}},
+                    None,
+                ]}
+            else:
+                data = {"conversation": {"annotations": {"title": "Fetched " + body["conversationId"]}}}
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+
+            def read(limit):
+                self.assertEqual(limit, (512 if method == "ListConversations" else 256) * 1024)
+                return json.dumps(data).encode()
+
+            response.read.side_effect = read
+            return response
+
+        with (TemporaryDirectory(dir=Path.cwd()) as root,
+              mock.patch.object(codex_scope.urllib.request, "build_opener") as build,
+              mock.patch.object(codex_scope.time, "time") as clock,
+              mock.patch.dict(codex_scope._LIST_SYNC_TIMES, clear=True)):
+            data = Path(root)
+            child = data / "child"
+            child.mkdir()
+            (data / codex_scope.TITLE_CACHE_FILENAME).write_text(json.dumps({
+                "fresh": {"title": "Fresh title", "updated_at": 90},
+                "stale": {"title": "Old title", "updated_at": 1},
+            }), encoding="utf-8")
+            build.return_value.open.side_effect = open_request
+            clock.return_value = 100
+            result = codex_scope.sync_conversation_titles(data, [
+                "list", "  ", "default", "UNSCOPED", "user-direct", "fresh", "stale", "stale", *map(str, range(7)),
+            ], env=env)
+            self.assertEqual(calls, [
+                ("ListConversations", {"pageSize": 50, "includeArchived": False}),
+                *[("GetConversation", {"conversationId": cid}) for cid in ("stale", "0", "1", "2", "3", "4")],
+            ])
+            self.assertEqual(build.call_args.args[0].proxies, {})
+            self.assertIsNone(build.call_args.args[1].redirect_request(None, None, 302, None, {}, "http://example.com"))
+            self.assertEqual(result, {
+                "list": "Native name", "summary": "Summary fallback", "fresh": "Fresh title", "stale": "Fetched stale",
+                **{str(i): f"Fetched {i}" for i in range(5)},
+            })
+            self.assertEqual(codex_scope.read_cached_titles(data), result)
+
+            clock.return_value = 159
+            self.assertEqual(codex_scope.sync_conversation_titles(child / "..", env=env), result)
+            self.assertEqual(len(calls), 7)
+            self.assertEqual(codex_scope.sync_conversation_titles(data, ["unseen"], env={}), result)
+            self.assertEqual(len(calls), 7)
+            clock.return_value = 160
+            codex_scope.sync_conversation_titles(data, env=env)
+            self.assertEqual(calls[-1][0], "ListConversations")
+            self.assertEqual(len(calls), 8)
+
+    def test_sync_timeout_degrades_to_stale_cache_without_spending_budget_on_get(self) -> None:
+        with (TemporaryDirectory(dir=Path.cwd()) as root,
+              mock.patch.object(codex_scope, "_conversation_opener") as opener,
+              mock.patch.object(codex_scope.time, "monotonic", side_effect=[2., 2., 2.1, 2.5]),
+              mock.patch.dict(codex_scope._LIST_SYNC_TIMES, clear=True)):
+            data = Path(root)
+            (data / codex_scope.TITLE_CACHE_FILENAME).write_text(
+                json.dumps({"stale": {"title": "Offline title", "updated_at": 0}}), encoding="utf-8",
+            )
+            opener.return_value.open.side_effect = TimeoutError
+            self.assertEqual(codex_scope.sync_conversation_titles(data, ["stale"], env={
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1234", "ANTIGRAVITY_CSRF_TOKEN": "token",
+            }), {"stale": "Offline title"})
+            opener.return_value.open.assert_called_once()
+            self.assertAlmostEqual(opener.return_value.open.call_args.kwargs["timeout"], 0.3)
 
     def test_snapshot_uses_cached_titles_and_latest_started_at(self) -> None:
         with TemporaryDirectory(dir=Path.cwd()) as root:

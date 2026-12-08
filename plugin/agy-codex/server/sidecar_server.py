@@ -53,6 +53,7 @@ SIDECAR_ALLOWED_TOOLS = frozenset({
     "steer_run", "start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth",
 })
 MAX_TOOL_BODY_BYTES = 256 * 1024
+_TITLE_SYNC_TOOLS = frozenset({"list_runs", "get_history", "open_codex_panel"})
 
 READY_FILENAME = "sidecar-ready.json"
 CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; "
@@ -354,12 +355,20 @@ def _iter_runs(data_dir: Path, manager: mcp_server.RunManager | None = None) -> 
         return
 
 
+def _has_title_sync_env() -> bool:
+    return bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
+
+
 def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool, *,
              manager: mcp_server.RunManager | None = None) -> dict[str, Any]:
-    cached_titles = codex_scope.read_cached_titles(data_dir)
+    runs = list(_iter_runs(data_dir, manager))
+    candidates = sorted({cid for run in runs if (cid := codex_scope._valid_conversation_id(run["parent_session_id"]))})
+    if explicit := codex_scope._valid_conversation_id(parent_session_id):
+        candidates.insert(0, explicit)
+    cached_titles = codex_scope.sync_conversation_titles(data_dir, candidates, timeout=0.4)
     sessions: dict[str, tuple[float, str]] = {}
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for run in _iter_runs(data_dir, manager):
+    for run in runs:
         session = run["parent_session_id"]
         if parent_session_id is not None and session != parent_session_id:
             continue
@@ -469,6 +478,26 @@ class SidecarHTTPServer(ThreadingHTTPServer):
                                              broker=broker)
         self.mcp_server = mcp_server.McpServer(self.manager)
         self.manager.attach_ui()
+        self._title_sync_worker = threading.Lock()
+        if _has_title_sync_env():
+            self._sync_titles_in_background()
+
+    def _sync_titles_in_background(self, conversation_ids: tuple[str, ...] = ()) -> None:
+        if not self._title_sync_worker.acquire(blocking=False):
+            return
+
+        def sync() -> None:
+            try:
+                codex_scope.sync_conversation_titles(self.data_dir, conversation_ids, timeout=0.4)
+            except Exception:
+                pass
+            finally:
+                self._title_sync_worker.release()
+
+        try:
+            threading.Thread(target=sync, name="agy-codex-title-sync", daemon=True).start()
+        except Exception:
+            self._title_sync_worker.release()
 
     def server_close(self) -> None:
         try:
@@ -666,7 +695,25 @@ class Handler(BaseHTTPRequestHandler):
             arguments = body.get("arguments", {})
             if not isinstance(arguments, dict):
                 raise ValueError("'arguments' must be an object.")
+            sync_titles = tool in _TITLE_SYNC_TOOLS
+            host_available = sync_titles and _has_title_sync_env()
+            if sync_titles:
+                active_id = codex_scope.read_active_scope(self.server.data_dir)[0] if host_available else None
+                candidates = tuple(dict.fromkeys(
+                    cid for value in (arguments.get("parent_session_id"), arguments.get("conversation_id"), active_id)
+                    if (cid := codex_scope._valid_conversation_id(value))
+                ))
+                cached_titles = codex_scope.sync_conversation_titles(self.server.data_dir, candidates, timeout=0.4)
             result = self.server.mcp_server._call_tool(tool, arguments)
+            if host_available and not result.get("isError"):
+                payload = result["structuredContent"]
+                missing = dict.fromkeys(
+                    cid for field in ("active_sessions", "sessions") for session in payload.get(field, ())
+                    if (cid := codex_scope._valid_conversation_id(session.get("session_id")))
+                    and cid not in cached_titles and cid not in candidates
+                )
+                if missing:
+                    self.server._sync_titles_in_background(tuple(missing)[:6])
         except Exception as exc:
             error = str(exc)
             result = {"isError": True, "content": [{"type": "text", "text": error}],

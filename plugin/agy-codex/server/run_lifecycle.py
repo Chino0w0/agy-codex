@@ -552,6 +552,19 @@ class RunLifecycleMixin:
     def _run_parent_session_id(run: Mapping[str, Any]) -> str:
         return codex_catalog._clean_optional_str(run.get("parent_session_id")) or "default"
 
+    def _apply_cached_session_titles(
+        self, runs: Iterable[dict[str, Any]], cached_titles: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        data_dir = getattr(self, "data_dir", None)
+        titles = dict(cached_titles) if cached_titles is not None else (
+            self._cached_scope_titles(data_dir) if data_dir is not None else {}
+        )
+        if titles:
+            for run in runs:
+                if title := titles.get(self._run_parent_session_id(run)):
+                    run["parent_session_title"] = title
+        return titles
+
     @classmethod
     def summarize_active_sessions(
         cls,
@@ -1401,6 +1414,7 @@ class RunLifecycleMixin:
                                                  since_seq=since_seq, latest_seq=latest_seq)
             summary["events"] = events
             summary["latest_seq"] = latest_seq
+            self._apply_cached_session_titles((summary,))
             return summary
 
         persisted = self._load_persisted_state(run_id)
@@ -1436,6 +1450,7 @@ class RunLifecycleMixin:
         # A live overlay must not advance the durable polling cursor. When the mirror
         # catches up, the client fetches the real events and replaces them by item_id.
         persisted["latest_seq"] = max_disk_seq
+        self._apply_cached_session_titles((persisted,))
         return persisted
 
     def list_runs(
@@ -2274,7 +2289,9 @@ class RunLifecycleMixin:
         for run in runs:
             self._summary_recovery(run, groups=groups, retention_hours=retention_hours)
 
-    def group_summaries(self, runs, *, model_visible=False, reply_token=None):
+    def group_summaries(self, runs, *, model_visible=False, reply_token=None, cached_titles=None):
+        runs = list(runs)
+        titles = self._apply_cached_session_titles(runs, cached_titles)
         groups = self._read_groups()
         by_id = {run["run_id"]: run for run in runs}
         members = {}
@@ -2316,6 +2333,8 @@ class RunLifecycleMixin:
                 "turns": [run["run_id"] for run in sorted(subset, key=lambda item: item.get("turn_index", 1))],
                 "runs": subset,
             })
+        # A group's persisted head may not be in the supplied run window.
+        self._apply_cached_session_titles(result, titles)
         return result
 
     def get_progress_snapshot(self, run_ids, conversation_id=None, *, model_visible=False):
@@ -2405,11 +2424,12 @@ class RunLifecycleMixin:
 
         items.sort(key=lambda r: float(r.get("started_at") or 0), reverse=True)
         sliced = items[:limit]
+        self._apply_cached_session_titles(sliced, cached_titles)
 
         grouped: dict[str, dict[str, Any]] = {}
         for r in sliced:
             pid = self._run_parent_session_id(r)
-            ptitle = self._clean_scope_title(cached_titles.get(pid)) or str(r.get("parent_session_title") or pid)
+            ptitle = str(r.get("parent_session_title") or pid)
             cwd_str = str(r.get("cwd") or "")
             grp = grouped.get(pid)
             if grp is None:
@@ -2454,10 +2474,10 @@ class RunLifecycleMixin:
 
         sessions = sorted(grouped.values(), key=lambda g: g["latest_started_at"], reverse=True)
         for sess in sessions:
-            sess["groups"] = self.group_summaries(sess["runs"])
+            sess["groups"] = self.group_summaries(sess["runs"], cached_titles=cached_titles)
         return {
             "sessions": sessions,
-            "groups": self.group_summaries(sliced),
+            "groups": self.group_summaries(sliced, cached_titles=cached_titles),
             "runs": sliced,
             "total_runs": len(items),
             "matched_runs": len(items),
