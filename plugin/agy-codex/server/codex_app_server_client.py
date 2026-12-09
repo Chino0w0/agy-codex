@@ -588,7 +588,7 @@ class AppServerClient:
             message["params"] = params
         self._send(message)
 
-    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.8.0", *, timeout: float = 30.0) -> dict[str, Any]:
+    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.8.1", *, timeout: float = 30.0) -> dict[str, Any]:
         result = self.request(
             "initialize",
             {"clientInfo": {"name": client_name, "version": client_version}, "capabilities": {"experimentalApi": False}},

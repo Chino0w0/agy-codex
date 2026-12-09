@@ -4,7 +4,7 @@
 
 # Agy Codex
 
-**让 Antigravity（Neon）来指挥本机 Codex CLI 中的 GPT 等模型协同开发（v1.8.0）**
+**让 Antigravity（Neon）来指挥本机 Codex CLI 中的 GPT 等模型协同开发（v1.8.1）**
 
 [简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [架构与目录导航](docs/ARCHITECTURE.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
 

@@ -86,7 +86,7 @@ _ACTIVITY_NOTIFICATIONS = frozenset({
     "thread/tokenUsage/updated", "codex/event/token_count", "error.willRetry", "item/started", "item/completed",
     "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
 })
-SERVER_VERSION = "1.8.0"
+SERVER_VERSION = "1.8.1"
 
 # A reply token is token_urlsafe(24); its value may be pasted without a field name.
 _CONTROL_OPAQUE_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,}")

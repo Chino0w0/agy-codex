@@ -2,6 +2,21 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.8.1
+
+- **Continuous Thread Chat Stream & Floating Prompt Jump Rail (`ui-src/`)**:
+  - Merged multi-turn threads in the **动态** tab into a single chronological chat stream (Turn 1 -> Turn N), replacing the split top `第 1 轮 | 第 2 轮` turn-pill strip with a lightweight continuity header; older completed turns default-collapse into compact step summaries while their events are lazily fetched and cached per `run_id`.
+  - Added a left-edge floating Prompt Jump Rail (`.prompt-jump-rail`) with color-coded ticks for agent prompts, user follow-ups, and accepted steers, scroll-spy active tracking, smooth jump-to-bubble highlight, seamless `left: 100%; padding-left: 8px; overflow: visible` hovercard bridge into `.prompt-rail-card`, and a 200ms pointer-leave close grace period.
+  - Unified the bottom composer across live steer (`执行中，发送将实时插话...`) and post-turn continuation (`继续在此线程对话...`), added a subtle inline transition notice when a turn finishes mid-typing, deduplicated matching trailing commentary on `missing_structured_handoff` turns, and unified calm amber `未附 JSON` status across headers, overview cards, history, fleet rail, and attention queue.
+- **Interaction Stability & <50ms Session Switching (`sidecar_server.py`, `run_lifecycle.py`, `mcp_server.py`, `ui-src/main.ts`)**:
+  - Prevented background parallel sessions from stealing focus when the user has manually selected another conversation, is focused in a composer, or holds an unsent draft; stopped read-only/polling MCP calls from bumping `active-scope.json` sequence numbers.
+  - Eliminated synchronous title-sync stalls on `/api/tool` hot paths, deferred expired-run pruning to background threads, moved `_read_groups()` outside snapshot loops, filtered `list_runs` before recovery checks, and cached `find_codex_bin()` / `_worktree_intact` / `_current_policy_matches`.
+  - Distinguished thread ownership (`origin`) from per-turn initiator (`turn_origin="user" | "agent"`) so UI follow-ups render as green user bubbles and accept natural-language replies (`lenient_handoff`) without false `missing_structured_handoff` errors.
+- **Broker Offline Zombie Self-Heal, Offline Stop Fallback & Sidecar One-Click Hot Reload (`broker_storage.py`, `runtime_broker.py`, `run_execution.py`, `run_lifecycle.py`, `sidecar_server.py`, `ui-src/`)**:
+  - Added atomic write-side terminal writeback from `RuntimeBroker` to `runs/<id>/state.json`, dead Broker PID detection with lock-safe stale metadata cleanup (preserving `runtime-broker.epoch`), and read-side offline reconciliation syncing terminal `broker-control` records immediately or settling dead >15s runs to resumable terminal status.
+  - Fixed `cancel_run` deadlock when the Broker is offline by executing a local fallback cancel across `cancel.flag`, `broker-control`, `state.json`, and `thread-groups.json` (preserving already-terminal ledgers).
+  - Exposed authenticated Sidecar-only `restart_sidecar` (exit code `75` triggering host `on-failure` respawn) with deterministic port-bound session IDs and an accurate Sidecar version-mismatch banner offering **立即重载工作台**; surfaced clear channel explanations for non-Broker (`exec` / `add_dir` / `review_target` / `search`) running tasks.
+
 ## v1.8.0
 
 - **Modular Architecture & Per-Directory AI/Developer Docs (`server/`, `ui-src/`, `tests/`, `docs/ARCHITECTURE.md`)**:
