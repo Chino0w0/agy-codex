@@ -25,7 +25,7 @@ node build.mjs --check  # 仅检查构建与 progress.html 体积预算，不落
 ### 入口、传输、样式与基础工具
 | 文件 | 职责 |
 | :--- | :--- |
-| `main.ts` | 工作台主编排入口：全局监控/历史/统计状态、事件增量轮询、`applyPanelPayload()`、`render()`、`bindInteractions()` 与生命周期清理 |
+| `main.ts` | 工作台主编排入口：全局监控/历史/统计状态、事件增量轮询与历史轮次按需缓存、防焦点劫持自动跟随、左侧定位条 Scroll Spy 与悬停延迟控制、Sidecar 一键热重载、`render()` 与 `bindInteractions()` |
 | `transport.ts` | Sidecar HTTP（`Bearer` / `sessionStorage` sid）与 MCP App 双传输层适配、外链打开、`createRefreshQueue`、文件 URI 构建 |
 | `popover.ts` | Popover / Interest 悬停提示降级定位、`wireHelpTips`、标签栏横向溢出提示观察器 |
 | `styles.css` | 全部工作台响应式样式表（由 `build.mjs` 自动内联至 `assets/app.html`） |
@@ -49,7 +49,7 @@ node build.mjs --check  # 仅检查构建与 progress.html 体积预算，不落
 | `views/fleet.ts` | 并行编队总览条（`>= 2` 线程组）与跨会话待办提醒条（`attention_runs`） |
 | `views/handoff_cards.ts` | 模板剥离式智能任务摘要、结构化 `blocked`/`partial` 编号裁决回填卡、只读脱敏 Diff 预览与快捷复制按钮 |
 | `views/monitor.ts` | 活跃监控标签页骨架、窄栏下拉切换器、会话作用域选择栏与空态引导 |
-| `views/trace.ts` | 单任务执行轨迹、思考阶段心跳、命令/MCP/文件变更步骤流、轮内插话时间线与互斥运行/终态操作区 |
+| `views/trace.ts` | 同线程连续对话流（Turn 1 -> Turn N）、左侧悬浮 Prompt 定位条与磨砂预览卡、思考阶段心跳、命令/MCP/文件变更步骤流、自由文本末尾去重与空步骤条隐藏、琥珀色 `未附 JSON` 降噪与底部统一自然聊天框 |
 | `views/history.ts` | 24h 历史对话按 Antigravity 会话分组视图与筛选 |
 | `views/stats.ts` | 统计报表标签页（总览指标、按模型/预设维度成功率与耗时分布） |
 | `views/models.ts` | 模型目录、隔离白名单预设编辑器、私有 OAuth 登录卡与更新设置卡 |
@@ -58,7 +58,7 @@ node build.mjs --check  # 仅检查构建与 progress.html 体积预算，不落
 
 ## 前端红线
 
-1. **禁止 `U+00B7`（`·`）**：本目录所有 `.ts` / `.css` / `.html` 与构建产物绝不可出现中点符 `U+00B7`（由 `tests/test_sidecar.py::TestWorkbenchUiContract::test_no_unicode_middle_dot_in_workbench` 强制检查）。
+1. **禁止 `U+00B7`（Unicode 中点字符）**：本目录所有 `.ts` / `.css` / `.html` 与构建产物绝不可出现中点符 `U+00B7`（由 `tests/test_sidecar.py::TestWorkbenchUiContract::test_no_unicode_middle_dot_in_workbench` 强制检查）。
 2. **禁止未转义拼接**：一切来自后端/用户输入/Diff 的字符串拼入 HTML 模板前必须经过 `escapeHtml()`。
-3. **手动固定会话不可被轮询重置**：用户关闭自动跟随（`autoFollowScope = false`）后，任何刷新和 `applyPanelPayload` 都必须保留用户手动锁定的会话范围。
+3. **手动切会话与输入中不可被轮询抢焦点**：用户手动切换至其他会话或「全部并行对话」（`manualScopeOverride = true`），或在输入框聚焦/留有未发送草稿期间，任何后台 `latestSessionSeq` 变动与刷新都不得抢走当前会话或清屏。
 4. **Windows 沙箱不启无头浏览器**：涉及页面真实渲染截图验收一律交由宿主 `browser` 子代理完成，禁止在 Codex 受限沙箱内拉起 `msedge.exe` / `chrome.exe`。

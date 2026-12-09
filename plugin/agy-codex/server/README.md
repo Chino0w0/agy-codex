@@ -21,15 +21,15 @@
 | `mcp_server.py` | **MCP Stdio 入口与总门面**：`McpServer`（JSON-RPC 分发）、`RunManager`（组合执行与生命周期 Mixin + `start_run` 编排）、`serve_stdio` / `main()`，并向后兼容重导出下层符号 |
 | `mcp_schemas.py` | 全部 MCP 工具 JSON Schema 定义（**严格保持模型可见工具 = 10 个**，其余均为 `visibility: ["app"]` 管理/UI 工具） |
 | `run_state.py` | `RunState` 数据类、运行时环境变量/正则凭据脱敏、控制事件与待决提问清洗、健康度/上下文窗口/Prompt 拆分辅助 |
-| `run_execution.py` | `RunExecutionMixin`：Broker 通道桥接（`_execute_broker` / `_broker_merge` / `_reconcile_broker_run`，含 `ephemeral_broker` fail-closed 保护）与传统 `codex exec` 子进程执行器、3s 节流 rollout 回填与 JSONL 事件流解析 |
-| `run_lifecycle.py` | `RunLifecycleMixin`：只读查询汇总（`list_runs` / `get_history` / `summarize_attention_runs` / `summarize_active_sessions` / `get_run_diff_preview` / `get_progress_snapshot`）与生命周期变更（`steer` / `reply` / `retry` / `pin` / `close` / `reopen` / `destroy` / `cancel` / 24h 清理） |
+| `run_execution.py` | `RunExecutionMixin`：Broker 通道桥接（`_execute_broker` / `_broker_merge` / `_reconcile_broker_run` / `_reconcile_offline_broker_run` 离线僵尸对账与回写，含 `ephemeral_broker` fail-closed 保护）与传统 `codex exec` 子进程执行器、3s 节流 rollout 回填与 JSONL 事件流解析 |
+| `run_lifecycle.py` | `RunLifecycleMixin`：只读查询汇总（预过滤低延迟 `list_runs` / `get_history` / `summarize_attention_runs` / `summarize_active_sessions` / `get_run_diff_preview` / `get_progress_snapshot`）与生命周期变更（`steer` / `reply` / `turn_origin` 与 `lenient_handoff` / `retry` / `pin` / `close` / `reopen` / `destroy` / 离线兜底 `cancel` / 后台异步 24h 清理） |
 | `codex_briefs.py` | 面向主 Agent 的精简纯文本 MCP 简报格式化（含活态控制元数据与原生 Review Findings 摘要） |
 
 ### 3. 常驻运行时 Broker 层（原 `runtime_broker.py` 拆分）
 | 模块 | 职责 |
 | :--- | :--- |
-| `runtime_broker.py` | **Broker 状态机与常驻进程入口**：`RuntimeBroker` 并发任务池管理、盘中 `steer` / `question_pending` / `interrupt` / `fork`、空闲版本热交接与 `start_or_connect_broker` |
-| `broker_storage.py` | Windows 仅当前用户 ACL 安全文件写、防符号链接原子替换、`BrokerSingletonLock` 单例锁、`GroupControlLedger` 控制事件账本与 `codex.log` 追加写 |
+| `runtime_broker.py` | **Broker 状态机与常驻进程入口**：`RuntimeBroker` 并发任务池管理、盘中 `steer` / `question_pending` / `interrupt` / `fork`、终态原子回写 `runs/<id>/state.json`、空闲版本热交接与 `start_or_connect_broker` |
+| `broker_storage.py` | Windows 仅当前用户 ACL 安全文件写、防符号链接原子替换、`BrokerSingletonLock` 单例锁、死元数据 PID 探测与锁内安全清理、`GroupControlLedger` 控制事件账本与 `codex.log` 追加写 |
 | `broker_ipc.py` | 长度前缀二进制帧协议、Win32 Named Pipe（ctypes 安全描述符）与 Unix Domain Socket 双传输 `RuntimeBrokerServer` / `RuntimeBrokerClient` |
 | `codex_app_server_client.py` | 插件私有 `codex app-server --stdio` JSON-RPC 客户端与连接池 `AppServerPool`、无密 TOML 配置生成 |
 | `codex_broker_telemetry.py` | App-Server 通知归一化：`commandExecution` / `mcpToolCall` / `fileChange` / `agentMessage` / `reasoning`、`live_phase`、`steer_unavailable_reason` 与双格式 Token/上下文用量归一 |
@@ -61,7 +61,7 @@
 ### 7. Sidecar HTTP、OAuth、探针与在线更新层
 | 模块 | 职责 |
 | :--- | :--- |
-| `sidecar_server.py` | 仅绑定 `127.0.0.1` 的本机工作台 HTTP 服务：常量时间会话令牌与严格 Origin 校验、`/api/snapshot` 投影、`/api/tool` 白名单转发与 `sidecar-ready.json` 心跳 |
+| `sidecar_server.py` | 仅绑定 `127.0.0.1` 的本机工作台 HTTP 服务：基于 `(port, token)` 的确定性会话令牌与严格 Origin 校验、`/api/snapshot` 单次分组投影、后台非阻塞标题同步、`/api/tool` 白名单转发（含 `restart_sidecar` 一键热重载）与 `sidecar-ready.json` 心跳 |
 | `codex_oauth.py` | 在带回执的插件私有 `CODEX_HOME` 中运行官方 Codex 独立登录/状态轮询/登出，绝不读取或复制个人 `auth.json` |
 | `codex_probe.py` | 隔离模型连通性探测（`model-probes.json` 并发锁缓存）与需用户显式确认的 Codex CLI 安装器（`CliInstaller`） |
 | `codex_updater.py` | 基于标准库的 GitHub Releases 更新检查、安全下载校验与安装器编排 |

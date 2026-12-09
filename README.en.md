@@ -4,11 +4,12 @@
 
 # Agy Codex
 
-**Let Antigravity (Neon) orchestrate GPT and other models in your local Codex CLI (v1.8.1)**
+**Bidirectional Real-Time Collaboration Between Antigravity (Neon) and Local Codex CLI (v1.8.1)**
 
 [简体中文](README.md) | [English](README.en.md) | [Changelog](CHANGELOG.md) | [Architecture Guide](docs/ARCHITECTURE.md) | [Agent Install Guide](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
+[![Release](https://img.shields.io/badge/Release-v1.8.1-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.1)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
@@ -18,46 +19,67 @@
 
 ## Why Agy Codex?
 
-**Antigravity (Neon)** and **GPT models inside Codex CLI** complement each other naturally:
+In real-world engineering workflows, **Antigravity (Neon)** and **GPT / custom models inside Codex CLI** have highly complementary strengths:
 
-- **Antigravity (Neon)** excels at understanding messy requirements, holding full product context, planning architecture, and iterating naturally with you.
-- **Codex / GPT** excels at disciplined implementation, refactoring, and strict code review — yet when used directly on open-ended requests, it can easily become **overly defensive** (hesitating or asking endless clarifying questions) or drift when instructions lack concrete context.
+- **Antigravity (Neon)** excels at digesting ambiguous requirements, holding whole-project context, planning architecture, coordinating parallel work, and communicating naturally with you.
+- **Codex / GPT workers** excel at disciplined implementation, large refactors, root-cause debugging, and adversarial code review — yet when invoked directly with vague prompts, they can become **overly defensive** (stalling on confirmations) or drift off scope.
 
-**Agy Codex** bridges the two: you talk to Antigravity as usual; Antigravity digests the codebase, locks down scope and acceptance criteria, and delegates clean, bounded subtasks to GPT (or any model configured in your local Codex CLI), then verifies the diff and reports back to you.
+**Agy Codex** connects them into a **live, steerable, worktree-isolated, continuous-chat collaboration system**: you talk to Antigravity as usual; Antigravity locks down scope, anchor files, and acceptance checks, delegates clean subtasks to your local Codex CLI models, lets both you and the parent agent observe and steer execution live in the right-side workbench, and verifies the final diffs before reporting back.
 
 ```mermaid
 flowchart LR
-    U["You (goals & requirements)"] --> A["Antigravity / Neon\nUnderstand context, plan, verify"]
-    A -- "Clear self-contained contract\n(context / anchor files / acceptance checks)" --> C["Local Codex CLI\nGPT & custom models in isolated workers"]
-    C -- "Structured handoff\n(changes / verification / decision list)" --> A
+    U["You (goals + live steer / follow-up in workbench)"] --> A["Antigravity / Neon\nUnderstand context, plan, verify diffs"]
+    A -- "Clear bounded contract\n(context / anchor files / acceptance checks)" --> B["RuntimeBroker (OS-ACL IPC)\n+ codex app-server --stdio"]
+    B -- "Live steps / Token telemetry / Pending questions" --> W["Right-Side Sidecar Workbench\nContinuous chat / Jump rail / Diff stats / Decisions"]
+    W -- "Mid-flight steer / Free-text follow-up / Stop" --> B
+    B -- "Structured handoff + Observed Git Diff\n(changes / verification / decision list)" --> A
     A -- "Native-only tasks (browser / image)" --> N["Antigravity Native Subagents"]
 ```
 
 ---
 
-## Highlights
+## Collaboration Highlights: What Makes Antigravity x Codex Click
 
-### 1. Purpose-Built A2A Prompting & Structured Task Handoff
-- **Less defensiveness, less guesswork**: Built-in agent-to-agent dispatch guidelines ensure the parent agent hands Codex concrete context, key anchor files, explicit boundaries, and verifiable checks instead of vague one-liners.
-- **Read first, batch real blockers once**: Worker instructions enforce a single-pass precheck — read the anchor files before editing, and if business rules are genuinely ambiguous or conflict with existing code, stop writing and return one consolidated numbered decision list so the parent can decide once and resume in the same thread.
-- **Clean structured handoffs**: Workers report changed files, executed verification commands and outcomes, risks, and next steps — with lenient normalization so non-OpenAI gateways (such as DeepSeek) are not falsely flagged as errors.
-- **Focused worker isolation**: Automatically strips unrelated desktop plugins, global skills, and nested-agent triggers so Codex stays focused on the delegated task.
+| Dimension | Standalone CLI / Single Agent | Agy Codex Bidirectional Collaboration |
+| :--- | :--- | :--- |
+| **Routing & Fallback** | Manual copy-pasting of prompts and file lists | Auto-routes coding, refactoring, debugging, review, and research to Codex right after install; browser/image tasks stay native; 1-click toggle back to 100% native anytime |
+| **Live Visibility** | Opaque waiting until completion | Streams reasoning phases, shell + MCP (`fastctx`) commands, context occupancy %, and cached token telemetry live over `codex app-server --stdio` |
+| **Mid-Flight Steering** | Cancel and restart from scratch when direction drifts | Both parent agent and human user can send **live mid-flight steers** without killing the active turn |
+| **Blocker Resolution** | Endless back-and-forth guessing | Single-pass precheck reads anchor files first, stops writing on real conflicts, and batches one numbered decision list or pending question for instant same-thread continuation |
+| **Parallel Execution** | Concurrent tasks collide in the same checkout | Independent write workers run in isolated **Git Worktree branches** and merge cleanly on rolling review |
+| **Personal Isolation** | Pollutes personal Codex Desktop history | Plugin-private `CODEX_HOME` with 24h auto-TTL (plus Pin to keep forever) leaves personal Codex Desktop completely clean |
 
-### 2. Out-of-the-Box Routing, Instant Switch
-- **Works right after install**: Coding, refactoring, debugging, code review, and codebase research route to Codex automatically, while Antigravity-exclusive capabilities (browser automation, image generation, etc.) stay native.
-- **One-click toggle anytime**: Flip the switch in the workbench topbar to pause Codex and fall back 100% to native subagents instantly, or override per turn in chat.
-- **Fail-open safety**: If Codex CLI is not installed or signed in yet, the plugin automatically falls back to native subagents without blocking your conversation.
+---
 
-### 3. Parallel Isolation & Multi-Turn Collaboration
-- **Parallel Git Worktrees**: Run multiple independent coding subtasks simultaneously in isolated Git worktrees without file collisions, reviewing and merging results as they finish.
-- **In-thread replies, retries & screenshots**: Resume a thread with decisions, retry with frozen settings in a fresh worktree, clone and edit a contract into a new thread, and attach local PNG/JPEG images.
-- **Cross-model adversarial review**: Includes a strict read-only adversarial review preset to catch counterexamples, race conditions, and hidden bugs before merging.
+## Feature Overview
 
-### 4. Interactive Right-Side Workbench & Zero Personal Codex Pollution
-- **Instant chat capsule & automatic active-conversation scope**: Emits the `[Open Agy Codex]` capsule right on every dispatch turn (no waiting until completion), syncs native Antigravity titles from the Sidecar via `ConversationService/ListConversations` and `PreInvocation`, formats main sessions as `<Project> / <Title>` (or `Conversation / <Title>` when no project is attached), and automatically follows your active Antigravity conversation (switch manually in the dropdown anytime you want to inspect another session).
-- **Chat-style live Activity stream & two-row composer**: Shows the parent agent's dispatch instruction bubble at the top of the Activity tab and interleaves accepted mid-flight steers and question answers directly into the live step timeline; pairs a two-row rounded bottom composer for comfortable narrow-pane typing with Option C zero-flicker slot patching and 80x faster run-list caching.
-- **Parallel Fleet Rail, full Diff stats & structured decision cards**: Decouples live Broker execution from thread persistence so even ephemeral (`persist=false`) runs support live steering, token/context telemetry, and full shell + MCP (`fastctx`) step streams; renders tracked, untracked new-file, and live in-flight diffs with `+added / -deleted` counts (plus an explicit read-only empty state); turns `blocked`/`partial` decision lists into structured cards with one-click reply prefill and review/cleanup copy prompts.
-- **Private storage by default**: Persistent subagent sessions live in the plugin's own private directory without copying personal credentials or cluttering your personal Codex Desktop conversation history.
+### 1. Purpose-Built A2A Routing & Structured Task Handoff
+- **Out-of-the-box lifecycle hooks**: `SessionStart`, `PreToolUse`, and `PreInvocation` automatically delegate general engineering subtasks to Codex while failing open to native Antigravity subagents when Codex CLI is unconfigured or for native-only tools (`browser`, `image-generator`).
+- **Instant T+0 `[Open Agy Codex]` capsule**: Emits the workbench shortcut right on every dispatch turn rather than waiting for completion.
+- **Single-pass precheck & multi-gateway tolerance**: Workers read anchor files before editing, halt on ambiguous business conflicts with a structured decision card, and gracefully normalize outputs from non-OpenAI gateways (such as DeepSeek) — displaying calm amber `未附 JSON` status with the full reply rather than noisy red crash banners when a turn exits cleanly without a JSON block.
+
+### 2. Live Mid-Flight Steer & Self-Healing Runtime Broker
+- **Decoupled live transport and persistence**: Managed `RuntimeBroker` over OS-ACL local IPC (Windows owner-only DACL Named Pipe / POSIX `0o600` Unix socket) powers live steering, token telemetry, and full step streams even for ephemeral (`persist=false`) read-only runs.
+- **Idempotent steering & pending-question bridge**: Enforces `expected_turn_id`, `expected_control_seq`, and `request_id` idempotency, preserves drafts with a 1-click "send as next turn" option on late rejections, and bridges `requestUserInput` questions directly into chat briefs and the workbench.
+- **Offline self-healing & one-click Sidecar hot reload (v1.8.1)**:
+  - **Zero infinite-timer zombies**: Terminal Broker transitions write back atomically to `runs/<id>/state.json`; dead Broker PIDs are detected and cleaned safely under OS locks; read paths immediately sync already-terminal `broker-control` ledgers or settle >15s dead runs to resumable terminal status.
+  - **Always-working Stop button**: `cancel_run` falls back cleanly to local cancellation (`cancel.flag`, `broker-control`, `state.json`, `thread-groups.json`) whenever the Broker is offline.
+  - **One-click workbench hot reload**: Distinguishes Sidecar outdatedness from MCP refreshes and offers an authenticated `restart_sidecar` hot-reload button with deterministic port-bound sessions so upgrades take effect in 1-2 seconds without restarting Antigravity.
+
+### 3. Continuous Thread Chat Workbench (New in v1.8.1)
+- **Continuous multi-turn conversation stream**: Renders all turns (Turn 1 -> Turn N) chronologically inside the Activity tab (replacing the fragmented `Turn 1 | Turn 2` tab strip); older completed turns collapse into compact summaries with lazy per-run event caching while Prompt, Diff, and Control tabs retain turn switching.
+- **Left floating Prompt Jump Rail**: Threads with 2+ prompts/steers reveal a sleek left-edge navigation rail color-coded by actor (blue = parent agent, green = user follow-up, short tick = mid-flight steer), featuring Scroll Spy active tracking, a seamless hovercard bridge into a frosted preview card with a 200ms close grace period, and smooth jump-to-bubble highlight.
+- **Unified bottom composer & natural human follow-ups**: Seamlessly transitions from running live steer (with red Stop button) to post-turn follow-up with an inline transition notice if a turn ends mid-typing; user follow-ups render as green user bubbles, accept free-text replies (`lenient_handoff`), deduplicate matching trailing commentary, hide empty step bars, and omit stiff handoff headings.
+- **Zero-flicker patching & <50ms session switching**: Option C slot-based DOM updates keep scroll position and input focus rock solid; Sidecar syncs native Antigravity conversation titles in the background (`<Project> / <Title>` or `Conversation / <Title>`), follows the active conversation by default, and never steals focus when you manually inspect another session, focus an input, or hold a draft.
+
+### 4. Parallel Git Worktrees, Full Diff Stats & Adversarial Review
+- **Isolated parallel branches**: Run 2+ concurrent write workers in separate Git worktrees, retry with frozen settings in fresh branches, or fork read-only branches from any turn.
+- **Complete Diff visibility**: Combines tracked diffs, safe untracked new text files (<=64 KiB, secret-redacted), and live in-flight `turn/diff/updated` previews with `+added / -deleted` line counts and clear read-only empty states.
+- **Cross-model adversarial review**: Built-in `codex-second-opinion` skill and native Git `review_target` verification surface concrete `path:line` findings before merge.
+
+### 5. Privacy & Zero Personal Codex Pollution
+- **Private storage & 24h TTL**: Persistent subagent threads default to a plugin-private `CODEX_HOME` with automatic 24h cleanup (keeping aggregate stats in `stats-ledger.jsonl`) and explicit Pin / Destroy controls.
+- **Isolated private OAuth & strict redaction**: Optional 1-click private OAuth never reads or copies personal `~/.codex/auth.json`; credentials and `reply_token` values are scrubbed across logs, briefs, diffs, and snapshots; Windows child spawns always run silently (`CREATE_NO_WINDOW`).
 
 ---
 
@@ -68,12 +90,12 @@ Agy Codex runs on a zero-dependency Python 3.11+ standard-library backend and a 
 | Layer | Directory / Modules | Responsibility |
 | :--- | :--- | :--- |
 | **Host Routing & Scope** | `server/routing_hook.py`, `codex_scope.py` | Handles `SessionStart`, `PreToolUse`, and `PreInvocation` routing, `sidecar_ready` hints, and loopback `ConversationService` title sync |
-| **MCP Orchestration & State** | `server/mcp_server.py`, `mcp_schemas.py`, `run_state.py`, `run_execution.py`, `run_lifecycle.py`, `codex_briefs.py` | Exposes strictly 10 model-visible tools plus app-only workbench tools, managing state, Broker/CLI execution, lifecycle mutations, and read-only diff previews |
-| **Runtime Broker** | `server/runtime_broker.py`, `broker_storage.py`, `broker_ipc.py`, `codex_app_server_client.py`, `codex_broker_telemetry.py` | OS-ACL local IPC daemon managing `codex app-server --stdio` pools, live steering, pending questions, ephemeral threads, and normalized telemetry |
+| **MCP Orchestration & State** | `server/mcp_server.py`, `mcp_schemas.py`, `run_state.py`, `run_execution.py`, `run_lifecycle.py`, `codex_briefs.py` | Exposes strictly 10 model-visible tools plus app-only workbench tools, managing state, Broker/CLI execution, offline self-heal, lifecycle mutations, and read-only diff previews |
+| **Runtime Broker** | `server/runtime_broker.py`, `broker_storage.py`, `broker_ipc.py`, `codex_app_server_client.py`, `codex_broker_telemetry.py` | OS-ACL local IPC daemon managing `codex app-server --stdio` pools, live steering, pending questions, terminal writeback, ephemeral threads, and normalized telemetry |
 | **CLI, Process, Git & Doctor** | `server/codex_run.py`, `codex_process.py`, `codex_git.py`, `codex_doctor.py` | Command construction, verified process-tree management (Windows silent spawns), Git worktree isolation, image validation, and `doctor` diagnostics |
 | **Catalog, Config & Storage** | `server/codex_catalog.py`, `codex_storage.py`, `codex_workbench_config.py`, `codex_oauth.py` | Model discovery, isolated allowlist presets, receipt-backed private `CODEX_HOME` locks, and isolated private OAuth login |
 | **Handoff, Recovery & Stats** | `server/codex_handoff.py`, `codex_recovery.py`, `codex_telemetry.py`, `codex_local_sessions.py`, `codex_retention.py`, `codex_probe.py`, `codex_updater.py` | Strict handoff decoding and redaction, persistence policy, SQLite/rollout scanning, ledger metrics, 24h TTL cleanup, probes, and GitHub self-updater |
-| **Sidecar HTTP & UI** | `server/sidecar_server.py` + `ui-src/` (`styles.css`, `transport.ts`, `popover.ts`, `controllers/`, `views/`) | Authenticated loopback Sidecar HTTP server and responsive 4-tab UI bundled inline into `assets/app.html` |
+| **Sidecar HTTP & UI** | `server/sidecar_server.py` + `ui-src/` (`styles.css`, `transport.ts`, `popover.ts`, `controllers/`, `views/`) | Authenticated loopback Sidecar HTTP server with one-click hot reload and continuous-chat 4-tab UI bundled inline into `assets/app.html` |
 
 Per-directory developer & AI guides: [docs/README.md](docs/README.md) | [plugin/agy-codex/README.md](plugin/agy-codex/README.md) | [server/README.md](plugin/agy-codex/server/README.md) | [ui-src/README.md](plugin/agy-codex/ui-src/README.md) | [tests/README.md](tests/README.md) | [profiles/README.md](profiles/README.md)
 
@@ -113,13 +135,13 @@ cd agy-codex
 sh ./install.sh
 ```
 
-Restart Antigravity (or refresh MCP servers in settings) after installing. From then on, just talk to Antigravity normally and click the **Open Agy Codex** capsule in chat to open the live workbench.
+Restart Antigravity once after initial installation. From then on, just talk to Antigravity normally and click the **Open Agy Codex** capsule in chat to open the live workbench.
 
 <details>
-<summary><strong>Upgrade, Diagnostics, MCP-Only Layout & Safe Uninstall</strong></summary>
+<summary><strong>Upgrade, One-Click Hot Reload, Diagnostics, MCP-Only Layout & Safe Uninstall</strong></summary>
 
-### Upgrade
-- **In-workbench update**: Open **Models & Config** in the workbench and click **Check for Updates / Sync**.
+### Upgrade & One-Click Hot Reload
+- **In-workbench update**: Open **Models & Config** in the workbench and click **Check for Updates / Sync**, then click the top banner's **Reload Workbench** button to hot-swap the Sidecar in 1-2 seconds (refreshing MCP servers alone does not restart the Sidecar pane).
 - **CLI upgrade**: Run `git pull --ff-only`, then re-run `install.ps1` or `install.sh` (your settings and history are preserved).
 
 ### MCP-Only Layout (without the Sidecar capsule)
@@ -155,10 +177,12 @@ Uninstalling removes only files tracked in the plugin manifest and never touches
   Yes. When no custom catalog is configured, it inherits your Codex account's default model directly. When a custom catalog is loaded, stale cached models are hidden by default (and can be opted back in from settings).
 - **Will subagent runs clutter my personal Codex Desktop history?**
   No. Persistent subagent threads use a plugin-private directory by default without writing to your personal Codex Desktop history. You can still opt in to shared personal storage in the workbench if you prefer.
+- **Can I follow up directly with Codex in the workbench without breaking parent-agent control?**
+  Yes. Human follow-ups sent from the workbench render as green user bubbles and accept natural-language replies (`lenient_handoff`) while preserving thread ownership so the parent agent can inspect or resume at any time.
 
 ---
 
 ## Acknowledgements & License
 
-- Forked from [Silhouette-my/codex-in-anti](https://github.com/Silhouette-my/codex-in-anti) (originally shared on [LINUX DO](https://linux.do/)), extended for Antigravity 2.0 with out-of-the-box routing, A2A prompting and handoff refinement, an interactive Sidecar workbench, and cross-platform hardening.
+- Forked from [Silhouette-my/codex-in-anti](https://github.com/Silhouette-my/codex-in-anti) (originally shared on [LINUX DO](https://linux.do/)), extended for Antigravity 2.0 with out-of-the-box routing, A2A prompting and handoff refinement, a self-healing live Broker, a continuous-chat Sidecar workbench, and cross-platform hardening.
 - License: [MIT License](LICENSE)

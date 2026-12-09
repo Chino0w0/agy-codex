@@ -4,11 +4,12 @@
 
 # Agy Codex
 
-**让 Antigravity（Neon）来指挥本机 Codex CLI 中的 GPT 等模型协同开发（v1.8.1）**
+**Antigravity（Neon）× 本机 Codex CLI 双向实时协同开发插件（v1.8.1）**
 
 [简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [架构与目录导航](docs/ARCHITECTURE.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
+[![Release](https://img.shields.io/badge/Release-v1.8.1-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.1)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
@@ -18,46 +19,68 @@
 
 ## 为什么做 Agy Codex？
 
-日常写代码时，**Antigravity（Neon）** 和 **Codex CLI 里的 GPT 系列模型** 各有非常鲜明的强项，但也各有短板：
+日常复杂开发中，**Antigravity（Neon）** 和 **Codex CLI 中的 GPT / 自定义多模型** 具有天然互补的能力边界：
 
-- **Antigravity（Neon）** 擅长理解模糊需求、吃透项目上下文、拆解任务并与人自然沟通，非常适合做**总指挥和把关者**；
-- **Codex / GPT** 执行力强、代码扎实、审查严谨，但单独拿来直接干活时，常常因为**防御性过高**（过度保守、反复确认不敢改）或**指令不够明确**（缺上下文、边界模糊）而停摆或跑偏。
+- **Antigravity（Neon）** 擅长理解模糊需求、吃透全局项目上下文、规划架构、拆解任务并与人自然交互，是天生的**总指挥与把关者**；
+- **Codex / GPT 等执行模型** 编码扎实、重构稳健、审查犀利，但直接单独驱动时往往容易**防御性过强**（反复确认不敢下手）或因**指令边界不清**而跑偏。
 
-**Agy Codex** 把这两者顺畅地接在了一起：你只管像平时一样和 Antigravity 聊需求，由 Antigravity 先消化背景、锁定目标与边界，再把清晰有界的子任务派给本机 Codex CLI 里的 GPT（或其他自定义模型）去落笔实现、排障或做独立反方代码审查，最后由 Antigravity 统一核验 diff 并汇总给你。
+**Agy Codex** 不是简单的命令行套壳，而是把两者打通成一套**可视、可插话、可隔离并行、可同线程续聊**的双向实时协作工作流：你只需像平时一样与 Antigravity 沟通目标，Antigravity 负责梳理上下文与清晰契约，自动把编码、重构、排障、代码审查与多路调研派发给本机 Codex CLI 执行，全过程在右侧工作台实时透明呈现，人机都能随时盘中纠偏、拍板与续聊，最后由 Antigravity 验收 Diff 并汇总交付。
 
 ```mermaid
 flowchart LR
-    U["你（提出想法与需求）"] --> A["Antigravity / Neon\n理解意图、拆解任务、把控验收"]
-    A -- "整理好的清晰契约\n(背景 / 锚点文件 / 验收标准)" --> C["本机 Codex CLI\nGPT 等高执行力模型隔离落地"]
-    C -- "结构化交接结果\n(改动 / 验证 / 待拍板冲突)" --> A
-    A -- "浏览器 / 生图等专有任务" --> N["Antigravity 原生子代理"]
+    U["你（提出目标 / 随时在侧边栏插话续聊）"] --> A["Antigravity / Neon\n意图理解、架构拆解、滚动验收"]
+    A -- "清晰有界任务契约\n(背景 / 锚点文件 / 验收标准)" --> B["RuntimeBroker (OS-ACL IPC)\n+ codex app-server --stdio"]
+    B -- "实时步骤流 / Token 遥测 / 盘中提问" --> W["右侧 Sidecar 连续对话工作台\n实时插话 / 悬浮定位 / Diff 统计 / 裁决卡"]
+    W -- "盘中插话 / 同线程自由续聊 / 停止" --> B
+    B -- "结构化交接 + 实测 Git Diff\n(改动 / 验证 / 待拍板冲突)" --> A
+    A -- "浏览器 / 生图等专有能力" --> N["Antigravity 原生子代理"]
 ```
 
 ---
 
-## 核心亮点
+## 联动特点：Antigravity × Codex 到底强在哪里？
 
-### 1. 针对 A2A 协作深度优化的提示词与任务交接
-- **告别「防御过度」与「盲猜乱改」**：内置专为 Agent-to-Agent 协作打磨的派发规则，要求主 Agent 先补全业务背景、必读参考文件、明确边界与验收标准再派单，不再把含糊口号直接甩给 Codex。
-- **先通读、遇冲突一次交全**：给子代理内置角色约束与预检熔断机制——动手前先读完锚点文件，发现规则不明或源码与要求冲突时立刻停写，一次性列出编号决策单交回主 Agent 统一拍板，原线程续接继续做，避免反复来回拉扯。
-- **规范化任务交接**：要求 Codex 交付清晰的改动文件清单、实跑验证命令与结果、风险及后续步骤；同时也对非 OpenAI 网关模型（如 DeepSeek 等）做了输出容错，不会把正常完成的回答误判为报错。
-- **干净的隔离执行**：自动隔离 Codex 桌面端无关插件、全局技能与嵌套派发指令，让子代理专注把当前任务一次做好。
+| 联动维度 | 传统单 Agent / 裸跑 CLI | Agy Codex 双向联动体验 |
+| :--- | :--- | :--- |
+| **路由与切换** | 每次手工复制粘贴 Prompt 与文件路径 | 安装即自动接管通用研发子任务，浏览器/生图等专有代理自动放行；顶部开关一键秒切 100% 原生 |
+| **执行透明度** | 漫长黑盒等待，只能等跑完才知道跑偏 | `app-server` 实时推送思考阶段、命令/MCP 执行流、上下文占用与 Token 命中率，右侧工作台秒级可见 |
+| **盘中纠偏** | 方向歪了只能硬杀重跑、浪费上下文 | 主 Agent 与用户均可在运行中直接发起 **盘中实时插话（Live Steer）**，不打断当前轮次即可补充约束 |
+| **冲突拍板** | 反复多轮试探或瞎猜乱改 | 子代理先通读锚点文件，遇规则冲突立刻停写并一次性输出编号裁决单 / 盘中提问，原线程无缝续接 |
+| **多路并行** | 多个任务改同一目录互相踩踏 | 多路写任务自动分配独立 **Git Worktree 分支** 并发运行，滚动验收合并互不干扰 |
+| **上下文隔离** | 容易把插件测试记录塞满个人桌面历史 | 默认使用插件私有 `CODEX_HOME` 与 24h 自动销毁（可 Pin 永久保留），个人 Codex Desktop 零污染 |
 
-### 2. 开箱即用，随时自由切换
-- **安装即自动接管通用子任务**：编码实现、重构、排障、代码审查与只读调研默认走 Codex；浏览器操作、图像生成等 Antigravity 专有能力自动放行给原生子代理。
-- **一键暂停与恢复**：右侧工作台顶部常驻总开关，不想走 Codex 时点一下立刻 100% 切回原生，也可以在对话里临时指定。
-- **本机没就绪也不卡壳**：如果尚未安装或登录 Codex CLI，插件会自动保守放行原生流程，绝不阻塞正常对话。
+---
 
-### 3. 并行隔离与多轮原线程协作
-- **多任务并发 + Git Worktree 隔离**：可以同时派发多个独立写任务，各自跑在独立的 Git Worktree 分支上互不冲突，由主 Agent 滚动验收合并。
-- **原线程续聊、重试与图片附件**：支持在原线程补齐决策继续执行、按原参数在新分支重试、编辑后新建独立任务，并支持附带本地 PNG/JPEG 截图。
-- **独立反方代码审查**：内置只读反方审查预设，专门让跨模型从挑刺视角找反证、并发竞争和隐藏缺陷。
+## 核心功能全景
 
-### 4. 右侧完整交互工作台 & 个人 Codex 零污染
-- **派发即出胶囊，默认自动跟随当前主对话**：每次准备派发子 Agent 时当轮即刻输出 `[Open Agy Codex]` 胶囊入口；通过 Sidecar `ListConversations` 与 `PreInvocation` 钩子同步左侧原生会话标题，统一以「`<项目名> / <主会话名>`」（无项目时为 `Conversation / <主会话名>`）展示，并默认自动切到当前活跃 Antigravity 大会话（查看其他会话时手动下拉切换即可）。
-- **类对话框实时「动态」流与双行输入盒**：在「动态」页签顶部展示主 Agent 派发指令气泡，盘中插话与回答按真实时间插入步骤流并支持展开；底部采用紧凑双行圆角输入盒，在 420px 窄栏下也能清晰输入盘中插话或同线程续聊并附加图片；底层采用 Option C 零闪烁槽位更新与 80x 提速的状态缓存，切对话与实时刷新流畅无闪烁。
-- **并行编队总览、完整 Diff 统计与结构化裁决单**：隔离 Broker 通道解耦实时能力与持久化（含 `persist=false` 临时无痕线程的实时插话、Token / 缓存命中 / 上下文占用百分比及全量命令/MCP 步骤流）；Diff 页签完整呈现新建未跟踪文件、运行中实时 Diff 预览及 `+新增 / -删除` 行数统计（只读模式明确提示无改动原因）；遇到规则冲突自动渲染结构化待裁决卡片，并提供一键复制验收/合并/排障指令。
-- **默认私有目录，不弄乱个人记录**：子代理的持久会话默认保存在插件私有目录中，不复制个人登录凭据，也不会污染你的个人 Codex Desktop 历史列表。
+### 1. 深度打磨的 A2A 协作路由与交接契约
+- **安装即自动联动，专有能力智能放行**：通过 Antigravity `SessionStart` / `PreToolUse` / `PreInvocation` 生命周期钩子，自动将编码实现、重构、排障、多文件只读调研、代码审查与并行任务派给 Codex；`browser`、`image-generator` 等 Antigravity 专有子代理自动原样放行。
+- **派发即出胶囊入口**：每次准备派发子 Agent 时当轮立即输出 `[Open Agy Codex]` 胶囊，无需等任务跑完即可一键唤起右侧工作台。
+- **防防御过度 & 一次性预检熔断**：内置角色约束与 Single-Pass Precheck——子代理动手前先读完参考文件，发现需求与源码冲突时停写并一次性列出编号决策项交回拍板，避免无休止拉锯。
+- **多模型 & 跨网关友好**：完整支持官方 Codex 账号、本地 `models-catelog.local.json` 自定义模型目录、多 Provider / 推理强度预设与非 OpenAI 网关容错（如 DeepSeek 等），对正常退出仅未附 JSON 块的回复自动温和降噪展示原文，不再满屏标红误报崩溃。
+
+### 2. 盘中实时插话（Live Steer）与常驻 Broker 引擎
+- **解耦实时通道与持久化**：通过 OS-ACL 权限保护的本机常驻 `RuntimeBroker`（Windows 仅当前用户 DACL Named Pipe / POSIX `0o600` Unix Socket）托管 `codex app-server --stdio` 连接池，即使 `persist=false` 的临时无痕只读任务也能享受实时插话、Token 遥测与全量步骤流。
+- **盘中双向沟通**：支持主 Agent（`steer_codex_task`）与人类用户在右侧工作台运行中实时插话，带 `expected_turn_id` / `expected_control_seq` / `request_id` 幂等防撞机制，迟到插话自动保留草稿并支持「作为下一轮发送」；Codex 发起 `requestUserInput` 提问时自动唤醒并呈现待答提示。
+- **高可靠自愈与一键热重载（v1.8.1）**：
+  - **Broker 离线僵尸自愈**：Broker 终态写侧原子回写 `state.json`，读侧自动检测死元数据 PID 与离线账本，秒级同步已终态任务或结算失联超 15 秒的僵尸任务为可续聊终态，彻底告别无限计时「运行中」。
+  - **离线「停止」100% 生效**：即便 Broker 进程已离线，点击红色「停止」也会立即走本地锁内兜底取消并落盘。
+  - **Sidecar 一键热重载**：清晰区分侧边栏进程过期与 MCP 刷新，升级后顶部横幅提供「立即重载工作台」按钮，点击后 1-2 秒无感拉起磁盘新版，无需反复重启 Antigravity。
+
+### 3. 类对话框连续聊天工作台（v1.8.1 全面升级）
+- **同线程连续对话流**：在「动态」标签页中按 Turn 1 -> Turn N 纵向连续展示完整线程对话（取消割裂页面的「第 1 轮 | 第 2 轮」切页栏）；较早已完成轮次自动折叠为紧凑步骤摘要且按 `run_id` 懒加载缓存，历史轮次的指令、Diff、控制审计记录仍可在对应子标签页按需切换查看。
+- **左侧极简悬浮 Prompt 定位条**：多轮或含插话线程自动在左侧贴边浮现极窄定位轨（蓝色 = 主 Agent 指令、绿色 = 用户续聊、细短刻度 = 盘中插话）；支持滚动联动高亮（Scroll Spy）、无缝桥接悬停展开磨砂预览卡（带 200ms 离开防抖），点击节点平滑定位到对应气泡并柔和边框高亮。
+- **底部统一自然聊天框 & 人类自由续聊**：运行中为「执行中，发送将实时插话...」（带红色「停止」），结束后自然承接为「继续在此线程对话...」，盘中打字期间任务恰好结束时弹出温和内联提示防止误发；用户侧续聊自动标为绿色「用户消息」气泡并允许自由文本自然结单（不强迫输出 JSON），自动对末尾重复回复去重并隐藏纯聊天轮次的空步骤折叠条。
+- **零闪烁渲染与 <50ms 会话切换**：采用 Option C 槽位级增量更新（字体不闪、不丢滚动位与输入焦点）；Sidecar 后台异步同步 Antigravity 原生会话标题，统一展示为 `<项目名> / <主会话名>`（无项目时为 `Conversation / <主会话名>`）；默认自动跟随当前活跃主对话，但手动切去查看其他会话或正在输入/留有草稿时坚决不抢焦点。
+
+### 4. 并行隔离、完整 Diff 统计与独立反方审查
+- **多路 Git Worktree 并发隔离**：同时派发多个独立写任务时自动创建隔离 Worktree 分支并行推进，滚动验收合并互不冲突，支持基于原配置在新分支重试（`retry`）或只读分叉（`fork`）。
+- **全量 Diff 统计与实时预览**：Diff 标签页自动汇总已跟踪改动与安全未跟踪新建文本文件（<=64 KiB，全链路凭据脱敏）的标准 Unified Diff 与 `+新增 / -删除` 行数统计，并支持非 Worktree / 运行中任务的实时 Diff 预览；只读任务无改动时给出清晰说明。
+- **独立反方代码审查 & 原生 Git 速审**：内置只读反方审查技能（`codex-second-opinion`）与原生 Git `review_target` 审查，专门用跨模型挑刺视角捕捉并发竞争、边界缺陷与回归风险。
+
+### 5. 隐私安全与个人 Codex 零污染
+- **私有隔离存储 & 24h 自动留存**：可续聊子代理会话默认保存在插件私有 `CODEX_HOME`，绝不写入或弄乱你的个人 Codex Desktop 历史；已结束的临时线程默认 24 小时后自动物理清理（统计指标保留在聚合账本中），重要任务可随时「Pin 固定」永久留存或「立即销毁」。
+- **独立私有 OAuth & 全链路脱敏**：可选在插件私有目录一键登录官方 OAuth（绝不读取或复制个人 `~/.codex/auth.json`）；日志、简报、Diff、控制事件与跨会话投影全面脱敏，Windows 全链路静默子进程零黑窗。
 
 ---
 
@@ -67,13 +90,13 @@ flowchart LR
 
 | 层次 | 目录 / 模块 | 核心职责 |
 | :--- | :--- | :--- |
-| **宿主路由与作用域** | `server/routing_hook.py`、`codex_scope.py` | 处理 `SessionStart` / `PreToolUse` / `PreInvocation` 路由接管、`sidecar_ready` 提示与回环真实会话标题同步 |
-| **MCP 编排与状态机** | `server/mcp_server.py`、`mcp_schemas.py`、`run_state.py`、`run_execution.py`、`run_lifecycle.py`、`codex_briefs.py` | 严格暴露 10 个模型工具与 app-only 管理工具，编排状态模型、Broker/CLI 执行流、生命周期与只读 Diff 预览 |
-| **常驻运行时 Broker** | `server/runtime_broker.py`、`broker_storage.py`、`broker_ipc.py`、`codex_app_server_client.py`、`codex_broker_telemetry.py` | OS-ACL 本机 IPC 常驻管理 `codex app-server --stdio` 进程池、盘中插话/提问、临时无痕线程与全量步骤/Token 归一化 |
+| **宿主路由与作用域** | `server/routing_hook.py`、`codex_scope.py` | 处理 `SessionStart` / `PreToolUse` / `PreInvocation` 路由接管、`sidecar_ready` 提示与回环原生会话标题同步 |
+| **MCP 编排与状态机** | `server/mcp_server.py`、`mcp_schemas.py`、`run_state.py`、`run_execution.py`、`run_lifecycle.py`、`codex_briefs.py` | 严格暴露 10 个模型工具与 app-only 管理工具，编排状态模型、Broker/CLI 执行流、离线自愈对账、生命周期与只读 Diff 预览 |
+| **常驻运行时 Broker** | `server/runtime_broker.py`、`broker_storage.py`、`broker_ipc.py`、`codex_app_server_client.py`、`codex_broker_telemetry.py` | OS-ACL 本机 IPC 常驻管理 `codex app-server --stdio` 进程池、盘中插话/提问、终态回写、临时无痕线程与全量步骤/Token 归一化 |
 | **CLI、进程、Git 与体检** | `server/codex_run.py`、`codex_process.py`、`codex_git.py`、`codex_doctor.py` | 命令拼装、跨平台进程树管理（Windows 无黑窗）、Git Worktree 隔离、图片安全校验与 `doctor` 体检 |
 | **目录、配置与私有存储** | `server/codex_catalog.py`、`codex_storage.py`、`codex_workbench_config.py`、`codex_oauth.py` | 模型发现、隔离白名单预设、数据目录与私有 `CODEX_HOME` 回执锁、隔离私有 OAuth 登录 |
 | **交接、恢复、统计与留存** | `server/codex_handoff.py`、`codex_recovery.py`、`codex_telemetry.py`、`codex_local_sessions.py`、`codex_retention.py`、`codex_probe.py`、`codex_updater.py` | 严格 Handoff 解码与脱敏、持久化策略、SQLite/Rollout 扫描、账本统计、24h 自动销毁、连通性探针与 GitHub 更新 |
-| **Sidecar HTTP 与前端** | `server/sidecar_server.py` + `ui-src/`（`styles.css`、`transport.ts`、`popover.ts`、`controllers/`、`views/`） | 带会话令牌与 Origin 校验的本机工作台服务，以及编译内联为单文件 `assets/app.html` 的四标签响应式 UI |
+| **Sidecar HTTP 与前端** | `server/sidecar_server.py` + `ui-src/`（`styles.css`、`transport.ts`、`popover.ts`、`controllers/`、`views/`） | 带确定性会话令牌、Origin 校验与一键热重载的本机工作台服务，以及编译内联为单文件 `assets/app.html` 的四标签连续流 UI |
 
 各子目录均提供面向开发者与 AI 的独立导航指南：[docs/README.md](docs/README.md) | [plugin/agy-codex/README.md](plugin/agy-codex/README.md) | [server/README.md](plugin/agy-codex/server/README.md) | [ui-src/README.md](plugin/agy-codex/ui-src/README.md) | [tests/README.md](tests/README.md) | [profiles/README.md](profiles/README.md)
 
@@ -113,13 +136,13 @@ cd agy-codex
 sh ./install.sh
 ```
 
-安装完成后，如果 Antigravity 正在运行，重启客户端（或在设置中刷新 MCP 服务）即可生效。之后只需像平时一样提需求，点击主对话里的 **「打开 Agy Codex」** 胶囊就能在右侧展开完整工作台。
+首次安装完成后重启 Antigravity 即可生效；之后只需像平时一样提需求，点击主对话里的 **「Open Agy Codex」** 胶囊就能在右侧展开完整工作台。
 
 <details>
-<summary><strong>升级、体检诊断、仅 MCP 布局与安全卸载</strong></summary>
+<summary><strong>升级、一键热重载、体检诊断、仅 MCP 布局与安全卸载</strong></summary>
 
-### 升级
-- **工作台内一键更新**：打开右侧工作台 -> **模型与配置** -> **检查更新 / 一键在线更新同步**。
+### 升级与一键热重载
+- **工作台内一键更新**：打开右侧工作台 -> **模型与配置** -> **检查更新 / 一键在线更新同步**；安装完成后直接点击工作台顶部横幅的 **「立即重载工作台」** 即可 1-2 秒热切换新版 Sidecar（刷新 MCP 不会重启侧边栏）。
 - **命令行更新**：在仓库目录执行 `git pull --ff-only`，然后重新运行 `install.ps1` 或 `install.sh`（自动保留你的配置与历史）。
 
 ### 仅安装 MCP 布局（不启用 Sidecar 胶囊）
@@ -155,10 +178,12 @@ sh ./uninstall.sh
   可以直接使用。未配置自定义目录时会自动沿用 Codex 账号默认模型；如果自己配置了自定义模型目录，旧缓存里的过期模型默认会被过滤掉（也可以在配置页按需重新打开）。
 - **子代理跑完的任务会弄乱我自己的 Codex Desktop 聊天记录吗？**
   不会。默认使用插件私有目录保存可续聊会话，不会往个人 Codex Desktop 里写入历史；如果你希望共享个人 Codex 目录，也可以在工作台「模型与配置」里手动切换。
+- **如果我想自己和 Codex 在同一线程里多轮聊天，会影响主 Agent 吗？**
+  不会。在右侧工作台直接输入续聊时，该轮自动标记为用户发起的绿色气泡并允许自由文本自然回复，同时保留原线程归属，主 Agent 随时可继续读取或接管。
 
 ---
 
 ## 致谢与开源协议
 
-- 本项目 Fork 自 [Silhouette-my/codex-in-anti](https://github.com/Silhouette-my/codex-in-anti)（首发于 [LINUX DO](https://linux.do/) 社区），在此基础上面向 Antigravity 2.0 完成了开箱路由、A2A 提示词与交接优化、交互式 Sidecar 工作台与跨平台安全加固。
+- 本项目 Fork 自 [Silhouette-my/codex-in-anti](https://github.com/Silhouette-my/codex-in-anti)（首发于 [LINUX DO](https://linux.do/) 社区），在此基础上面向 Antigravity 2.0 完成了开箱路由、A2A 提示词与交接优化、常驻 Broker 实时插话与自愈、连续对话流 Sidecar 工作台与跨平台安全加固。
 - 开源协议：[MIT License](LICENSE)

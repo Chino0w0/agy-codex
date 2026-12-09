@@ -13,7 +13,7 @@ agy-codex/
 ├── uninstall.ps1 / uninstall.sh
 ├── profiles/                        # ~/.codex/worker.config.toml 模板（见 profiles/README.md）
 ├── docs/                            # 架构导航、安装引导与历史归档（见 docs/README.md）
-├── tests/                           # 20 个纯标准库 unittest 测试与发布门禁（见 tests/README.md）
+├── tests/                           # 21 个纯标准库 unittest 测试与发布门禁（见 tests/README.md）
 └── plugin/agy-codex/                # 插件源码包（见 plugin/agy-codex/README.md）
     ├── rules/AGENTS.md              # 常驻路由桩（严格 < 560 字符）
     ├── skills/*/SKILL.md            # 按需加载的派发/并行/对抗审查技能
@@ -53,14 +53,14 @@ flowchart TB
 | 修改活跃会话跟随 / 标题获取 / 回环安全 | `server/codex_scope.py`、`ui-src/main.ts` | `tests.test_codex_scope` |
 | 增改 MCP 工具 Schema 或简报文案 | `server/mcp_schemas.py`、`server/codex_briefs.py`、`server/mcp_server.py` | `tests.test_mcp_server` |
 | 修改任务启动编排 / Worktree / 持久化策略 | `server/mcp_server.py`、`server/codex_git.py`、`server/codex_recovery.py` | `tests.test_mcp_server`、`tests.test_codex_recovery` |
-| 修改 Broker 活态插话 / 盘中提问 / 临时线程 | `server/runtime_broker.py`、`server/run_execution.py`、`server/codex_app_server_client.py` | `tests.test_runtime_broker`、`tests.test_mcp_security_and_broker` |
+| 修改 Broker 活态插话 / 盘中提问 / 离线自愈 / 临时线程 | `server/runtime_broker.py`、`server/broker_storage.py`、`server/run_execution.py`、`server/codex_app_server_client.py` | `tests.test_runtime_broker`、`tests.test_broker_selfheal`、`tests.test_mcp_security_and_broker` |
 | 修改实时 Token / 上下文百分比 / MCP 步骤流 | `server/codex_broker_telemetry.py`、`server/run_execution.py` | `tests.test_codex_broker_telemetry` |
 | 修改历史对话 / 归档 / 续聊 / Diff 预览 / 待办提醒 | `server/run_lifecycle.py`、`server/run_state.py` | `tests.test_mcp_lifecycle`、`tests.test_mcp_security_and_broker` |
 | 修改模型目录发现 / 白名单隔离 / 预设 / 私有目录回执 | `server/codex_catalog.py`、`server/codex_workbench_config.py`、`server/codex_storage.py` | `tests.test_catalog_and_whitelist` |
 | 修改 Handoff JSON 容错解码 / Diff 凭据脱敏 | `server/codex_handoff.py`、`server/run_state.py` | `tests.test_codex_handoff` |
 | 修改统计报表 / SQLite 扫描 / 24h 自动销毁 | `server/codex_telemetry.py`、`server/codex_local_sessions.py`、`server/codex_retention.py` | `tests.test_telemetry`、`tests.test_codex_recovery` |
 | 修改 Doctor 体检 / 图片校验 / 进程强杀 | `server/codex_doctor.py`、`server/codex_process.py` | `tests.test_probe_and_onboarding` |
-| 修改 Sidecar HTTP 鉴权 / 快照投影 / 工具白名单 | `server/sidecar_server.py` | `tests.test_sidecar` |
+| 修改 Sidecar HTTP 鉴权 / 快照投影 / 热重载 / 工具白名单 | `server/sidecar_server.py` | `tests.test_sidecar`、`tests.test_broker_selfheal` |
 | 修改工作台 UI 样式 / 卡片 / 控制器交互 | `ui-src/styles.css`、`ui-src/views/*.ts`、`ui-src/controllers/*.ts` -> `npm run build` | `tests.test_sidecar` |
 | 修改安装 / 升级 / 卸载逻辑 | `install.py`、`uninstall.py` | `tests.test_installer` |
 
@@ -88,5 +88,5 @@ flowchart TB
 2. **`rules/AGENTS.md` 严格 `< 560` 字符**，且须保留核心路由桩关键字。
 3. **Windows 零黑窗**：服务端所有 `subprocess.Popen` / `subprocess.run` 必须传入 `CREATE_NO_WINDOW`（`test_release_smoke_e2e.py::test_1` 静态 AST 门禁）。
 4. **全链路零凭据/零 `reply_token` 泄露**：日志、文本简报、Diff 预览、控制事件与跨会话查询均须脱敏；`ephemeral_broker` 断链后 fail-closed 禁止 reconcile。
-5. **零 `U+00B7`（`·`）**：前端源码、CSS 与编译产物 `assets/app.html` / `progress.html` 均不得出现中点字符。
+5. **零 `U+00B7`（Unicode 中点字符）**：前端源码、CSS 与编译产物 `assets/app.html` / `progress.html` 均不得出现中点字符。
 6. **版本 7 处同步**：发版时必须同步 `plugin.json`、`mcp_server.py`、`sidecar_server.py`、`runtime_broker.py`、`codex_app_server_client.py`、`ui-src/package.json`、`ui-src/version.ts` 并重建 `assets/*.html`。
