@@ -3344,6 +3344,10 @@
 .handoff-flat.is-schema-fallback {
   border-color: color-mix(in srgb, var(--agy-amber) 34%, var(--agy-line));
 }
+.handoff-flat.is-chat-reply {
+  padding-top: 4px;
+  border-top: 0;
+}
 .handoff-schema-notice {
   display: flex;
   align-items: center;

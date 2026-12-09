@@ -217,8 +217,9 @@ export function renderHandoffFlat(run: RunSnapshot): string {
   if (!res || run.status === "running" || (typeof res === "object" && res.kind === "review")) return "";
 
   if (typeof res === "string") {
-    return `<div class="handoff-flat">
-      <div class="handoff-section-label">结果交接</div>
+    const isNaturalChat = run.turn_origin === "user" || run.raw === true;
+    return `<div class="handoff-flat${isNaturalChat ? " is-chat-reply" : ""}">
+      ${isNaturalChat ? "" : '<div class="handoff-section-label">结果交接</div>'}
       <div class="handoff-summary prose-inline-code">${formatInlineMarkdown(res)}</div>
     </div>`;
   }
@@ -836,15 +837,20 @@ function renderTurnSectionHtml(
   const filteredEvents = mergedEvents.filter((ev) => !isSchemaNoiseEvent(turn, ev));
   const blocks = buildTimelineBlocks(filteredEvents);
   const flatReply = getFlatHandoffReply(turn);
+  const finalReplyText = flatReply || (turn.status !== "running" && typeof turn.result === "string" ? turn.result : "");
   const normalizeText = (value: string) => value.replace(/\s+/g, " ").trim();
-  const flatReplyNorm = normalizeText(flatReply);
+  const finalReplyNorm = normalizeText(finalReplyText);
   let duplicateCommentaryIdx = -1;
-  if (flatReplyNorm) {
+  if (finalReplyNorm) {
     for (let i = blocks.length - 1; i >= 0; i -= 1) {
       const block = blocks[i];
       if (block.type !== "commentary") continue;
       const commentaryNorm = normalizeText(block.text);
-      if (commentaryNorm === flatReplyNorm || (commentaryNorm.length >= 1800 && flatReplyNorm.startsWith(commentaryNorm))) {
+      const commentaryPrefix = commentaryNorm.endsWith("...") ? commentaryNorm.slice(0, -3).trimEnd() : commentaryNorm;
+      if (
+        commentaryNorm &&
+        (commentaryNorm === finalReplyNorm || (commentaryPrefix.length >= 1800 && finalReplyNorm.startsWith(commentaryPrefix)))
+      ) {
         duplicateCommentaryIdx = i;
       }
       break;
@@ -858,7 +864,9 @@ function renderTurnSectionHtml(
     }
   }
 
-  const stepCount = filteredEvents.filter((ev) => !isSteerTimelineEvent(ev)).length;
+  const rawStepCount = filteredEvents.filter((ev) => !isSteerTimelineEvent(ev)).length;
+  const stepCount = Math.max(0, rawStepCount - (duplicateCommentaryIdx >= 0 ? 1 : 0));
+  const visibleBlockCount = blocks.length - (duplicateCommentaryIdx >= 0 ? 1 : 0);
   const reportedSteps = typeof turn.completed_commands === "number" && turn.completed_commands > 0 ? turn.completed_commands : 0;
   const summaryStepCount = stepCount > 0 ? stepCount : reportedSteps;
   const turnElapsed =
@@ -934,7 +942,7 @@ function renderTurnSectionHtml(
       (lastCommand.command === inFlight || lastCommand.display_command === inFlight);
     const phaseElapsed = `<span${isLiveHead ? ' id="trace-phase-elapsed"' : ""} data-started-at="${started}">${escapeHtml(formatDuration(liveElapsedSeed))}</span>`;
     const phaseText = inFlight ? `正在执行: <code>${escapeHtml(inFlight)}</code>`
-      : blocks.length > 0 ? `模型推理与整理中（已运行 ${phaseElapsed}）`
+      : visibleBlockCount > 0 ? `模型推理与整理中（已运行 ${phaseElapsed}）`
         : turn.live_phase === "starting" ? "正在启动 Codex 运行时..."
           : `模型推理中（已运行 ${phaseElapsed}）`;
     if (!inFlight || !commandVisible) {
@@ -945,7 +953,7 @@ function renderTurnSectionHtml(
   const showOlderLoader = isOlderCompleted && traceOpen && loading;
   const railContentHtml = showOlderLoader
     ? `<div class="empty-hint">正在加载本轮执行步骤...</div>`
-    : blocks.length > 0 || turn.status === "running"
+    : visibleBlockCount > 0 || turn.status === "running"
       ? stepGroupsHtml + liveStatusHtml
       : `<div class="empty-hint">${turn.error && !getFlatHandoffReply(turn) ? escapeHtml(turn.error) : "暂无中间步骤记录。"}</div>`;
 

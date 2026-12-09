@@ -433,6 +433,109 @@ const execRunningSlots = mod.renderTraceSlots(execRunningRun, baseState(), { com
 if (!execRunningSlots.footer.includes("附加目录") || execRunningSlots.footer.includes("通道已断开")) {
   throw new Error("Expected clear non-broker channel reason in footer, got: " + execRunningSlots.footer);
 }
+
+// Case D: raw=true free-text chat/debate turn deduplicates matching trailing commentary (including >2000-char "..." truncation) and hides empty step bar
+const longDebateReply = "论点一：保持无状态设计更利于横向扩展。" + "详细论证内容。".repeat(290) + "最终结论：优先采用方案 B。";
+const truncatedCommentary = longDebateReply.slice(0, 1997) + "...";
+const rawChatTurn = {
+  run_id: "r_raw_chat",
+  thread_group_id: "r_raw_chat",
+  turn_index: 1,
+  origin: "agent",
+  turn_origin: "agent",
+  raw: true,
+  status: "done",
+  mode: "read-only",
+  cwd: ".",
+  started_at: 1700000600,
+  duration_sec: 3,
+  completed_commands: 0,
+  task_prompt: "正反方辩论：缓存是否应下沉到 Worker 进程？",
+  result: longDebateReply,
+};
+const stRawChat = baseState();
+stRawChat.timelineRunId = "r_raw_chat";
+stRawChat.timelineEntries = [
+  { seq: 1, kind: "commentary", text: truncatedCommentary, ts: 2 },
+];
+const rawChatSlots = mod.renderTraceSlots(rawChatTurn, stRawChat, { compact: true });
+if (rawChatSlots.tabActivity.split("论点一：保持无状态设计更利于横向扩展。").length - 1 !== 1) {
+  throw new Error("Expected raw=true matching commentary to be deduplicated to 1 occurrence");
+}
+if (rawChatSlots.tabActivity.includes("rail-toggle-btn") || rawChatSlots.tabActivity.includes("1 个执行步骤")) {
+  throw new Error("Expected empty step rail toggle to be hidden when only duplicate commentary exists: " + rawChatSlots.tabActivity);
+}
+if (rawChatSlots.tabActivity.includes("结果交接") || !rawChatSlots.tabActivity.includes("handoff-flat is-chat-reply")) {
+  throw new Error("Expected natural chat reply without stiff 结果交接 label: " + rawChatSlots.tabActivity);
+}
+
+// Case E: turn_origin="user" human follow-up deduplicates matching commentary across both older and head turns, hides empty step rail, and deducts 1 step when real commands exist
+const userFollowupOld = {
+  run_id: "r_u1",
+  thread_group_id: "r_u1",
+  turn_index: 1,
+  origin: "agent",
+  turn_origin: "user",
+  status: "done",
+  mode: "read-only",
+  cwd: ".",
+  started_at: 1700000700,
+  duration_sec: 2,
+  completed_commands: 0,
+  task_prompt: "顺便聊聊这个方案的优点",
+  result: "核心优点是结构清晰且无额外持久化成本。",
+};
+const userFollowupHead = {
+  run_id: "r_u2",
+  thread_group_id: "r_u1",
+  turn_index: 2,
+  origin: "agent",
+  turn_origin: "user",
+  status: "done",
+  mode: "read-only",
+  cwd: ".",
+  started_at: 1700000720,
+  duration_sec: 4,
+  completed_commands: 1,
+  task_prompt: "帮我查一下目录里有没有遗留临时文件",
+  result: "已检查完毕，目录干净，没有遗留临时文件。",
+};
+const userGroup = {
+  thread_group_id: "r_u1",
+  head_run_id: "r_u2",
+  runs: [userFollowupHead, userFollowupOld],
+  turn_count: 2,
+  status: "done",
+  pinned: false,
+  closed: false,
+  total_tokens: 100,
+  total_duration_sec: 6,
+};
+const stUser = baseState();
+stUser.timelineRunId = "r_u2";
+stUser.turnEventsByRunId.set("r_u1", [
+  { seq: 1, kind: "commentary", text: "核心优点是结构清晰且无额外持久化成本。", ts: 1 },
+]);
+stUser.timelineEntries = [
+  { seq: 1, kind: "command", item_id: "u-cmd-1", command: "ls -la", exit_code: 0, ts: 1 },
+  { seq: 2, kind: "commentary", text: "已检查完毕，目录干净，没有遗留临时文件。", ts: 3 },
+];
+const userSlots = mod.renderTraceSlots(userFollowupHead, stUser, { compact: true, group: userGroup });
+if (userSlots.tabActivity.split("核心优点是结构清晰且无额外持久化成本。").length - 1 !== 1) {
+  throw new Error("Expected older user follow-up commentary to be deduplicated");
+}
+if (userSlots.tabActivity.split("已检查完毕，目录干净，没有遗留临时文件。").length - 1 !== 1) {
+  throw new Error("Expected head user follow-up commentary to be deduplicated");
+}
+if (userSlots.tabActivity.includes("已完成 1 步，展开查看")) {
+  throw new Error("Expected older pure-chat user turn with only duplicate commentary to hide step collapse bar");
+}
+if (!userSlots.tabActivity.includes("1 个执行步骤") || userSlots.tabActivity.includes("2 个执行步骤")) {
+  throw new Error("Expected head turn step count to deduct duplicate commentary (1 instead of 2): " + userSlots.tabActivity);
+}
+if (userSlots.tabActivity.includes("结果交接")) {
+  throw new Error("Expected user follow-up string replies to omit 结果交接 heading");
+}
 console.log("TRACE_RUNTIME_OK");
 """
         proc = subprocess.run(
