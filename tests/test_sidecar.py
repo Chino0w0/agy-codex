@@ -451,6 +451,8 @@ console.log("TRACE_RUNTIME_OK");
         self.assertNotIn("overflow-y: auto;", popover_block)
         self.assertIn(".prompt-rail-card {", css)
         self.assertIn(".prompt-rail-list {", css)
+        self.assertIn(".version-mismatch-banner[hidden] { display: none; }", css)
+        self.assertIn(".version-mismatch-banner[hidden]", self.app)
         self.assertIn(".prompt-jump-rail:not(.is-dismissed):is(:hover, .is-open, :focus-within) .prompt-rail-popover", css)
         for marker in ("pointerenter", "pointerleave", "is-open", "is-dismissed", "reload-sidecar-btn", "restart_sidecar", "刷新 MCP 不会重启侧边栏", "立即重载工作台"):
             self.assertIn(marker, self.main)
@@ -1433,6 +1435,8 @@ const [port,a,b,query,sidA,sidB]=process.argv.slice(1);
             }
         write_json(self.data / "thread-groups.json", groups)
 
+        if str(SERVER.parent) not in sys.path:
+            sys.path.insert(0, str(SERVER.parent))
         import http.server
         import mcp_server
         import sidecar_server
