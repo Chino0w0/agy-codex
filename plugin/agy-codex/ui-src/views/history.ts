@@ -14,7 +14,7 @@ import {
   getRunWorkDigest,
   statusDotClass,
 } from "../utils";
-import { renderLifecycleActions, renderPersistenceBadge, renderTraceView, type TraceViewState } from "./trace";
+import { isSchemaOnlyHandoffFallback, renderLifecycleActions, renderPersistenceBadge, renderTraceView, type TraceViewState } from "./trace";
 
 export type HistoryFilter = "all" | "pinned" | "temporary" | "issue";
 
@@ -169,7 +169,8 @@ export function renderHistoryView(st: HistoryViewState): string {
             const r = groupHead(group);
             const isSel = selectedGroup === group;
             const role = getRunRole(r);
-            const statusMeta = getRunStatusMeta(r.status);
+            const schemaFallback = isSchemaOnlyHandoffFallback(r);
+            const statusMeta = schemaFallback ? { label: "未附 JSON", badgeClass: "badge-warn" } : getRunStatusMeta(r.status);
             const showStatusBadge =
               r.status === "running" ||
               r.status === "partial" ||
@@ -187,7 +188,7 @@ export function renderHistoryView(st: HistoryViewState): string {
             return `<div class="history-run-row${isSel ? " is-selected" : ""}"><button type="button" data-hselect="${escapeHtml(r.run_id)}" class="history-run-item${isSel ? " is-selected" : ""}">
               <div class="history-run-head">
                 <div class="history-run-head-left">
-                  <span class="${statusDotClass(r.status)}" aria-hidden="true"></span>
+                  <span class="${statusDotClass(schemaFallback ? "blocked" : r.status)}" aria-hidden="true"></span>
                   <span class="history-run-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
                 </div>
               </div>

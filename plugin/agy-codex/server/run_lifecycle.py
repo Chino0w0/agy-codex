@@ -125,7 +125,7 @@ def _filter_control_events(events, run_id, group_id, *, turn_index=1):
 class RunLifecycleMixin:
     """Single-responsibility methods mixed into ``mcp_server.RunManager``."""
 
-    def _reconcile_dead_persisted_run(self, rid: str) -> dict[str, Any] | None:
+    def _reconcile_dead_persisted_run(self, rid: str, *, groups: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Caller holds the lifecycle lock. Never acquire a live worker's lock here."""
         if codex_telemetry.verified_run_directory(self.runs_dir, rid) is None:
             return None
@@ -133,7 +133,13 @@ class RunLifecycleMixin:
         if not codex_telemetry._regular_path(path, stat.S_ISREG):
             return None
         data = self._load_persisted_state(rid)
-        if not data or data.get("status") != "running" or data.get("backend") == "broker":
+        if not data or data.get("status") != "running":
+            return data
+        if data.get("backend") == "broker":
+            view = self._reconcile_offline_broker_run(data, groups=groups)
+            if view is not None:
+                merged = self._broker_merge(dict(data), view=view)
+                return self._load_persisted_state(rid) or merged
             return data
         with self._lock:
             local = self._runs.get(rid)
@@ -223,7 +229,7 @@ class RunLifecycleMixin:
                         for child in self.runs_dir.iterdir():
                             try:
                                 data = (self._load_persisted_state(child.name) if child.name in active_ids
-                                        else self._reconcile_dead_persisted_run(child.name))
+                                        else self._reconcile_dead_persisted_run(child.name, groups=groups))
                                 if data and not data.get("launch_rolled_back"):
                                     snapshots[child.name] = data
                             except (OSError, ValueError):
@@ -536,11 +542,24 @@ class RunLifecycleMixin:
                         return name
         return cls._project_name_from_path(run.get("cwd"), reject_worktree_dir=True)
 
+    @staticmethod
+    def _is_schema_only_handoff_fallback(run: dict[str, Any]) -> bool:
+        return (
+            run.get("status") == "error"
+            and run.get("result") is None
+            and run.get("exit_code") in (0, None)
+            and run.get("handoff_failure_reason") in (
+                "missing_structured_handoff", "incomplete_structured_handoff",
+                "malformed_structured_handoff", "invalid_structured_handoff",
+            )
+            and bool(str(run.get("last_agent_message") or run.get("diagnostic_output") or "").strip())
+        )
+
     @classmethod
     def summarize_attention_runs(cls, all_unclosed: list[dict[str, Any]], *, limit: int = 12) -> list[dict[str, Any]]:
         priority = (
             ("question_pending", lambda r: bool(r.get("pending_question"))),
-            ("error", lambda r: r.get("status") == "error"),
+            ("error", lambda r: r.get("status") == "error" and not cls._is_schema_only_handoff_fallback(r)),
             ("blocked", lambda r: r.get("status") == "blocked"),
             ("transport_lost", lambda r: r.get("transport_state") == "lost" and r.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES),
             ("stalled", lambda r: r.get("health") == "stalled"),
@@ -1114,6 +1133,8 @@ class RunLifecycleMixin:
         if retention_hours is None:
             retention_hours = self._retention_hours() if ref is not None and data.get("status") != "running" else 24
         _apply_recovery(data, retention_hours=retention_hours)
+        if data.get("status") == "running" and not data.get("steer_unavailable_reason"):
+            data["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(data)
         # Older versions also wrote cumulative turn usage to last_turn_usage; discard ambiguous snapshots.
         last_usage = data.get("last_turn_usage") if data.get("last_turn_usage_source") == "last_token_usage" else None
         data.update(_context_fields(data.get("context_window"), last_usage))
@@ -1658,6 +1679,59 @@ class RunLifecycleMixin:
         codex_catalog.atomic_write_text(self._run_file(run_id, "cancel.flag"), json.dumps(flag, ensure_ascii=False) + "\n")
         return flag
 
+    def _cancel_offline_broker_run(
+        self, run_id: str, *, state: RunState | None = None, persisted: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Force-cancel a broker run locally when the broker is offline or no longer tracks it."""
+        snapshot = state.to_summary_dict() if state is not None else (
+            dict(persisted) if persisted is not None else self._load_persisted_state(run_id)
+        )
+        if snapshot is None:
+            raise ValueError(f"Unknown run_id: {run_id}")
+        group_id = str(snapshot.get("thread_group_id") or run_id)
+        # If broker-control already recorded a terminal outcome, sync and preserve it instead of overwriting.
+        _, rec = self._read_broker_control_run(run_id, group_id)
+        if isinstance(rec, dict) and rec.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
+            synced = self._reconcile_offline_broker_run(snapshot)
+            if synced is not None:
+                return self._broker_merge(self._get_summary(run_id), view=synced)
+        if snapshot.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
+            return self._get_summary(run_id)
+
+        now_ts = time.time()
+        message = "Cancelled by user."
+        session_id = (rec.get("thread_id") if isinstance(rec, dict) else None) or snapshot.get("session_id")
+        updates: dict[str, Any] = {
+            "status": "cancelled",
+            "ok": False,
+            "finished_at": now_ts,
+            "error": message,
+            "diagnostic_output": message,
+            "transport_state": "lost",
+        }
+        if session_id:
+            updates["session_id"] = session_id
+        ledger_updates = {
+            "status": "cancelled",
+            "finished_at": now_ts,
+            "reason_code": "cancelled_offline",
+            "diagnostic_output": message,
+        }
+        self._persist_broker_terminal_sync(
+            run_id,
+            group_id,
+            updates,
+            ledger_updates=ledger_updates,
+            ledger_event=("user", "interrupt", "accepted", "broker_offline"),
+            cancel_reason=message,
+        )
+        summary = self._get_summary(run_id)
+        try:
+            self._append_ledger(summary)
+        except (OSError, ValueError):
+            pass
+        return summary
+
     def cancel_run(self, run_id: str) -> dict[str, Any]:
         self._require_writable_storage()
         run_id = self._validate_run_id(run_id)
@@ -1666,6 +1740,10 @@ class RunLifecycleMixin:
         persisted = self._load_persisted_state(run_id) if state is None else None
         if (state is not None and state.backend == "broker") or (persisted or {}).get("backend") == "broker":
             view = self._broker_call("interrupt_turn", run_id)
+            if view.get("reason_code") in ("transport_lost", "run_not_found") or (
+                view.get("status") is None and self._is_broker_offline()
+            ):
+                return self._cancel_offline_broker_run(run_id, state=state, persisted=persisted)
             return self._broker_merge(self._get_summary(run_id), view=view)
         if state is not None:
             return self._cancel_live_run(state)
@@ -2501,7 +2579,7 @@ class RunLifecycleMixin:
                     continue
                 if codex_telemetry.verified_run_directory(self.runs_dir, turn_id) is None:
                     raise ValueError(f"Invalid run directory: {turn_id!r}")
-                data = self._reconcile_dead_persisted_run(turn_id)
+                data = self._reconcile_dead_persisted_run(turn_id, groups=groups)
                 if not data:
                     raise ValueError(f"Cannot verify run state: {turn_id!r}")
                 if self._run_is_active(self._broker_merge(data)):

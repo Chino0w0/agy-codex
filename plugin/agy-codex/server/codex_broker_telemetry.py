@@ -161,12 +161,12 @@ def format_steer_unavailable_reason(run: Mapping[str, Any]) -> str | None:
     transport = run.get("transport_state")
     if transport == "reconciling": return "正在重连核对执行状态，暂不可实时插话"
     if transport == "lost": return "实时通道已断开，暂不可实时插话"
-    if run.get("review_target"): return "原生 Git 速审通道暂不支持盘中插话"
-    if run.get("search"): return "联网检索通道暂不支持盘中插话"
-    if run.get("add_dir"): return "附加写目录通道暂不支持盘中插话"
+    if run.get("add_dir"): return "当前任务因使用 add_dir 运行在标准执行通道，暂不可盘中插话，完成后可继续对话"
+    if run.get("review_target"): return "原生 Git 速审任务运行在标准执行通道，暂不支持盘中插话"
+    if run.get("search"): return "联网检索任务运行在标准执行通道，暂不支持盘中插话，完成后可继续对话"
     fallback = run.get("persist_fallback_reason")
     if fallback:
         if "auth.json" in str(fallback): return "当前走个人 auth.json 临时通道，暂不可插话（可在设置开启私有 OAuth 解锁）"
         return redact_diagnostic_text(str(fallback), limit=240)
     if run.get("backend") == "broker": return "正在等待当前轮次就绪..."
-    return "当前运行在 CLI 回退通道，暂不可实时插话"
+    return "当前任务运行在标准执行通道，暂不可盘中插话，完成后可继续对话"

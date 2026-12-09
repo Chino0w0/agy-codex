@@ -584,6 +584,10 @@
 
     .version-mismatch-banner {
       flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 10px;
       padding: 6px 10px;
       border-bottom: 1px solid color-mix(in srgb, var(--agy-amber) 35%, transparent);
       background: var(--color-background-warning, rgba(210, 153, 34, 0.14));
@@ -591,6 +595,8 @@
       font-size: 12px;
       overflow-wrap: anywhere;
     }
+    .version-mismatch-copy { min-width: 0; flex: 1 1 220px; overflow-wrap: anywhere; }
+    .version-mismatch-banner > .btn { flex: 0 0 auto; }
 
     .sidecar-auth-notice { margin: 12px; }
 
@@ -3463,12 +3469,28 @@
 }
 .prompt-rail-popover {
   position: absolute;
-  left: calc(100% + 4px);
+  left: 100%;
   top: 50%;
   transform: translateY(-50%) translateX(-4px);
   width: min(264px, calc(100vw - 46px));
+  padding-left: 8px;
+  overflow: visible;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 40;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .prompt-rail-popover { transition: opacity 140ms ease, transform 140ms ease, visibility 140ms ease; }
+}
+.prompt-rail-card {
+  display: flex;
+  flex-direction: column;
   max-height: min(320px, 64vh);
-  overflow-y: auto;
+  overflow: hidden;
   padding: 6px;
   border: 1px solid color-mix(in srgb, var(--agy-line-strong) 85%, transparent);
   border-radius: 10px;
@@ -3476,10 +3498,6 @@
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   box-shadow: 0 10px 28px color-mix(in srgb, #000 36%, transparent);
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  z-index: 40;
 }
 .prompt-rail-popover::before {
   content: "";
@@ -3489,8 +3507,7 @@
   left: -12px;
   width: 12px;
 }
-.prompt-jump-rail:hover .prompt-rail-popover,
-.prompt-jump-rail:focus-within .prompt-rail-popover {
+.prompt-jump-rail:not(.is-dismissed):is(:hover, .is-open, :focus-within) .prompt-rail-popover {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
@@ -3505,6 +3522,8 @@
   margin-bottom: 4px;
 }
 .prompt-rail-list {
+  min-height: 0;
+  overflow-y: auto;
   list-style: none;
   margin: 0;
   padding: 0;

@@ -13,6 +13,7 @@ import {
   groupRunning,
   statusDotClass,
 } from "../utils";
+import { isSchemaOnlyHandoffFallback } from "./trace";
 
 const ATTENTION_RANK: Record<AttentionRunItem["kind"], number> = {
   question_pending: 0,
@@ -47,6 +48,7 @@ export function renderAttentionQueue(
 }
 
 function formatFleetActionPhrase(run: RunSnapshot): string {
+  if (isSchemaOnlyHandoffFallback(run)) return "未附 JSON";
   if (run.pending_question) return "盘中提问";
   if (run.status === "blocked" || run.status === "partial" || run.health === "error") return "异常/待裁决";
   if (run.health === "stalled") return "输出停滞";
@@ -81,7 +83,7 @@ export function renderFleetRail(
         ? Math.max(0, nowSec - (head.started_at ?? nowSec))
         : (head.duration_sec ?? head.elapsed_sec ?? 0);
       return `<button type="button" class="fleet-row${selected ? " is-selected" : ""}" data-fleet-run="${escapeHtml(head.run_id)}" aria-current="${selected ? "true" : "false"}">
-        <span class="${statusDotClass(running ? "running" : head.status)}" aria-hidden="true"></span>
+        <span class="${statusDotClass(running ? "running" : (isSchemaOnlyHandoffFallback(head) ? "blocked" : head.status))}" aria-hidden="true"></span>
         <span class="fleet-row-title">${escapeHtml(getRunShortTitle(head))}</span>
         <span class="fleet-row-action">${escapeHtml(formatFleetActionPhrase(head))}</span>
         <span class="fleet-row-duration tabular-nums">${escapeHtml(formatDuration(elapsedSec))}</span>

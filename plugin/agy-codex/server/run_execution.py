@@ -114,10 +114,12 @@ class RunExecutionMixin:
                         self.broker = runtime_broker.start_or_connect_broker(self.data_dir, enable_ui=self._ui_attached)
                         self._broker_version_verified = True
                     elif self.broker is None and (self.data_dir / "runtime-broker.json").is_file():
-                        self.broker = runtime_broker.RuntimeBrokerClient(self.data_dir)
-                        self._broker_version_verified = False
-                        if self._ui_attached:
-                            self.broker.attach_ui()
+                        meta_status, _ = runtime_broker.broker_metadata_status(self.data_dir)
+                        if meta_status != "dead":
+                            self.broker = runtime_broker.RuntimeBrokerClient(self.data_dir)
+                            self._broker_version_verified = False
+                            if self._ui_attached:
+                                self.broker.attach_ui()
                 except _BROKER_ERRORS:
                     self.broker = None
                     self._broker_version_verified = False
@@ -231,6 +233,339 @@ class RunExecutionMixin:
         except (OSError, ValueError, RuntimeError, TypeError, KeyError):
             return self._broker_call("reconcile_run", run_id)
 
+    def _is_broker_offline(self) -> bool:
+        """Return True when no live local runtime broker process is available."""
+        with self._broker_guard:
+            client = self.broker
+            if client is not None:
+                if not isinstance(client, runtime_broker.RuntimeBrokerClient):
+                    return False
+                if runtime_broker.is_broker_pid_alive(getattr(client, "pid", None)):
+                    return False
+                self.broker = None
+                self._broker_version_verified = False
+        try:
+            status, _ = runtime_broker.broker_metadata_status(self.data_dir)
+            return status != "alive"
+        except (OSError, ValueError, TypeError):
+            return True
+
+    def _read_broker_control_run(
+        self, run_id: str, group_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        gid = group_id or run_id
+        if not isinstance(gid, str) or not _RUN_ID_RE.fullmatch(gid):
+            return None, None
+        path = self.data_dir / "broker-control" / f"{gid}.json"
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024
+                    or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                return None, None
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(path, flags), "rb") as stream:
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    return None, None
+                raw = stream.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024:
+                return None, None
+            journal = json.loads(raw.decode("utf-8-sig"))
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            return None, None
+        if not isinstance(journal, dict):
+            return None, None
+        runs = journal.get("runs")
+        rec = runs.get(run_id) if isinstance(runs, dict) else None
+        return journal, (dict(rec) if isinstance(rec, dict) else None)
+
+    def _persist_broker_terminal_sync(
+        self,
+        run_id: str,
+        group_id: str,
+        updates: dict[str, Any],
+        *,
+        groups: dict[str, Any] | None = None,
+        ledger_updates: dict[str, Any] | None = None,
+        ledger_event: tuple[str, str, str, str | None] | None = None,
+        cancel_reason: str | None = None,
+    ) -> None:
+        """Persist reconciled terminal broker state across broker-control, state.json, and thread-groups.json."""
+        now = time.time()
+        finished_at = updates.get("finished_at")
+        if type(finished_at) not in (int, float) or not math.isfinite(finished_at) or finished_at <= 0:
+            finished_at = now
+        if self.storage_error is None:
+            # 1) Update broker-control/<gid>.json if present and regular (when offline/reconciling).
+            if (ledger_updates or ledger_event) and isinstance(group_id, str) and _RUN_ID_RE.fullmatch(group_id):
+                ctrl_path = self.data_dir / "broker-control" / f"{group_id}.json"
+                try:
+                    if ctrl_path.exists():
+                        runtime_broker._regular(ctrl_path)
+                        journal = json.loads(runtime_broker._read(ctrl_path))
+                        if isinstance(journal, dict):
+                            runs_map = journal.setdefault("runs", {})
+                            if isinstance(runs_map, dict):
+                                rec = runs_map.get(run_id)
+                                if not isinstance(rec, dict):
+                                    rec = {"run_id": run_id, "group_id": group_id}
+                                if ledger_updates:
+                                    rec.update(ledger_updates)
+                                runs_map[run_id] = rec
+                            if ledger_event is not None:
+                                actor, kind, disposition, reason = ledger_event
+                                seq = int(journal.get("control_seq") or 0) + 1
+                                journal["control_seq"] = seq
+                                events = journal.setdefault("events", [])
+                                if isinstance(events, list):
+                                    events.append({
+                                        "seq": seq, "run_id": run_id, "turn_id": (runs_map.get(run_id) or {}).get("turn_id"),
+                                        "ts": now, "actor": actor, "kind": kind, "disposition": disposition,
+                                        "reason_code": reason, "summary": kind.replace("_", " "),
+                                    })
+                                    journal["events"] = events[-100:]
+                            runtime_broker._atomic_write(ctrl_path, runtime_broker._json(journal))
+                            with self._cache_lock:
+                                cache = getattr(self, "_control_journal_cache", None)
+                                if cache is not None:
+                                    cache.pop(group_id, None)
+                except (OSError, ValueError, TypeError):
+                    pass
+            # 2) Write cancel.flag when explicitly cancelled offline.
+            if cancel_reason:
+                try:
+                    self._write_cancel_flag(run_id, cancel_reason, float(finished_at))
+                except (OSError, ValueError):
+                    pass
+            # 3) Atomically update runs/<id>/state.json.
+            try:
+                if codex_telemetry.verified_run_directory(self.runs_dir, run_id) is not None:
+                    state_path = self._state_path(run_id)
+                    if codex_telemetry._regular_path(state_path, stat.S_ISREG):
+                        with codex_run.run_state_lock(state_path):
+                            raw = codex_catalog._read_json_object(state_path, reject_symlink=True)
+                            if raw and (raw.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES or raw.get("finished_at") is None):
+                                raw.update(updates)
+                                raw["finished_at"] = finished_at
+                                raw["updated_at"] = now
+                                raw["in_flight_command"] = None
+                                raw["remaining_timeout_sec"] = None
+                                if updates.get("status") == "done":
+                                    raw["live_phase"] = "completed"
+                                started_at = raw.get("started_at")
+                                if type(started_at) in (int, float) and math.isfinite(started_at) and 0 < started_at <= finished_at:
+                                    dur = round(max(0.0, float(finished_at) - float(started_at)), 2)
+                                    raw["duration_sec"] = dur
+                                    raw["elapsed_sec"] = dur
+                                codex_catalog.atomic_write_text(
+                                    state_path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+                                )
+                                self._invalidate_summary(run_id)
+            except (OSError, ValueError, TypeError):
+                pass
+            # 4) Sync thread-groups.json without re-acquiring _locked_groups() if caller already holds it.
+            try:
+                def _apply_to_groups(target_groups: dict[str, Any]) -> bool:
+                    gid_found, group = self._group_for_run(target_groups, run_id)
+                    if group is None and isinstance(group_id, str):
+                        group = target_groups.get(group_id)
+                    if not isinstance(group, dict) or group.get("head_run_id") != run_id:
+                        return False
+                    changed = False
+                    if group.get("status") != updates.get("status"):
+                        group["status"] = updates.get("status")
+                        changed = True
+                    if group.get("finished_at") != finished_at:
+                        group["finished_at"] = finished_at
+                        changed = True
+                    sid = updates.get("session_id")
+                    if sid and not group.get("session_id") and group.get("persist", True):
+                        try:
+                            group["session_id"] = codex_run.normalize_session_uuid(sid)
+                            changed = True
+                        except ValueError:
+                            pass
+                    if changed:
+                        self._write_groups(target_groups)
+                    return changed
+
+                if groups is not None:
+                    _apply_to_groups(groups)
+                else:
+                    with self._locked_groups() as disk_groups:
+                        _apply_to_groups(disk_groups)
+            except (OSError, ValueError, TypeError):
+                pass
+        # 5) Keep any in-memory RunState synchronized so wait/status sees terminal state immediately.
+        with self._lock:
+            state = self._runs.get(run_id)
+        if state is not None:
+            with state.lock:
+                if state.status not in codex_recovery.TERMINAL_RUN_STATUSES:
+                    for key in ("status", "finished_at", "error", "diagnostic_output", "handoff_failure_reason",
+                                "result", "reverse_handoff", "exit_code", "session_id"):
+                        if key in updates:
+                            setattr(state, key, updates[key])
+                    if isinstance(updates.get("last_agent_message"), str) and updates["last_agent_message"].strip():
+                        state.last_agent_message = updates["last_agent_message"]
+                    state.in_flight_command = None
+                    if updates.get("status") == "done":
+                        state.live_phase = "completed"
+                    state.updated_at = now
+                    if state.finished_at is not None:
+                        state.duration_sec = round(max(0.0, float(state.finished_at) - float(state.started_at)), 2)
+                    self._notify_done(state)
+
+    def _reconcile_offline_broker_run(
+        self,
+        data: dict[str, Any],
+        *,
+        groups: dict[str, Any] | None = None,
+        force_settle: bool = False,
+    ) -> dict[str, Any] | None:
+        """Self-heal a running broker run from broker-control ledger or confirmed broker death."""
+        run_id = data.get("run_id")
+        if not isinstance(run_id, str) or not run_id or data.get("backend") != "broker":
+            return None
+        if data.get("status") in codex_recovery.TERMINAL_RUN_STATUSES and data.get("finished_at") is not None:
+            return None
+        group_id = str(data.get("thread_group_id") or run_id)
+        journal, rec = self._read_broker_control_run(run_id, group_id)
+        now = time.time()
+        control_seq = int((journal or {}).get("control_seq") or data.get("control_seq") or 0)
+
+        # Branch 1: Broker ledger already recorded a terminal status (e.g. cancelled/done before MCP exited).
+        if isinstance(rec, dict) and rec.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
+            status = str(rec["status"])
+            finished_at = rec.get("finished_at")
+            if type(finished_at) not in (int, float) or not math.isfinite(finished_at) or finished_at <= 0:
+                finished_at = now
+            diag = codex_catalog._clean_optional_str(rec.get("diagnostic_output"))
+            result = rec.get("result")
+            handoff_reason = rec.get("handoff_failure_reason")
+            exit_code = 0 if status in ("done", "partial", "blocked") else data.get("exit_code")
+            err_text = (
+                (codex_run.truncate_text(diag, 400) if diag else (rec.get("reason_code") or "Codex turn failed."))
+                if status == "error"
+                else ((data.get("error") or "Cancelled by user.") if status == "cancelled" else None)
+            )
+            updates: dict[str, Any] = {
+                "status": status,
+                "ok": status == "done",
+                "finished_at": float(finished_at),
+                "result": result,
+                "reverse_handoff": rec.get("reverse_handoff"),
+                "handoff_failure_reason": handoff_reason,
+                "diagnostic_output": diag or data.get("diagnostic_output"),
+                "exit_code": exit_code,
+                "error": err_text,
+                "transport_state": "lost",
+                "control_seq": control_seq,
+            }
+            if rec.get("thread_id"):
+                updates["session_id"] = rec["thread_id"]
+            if type(rec.get("completed_commands")) is int and rec["completed_commands"] >= 0:
+                updates["completed_commands"] = max(int(data.get("completed_commands") or 0), rec["completed_commands"])
+            if isinstance(result, dict) and result.get("summary"):
+                updates["work_digest"] = codex_run.truncate_text(str(result["summary"]), 120)
+            raw_last_msg = rec.get("last_agent_message")
+            if (handoff_reason in ("missing_structured_handoff", "incomplete_structured_handoff",
+                                   "malformed_structured_handoff", "invalid_structured_handoff")
+                    and result is None and exit_code in (0, None)
+                    and isinstance(raw_last_msg, str) and raw_last_msg.strip()):
+                updates["last_agent_message"] = _redact_credentials_text(raw_last_msg)[:16000]
+            self._persist_broker_terminal_sync(run_id, group_id, updates, groups=groups)
+            return {
+                "run_id": run_id,
+                "group_id": group_id,
+                "status": status,
+                "live_phase": "completed" if status == "done" else data.get("live_phase"),
+                "thread_id": rec.get("thread_id") or data.get("session_id"),
+                "turn_id": None,
+                "finished_at": float(finished_at),
+                "result": result,
+                "reverse_handoff": rec.get("reverse_handoff"),
+                "handoff_failure_reason": handoff_reason,
+                "diagnostic_output": diag or data.get("diagnostic_output"),
+                "last_agent_message": updates.get("last_agent_message"),
+                "reason_code": rec.get("reason_code"),
+                "transport": "lost",
+                "control_seq": control_seq,
+                "completed_commands": updates.get("completed_commands", data.get("completed_commands", 0)),
+                "ephemeral": bool(data.get("ephemeral_broker") or rec.get("ephemeral")),
+                "recovery": {"can_steer_live": False, "next_action": "none"},
+                "telemetry": {},
+                "pending_questions": [],
+            }
+
+        # Branch 2: Broker is confirmed offline and ledger is still running (or missing).
+        if not self._is_broker_offline():
+            return None
+        with self._lock:
+            in_mem = self._runs.get(run_id)
+        still_launching = bool(in_mem is not None and not in_mem.launch_confirmed)
+        if still_launching:
+            return None
+        is_ephemeral = bool(data.get("ephemeral_broker") or (isinstance(rec, dict) and rec.get("ephemeral")))
+        timestamps = [
+            float(val)
+            for src in (data, rec if isinstance(rec, dict) else {})
+            for key in ("last_activity_at", "updated_at", "started_at")
+            if type(val := src.get(key)) in (int, float) and math.isfinite(val) and 0 < float(val) <= now + 5.0
+        ]
+        last_act = min(now, max(timestamps)) if timestamps else now
+        age = max(0.0, now - last_act)
+        if not is_ephemeral and not force_settle and age <= 15.0:
+            return None
+
+        err_msg = (
+            "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。"
+            if is_ephemeral
+            else "托管 Broker 进程已离线，任务已中断；若上下文已保存可直接继续对话。"
+        )
+        reason_code = "ephemeral_transport_lost" if is_ephemeral else "broker_offline"
+        session_id = (rec.get("thread_id") if isinstance(rec, dict) else None) or data.get("session_id")
+        updates = {
+            "status": "error",
+            "ok": False,
+            "finished_at": float(last_act),
+            "error": err_msg,
+            "diagnostic_output": err_msg,
+            "transport_state": "lost",
+            "control_seq": control_seq,
+        }
+        if session_id:
+            updates["session_id"] = session_id
+        ledger_updates = {
+            "status": "error",
+            "finished_at": float(last_act),
+            "reason_code": reason_code,
+            "diagnostic_output": err_msg,
+        }
+        self._persist_broker_terminal_sync(
+            run_id, group_id, updates, groups=groups, ledger_updates=ledger_updates,
+        )
+        return {
+            "run_id": run_id,
+            "group_id": group_id,
+            "status": "error",
+            "live_phase": data.get("live_phase"),
+            "thread_id": session_id,
+            "turn_id": None,
+            "finished_at": float(last_act),
+            "result": None,
+            "reverse_handoff": data.get("reverse_handoff"),
+            "handoff_failure_reason": None,
+            "diagnostic_output": err_msg,
+            "reason_code": reason_code,
+            "transport": "lost",
+            "control_seq": control_seq,
+            "completed_commands": int(data.get("completed_commands") or 0),
+            "ephemeral": is_ephemeral,
+            "recovery": {"can_steer_live": False, "next_action": "none"},
+            "telemetry": {},
+            "pending_questions": [],
+        }
+
     def _broker_summary_view(self, data):
         """Fetch the live snapshot once, preserving the terminal fast path and reconciliation."""
         if data.get("backend") != "broker" or (
@@ -238,6 +573,10 @@ class RunExecutionMixin:
         ):
             return None
         view = self._broker_call("get_run", data["run_id"])
+        if view.get("status") is None and view.get("reason_code") in ("transport_lost", "run_not_found"):
+            reconciled = self._reconcile_offline_broker_run(data)
+            if reconciled is not None:
+                return reconciled
         is_ephemeral = bool(data.get("ephemeral_broker") or view.get("ephemeral"))
         if (view.get("transport") == "lost" and view.get("thread_id")
                 and view.get("status") not in (None, *codex_recovery.TERMINAL_RUN_STATUSES)):
@@ -288,6 +627,11 @@ class RunExecutionMixin:
         if type(broker_activity) in (int, float) and math.isfinite(broker_activity) and broker_activity > 0:
             data["last_activity_at"] = max(float(data.get("last_activity_at") or 0), float(broker_activity))
         status = view.get("status")
+        if status is None and data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
+            offline_view = self._reconcile_offline_broker_run(data)
+            if offline_view is not None:
+                view = offline_view
+                status = view.get("status")
         if status is None:
             data.update(can_steer_live=False, active_turn_id=None, transport_state="lost", pending_question=None)
             if data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
@@ -354,11 +698,20 @@ class RunExecutionMixin:
             diag = codex_catalog._clean_optional_str(view.get("diagnostic_output"))
             handoff_reason = view.get("handoff_failure_reason")
             raw_last_msg = view.get("last_agent_message")
-            data.update(finished_at=view.get("finished_at"), result=result, reverse_handoff=view.get("reverse_handoff"),
+            finished_at = view.get("finished_at")
+            data.update(finished_at=finished_at, result=result, reverse_handoff=view.get("reverse_handoff"),
                         exit_code=0 if status in ("done", "partial", "blocked") else None,
-                        error=(codex_run.truncate_text(diag, 400) if diag else (view.get("reason_code") or "Codex turn failed.")) if status == "error" else None,
+                        error=((codex_run.truncate_text(diag, 400) if diag else (view.get("reason_code") or "Codex turn failed."))
+                               if status == "error"
+                               else ((data.get("error") or "Cancelled by user.") if status == "cancelled" else None)),
                         diagnostic_output=diag or data.get("diagnostic_output"),
                         handoff_failure_reason=handoff_reason)
+            started_at = data.get("started_at")
+            if (type(finished_at) in (int, float) and math.isfinite(finished_at)
+                    and type(started_at) in (int, float) and math.isfinite(started_at) and 0 < started_at <= finished_at):
+                dur = round(max(0.0, float(finished_at) - float(started_at)), 2)
+                data["duration_sec"] = dur
+                data["elapsed_sec"] = dur
             if (handoff_reason in ("missing_structured_handoff", "incomplete_structured_handoff",
                                    "malformed_structured_handoff", "invalid_structured_handoff")
                     and result is None and isinstance(raw_last_msg, str) and raw_last_msg.strip()):

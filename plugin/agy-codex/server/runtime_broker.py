@@ -34,6 +34,7 @@ import codex_broker_telemetry
 import codex_handoff
 import codex_recovery
 import codex_run
+import codex_telemetry
 from codex_app_server_client import (
     AppServerClient,
     AppServerError,
@@ -55,6 +56,7 @@ __all__ = [
     "_OPERATIONS", "_encode_frame", "_read_exact_socket", "_win_ipc_api", "_win_owner_sd", "_win_pipe_read_exact",
     "_win_pipe_write_all", "_win_pipe_call", "_unix_socket_call", "_WinNamedPipeServer", "_UnixSocketIPCServer",
     "_WIN_PIPE_RE", "_not_json",
+    "is_broker_pid_alive", "cleanup_stale_broker_metadata", "broker_metadata_status",
 ]
 
 from broker_storage import (
@@ -64,6 +66,7 @@ from broker_storage import (
     _read, _windows_private_file, _atomic_write, _json, _append_broker_log, _format_exc_diagnostic,
     _ID,
     BrokerSingletonLock, GroupControlLedger,
+    is_broker_pid_alive, cleanup_stale_broker_metadata, broker_metadata_status,
 )
 from broker_ipc import (
     MAX_IPC_REQUEST_BYTES, MAX_IPC_RESPONSE_BYTES, _MAX_IPC_BODY, _MAX_IPC_RESPONSE_BODY,
@@ -281,10 +284,88 @@ class RuntimeBroker:
                     return True
         return False
 
+    def _sync_terminal_state_file(self, run: _Run) -> None:
+        """Best-effort atomic writeback of terminal broker fields to runs/<id>/state.json."""
+        record = run.record
+        status = record.get("status")
+        run_id = record.get("run_id")
+        if status not in _TERMINAL or not isinstance(run_id, str) or not run_id:
+            return
+        try:
+            runs_dir = self.data_dir / "runs"
+            verified_dir = codex_telemetry.verified_run_directory(runs_dir, run_id)
+            if verified_dir is None:
+                return
+            state_path = verified_dir / "state.json"
+            if not codex_telemetry._regular_path(state_path, stat.S_ISREG):
+                return
+            with codex_run.run_state_lock(state_path):
+                raw = codex_catalog._read_json_object(state_path, reject_symlink=True)
+                if not raw or raw.get("backend") != "broker":
+                    return
+                if raw.get("status") in _TERMINAL and raw.get("finished_at") is not None:
+                    return
+                now = time.time()
+                finished_at = record.get("finished_at")
+                if type(finished_at) not in (int, float) or not math.isfinite(finished_at) or finished_at <= 0:
+                    finished_at = now
+                result = record.get("result")
+                diag = codex_catalog._clean_optional_str(record.get("diagnostic_output"))
+                handoff_reason = record.get("handoff_failure_reason")
+                raw_last_msg = record.get("last_agent_message")
+                exit_code = 0 if status in ("done", "partial", "blocked") else raw.get("exit_code")
+                if status == "error":
+                    err_text = (
+                        codex_run.truncate_text(diag, 400) if diag
+                        else (record.get("reason_code") or "Codex turn failed.")
+                    )
+                elif status == "cancelled":
+                    err_text = raw.get("error") or "Cancelled by user."
+                else:
+                    err_text = None
+                raw.update(
+                    status=status,
+                    ok=(status == "done"),
+                    finished_at=finished_at,
+                    updated_at=now,
+                    in_flight_command=None,
+                    remaining_timeout_sec=None,
+                    result=result,
+                    reverse_handoff=record.get("reverse_handoff"),
+                    handoff_failure_reason=handoff_reason,
+                    diagnostic_output=diag or raw.get("diagnostic_output"),
+                    exit_code=exit_code,
+                    error=err_text,
+                )
+                if status == "done":
+                    raw["live_phase"] = "completed"
+                if record.get("thread_id") and not raw.get("session_id"):
+                    raw["session_id"] = record["thread_id"]
+                broker_cmds = record.get("completed_commands")
+                if type(broker_cmds) is int and broker_cmds >= 0:
+                    raw["completed_commands"] = max(int(raw.get("completed_commands") or 0), broker_cmds)
+                started_at = raw.get("started_at")
+                if type(started_at) in (int, float) and math.isfinite(started_at) and 0 < started_at <= finished_at:
+                    dur = round(max(0.0, float(finished_at) - float(started_at)), 2)
+                    raw["duration_sec"] = dur
+                    raw["elapsed_sec"] = dur
+                if isinstance(result, dict) and result.get("summary"):
+                    raw["work_digest"] = codex_run.truncate_text(str(result["summary"]), 120)
+                if (handoff_reason in ("missing_structured_handoff", "incomplete_structured_handoff",
+                                       "malformed_structured_handoff", "invalid_structured_handoff")
+                        and result is None and exit_code in (0, None)
+                        and isinstance(raw_last_msg, str) and raw_last_msg.strip()):
+                    raw["last_agent_message"] = redact_diagnostic_text(raw_last_msg, run.env_secrets, limit=16000)
+                codex_catalog.atomic_write_text(state_path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+        except (OSError, ValueError, TypeError):
+            pass
+
     def _save_run(self, group: GroupControlLedger, run: _Run, *, head: bool = False, **changes: Any) -> None:
         next_record = {**run.record, **changes}
         group.save_run(next_record, head=head)
         run.record = next_record
+        if next_record.get("status") in _TERMINAL:
+            self._sync_terminal_state_file(run)
         self._notify()
 
     def _release(self, run: _Run) -> None:

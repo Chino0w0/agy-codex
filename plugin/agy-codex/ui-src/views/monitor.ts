@@ -14,7 +14,7 @@ import {
   getRunStatusMeta,
   statusDotClass,
 } from "../utils";
-import { renderPersistenceBadge, renderTraceView, type TraceViewState } from "./trace";
+import { isSchemaOnlyHandoffFallback, renderPersistenceBadge, renderTraceView, type TraceViewState } from "./trace";
 
 export interface MonitorScopeInfo {
   sessionId: string | null;
@@ -100,7 +100,7 @@ export function renderMonitorTablist(
         : `<button type="button" class="tab-close-btn" tabindex="-1" data-close-run="${escapeHtml(run.run_id)}" title="关闭标签（不改变归档状态）" aria-label="关闭标签 ${escapeHtml(shortTitle)}">${ICONS.closeX}</button>`;
       return `<div class="tab-unit${isSel ? " is-selected" : ""}${isRunning ? " is-running-tab" : ""}" role="presentation">
         <button type="button" role="tab" id="${escapeHtml(idPrefix)}-tab-${escapeHtml(group.thread_group_id)}" data-run-id="${escapeHtml(run.run_id)}" aria-selected="${isSel ? "true" : "false"}" tabindex="${isSel || (!activeRunId && index === 0) ? "0" : "-1"}" class="agent-tab-btn" title="${escapeHtml(`${shortTitle} | ${role} | ${model}`)}">
-          <span class="${statusDotClass(isRunning ? "running" : run.status)}" aria-hidden="true"></span>
+          <span class="${statusDotClass(isRunning ? "running" : (isSchemaOnlyHandoffFallback(run) ? "blocked" : run.status))}" aria-hidden="true"></span>
           <span class="tab-label-text">${escapeHtml(shortTitle)}</span>
           ${renderTurnCountBadge(group)}
         </button>
@@ -111,6 +111,7 @@ export function renderMonitorTablist(
 }
 
 function getRunAlert(run: RunSnapshot): { label: string; badgeClass: string } | null {
+  if (isSchemaOnlyHandoffFallback(run)) return { label: "未附 JSON", badgeClass: "badge-warn" };
   if (run.status === "error" || run.health === "error") return getRunStatusMeta("error");
   if (run.transport_state === "lost") return { label: "连接已断开", badgeClass: "badge-err" };
   if (run.pending_question) return { label: "等待主 Agent 回答", badgeClass: "badge-warn" };
@@ -162,7 +163,7 @@ export function renderNarrowAgentSwitcher(
 
   return `<div class="narrow-agent-switcher-bar">
     <button type="button" id="narrow-agent-picker-btn" aria-haspopup="listbox" aria-controls="narrow-agent-options" aria-expanded="${open}" title="${escapeHtml(activeTitle)}">
-      <span class="${statusDotClass(groupRunning(activeGroup) ? "running" : activeRun.status)}" aria-hidden="true"></span>
+      <span class="${statusDotClass(groupRunning(activeGroup) ? "running" : (isSchemaOnlyHandoffFallback(activeRun) ? "blocked" : activeRun.status))}" aria-hidden="true"></span>
       <span class="switcher-current-title">${escapeHtml(activeTitle)}</span>
       ${renderTurnCountBadge(activeGroup)}
       <span class="tab-count-pill switcher-count">${counts}${alertDot}</span>
@@ -199,7 +200,7 @@ export function renderNarrowAgentSwitcher(
           const meta = `${sessionPrefix}${model} | ${effort} | ${isRunning ? "已运行" : "用时"} ${formatDuration(run.duration_sec ?? run.elapsed_sec ?? 0)}`;
           return `<div class="switcher-option-row${selected ? " is-selected" : ""}" role="presentation">
             <button type="button" role="option" id="narrow-option-${id}" data-narrow-run="${id}" aria-selected="${selected}" tabindex="${selected ? 0 : -1}" class="switcher-option">
-              <span class="${statusDotClass(isRunning ? "running" : run.status)}" aria-hidden="true"></span>
+              <span class="${statusDotClass(isRunning ? "running" : (isSchemaOnlyHandoffFallback(run) ? "blocked" : run.status))}" aria-hidden="true"></span>
               <span class="switcher-option-copy">
                 <span class="switcher-option-title">${title}</span>
                 <span class="switcher-option-badges">
@@ -222,6 +223,7 @@ export function renderNarrowAgentSwitcher(
 
 
 function overviewStatusPhrase(run: RunSnapshot): string {
+  if (isSchemaOnlyHandoffFallback(run)) return "已完成";
   if (run.pending_question) return "等待回答";
   if (run.health === "error" || run.status === "error") return "出错";
   if (run.status === "blocked" || run.status === "partial") return "待裁决";
@@ -238,6 +240,7 @@ function overviewStatusPhrase(run: RunSnapshot): string {
 }
 
 function overviewAlert(run: RunSnapshot): string {
+  if (isSchemaOnlyHandoffFallback(run)) return "未附 JSON";
   if (run.pending_question) return "待回答";
   if (run.status === "blocked" || run.status === "partial") return "待裁决";
   if (run.status === "error" || run.health === "error") return "异常";
@@ -306,7 +309,7 @@ export function renderMonitorOverview(
     const metaParts = [model, statusPhrase && statusPhrase !== alert ? statusPhrase : "", metric].filter(Boolean).join(" | ");
     return `<article class="overview-card${selected ? " is-selected" : ""}" data-overview-card="${escapeHtml(run.run_id)}">
       <button type="button" class="overview-card-main" data-open-detail-run="${escapeHtml(run.run_id)}" aria-label="打开任务 ${escapeHtml(title)}">
-        <span class="${statusDotClass(running ? "running" : run.status)}" aria-hidden="true"></span>
+        <span class="${statusDotClass(running ? "running" : (isSchemaOnlyHandoffFallback(run) ? "blocked" : run.status))}" aria-hidden="true"></span>
         <span class="overview-card-title">${escapeHtml(title)}</span>
         ${group.runs.length > 1 ? `<span class="badge badge-muted tabular-nums">${group.runs.length} 轮</span>` : ""}
         <span class="overview-card-duration tabular-nums"${durationAttr}>${escapeHtml(formatDuration(running ? baseElapsed : displayDuration))}</span><span class="overview-card-arrow" aria-hidden="true">›</span>

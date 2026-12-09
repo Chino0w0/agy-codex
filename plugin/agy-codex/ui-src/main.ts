@@ -49,6 +49,11 @@ if (typeof HTMLInputElement !== "undefined" && !("switch" in HTMLInputElement.pr
 type PanelTab = "subagents" | "history" | "stats" | "models";
 
 let versionMismatchReason: string | null = null;
+let sidecarProcessOutdated = false;
+let brokerOnlyMismatch = false;
+let mcpOutdated = false;
+let sidecarReloadBusy = false;
+let sidecarReloadMessage: string | null = null;
 let viewMode: "inline" | "panel" = "inline";
 let activeTab: PanelTab = "subagents";
 let codexEnabled = true;
@@ -233,31 +238,81 @@ let toastTimer: number | null = null;
 function updateVersionBanner(): void {
   const banner = document.getElementById("version-mismatch-banner");
   if (!banner) return;
-  const message = versionMismatchReason
-    ? `检测到工作台与后端版本不一致（${versionMismatchReason}）。${MCP_REFRESH_GUIDANCE}` : "";
-  if (banner.textContent !== message) banner.textContent = message;
+  const message = sidecarReloadMessage
+    ? sidecarReloadMessage
+    : isSidecarSurface && sidecarProcessOutdated
+      ? `当前侧边栏工作台进程仍是旧版（${versionMismatchReason || "版本信息不一致"}），刷新 MCP 不会重启侧边栏。`
+      : brokerOnlyMismatch
+        ? `后台 Broker 仍为旧版（${versionMismatchReason || "版本信息不一致"}），当前活跃任务结束后将自动切换，无需手动刷新。`
+        : mcpOutdated
+          ? `检测到工作台与后端版本不一致（${versionMismatchReason || "版本信息不一致"}）。${MCP_REFRESH_GUIDANCE}`
+          : "";
   banner.hidden = !message;
+  const showReloadBtn = Boolean(isSidecarSurface && sidecarProcessOutdated && !sidecarReloadMessage);
+  const nextHtml = message
+    ? `<span class="version-mismatch-copy">${escapeHtml(message)}</span>${showReloadBtn ? `<button type="button" id="reload-sidecar-btn" class="btn btn-sm btn-primary"${sidecarReloadBusy ? " disabled" : ""}>${sidecarReloadBusy ? "正在重载工作台..." : "立即重载工作台"}</button>` : ""}`
+    : "";
+  if (banner.innerHTML !== nextHtml) {
+    banner.innerHTML = nextHtml;
+    if (showReloadBtn) {
+      banner.querySelector<HTMLButtonElement>("#reload-sidecar-btn")?.addEventListener("click", () => void reloadSidecar());
+    }
+  }
+}
+
+async function reloadSidecar(): Promise<void> {
+  if (sidecarReloadBusy) return;
+  sidecarReloadBusy = true;
+  sidecarReloadMessage = null;
+  updateVersionBanner();
+  try {
+    await callTool("restart_sidecar", {});
+  } catch {
+    // The expected restart may close the request before returning a response.
+  }
+  await new Promise((resolve) => window.setTimeout(resolve, 1200));
+  const sid = (() => { try { return sessionStorage.getItem("agy_codex_sidecar_sid"); } catch { return null; } })();
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch("/healthz", { cache: "no-store", headers: sid ? { Authorization: `Bearer ${sid}` } : {} });
+      if (response.status === 401) throw new Error("auth");
+      if (response.ok) { window.location.reload(); return; }
+    } catch {
+      // Keep polling while the host restarts the process.
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 350));
+  }
+  sidecarReloadBusy = false;
+  sidecarReloadMessage = "工作台已触发重启，请重新打开 Agy Codex 面板（或刷新页面）";
+  const banner = document.getElementById("version-mismatch-banner");
+  if (banner) {
+    banner.innerHTML = `<span class="version-mismatch-copy">${escapeHtml(sidecarReloadMessage)}</span>`;
+    banner.hidden = false;
+  }
 }
 
 function checkVersionMismatch(payload: RuntimeVersion): void {
   const { server_version: server, disk_version: disk, server_commit: runningCommit, disk_commit: diskCommit } = payload;
-  if (!server) versionMismatchReason = "当前 MCP 服务尚未报告版本，可能仍在运行旧版本";
-  else if (server !== UI_VERSION) versionMismatchReason = `服务 ${server}，工作台 ${UI_VERSION}`;
-  else if (disk && disk !== server) versionMismatchReason = `服务 ${server}，已安装 ${disk}`;
-  else if (diskCommit && runningCommit && diskCommit.toLowerCase() !== runningCommit.toLowerCase()) {
-    versionMismatchReason = `服务提交 ${runningCommit.slice(0, 8)}，已安装提交 ${diskCommit.slice(0, 8)}`;
-  } else versionMismatchReason = null;
+  const reasons: string[] = [];
+  if (!server) reasons.push("当前服务尚未报告版本，可能仍在运行旧版本");
+  else if (server !== UI_VERSION) reasons.push(`服务 ${server}，工作台 ${UI_VERSION}`);
+  if (disk && server && disk !== server) reasons.push(`服务 ${server}，已安装 ${disk}`);
+  if (diskCommit && runningCommit && diskCommit.toLowerCase() !== runningCommit.toLowerCase()) reasons.push(`服务提交 ${runningCommit.slice(0, 8)}，已安装提交 ${diskCommit.slice(0, 8)}`);
+  versionMismatchReason = reasons.join("；") || null;
+  sidecarProcessOutdated = isSidecarSurface && reasons.length > 0;
+  mcpOutdated = !isSidecarSurface && reasons.length > 0;
   const broker = payload.broker_version_mismatch;
+  brokerOnlyMismatch = Boolean(broker) && !sidecarProcessOutdated && !mcpOutdated;
   if (broker) {
     const running = [broker.running_version, broker.running_commit ? broker.running_commit.slice(0, 8) : null].filter(Boolean).join(" ");
     const expected = [broker.expected_version, broker.expected_commit ? broker.expected_commit.slice(0, 8) : null].filter(Boolean).join(" ");
     const active = typeof broker.active_runs === "number" ? `，存在 ${broker.active_runs} 个活跃任务，结束后将自动切换` : "，活跃任务结束后将自动切换";
-    const detail = `${running || "旧版本 Broker"}${expected ? `，预期 ${expected}` : ""}${active}`;
-    versionMismatchReason = versionMismatchReason ? `${versionMismatchReason}；后台 Broker 仍为${detail}` : `后台 Broker 仍为${detail}`;
+    const brokerDetail = `${running || "旧版本 Broker"}${expected ? `，预期 ${expected}` : ""}${active}`;
+    if (brokerOnlyMismatch) versionMismatchReason = brokerDetail;
   }
   updateVersionBanner();
 }
-
 function canSendMessage(): boolean {
   if (isSidecarSurface) return false;
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
@@ -1603,6 +1658,16 @@ function bindInteractions(scope: ParentNode = document): void {
   const qAll = <T extends Element = HTMLElement>(sel: string) => scope.querySelectorAll<T>(sel);
   const qId = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
     scope instanceof Element && scope.id === id ? (scope as unknown as T) : scope.querySelector<T>(`#${id}`);
+
+  qAll<HTMLElement>(".prompt-jump-rail").forEach((rail) => {
+    if (rail.dataset.railHoverBound === "1") return;
+    rail.dataset.railHoverBound = "1";
+    let dismissTimer: number | null = null;
+    const cancelDismiss = () => { if (dismissTimer !== null) { window.clearTimeout(dismissTimer); dismissTimer = null; } };
+    rail.addEventListener("pointerenter", () => { cancelDismiss(); rail.classList.remove("is-dismissed"); rail.classList.add("is-open"); });
+    rail.addEventListener("pointerleave", () => { cancelDismiss(); rail.classList.remove("is-dismissed"); dismissTimer = window.setTimeout(() => { dismissTimer = null; rail.classList.remove("is-open"); }, 200); });
+    rail.querySelectorAll<HTMLElement>("[data-jump-anchor]").forEach((button) => button.addEventListener("click", () => { cancelDismiss(); rail.classList.remove("is-open"); rail.classList.add("is-dismissed"); }));
+  });
 
   qAll<HTMLElement>("[data-private-oauth-action]").forEach((button) => button.addEventListener("click", () => void handlePrivateOAuthAction(button.dataset.privateOauthAction || "")));
   setupPopoverAndInterestSupport();

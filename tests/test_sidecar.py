@@ -105,7 +105,7 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertIn('run.can_steer_live === true && Boolean(run.active_turn_id)', running)
         self.assertIn('data-steer-form=', running)
         self.assertNotIn('data-followup-form=', running)
-        self.assertIn('run.steer_unavailable_reason || "当前运行在回退通道，暂不可实时插话"', running)
+        self.assertIn('run.steer_unavailable_reason || (run.backend === "broker" ? "当前运行在回退通道，暂不可实时插话" : "当前任务运行在标准执行通道，完成后可继续对话")', running)
         self.assertIn('run.ephemeral_broker', running)
         self.assertIn('canFollowup(run, group)', terminal)
         self.assertIn('data-followup-form=', terminal)
@@ -383,7 +383,7 @@ if (multiSlots.tabActivity.includes("\u00b7") || multiSlots.jumpRail.includes("\
   throw new Error("Forbidden U+00B7 found in rendered HTML");
 }
 
-// Case C: raw=False missing_structured_handoff noise reduction
+// Case C: raw=False missing_structured_handoff noise reduction + commentary dedup + calm status
 const schemaRun = {
   run_id: "r_schema",
   thread_group_id: "r_schema",
@@ -405,7 +405,8 @@ const schemaRun = {
 const stSchema = baseState();
 stSchema.timelineRunId = "r_schema";
 stSchema.timelineEntries = [
-  { seq: 1, kind: "error", message: "missing_structured_handoff: 已完成梳理，共发现 2 处冗余读取。" },
+  { seq: 1, kind: "commentary", text: "已完成梳理，共发现 2 处冗余读取，建议合并缓存表。", ts: 5 },
+  { seq: 2, kind: "error", message: "missing_structured_handoff: 已完成梳理，共发现 2 处冗余读取。" },
 ];
 const schemaSlots = mod.renderTraceSlots(schemaRun, stSchema, { compact: true });
 if (!schemaSlots.tabActivity.includes("handoff-schema-notice") || !schemaSlots.tabActivity.includes("建议合并缓存表")) {
@@ -413,6 +414,24 @@ if (!schemaSlots.tabActivity.includes("handoff-schema-notice") || !schemaSlots.t
 }
 if (schemaSlots.tabActivity.includes("log-error")) {
   throw new Error("Redundant red .log-error should be suppressed for exit_code=0 missing_structured_handoff");
+}
+const replyOccurrences = schemaSlots.tabActivity.split("建议合并缓存表").length - 1;
+if (replyOccurrences !== 1) {
+  throw new Error("Expected matching trailing commentary to be deduplicated, occurrences=" + replyOccurrences);
+}
+if (!mod.isSchemaOnlyHandoffFallback(schemaRun)) {
+  throw new Error("Expected isSchemaOnlyHandoffFallback(schemaRun) === true");
+}
+if (!schemaSlots.header.includes("未附 JSON") || !schemaSlots.header.includes("status-dot is-blocked") || schemaSlots.header.includes("执行失败")) {
+  throw new Error("Expected calm amber header status without red 执行失败, got: " + schemaSlots.header);
+}
+if (!multiSlots.jumpRail.includes("prompt-rail-card")) {
+  throw new Error("Expected inner .prompt-rail-card inside .prompt-rail-popover");
+}
+const execRunningRun = { ...turn2, status: "running", backend: "exec", can_steer_live: false, active_turn_id: null, steer_unavailable_reason: "当前任务使用了附加目录，运行在标准执行通道，完成后可继续对话" };
+const execRunningSlots = mod.renderTraceSlots(execRunningRun, baseState(), { compact: true });
+if (!execRunningSlots.footer.includes("附加目录") || execRunningSlots.footer.includes("通道已断开")) {
+  throw new Error("Expected clear non-broker channel reason in footer, got: " + execRunningSlots.footer);
 }
 console.log("TRACE_RUNTIME_OK");
 """
@@ -422,6 +441,25 @@ console.log("TRACE_RUNTIME_OK");
         )
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
         self.assertIn("TRACE_RUNTIME_OK", proc.stdout)
+
+    def test_v183_rail_popover_bridge_and_sidecar_version_reload_contracts(self) -> None:
+        css = (self.source / "styles.css").read_text(encoding="utf-8")
+        popover_block = css.split(".prompt-rail-popover {", 1)[1].split("}", 1)[0]
+        self.assertIn("left: 100%;", popover_block)
+        self.assertIn("padding-left: 8px;", popover_block)
+        self.assertIn("overflow: visible;", popover_block)
+        self.assertNotIn("overflow-y: auto;", popover_block)
+        self.assertIn(".prompt-rail-card {", css)
+        self.assertIn(".prompt-rail-list {", css)
+        self.assertIn(".prompt-jump-rail:not(.is-dismissed):is(:hover, .is-open, :focus-within) .prompt-rail-popover", css)
+        for marker in ("pointerenter", "pointerleave", "is-open", "is-dismissed", "reload-sidecar-btn", "restart_sidecar", "刷新 MCP 不会重启侧边栏", "立即重载工作台"):
+            self.assertIn(marker, self.main)
+        for marker in ("reload-sidecar-btn", "立即重载工作台", "刷新 MCP 不会重启侧边栏", "prompt-rail-card", "未附 JSON"):
+            self.assertIn(marker, self.app)
+        monitor_ts = (self.source / "views" / "monitor.ts").read_text(encoding="utf-8")
+        history_ts = (self.source / "views" / "history.ts").read_text(encoding="utf-8")
+        self.assertIn("isSchemaOnlyHandoffFallback", monitor_ts)
+        self.assertIn("isSchemaOnlyHandoffFallback", history_ts)
 
     def test_trace_diff_counts_live_fallback_and_read_only_empty_state(self) -> None:
         handoff = (self.source / "views" / "handoff_cards.ts").read_text(encoding="utf-8")

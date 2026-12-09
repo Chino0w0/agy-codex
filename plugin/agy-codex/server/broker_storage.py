@@ -205,6 +205,78 @@ def _atomic_write(path: Path, text: str, *, secret: bool = False) -> None:
         with suppress(FileNotFoundError):
             tmp.unlink()
 
+def is_broker_pid_alive(pid: int | None) -> bool:
+    try:
+        import codex_process
+        return codex_process.is_pid_alive(pid)
+    except (ImportError, OSError, ValueError, TypeError):
+        return False
+
+
+def cleanup_stale_broker_metadata(data_dir: Path | str) -> bool:
+    root = _directory(Path(data_dir), private=True)
+    lock_path = root / LOCK_FILE
+    fd = None
+    try:
+        before = None
+        with suppress(FileNotFoundError):
+            before = _regular(lock_path)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | _FILE_FLAGS, 0o600)
+        _verified_fd(fd, lock_path, before)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        _verified_fd(fd, lock_path)
+        meta = root / _METADATA
+        try:
+            raw = json.loads(_read(meta))
+        except (OSError, ValueError, TypeError):
+            return False
+        if not isinstance(raw, dict) or is_broker_pid_alive(raw.get("pid")):
+            return False
+        removed = False
+        for name in (_METADATA, _TOKEN):
+            path = root / name
+            try:
+                _regular(path); path.unlink(); removed = True
+            except (OSError, ValueError):
+                pass
+        if os.name == "posix":
+            path = root / _IPC_SOCKET
+            try:
+                if stat.S_ISSOCK(path.lstat().st_mode): path.unlink(); removed = True
+            except OSError:
+                pass
+        return removed
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def broker_metadata_status(data_dir: Path | str) -> tuple[str, dict[str, Any] | None]:
+    root = _directory(Path(data_dir), private=True)
+    path = root / _METADATA
+    try:
+        raw = json.loads(_read(path))
+    except FileNotFoundError:
+        return "missing", None
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return "invalid", None
+    if not isinstance(raw, dict) or type(raw.get("pid")) is not int or raw["pid"] <= 0:
+        return "invalid", raw if isinstance(raw, dict) else None
+    if is_broker_pid_alive(raw["pid"]):
+        return "alive", raw
+    cleanup_stale_broker_metadata(root)
+    return "dead", raw
+
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
@@ -463,4 +535,5 @@ __all__ = [
     "_disk_install_identity", "_sanitize_control_preview", "_identifier", "_directory", "_regular",
     "_verified_fd", "_read", "_windows_private_file", "_atomic_write", "_json", "_append_broker_log",
     "_format_exc_diagnostic", "BrokerSingletonLock", "GroupControlLedger",
+    "is_broker_pid_alive", "cleanup_stale_broker_metadata", "broker_metadata_status",
 ]

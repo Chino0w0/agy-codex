@@ -775,7 +775,9 @@ class RunState:
             "log_file": self.log_file,
             "output_file": self.output_file,
         }
-        summary["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(summary)
+        summary["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(
+            {**summary, "add_dir": bool(self.add_dir), "search": bool(self.search)}
+        )
         return _apply_recovery(summary, retention_hours=self.retention_hours)
 
 _LEGACY_DATA_DIRS = frozenset({"runs", "worktrees", "update-jobs"})

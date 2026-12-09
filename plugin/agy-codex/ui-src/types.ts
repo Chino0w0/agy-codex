@@ -805,4 +805,5 @@ export type ServerToolName =
   | "toggle_intercept_native_subagents"
   | "run_doctor"
   | "preview_resolved_command"
-  | "get_run_diff_preview";
+  | "get_run_diff_preview"
+  | "restart_sidecar";

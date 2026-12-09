@@ -187,6 +187,10 @@ export function getFlatHandoffReply(run: RunSnapshot): string {
   return raw.startsWith(prefix) ? raw.slice(prefix.length).trim() : raw.trim();
 }
 
+export function isSchemaOnlyHandoffFallback(run: RunSnapshot): boolean {
+  return Boolean(getFlatHandoffReply(run));
+}
+
 export function isSchemaNoiseEvent(run: RunSnapshot, ev: TimelineEvent): boolean {
   if (!getFlatHandoffReply(run) || ev.kind !== "error") return false;
   const msg = String((ev as ErrorEvent).message || (ev as ErrorEvent).text || "").trim();
@@ -787,8 +791,10 @@ export function renderPromptJumpRail(
   return `<nav class="prompt-jump-rail" aria-label="Prompt 快速定位">
     <div class="prompt-rail-ticks">${ticksHtml}</div>
     <div class="prompt-rail-popover" role="region" aria-label="对话节点预览">
-      <div class="prompt-rail-popover-head">对话定位 (${nodes.length})</div>
-      <ul class="prompt-rail-list">${itemsHtml}</ul>
+      <div class="prompt-rail-card">
+        <div class="prompt-rail-popover-head">对话定位 (${nodes.length})</div>
+        <ul class="prompt-rail-list">${itemsHtml}</ul>
+      </div>
     </div>
   </nav>`;
 }
@@ -829,6 +835,21 @@ function renderTurnSectionHtml(
   const mergedEvents = mergeTimelineWithLegacyControls(events, turn);
   const filteredEvents = mergedEvents.filter((ev) => !isSchemaNoiseEvent(turn, ev));
   const blocks = buildTimelineBlocks(filteredEvents);
+  const flatReply = getFlatHandoffReply(turn);
+  const normalizeText = (value: string) => value.replace(/\s+/g, " ").trim();
+  const flatReplyNorm = normalizeText(flatReply);
+  let duplicateCommentaryIdx = -1;
+  if (flatReplyNorm) {
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const block = blocks[i];
+      if (block.type !== "commentary") continue;
+      const commentaryNorm = normalizeText(block.text);
+      if (commentaryNorm === flatReplyNorm || (commentaryNorm.length >= 1800 && flatReplyNorm.startsWith(commentaryNorm))) {
+        duplicateCommentaryIdx = i;
+      }
+      break;
+    }
+  }
   let lastGroupIdx = -1;
   for (let i = blocks.length - 1; i >= 0; i--) {
     if (blocks[i].type === "group") {
@@ -877,6 +898,7 @@ function renderTurnSectionHtml(
   let hasMessages = false;
   const expandedCmdIds = isLiveHead && st.timelineRunId !== turn.run_id ? new Set<string>() : st.expandedCmdIds;
   const stepGroupsHtml = blocks.map((blk, bIdx) => {
+    if (bIdx === duplicateCommentaryIdx) return "";
     if (blk.type === "message") {
       hasMessages = true;
       return renderChatMessage(turn, st, blk.id, blk.event);
@@ -960,7 +982,7 @@ function renderTurnSectionHtml(
   const warnHtml = Array.isArray(turn.warnings) && turn.warnings.length > 0
     ? `<div class="banner-warn">${turn.warnings.map((w) => escapeHtml(w)).join("<br/>")}</div>`
     : "";
-  const schemaNoise = Boolean(getFlatHandoffReply(turn));
+  const schemaNoise = isSchemaOnlyHandoffFallback(turn);
   const errorBannerHtml =
     turn.error && !schemaNoise && blocks.every((b) => b.type !== "group" || !b.events.some((e) => e.kind === "error"))
       ? `<div class="log-error">${escapeHtml(turn.error)}</div>`
@@ -1037,7 +1059,9 @@ function buildTraceParts(
         : 0;
 
   const roleText = getRunRole(run);
-  const statusMeta = getRunStatusMeta(run.status);
+  const schemaFallback = isSchemaOnlyHandoffFallback(run);
+  const statusMeta = schemaFallback ? { label: "未附 JSON", badgeClass: "badge-warn" } : getRunStatusMeta(run.status);
+  const statusClass = schemaFallback ? "status-dot is-blocked" : statusDotClass(run.status);
   const modelLabel = run.observed?.model || run.model || run.effective?.model || "默认模型";
   const effortLabel = run.observed?.effort || run.effort || run.effective?.effort || "";
   const storage = persistenceMeta(run, group, st.retentionHours);
@@ -1120,7 +1144,7 @@ function buildTraceParts(
     <div class="trace-ctx-row trace-ctx-primary">
       <div class="trace-ctx-primary-left">
         ${compact && !readOnly && !opts.inline ? `<button type="button" id="detail-back-overview-btn" class="trace-back-btn" data-monitor-view="overview" aria-label="返回任务列表">← 列表</button>` : ""}
-        <span class="${statusDotClass(run.status)}" aria-hidden="true"></span>
+        <span class="${statusClass}" aria-hidden="true"></span>
         ${run.status !== "running" ? `<span class="badge ${statusMeta.badgeClass}">${escapeHtml(statusMeta.label)}</span>` : ""}
         <span class="badge ${run.mode === "read-only" ? "badge-mode-ro" : "badge-mode-rw"}">${run.mode === "read-only" ? "只读" : "可写"}</span>
         <span class="trace-model-name" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>
@@ -1217,7 +1241,7 @@ function buildTraceParts(
       : "";
     const moreMenu = compact && !opts.inline ? renderMoreMenu(`${pinAction}${runningTroubleshootBtn}`) : "";
     const steerUnavailable = !opts.inline && run.can_steer_live !== true
-      ? `<div class="trace-muted live-steer-unavailable">${escapeHtml(run.steer_unavailable_reason || "当前运行在回退通道，暂不可实时插话")}</div>`
+      ? `<div class="trace-muted live-steer-unavailable">${escapeHtml(run.steer_unavailable_reason || (run.backend === "broker" ? "当前运行在回退通道，暂不可实时插话" : "当前任务运行在标准执行通道，完成后可继续对话"))}</div>`
       : "";
     const steerForm = !opts.inline && canSteer
       ? (compact

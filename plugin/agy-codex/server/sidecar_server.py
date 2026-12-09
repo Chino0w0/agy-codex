@@ -50,7 +50,7 @@ SIDECAR_ALLOWED_TOOLS = frozenset({
     "run_doctor", "probe_model_connectivity", "start_cli_install", "get_cli_install_status",
     "start_user_task", "send_followup", "retry_run", "get_clone_draft", "close_run",
     "reopen_run", "pin_run", "destroy_run", "get_run_diff_preview", "cancel_run", "check_for_updates", "start_plugin_update", "get_update_status",
-    "steer_run", "start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth",
+    "steer_run", "restart_sidecar", "start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth",
 })
 MAX_TOOL_BODY_BYTES = 256 * 1024
 _TITLE_SYNC_TOOLS = frozenset({"list_runs", "get_history", "open_codex_panel"})
@@ -490,9 +490,13 @@ class SidecarHTTPServer(ThreadingHTTPServer):
     def __init__(self, port: int, token: str, data_dir: Path, *, broker: Any = None) -> None:
         self.data_dir = data_dir
         self.token = token.encode("utf-8", errors="surrogateescape")
-        self.session = hmac.new(secrets.token_bytes(32), self.token, hashlib.sha256).hexdigest()
         self.extra_allowed_origins = _configured_allowed_origins()
         super().__init__(("127.0.0.1", port), Handler)
+        actual_port = self.server_address[1]
+        self.session = hmac.new(f"agy-codex-sidecar-session-v1:{actual_port}".encode("ascii"), self.token, hashlib.sha256).hexdigest()
+        self._exit_fn = os._exit
+        self._restart_lock = threading.Lock()
+        self._restart_scheduled = False
         self.manager = mcp_server.RunManager(data_dir, claim_storage=_ownership_receipt(data_dir) is not None,
                                              broker=broker)
         self.mcp_server = mcp_server.McpServer(self.manager)
@@ -500,6 +504,24 @@ class SidecarHTTPServer(ThreadingHTTPServer):
         self._title_sync_worker = threading.Lock()
         if _has_title_sync_env():
             self._sync_titles_in_background()
+
+    def schedule_restart(self, *, delay_sec: float = 0.15, exit_code: int = 75) -> bool:
+        with self._restart_lock:
+            if self._restart_scheduled:
+                return False
+            self._restart_scheduled = True
+        def restart() -> None:
+            time.sleep(max(0.0, float(delay_sec)))
+            try:
+                self.manager.detach_ui()
+            except Exception:
+                pass
+            try:
+                self._exit_fn(exit_code)
+            except Exception:
+                pass
+        threading.Thread(target=restart, name="agy-codex-sidecar-restart", daemon=True).start()
+        return True
 
     def _sync_titles_in_background(self, conversation_ids: tuple[str, ...] = ()) -> None:
         if not self._title_sync_worker.acquire(blocking=False):
@@ -714,6 +736,13 @@ class Handler(BaseHTTPRequestHandler):
             arguments = body.get("arguments", {})
             if not isinstance(arguments, dict):
                 raise ValueError("'arguments' must be an object.")
+            if tool == "restart_sidecar":
+                if arguments:
+                    raise ValueError("restart_sidecar arguments must be empty.")
+                scheduled = self.server.schedule_restart()
+                result = {"isError": False, "content": [{"type": "text", "text": "Sidecar workbench restart scheduled."}], "structuredContent": {"ok": True, "restarting": scheduled, "exit_code": 75}}
+                self._respond(200, json.dumps(result).encode("ascii"), "application/json; charset=utf-8")
+                return
             sync_titles = tool in _TITLE_SYNC_TOOLS
             host_available = sync_titles and _has_title_sync_env()
             candidates: tuple[str, ...] = ()
