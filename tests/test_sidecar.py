@@ -75,7 +75,8 @@ class TestWorkbenchUiContract(unittest.TestCase):
         )
 
     def test_same_thread_and_new_task_have_separate_controls(self) -> None:
-        self.assertIn('placeholder="同线程续聊：基于当前上下文追问或下发下一轮任务..."', self.app)
+        self.assertIn('placeholder="继续在此线程对话..."', self.app)
+        self.assertIn("执行中，发送将实时插话...", self.app)
         self.assertRegex(self.app, r'data-retry-run="[^"\n]+"[^\n]*>新任务重试</button>')
         self.assertIn("开启新线程和新工作树，不续接原线程", self.app)
         self.assertIn('"send_followup",{run_id:', self.app)
@@ -110,7 +111,7 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertIn('data-followup-form=', terminal)
         self.assertNotIn('data-steer-form=', terminal)
         for marker in (
-            'data-steer-form=', 'data-followup-form=', '开下一轮（同线程）', '盘中插话', 'btn-danger-ghost',
+            'data-steer-form=', 'data-followup-form=', '继续在此线程对话...', '执行中，发送将实时插话...', '盘中插话', 'btn-danger-ghost',
             'trace-composer', 'trace-composer-toolbar', 'Conversation', 'fleet-rail', 'attention-queue-bar',
             'data-toggle-diff-preview', 'data-prefill-decision',
         ):
@@ -164,17 +165,18 @@ class TestWorkbenchUiContract(unittest.TestCase):
         blocks = utils.split("export function buildTimelineBlocks(", 1)[1].split("export function", 1)[0]
         self.assertIn('if (ev.disposition !== undefined && ev.disposition !== "accepted") continue;', blocks)
         self.assertRegex(blocks, r'flushGroup\(\);\s+blocks\.push\(\{ type: "message"')
-        self.assertIn("buildTimelineBlocks(mergeTimelineWithLegacyControls(events, run))", self.trace)
+        self.assertIn("mergeTimelineWithLegacyControls(events, turn)", self.trace)
         self.assertIn('if (seen.has(id)) continue;', self.trace)
         self.assertIn('wall_ts: ce.ts', self.trace)
         self.assertIn('return merged.sort((a, b) => time(a) - time(b));', self.trace)
         self.assertIn('Array.from(text).length > 280 || lines.length > 6', self.trace)
         self.assertIn('renderContextNameChips(names)', self.trace)
-        activity = self.trace.split("const activityHtml =", 1)[1].split(";", 1)[0]
-        self.assertRegex(activity, r'^ `\$\{renderDispatchBubble\(run, promptBodyText, promptOpen\)\}\$\{pendingQuestionHtml\}')
-        self.assertNotIn("renderControlEvents", activity)
-        self.assertNotIn("auditReceiptHtml", activity)
-        self.assertIn('tabControl: `${auditReceiptHtml}${renderControlEvents(run, st)}`', self.trace)
+        turn_body = self.trace.split("const bodyHtml =", 1)[1].split(";", 1)[0]
+        self.assertRegex(turn_body, r'^ `\$\{renderDispatchBubble\(turn, promptText, promptOpen\)\}\$\{pendingQuestionHtml\}')
+        self.assertNotIn("renderControlEvents", turn_body)
+        self.assertNotIn("auditReceiptHtml", turn_body)
+        self.assertIn('renderControlEvents(detailTurn, st)', self.trace)
+        self.assertIn('tabControl: `${detailTurnPickerHtml}${controlBodyHtml || `<div class="trace-muted">暂无控制记录。</div>`}`', self.trace)
         self.assertIn('data-chat-message=', self.trace)
         self.assertIn('data-toggle-prompt=', self.trace)
         self.assertIn('data-toggle-control-preview=', self.trace)
@@ -184,6 +186,242 @@ class TestWorkbenchUiContract(unittest.TestCase):
         css = (self.source / "styles.css").read_text(encoding="utf-8")
         self.assertIn('width: calc(100% - 16px); margin-left: 16px;', css)
         self.assertIn('--chat-clamp-lines: 3', css)
+
+    def test_v182_continuous_chat_jump_rail_and_schema_noise_reduction(self) -> None:
+        # 1) Static contract checks on main.ts + built app.html
+        for marker in (
+            "turnEventsCache",
+            "ensureTurnEventsLoaded",
+            "ensureGroupOlderTurnsLoaded",
+            "syncPromptRailScrollSpy",
+            "schedulePromptRailScrollSpy",
+            "data-jump-anchor",
+            "monitorUserPinnedToBottom = false",
+            "is-jump-highlight",
+            "data-detail-turn-select",
+            "mountedTraceGroupId",
+        ):
+            self.assertIn(marker, self.main)
+        self.assertIn("本轮刚结束，继续发送将直接接着对话。", self.app)
+        self.assertIn('data-trace-slot="jumpRail"', self.app)
+        self.assertIn("prompt-jump-rail", self.app)
+        self.assertIn("thread-turn-divider", self.app)
+        self.assertIn("handoff-schema-notice", self.app)
+        self.assertNotIn("\u00b7", self.app)
+        self.assertNotIn("\u00b7", self.trace)
+        self.assertNotIn("\u00b7", self.main)
+
+        # 2) Behavioral execution of trace.ts via bundled esbuild + node
+        node = shutil.which("node")
+        esbuild_js = self.source / "node_modules" / "esbuild" / "lib" / "main.js"
+        if not node or not esbuild_js.exists():
+            self.skipTest("node/esbuild unavailable for runtime trace.ts behavioral test")
+        script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const uiSrc = process.argv[1];
+const esbuild = await import(pathToFileURL(path.join(uiSrc, "node_modules", "esbuild", "lib", "main.js")).href);
+const built = await esbuild.build({
+  entryPoints: [path.join(uiSrc, "views", "trace.ts")],
+  bundle: true,
+  format: "esm",
+  write: false,
+  platform: "neutral",
+});
+const mod = await import("data:text/javascript;base64," + Buffer.from(built.outputFiles[0].text).toString("base64"));
+
+const baseState = () => ({
+  timelineEntries: [],
+  timelineRunId: null,
+  expandedCmdIds: new Set(),
+  groupOpenOverrides: new Map(),
+  traceExpandedOverrides: new Map(),
+  promptExpandedIds: new Set(),
+  provenanceExpandedIds: new Set(),
+  controlEventsCollapsedIds: new Set(),
+  expandedControlPreviewKeys: new Set(),
+  followupDrafts: new Map(),
+  retrySending: false,
+  destroyFromList: false,
+  pendingDestroyRunId: null,
+  lifecycleBusy: false,
+  pendingWriteRetryRunId: null,
+  transitionFeedback: null,
+  followupSending: false,
+  steerSending: false,
+  userPinnedToBottom: true,
+  canSendMessage: false,
+  retentionHours: 24,
+  actionFeedback: null,
+  turnEndedNoticeTurnIndex: null,
+  turnEventsByRunId: new Map(),
+  turnDetailsByRunId: new Map(),
+  turnLoadingIds: new Set(),
+  detailInspectTurnId: null,
+  activeJumpAnchor: null,
+});
+
+// Case A: Single-turn single-prompt thread hides the jump rail (<= 1 node)
+const singleRun = {
+  run_id: "r_single",
+  thread_group_id: "r_single",
+  turn_index: 1,
+  origin: "agent",
+  turn_origin: "agent",
+  status: "done",
+  mode: "read-only",
+  cwd: ".",
+  started_at: 1700000000,
+  task_prompt: "只读检查 README",
+  result: { status: "done", summary: "检查完毕", changed_files: [], verification: [], risks: [], next_steps: [] },
+};
+const stSingle = baseState();
+const singleSlots = mod.renderTraceSlots(singleRun, stSingle, { compact: true, group: { thread_group_id: "r_single", head_run_id: "r_single", runs: [singleRun], turn_count: 1, status: "done", pinned: false, closed: false, total_tokens: 0, total_duration_sec: 1 } });
+if (singleSlots.jumpRail !== "") throw new Error("Expected empty jumpRail for <= 1 node, got: " + singleSlots.jumpRail);
+
+// Case B: Multi-turn thread with Turn 1 (agent + 3 commands + accepted steer) and Turn 2 (user followup)
+const turn1 = {
+  run_id: "r_t1",
+  thread_group_id: "r_t1",
+  turn_index: 1,
+  origin: "agent",
+  turn_origin: "agent",
+  status: "done",
+  mode: "write",
+  cwd: ".",
+  started_at: 1700000100,
+  duration_sec: 42,
+  completed_commands: 3,
+  task_prompt: "修复登录态刷新问题并补齐回归单测",
+  result: { status: "done", summary: "已修复登录态刷新", changed_files: ["auth.py"], verification: [], risks: [], next_steps: [] },
+  control_events: [{ seq: 1, kind: "steer", actor: "user", disposition: "accepted", ts: 1700000120, prompt_preview: "顺便检查 cookie SameSite" }],
+};
+const turn2 = {
+  run_id: "r_t2",
+  thread_group_id: "r_t1",
+  turn_index: 2,
+  origin: "agent",
+  turn_origin: "user",
+  status: "done",
+  mode: "write",
+  cwd: ".",
+  started_at: 1700000300,
+  duration_sec: 8,
+  persist: true,
+  resumable: true,
+  session_id: "sess-1",
+  can_resume_next_turn: true,
+  task_prompt: "再解释一下为什么不会影响旧 token？",
+  result: "旧 token 仍兼容验证路径，不会提前失效。",
+};
+const groupMulti = {
+  thread_group_id: "r_t1",
+  head_run_id: "r_t2",
+  runs: [turn2, turn1],
+  turn_count: 2,
+  status: "done",
+  pinned: false,
+  closed: false,
+  total_tokens: 500,
+  total_duration_sec: 50,
+};
+const stMulti = baseState();
+stMulti.timelineRunId = "r_t2";
+stMulti.timelineEntries = [];
+stMulti.turnEventsByRunId.set("r_t1", [
+  { seq: 1, kind: "command", item_id: "c1", command: "rg token", exit_code: 0, ts: 2 },
+  { seq: 2, kind: "steer", item_id: "control-1", actor: "user", disposition: "accepted", text: "顺便检查 cookie SameSite", wall_ts: 1700000120, ts: 20 },
+  { seq: 3, kind: "command", item_id: "c2", command: "pytest -q", exit_code: 0, ts: 30 },
+  { seq: 4, kind: "command", item_id: "c3", command: "git status", exit_code: 0, ts: 35 },
+]);
+stMulti.turnEndedNoticeTurnIndex = 2;
+const multiSlots = mod.renderTraceSlots(turn2, stMulti, { compact: true, group: groupMulti });
+if (multiSlots.turns.includes("turn-pill")) throw new Error("Old turn-pill strip should be removed");
+if (!multiSlots.turns.includes("共 2 轮对话") || !multiSlots.turns.includes("同线程上下文连续")) {
+  throw new Error("Expected continuity bar, got: " + multiSlots.turns);
+}
+const p1 = multiSlots.tabActivity.indexOf('id="prompt-anchor-r_t1"');
+const pSteer = multiSlots.tabActivity.indexOf('id="prompt-anchor-r_t1-control-1"');
+const p2 = multiSlots.tabActivity.indexOf('id="prompt-anchor-r_t2"');
+if (!(p1 >= 0 && pSteer > p1 && p2 > pSteer)) {
+  throw new Error(`Expected chronological anchors p1=${p1}, pSteer=${pSteer}, p2=${p2}`);
+}
+if (!multiSlots.tabActivity.includes("已完成 3 步，展开查看")) {
+  throw new Error("Older completed turn should default-collapse to compact step summary");
+}
+if (!multiSlots.tabActivity.includes("thread-turn-divider") || !multiSlots.tabActivity.includes("续聊")) {
+  throw new Error("Expected turn divider between Turn 1 and Turn 2");
+}
+if (!multiSlots.tabActivity.includes("用户消息") || !multiSlots.tabActivity.includes("旧 token 仍兼容")) {
+  throw new Error("Expected user bubble and Turn 2 reply in continuous stream");
+}
+const jumpNodes = mod.buildPromptJumpNodes(mod.orderedThreadTurns(turn2, groupMulti, stMulti), "r_t2", stMulti);
+if (jumpNodes.length !== 3) throw new Error("Expected 3 jump nodes, got " + jumpNodes.length);
+if (jumpNodes[0].actor !== "agent" || jumpNodes[0].kind !== "prompt") throw new Error("Bad node 0: " + JSON.stringify(jumpNodes[0]));
+if (jumpNodes[1].actor !== "user" || jumpNodes[1].kind !== "steer") throw new Error("Bad node 1: " + JSON.stringify(jumpNodes[1]));
+if (jumpNodes[2].actor !== "user" || jumpNodes[2].kind !== "prompt") throw new Error("Bad node 2: " + JSON.stringify(jumpNodes[2]));
+for (const n of jumpNodes) {
+  if (!multiSlots.jumpRail.includes(`data-jump-anchor="${n.anchorId}"`)) {
+    throw new Error("Jump rail missing anchor " + n.anchorId);
+  }
+  if (!multiSlots.tabActivity.includes(`id="${n.anchorId}"`)) {
+    throw new Error("Activity missing matching DOM id " + n.anchorId);
+  }
+}
+if (!multiSlots.footer.includes('placeholder="继续在此线程对话..."') || !multiSlots.footer.includes("本轮刚结束，继续发送将直接接着对话。")) {
+  throw new Error("Unexpected footer HTML: " + multiSlots.footer);
+}
+const runningRun = { ...turn2, status: "running", can_steer_live: true, active_turn_id: "turn_live" };
+const runningSlots = mod.renderTraceSlots(runningRun, baseState(), { compact: true });
+if (!runningSlots.footer.includes('placeholder="执行中，发送将实时插话..."') || !runningSlots.footer.includes('id="stop-run-btn"')) {
+  throw new Error("Unexpected running steer composer HTML: " + runningSlots.footer);
+}
+if (!multiSlots.tabPrompt.includes("data-detail-turn-select") || !multiSlots.tabDiff.includes("data-detail-turn-select") || !multiSlots.tabControl.includes("data-detail-turn-select")) {
+  throw new Error("Expected turn selector in Prompt/Diff/Control sub-tabs for multi-turn thread");
+}
+if (multiSlots.tabActivity.includes("\u00b7") || multiSlots.jumpRail.includes("\u00b7") || multiSlots.footer.includes("\u00b7")) {
+  throw new Error("Forbidden U+00B7 found in rendered HTML");
+}
+
+// Case C: raw=False missing_structured_handoff noise reduction
+const schemaRun = {
+  run_id: "r_schema",
+  thread_group_id: "r_schema",
+  turn_index: 1,
+  origin: "agent",
+  turn_origin: "agent",
+  status: "error",
+  exit_code: 0,
+  mode: "read-only",
+  cwd: ".",
+  started_at: 1700000500,
+  task_prompt: "梳理缓存策略",
+  result: null,
+  handoff_failure_reason: "missing_structured_handoff",
+  error: "missing_structured_handoff: 已完成梳理，共发现 2 处冗余读取。",
+  diagnostic_output: "已完成梳理，共发现 2 处冗余读取。",
+  last_agent_message: "已完成梳理，共发现 2 处冗余读取，建议合并缓存表。",
+};
+const stSchema = baseState();
+stSchema.timelineRunId = "r_schema";
+stSchema.timelineEntries = [
+  { seq: 1, kind: "error", message: "missing_structured_handoff: 已完成梳理，共发现 2 处冗余读取。" },
+];
+const schemaSlots = mod.renderTraceSlots(schemaRun, stSchema, { compact: true });
+if (!schemaSlots.tabActivity.includes("handoff-schema-notice") || !schemaSlots.tabActivity.includes("建议合并缓存表")) {
+  throw new Error("Expected quiet schema notice + full natural-language reply");
+}
+if (schemaSlots.tabActivity.includes("log-error")) {
+  throw new Error("Redundant red .log-error should be suppressed for exit_code=0 missing_structured_handoff");
+}
+console.log("TRACE_RUNTIME_OK");
+"""
+        proc = subprocess.run(
+            [node, "--input-type=module", "-e", script, str(self.source)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("TRACE_RUNTIME_OK", proc.stdout)
 
     def test_trace_diff_counts_live_fallback_and_read_only_empty_state(self) -> None:
         handoff = (self.source / "views" / "handoff_cards.ts").read_text(encoding="utf-8")
@@ -488,6 +726,11 @@ class TestSidecar(unittest.TestCase):
                     self.assertEqual(run["parent_session_title"], group["parent_session_title"])
 
         listed = tool("list_runs")
+        # /api/tool triggers title sync in the background so hot session switches never block on LS.
+        sync_deadline = time.monotonic() + 3.0
+        while listed.get("latest_session_title") != titles[active_only] and time.monotonic() < sync_deadline:
+            time.sleep(0.03)
+            listed = tool("list_runs")
         check_projection(listed)
         self.assertEqual({s["session_id"]: s["title"] for s in listed["active_sessions"]}, titles)
         self.assertEqual(listed["latest_session_title"], titles[active_only])
@@ -1130,6 +1373,104 @@ const [port,a,b,query,sidA,sidB]=process.argv.slice(1);
         }).encode())
         self.assertEqual(code, 403)
         self.assertIn(b"tool_not_allowed", body)
+
+    def test_api_tool_does_not_block_on_slow_title_service_and_snapshot_reads_groups_once(self) -> None:
+        now = time.time()
+        groups: dict[str, dict[str, object]] = {}
+        for idx in range(18):
+            rid = f"20261209-1100{idx:02d}-{idx:06x}"
+            rdir = self.data / "runs" / rid
+            rdir.mkdir(parents=True, exist_ok=True)
+            write_json(rdir / "state.json", {
+                "run_id": rid, "thread_group_id": rid, "turn_index": 1, "origin": "agent",
+                "turn_origin": "user" if idx == 0 else "agent",
+                "status": "done", "backend": "broker", "cwd": str(self.root),
+                "parent_session_id": "conv-slow-ls", "parent_session_title": "Fallback",
+                "started_at": now - idx * 5, "finished_at": now - idx * 5 + 1, "closed": idx >= 2,
+            })
+            groups[rid] = {
+                "thread_group_id": rid, "head_run_id": rid, "turns": [rid],
+                "parent_session_id": "conv-slow-ls", "parent_session_title": "Fallback",
+                "origin": "agent", "closed": idx >= 2, "pinned": False, "status": "done",
+            }
+        write_json(self.data / "thread-groups.json", groups)
+
+        import http.server
+        import mcp_server
+        import sidecar_server
+
+        class _SlowLS(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                time.sleep(0.45)
+                payload = json.dumps({"conversations": [{"id": "conv-slow-ls", "annotations": {"title": "慢速原生标题"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except OSError:
+                    pass
+
+        slow_ls = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowLS)
+        self.addCleanup(slow_ls.server_close)
+        self.addCleanup(slow_ls.shutdown)
+        threading.Thread(target=slow_ls.serve_forever, daemon=True).start()
+
+        with mock.patch.dict(os.environ, {
+            "ANTIGRAVITY_LS_ADDRESS": f"http://127.0.0.1:{slow_ls.server_address[1]}",
+            "ANTIGRAVITY_CSRF_TOKEN": "slow-ls-csrf",
+        }):
+            self._launch()
+            headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json",
+                       "Origin": f"http://127.0.0.1:{self.port}"}
+            body = json.dumps({"name": "list_runs", "arguments": {"parent_session_id": "conv-slow-ls"}}).encode()
+            t0 = time.perf_counter()
+            code, _, resp_body = self._request("POST", "/api/tool", headers, body)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(code, 200, resp_body)
+            self.assertLess(elapsed_ms, 250.0, f"/api/tool blocked on slow LS: {elapsed_ms:.1f}ms")
+            structured = json.loads(resp_body)["structuredContent"]
+            self.assertEqual(structured["runs"][0]["turn_origin"], "user")
+
+        # snapshot() must read thread-groups.json only once across all 18 broker runs.
+        manager = mcp_server.RunManager(self.data, self.codex_home, enable_broker=False)
+        self.addCleanup(manager.shutdown)
+        orig_read_groups = manager._read_groups
+        with mock.patch.object(manager, "_read_groups", wraps=orig_read_groups) as read_spy:
+            snap = sidecar_server.snapshot(self.data, None, False, manager=manager)
+            self.assertEqual(read_spy.call_count, 1)
+            self.assertEqual(len(snap["groups"]), 2)
+            self.assertEqual(snap["groups"][0]["turns"][0]["turn_origin"], "user")
+
+    def test_v181_frontend_ux_contracts_present_in_built_app(self) -> None:
+        plugin_dir = SERVER.parent.parent
+        html = (plugin_dir / "assets" / "app.html").read_text(encoding="utf-8")
+        main_ts = (plugin_dir / "ui-src" / "main.ts").read_text(encoding="utf-8")
+        trace_ts = (plugin_dir / "ui-src" / "views" / "trace.ts").read_text(encoding="utf-8")
+        for required in (
+            "data-resume-auto-follow",
+            "data-dismiss-turn-ended",
+            "trace-turn-ended-notice",
+            "turn_origin",
+        ):
+            self.assertIn(required, html)
+        for source_marker in (
+            "hasActiveComposerInputOrDraft",
+            "deferredAutoFollowSessionId",
+            "flushDeferredAutoFollow",
+            "noteTurnEnded",
+        ):
+            self.assertIn(source_marker, main_ts)
+        self.assertIn("run.turn_origin ?? run.origin", trace_ts)
+        self.assertNotIn("data-toggle-auto-follow", html)
+        self.assertNotIn("\u00b7", html)
 
 
 if __name__ == "__main__":

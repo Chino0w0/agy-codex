@@ -445,7 +445,9 @@ class RunState:
     persist_requested: bool | str | None = None
     home_id: str | None = None
     origin: str = "agent"
+    turn_origin: str | None = None
     raw: bool = False
+    lenient_handoff: bool = False
     resume_session_id: str | None = None
     title: str = ""
     role: str = ""
@@ -665,6 +667,16 @@ class RunState:
         work_digest = codex_run.truncate_text(_redact_credentials_text(digest_src), 120)
         usage = self.usage if self.saw_usage else self._snapshot_usage
 
+        handoff_reply = ""
+        structured_handoff_failures = {
+            "missing_structured_handoff", "incomplete_structured_handoff",
+            "malformed_structured_handoff", "invalid_structured_handoff",
+        }
+        if (self.handoff_failure_reason in structured_handoff_failures and self.result is None
+                and self.exit_code in (0, None) and isinstance(self.last_agent_message, str)
+                and self.last_agent_message.strip()):
+            handoff_reply = _redact_credentials_text(self.last_agent_message)[:16000]
+
         summary = {
             "run_id": self.run_id,
             "source": "mcp",
@@ -708,6 +720,7 @@ class RunState:
             "review_result": copy.deepcopy(self.review_result),
             "handoff_failure_reason": self.handoff_failure_reason,
             "diagnostic_output": self.diagnostic_output,
+            **({"last_agent_message": handoff_reply} if handoff_reply else {}),
             "images": copy.deepcopy(self.images),
             "thread_group_id": self.thread_group_id,
             "parent_run_id": self.parent_run_id,
@@ -727,6 +740,7 @@ class RunState:
             "launch_confirmed": self.launch_confirmed,
             "launch_rolled_back": self.launch_rolled_back,
             "origin": self.origin,
+            "turn_origin": self.turn_origin or self.origin,
             "raw": self.raw,
             "requested": copy.deepcopy(self.requested),
             "effective": copy.deepcopy(self.effective),

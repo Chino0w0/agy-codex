@@ -1574,6 +1574,7 @@ class TestMcpLifecycle(McpServerTestBase):
         result = response["structuredContent"]
         self.assertEqual((result["status"], result["exit_code"], result["result"]), ("error", 0, None))
         self.assertEqual(result["diagnostic_output"], "Still investigating.")
+        self.assertEqual(result["last_agent_message"], "Still investigating.")
         self.assertEqual(result["handoff_failure_reason"], "missing_structured_handoff")
         self.assertTrue(result["session_id_seen"])
         self.assertTrue(result["can_resume_next_turn"])
@@ -1583,12 +1584,14 @@ class TestMcpLifecycle(McpServerTestBase):
         fresh = mcp_server.RunManager(self.data_dir, self.codex_home)
         self.addCleanup(fresh.shutdown)
         self.assertTrue(fresh._get_summary(rid)["can_resume_next_turn"])
+        self.assertEqual(fresh._get_summary(rid)["last_agent_message"], "Still investigating.")
         self.assertTrue(next(r for r in fresh.list_runs() if r["run_id"] == rid)["can_resume_next_turn"])
         panel = self._runtime_tool("open_codex_panel", run_id=rid, reply_token=token)
         self.assertTrue(panel["runs"][0]["can_resume_next_turn"])
         unauthorized = self._runtime_tool("get_codex_task_status", run_id=rid)["runs"][0]
         self.assertEqual((unauthorized["session_id"], unauthorized["next_action"], unauthorized["persist_requested"],
-                          unauthorized["can_resume_next_turn"], unauthorized["expires_at"]), (None, "none", None, False, None))
+                          unauthorized["can_resume_next_turn"], unauthorized["expires_at"],
+                          unauthorized.get("last_agent_message")), (None, "none", None, False, None, None))
         denied = self._runtime_tool("reply_codex_task", run_id=rid, prompt="Continue", request_id="denied")
         self.assertEqual((denied["next_action"], denied["session_id_seen"], denied["thread_group_id"]), ("none", False, None))
         reply = self._runtime_tool("reply_codex_task", run_id=rid, prompt="Continue", request_id="resume", reply_token=token)
@@ -1666,6 +1669,143 @@ class TestMcpLifecycle(McpServerTestBase):
         self.assertEqual({(item["home_id"], item["session_id"]) for item in pruned}, {(home_id, sid) for sid in ids})
         self.assertFalse(any(path.exists() for path in rollouts))
         self.assertEqual(self.manager._read_groups(), {})
+
+    def test_list_runs_skips_git_and_policy_checks_for_closed_and_other_session_runs(self) -> None:
+        now = time.time()
+        resolved_workdir = self.workdir.resolve()
+        groups: dict[str, dict[str, object]] = {}
+        entries = [
+            ("run-target-open", "conv-target", False),
+            ("run-other-open", "conv-other", False),
+            ("run-target-closed", "conv-target", True),
+            ("run-other-closed", "conv-other", True),
+        ]
+        for idx, (rid, sid, closed) in enumerate(entries):
+            session_uuid = f"01960f50-5e72-7000-8000-{idx:012d}"
+            self._write_lifecycle_state(
+                rid, status="done", started_at=now - idx * 10, finished_at=now - idx * 10 + 1,
+                parent_session_id=sid, parent_session_title=sid, persist=True, persist_effective=True,
+                codex_home_mode="private", home_id="default", session_id=session_uuid, closed=closed,
+            )
+            (self.manager.runs_dir / rid / "launch-spec.json").write_text(json.dumps({
+                "version": 1, "run_id": rid, "thread_group_id": rid, "origin": "agent",
+                "mode": "write", "config_mode": "isolated", "cwd": str(resolved_workdir),
+                "persist": True, "persist_requested": True, "persist_effective": True,
+                "codex_home_mode": "private", "home_id": "default", "codex_home_path": str(self.codex_home),
+                "raw": False, "search": False, "add_dir": [], "timeout_sec": 0,
+                "role": "Worker", "title": rid, "worktree": {"path": str(resolved_workdir), "branch": "main", "base_repo": str(resolved_workdir)},
+                "contract": {"prompt": "test", "cwd": str(resolved_workdir), "mode": "write"},
+                "effective": {"model": "demo", "effort": "medium"}, "policy_fingerprint": f"fp-{rid}",
+            }), encoding="utf-8")
+            groups[rid] = {
+                "thread_group_id": rid, "head_run_id": rid, "turns": [rid], "session_id": session_uuid,
+                "parent_session_id": sid, "parent_session_title": sid, "origin": "agent",
+                "closed": closed, "closed_at": (now - 5) if closed else None, "closed_by": "user" if closed else None,
+                "pinned": False, "pinned_at": None, "status": "done", "persist": True,
+                "persist_effective": True, "codex_home_mode": "private", "home_id": "default",
+                "codex_home_path": str(self.codex_home),
+            }
+        self.manager._write_groups(groups)
+        self.manager._last_prune_ts = time.time()
+
+        checked_worktrees: list[str] = []
+        checked_policies: list[str] = []
+
+        def fake_wt(spec, *, use_cache=True):
+            checked_worktrees.append(spec["run_id"])
+            return True
+
+        def fake_policy(spec, group, *, use_cache=True):
+            checked_policies.append(spec["run_id"])
+            return True
+
+        with (
+            mock.patch.object(self.manager, "_worktree_intact", side_effect=fake_wt),
+            mock.patch.object(self.manager, "_current_policy_matches", side_effect=fake_policy),
+        ):
+            payload = self._runtime_tool("list_runs", parent_session_id="conv-target")
+        self.assertEqual([r["run_id"] for r in payload["runs"]], ["run-target-open"])
+        self.assertEqual(checked_worktrees, ["run-target-open"])
+        self.assertEqual(checked_policies, ["run-target-open"])
+
+        # Real _worktree_intact cache avoids repeating git subprocesses on hot switches.
+        fake_git = mock.Mock(returncode=0, stdout="refs/heads/main\n")
+        fake_common = mock.Mock(returncode=0, stdout=str(self.workdir / ".git") + "\n")
+        with mock.patch.object(mcp_server.codex_run, "run_git", side_effect=[fake_git, fake_common, fake_common]) as git_mock:
+            spec = json.loads((self.manager.runs_dir / "run-target-open" / "launch-spec.json").read_text(encoding="utf-8"))
+            self.assertTrue(self.manager._worktree_intact(spec))
+            self.assertTrue(self.manager._worktree_intact(spec))
+            self.assertEqual(git_mock.call_count, 3)
+
+    def test_maybe_prune_expired_non_forced_runs_asynchronously(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        orig = mcp_server.codex_telemetry.prune_expired_runs
+
+        def slow_prune(*args, **kwargs):
+            started.set()
+            release.wait(timeout=2.0)
+            return orig(*args, **kwargs)
+
+        import run_lifecycle
+        self.manager._last_prune_ts = 0.0
+        with run_lifecycle._PRUNE_STATE_LOCK:
+            run_lifecycle._LAST_PRUNE_BY_DIR.pop(
+                run_lifecycle._prune_dir_key(self.data_dir), None,
+            )
+        with mock.patch.object(mcp_server.codex_telemetry, "prune_expired_runs", side_effect=slow_prune):
+            t0 = time.perf_counter()
+            self.manager._maybe_prune_expired(force=False)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 150.0)
+            self.assertTrue(started.wait(timeout=2.0))
+            release.set()
+            prune_thread = self.manager._prune_thread
+            if prune_thread is not None:
+                prune_thread.join(timeout=2.0)
+
+    def test_send_followup_marks_user_turn_origin_accepts_plain_text_and_preserves_agent_turn3(self) -> None:
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-followup"}):
+            turn1 = self._completed_runtime_run(mode="read-only", prompt="Initial agent analysis")
+            self.assertEqual(turn1["origin"], "agent")
+            self.assertEqual(turn1["turn_origin"], "agent")
+            self.assertFalse(turn1["raw"])
+
+            # Turn 2: human send_followup with plain-text model reply (STILL_INVESTIGATING -> non-JSON text).
+            turn2 = self._runtime_tool("send_followup", run_id=turn1["run_id"],
+                                       prompt="STILL_INVESTIGATING 请直接用自然语言告诉我排查结论")
+            self.assertTrue(turn2["ok"], turn2)
+            self.assertEqual(turn2["origin"], "agent")
+            self.assertEqual(turn2["turn_origin"], "user")
+            self.assertTrue(turn2["raw"])
+            done2 = self.manager.wait_runs([turn2["run_id"]], timeout=10)
+            self.assertEqual(done2["status"], "done", done2)
+            self.assertIsNone(done2.get("handoff_failure_reason"))
+            self.assertEqual(done2["result"], "Still investigating.")
+            self.assertEqual(done2["origin"], "agent")
+            self.assertEqual(done2["turn_origin"], "user")
+            argv2 = json.loads(Path(done2["output_file"]).with_name("worker-argv.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--output-schema", argv2["args"])
+
+            # Turn 3: human send_followup where model still replies with valid JSON handoff -> decoded cleanly.
+            turn3 = self._runtime_tool("send_followup", run_id=done2["run_id"], prompt="再帮我确认一下结果")
+            self.assertTrue(turn3["ok"], turn3)
+            done3 = self.manager.wait_runs([turn3["run_id"]], timeout=10)
+            self.assertEqual(done3["status"], "done", done3)
+            self.assertIsInstance(done3["result"], dict)
+            self.assertEqual(done3["turn_origin"], "user")
+
+            # Turn 4: main agent resumes via reply_codex_task -> policy fingerprint still matches, strict schema restored.
+            turn4 = self._runtime_tool("reply_codex_task", run_id=done3["run_id"],
+                                       prompt="Continue structured agent task", request_id="agent-turn-4")
+            self.assertTrue(turn4["ok"], turn4)
+            self.assertEqual(turn4["origin"], "agent")
+            self.assertEqual(turn4["turn_origin"], "agent")
+            self.assertFalse(turn4["raw"])
+            done4 = self.manager.wait_runs([turn4["run_id"]], timeout=10)
+            self.assertEqual(done4["status"], "done", done4)
+            argv4 = json.loads(Path(done4["output_file"]).with_name("worker-argv.json").read_text(encoding="utf-8"))
+            self.assertIn("--output-schema", argv4["args"])
 
 
 if __name__ == "__main__":

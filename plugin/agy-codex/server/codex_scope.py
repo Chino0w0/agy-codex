@@ -296,6 +296,27 @@ def _valid_conversation_id(value: Any) -> str | None:
     return cid if cid and cid.casefold() not in {"default", "unscoped", "user-direct"} else None
 
 
+def title_sync_needed(data_dir: Path, conversation_ids: Iterable[str] = (), *, cache_ttl_sec: float = 60.0) -> bool:
+    """Return whether the shared title cache needs a list or ID refresh."""
+    if not _safe_root(data_dir):
+        return False
+    now = time.time()
+    root_key = os.path.normcase(str(Path(data_dir).expanduser().resolve()))
+    with _THREAD_LOCK:
+        last_sync = _LIST_SYNC_TIMES.get(root_key)
+    if last_sync is None or not (0 <= now - last_sync < cache_ttl_sec):
+        return True
+    records = _read_title_cache(Path(data_dir))
+    for value in conversation_ids:
+        cid = _valid_conversation_id(value)
+        if cid is None:
+            continue
+        entry = records.get(cid)
+        if not (_cached_title(cid, entry) and 0 <= now - _cache_timestamp(entry) < cache_ttl_sec):
+            return True
+    return False
+
+
 def sync_conversation_titles(data_dir: Path, conversation_ids: Iterable[str] = (), *,
                              env: Mapping[str, str] | None = None, timeout: float = 0.4,
                              cache_ttl_sec: float = 60.0) -> dict[str, str]:

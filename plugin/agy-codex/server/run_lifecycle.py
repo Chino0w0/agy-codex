@@ -94,6 +94,17 @@ globals().update({name: getattr(_mcp_schemas, name) for name in dir(_mcp_schemas
 
 from run_execution import _BROKER_ACTIVITY_KINDS
 
+_PRUNE_STATE_LOCK = threading.Lock()
+_LAST_PRUNE_BY_DIR: dict[str, float] = {}
+_ACTIVE_PRUNE_BY_DIR: dict[str, threading.Thread] = {}
+
+
+def _prune_dir_key(data_dir: Path) -> str:
+    try:
+        return os.path.normcase(str(Path(data_dir).expanduser().resolve()))
+    except OSError:
+        return os.path.normcase(str(data_dir))
+
 
 def _filter_control_events(events, run_id, group_id, *, turn_index=1):
     """Include scoped events and attribute legacy unscoped events only to the first turn."""
@@ -162,13 +173,46 @@ class RunLifecycleMixin:
 
     def _maybe_prune_expired(self, *, force: bool = False) -> None:
         now = time.time()
-        if self.storage_error is not None or (not force and (now - self._last_prune_ts) < 900.0):
+        if self.storage_error is not None or self._shutting_down:
+            return
+        dir_key = _prune_dir_key(self.data_dir)
+        if not force:
+            if (now - self._last_prune_ts) < 900.0 or not self.runs_dir.is_dir():
+                return
+            with _PRUNE_STATE_LOCK:
+                last_dir_ts = _LAST_PRUNE_BY_DIR.get(dir_key, 0.0)
+                active_thread = _ACTIVE_PRUNE_BY_DIR.get(dir_key)
+                if (active_thread is not None and active_thread.is_alive()) or (now - last_dir_ts) < 900.0:
+                    self._last_prune_ts = max(self._last_prune_ts, last_dir_ts)
+                    return
+                if self._shutting_down:
+                    return
+                self._last_prune_ts = now
+                _LAST_PRUNE_BY_DIR[dir_key] = now
+                if len(_LAST_PRUNE_BY_DIR) > 128:
+                    _LAST_PRUNE_BY_DIR.pop(next(iter(_LAST_PRUNE_BY_DIR)))
+
+                def _background_prune() -> None:
+                    try:
+                        if not self._shutting_down and self.runs_dir.is_dir():
+                            self._maybe_prune_expired(force=True)
+                    finally:
+                        with _PRUNE_STATE_LOCK:
+                            if _ACTIVE_PRUNE_BY_DIR.get(dir_key) is threading.current_thread():
+                                _ACTIVE_PRUNE_BY_DIR.pop(dir_key, None)
+
+                thread = threading.Thread(target=_background_prune, name="agy-codex-prune", daemon=True)
+                self._prune_thread = thread
+                _ACTIVE_PRUNE_BY_DIR[dir_key] = thread
+                thread.start()
             return
         with self._prune_lock:
             now = time.time()
-            if not force and (now - self._last_prune_ts) < 900.0:
-                return
             self._last_prune_ts = now
+            with _PRUNE_STATE_LOCK:
+                _LAST_PRUNE_BY_DIR[dir_key] = now
+            if self._shutting_down or not self.runs_dir.is_dir():
+                return
             try:
                 retention_hours = self._retention_hours()
                 with self._locked_groups() as groups:
@@ -229,7 +273,7 @@ class RunLifecycleMixin:
                     report = codex_recovery.prune_expired_private_homes(
                         self.data_dir, private_refs, retention_hours=retention_hours, now=now,
                         active_home_ids=active_home_ids, source_codex_home=codex_run.get_codex_home(self.codex_home),
-                        load_turn_summary=self._summary_if_present,
+                        load_turn_summary=lambda rid: snapshots.get(rid) or self._summary_if_present(rid, groups=groups),
                     )
                     self.last_private_home_prune = report
                     retry_pairs = {(entry["home_id"], entry["session_id"]) for entry in report["errors"]}
@@ -264,7 +308,8 @@ class RunLifecycleMixin:
                             self._write_groups(groups)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
                 self.last_private_home_prune = {"pruned_sessions": [], "skipped_active": [], "errors": [{"error": str(exc)}]}
-                _LOG.warning("Codex retention cleanup failed", exc_info=True)
+                if not (isinstance(exc, FileNotFoundError) and (self._shutting_down or not self.runs_dir.is_dir())):
+                    _LOG.warning("Codex retention cleanup failed", exc_info=True)
 
     def _delete_broker_group_journal(self, group_id: str | None, *, strict: bool = False) -> bool:
         if not isinstance(group_id, str) or not group_id:
@@ -857,7 +902,7 @@ class RunLifecycleMixin:
         if not pattern:
             return summary
         summary = dict(summary)
-        for key in ("work_digest", "error", "title", "role", "prompt_preview"):
+        for key in ("work_digest", "error", "title", "role", "prompt_preview", "last_agent_message"):
             if isinstance(summary.get(key), str):
                 summary[key] = pattern.sub("<image>", summary[key])
         return summary
@@ -1015,6 +1060,7 @@ class RunLifecycleMixin:
     ) -> dict[str, Any]:
         if run_id is not None:
             self._apply_cancellation(data, run_id)
+        data.setdefault("turn_origin", data.get("origin") or "agent")
         turn_index = data.get("turn_index")
         if type(turn_index) is not int or turn_index < 1:
             data["turn_index"] = 1
@@ -1073,7 +1119,10 @@ class RunLifecycleMixin:
         data.update(_context_fields(data.get("context_window"), last_usage))
         return data
 
-    def _get_summary(self, run_id: str) -> dict[str, Any]:
+    def _get_summary(
+        self, run_id: str, *, groups: dict[str, Any] | None = None,
+        retention_hours: int | None = None, use_cache: bool = True,
+    ) -> dict[str, Any]:
         run_id = self._validate_run_id(run_id)
         if self._evict_if_destroyed_on_disk(run_id):
             raise ValueError(f"Unknown run_id: {run_id}")
@@ -1087,7 +1136,10 @@ class RunLifecycleMixin:
             raise ValueError(f"Unknown run_id: {run_id}")
         persisted.pop("events", None)
         persisted.pop("seq", None)
-        return self._summary_recovery(self._normalize_persisted_state(persisted, run_id))
+        return self._summary_recovery(
+            self._normalize_persisted_state(persisted, run_id, retention_hours=retention_hours),
+            groups=groups, retention_hours=retention_hours, use_cache=use_cache,
+        )
 
     @staticmethod
     def _control_cursors(value):
@@ -1528,6 +1580,7 @@ class RunLifecycleMixin:
         parent_session_id: str | None = None,
         _prune: bool = True,
         _disk_only: bool = False,
+        _defer_recovery: bool = False,
         model_visible: bool = False,
         reply_token: str | None = None,
     ) -> list[dict[str, Any]]:
@@ -1577,7 +1630,8 @@ class RunLifecycleMixin:
                     seen[child.name] = persisted
 
         items = [item for item in seen.values() if not item.get("launch_rolled_back")]
-        self._apply_group_closure(items, retention_hours)
+        groups = self._read_groups()
+        self._apply_group_metadata(items, groups, retention_hours)
         if not include_closed:
             items = [r for r in items if not r.get("closed")]
         scope_sid = codex_catalog._clean_optional_str(parent_session_id)
@@ -1595,6 +1649,8 @@ class RunLifecycleMixin:
                 )
             )
         items = items if limit is None else items[:limit]
+        if not _defer_recovery:
+            self._apply_recovery_to_runs(items, groups=groups, retention_hours=retention_hours)
         return self.redact_model_recovery(items, reply_token=reply_token) if model_visible else items
 
     def _write_cancel_flag(self, run_id: str, reason: str, cancelled_at: float) -> dict[str, Any]:
@@ -1731,7 +1787,14 @@ class RunLifecycleMixin:
         stoppers = [threading.Thread(target=stop, args=(s,), daemon=True) for s in states if s.status == "running"]
         for thread in stoppers:
             thread.start()
-        for thread in [*stoppers, *workers, *mirrors]:
+        prune_threads: list[threading.Thread] = []
+        dir_key = _prune_dir_key(self.data_dir)
+        with _PRUNE_STATE_LOCK:
+            shared_prune = _ACTIVE_PRUNE_BY_DIR.get(dir_key)
+        for cand in (getattr(self, "_prune_thread", None), shared_prune):
+            if cand is not None and cand.is_alive() and cand not in prune_threads:
+                prune_threads.append(cand)
+        for thread in [*stoppers, *workers, *mirrors, *prune_threads]:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def close_runs(
@@ -1743,8 +1806,6 @@ class RunLifecycleMixin:
         parent_session_id: str | None = None,
         candidate_runs: Iterable[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        if close_all_finished:
-            self._maybe_prune_expired()
         scope_sid = codex_catalog._clean_optional_str(parent_session_id)
         with self._locked_groups() as groups:
             requested = [self._validate_run_id(run_id) for run_id in run_ids]
@@ -1795,7 +1856,9 @@ class RunLifecycleMixin:
             }
             result["skipped_running_ids"] = list(dict.fromkeys(running + result["skipped_running_ids"]))
             result["closed_group_ids"] = list(closing)
-            return result
+        if close_all_finished:
+            self._maybe_prune_expired()
+        return result
 
     @staticmethod
     def _run_is_active(data):
@@ -1941,6 +2004,7 @@ class RunLifecycleMixin:
             "authorized": False,
             "reason_code": "session_scope_mismatch",
         }
+        minimal.pop("last_agent_message", None)
         for wait_key in ("wait_timed_out", "still_running_ids", "note"):
             if wait_key in summary:
                 minimal[wait_key] = summary[wait_key]
@@ -1967,7 +2031,7 @@ class RunLifecycleMixin:
                 else:
                     summary = _apply_recovery(dict(summary), authorized=False)
                     for key in ("prompt", "prompt_preview", "task_prompt", "context_files", "control_events", "steer_count",
-                                "active_turn_id", "control_seq",
+                                "last_agent_message", "active_turn_id", "control_seq",
                                 "pending_question", "live_diff_preview", "live_plan_preview"):
                         summary.pop(key, None)
                     if isinstance(summary.get("latest_event"), dict) and summary["latest_event"].get("kind") == "session":
@@ -1978,7 +2042,46 @@ class RunLifecycleMixin:
             result.append(summary)
         return result
 
-    def _with_recovery(self, summary, *, groups=None, retention_hours=None):
+    _RECOVERY_CACHE_TTL_SEC = 20.0
+
+    @staticmethod
+    def _stat_sig(path: Path) -> tuple[int, int] | None:
+        try:
+            info = path.stat()
+            return (info.st_mtime_ns, info.st_size)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _worktree_head_sig(cwd: Path) -> tuple[Any, ...] | None:
+        dot_git = cwd / ".git"
+        try:
+            st = dot_git.lstat()
+        except OSError:
+            return None
+        if stat.S_ISDIR(st.st_mode):
+            head = dot_git / "HEAD"
+            try:
+                hst = head.lstat()
+                return ("dir", hst.st_mtime_ns, hst.st_size)
+            except OSError:
+                return ("dir", None, None)
+        if stat.S_ISREG(st.st_mode):
+            try:
+                raw = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw.startswith("gitdir:"):
+                    raw_dir = raw.partition(":")[2].strip()
+                    gitdir = Path(raw_dir)
+                    if not gitdir.is_absolute():
+                        gitdir = (cwd / gitdir).resolve()
+                    hst = (gitdir / "HEAD").lstat()
+                    return ("file", st.st_mtime_ns, st.st_size, str(gitdir), hst.st_mtime_ns, hst.st_size)
+            except OSError:
+                pass
+            return ("file", st.st_mtime_ns, st.st_size)
+        return None
+
+    def _with_recovery(self, summary, *, groups=None, retention_hours=None, use_cache: bool = True):
         retention_hours = self._retention_hours() if retention_hours is None else retention_hours
         if groups is None:
             groups = self._read_groups()
@@ -1989,25 +2092,61 @@ class RunLifecycleMixin:
             for key in ("closed", "closed_at", "closed_by", "pinned", "pinned_at"):
                 if key in group:
                     summary[key] = group[key]
-        if (not group or group.get("head_run_id") != summary["run_id"] or not summary.get("persist")
+        if (not group or group.get("closed") or summary.get("closed")
+                or group.get("head_run_id") != summary["run_id"] or not summary.get("persist")
                 or summary.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES):
-            return _apply_recovery(summary, retention_hours=retention_hours)
+            return _apply_recovery(summary, group, None, retention_hours=retention_hours)
         spec = self._read_launch_spec(summary["run_id"])
         _apply_recovery(summary, group, spec, worktree_intact=True, policy_matches=True,
                         retention_hours=retention_hours)
         if summary["can_resume_next_turn"]:
-            intact = self._worktree_intact(spec)
-            matches = intact and self._current_policy_matches(spec, group)
+            intact = self._worktree_intact(spec, use_cache=use_cache)
+            matches = intact and self._current_policy_matches(spec, group, use_cache=use_cache)
             _apply_recovery(summary, group, spec, worktree_intact=intact, policy_matches=matches,
                             retention_hours=retention_hours)
         return summary
 
-    def _current_policy_matches(self, spec, group):
+    def _current_policy_matches(self, spec, group, *, use_cache: bool = True):
         if any(group.get(key) != spec.get(key) for key in ("home_id", "codex_home_mode", "codex_home_path")):
             return False
+        cache_key = None
+        now_mono = time.monotonic()
         try:
             params = self._frozen_params(spec)
             source = codex_run.get_codex_home(self.codex_home).resolve()
+            if use_cache:
+                home_id = spec.get("home_id") or "default"
+                private_home = codex_catalog.get_private_codex_home_by_id(self.data_dir, home_id)
+                oauth_home = codex_catalog.get_private_codex_home_by_id(self.data_dir, codex_oauth.OAUTH_PRIVATE_HOME_ID)
+                env_items = [
+                    (k, v) for k, v in sorted(os.environ.items())
+                    if _SENSITIVE_ENV_KEY_RE.search(k) or k in ("CODEX_HOME", "AGY_CODEX_DATA_DIR", "CODEX_BIN", "PATH")
+                ]
+                env_digest = hashlib.sha256(
+                    json.dumps(env_items, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="ignore")
+                ).hexdigest()
+                cache_key = (
+                    spec.get("policy_fingerprint"), str(source),
+                    spec.get("cwd"), spec.get("mode"), spec.get("config_mode"),
+                    params.get("model"), params.get("provider"), params.get("effort"), params.get("preset"),
+                    spec.get("home_id"), spec.get("codex_home_mode"), spec.get("codex_home_path"),
+                    spec.get("persist_requested", spec.get("persist")), spec.get("origin"),
+                    bool(spec.get("search")), tuple(spec.get("add_dir") or ()),
+                    self._stat_sig(source / "config.toml"),
+                    self._stat_sig(source / "worker.config.toml"),
+                    self._stat_sig(source / "auth.json"),
+                    self._stat_sig(self.data_dir / "workbench-config.json"),
+                    self._stat_sig(private_home / codex_catalog.PRIVATE_HOME_RECEIPT),
+                    self._stat_sig(oauth_home / "auth.json"),
+                    codex_run.find_codex_bin(),
+                    id(codex_catalog.resolve_effective_run_config),
+                    env_digest,
+                )
+                with self._cache_lock:
+                    cache = getattr(self, "_policy_match_cache", None)
+                    if cache is not None and (cached := cache.get(cache_key)) is not None:
+                        if now_mono - cached[0] < self._RECOVERY_CACHE_TTL_SEC:
+                            return cached[1]
             config = codex_catalog.resolve_effective_run_config(
                 source, self.data_dir, cli_model=params.get("model"), cli_provider=params.get("provider"),
                 cli_effort=params.get("effort"), preset=params.get("preset"), cli_mode=params["mode"],
@@ -2018,19 +2157,29 @@ class RunLifecycleMixin:
             home = persistence["runtime_home"].resolve()
             home_mode = persistence["codex_home_mode"]
             if not persistence["persist_effective"] or str(home) != spec.get("codex_home_path"):
-                return False
-            if home_mode == "private":
-                codex_catalog._read_private_home_receipt(home, spec.get("home_id") or "default")
-            cwd = Path(spec["cwd"])
-            _, meta = codex_run.build_codex_command(
-                codex_run.find_codex_bin(), cwd, cwd / "unused-output", codex_home=source, data_dir=self.data_dir,
-                cli_model=params.get("model"), cli_provider=params.get("provider"), cli_effort=params.get("effort"),
-                preset=params.get("preset"), cli_mode=spec["mode"], cli_config_mode=spec["config_mode"],
-                persist=True, raw=spec["raw"], search=spec["search"], add_dir=spec["add_dir"], check_git=False,
-                resolved_config=config,
-            )
-            return self._policy_fingerprint(config, meta, cwd=cwd, search=spec["search"], add_dir=spec["add_dir"],
-                                            home_mode=home_mode, home=home) == spec.get("policy_fingerprint")
+                matched = False
+            else:
+                if home_mode == "private":
+                    codex_catalog._read_private_home_receipt(home, spec.get("home_id") or "default")
+                cwd = Path(spec["cwd"])
+                _, meta = codex_run.build_codex_command(
+                    codex_run.find_codex_bin(), cwd, cwd / "unused-output", codex_home=source, data_dir=self.data_dir,
+                    cli_model=params.get("model"), cli_provider=params.get("provider"), cli_effort=params.get("effort"),
+                    preset=params.get("preset"), cli_mode=spec["mode"], cli_config_mode=spec["config_mode"],
+                    persist=True, raw=spec["raw"], search=spec["search"], add_dir=spec["add_dir"], check_git=False,
+                    resolved_config=config,
+                )
+                matched = self._policy_fingerprint(config, meta, cwd=cwd, search=spec["search"], add_dir=spec["add_dir"],
+                                                   home_mode=home_mode, home=home) == spec.get("policy_fingerprint")
+            if cache_key is not None:
+                with self._cache_lock:
+                    cache = getattr(self, "_policy_match_cache", None)
+                    if cache is None:
+                        cache = self._policy_match_cache = {}
+                    cache[cache_key] = (now_mono, matched)
+                    if len(cache) > 256:
+                        cache.pop(next(iter(cache)))
+            return matched
         except (KeyError, OSError, ValueError, RuntimeError, TypeError):
             return False
 
@@ -2040,9 +2189,9 @@ class RunLifecycleMixin:
             raise ValueError("'request_id' must be a non-empty printable string up to 128 characters.")
         return value
 
-    def _summary_if_present(self, run_id):
+    def _summary_if_present(self, run_id, *, groups: dict[str, Any] | None = None, use_cache: bool = True):
         try:
-            return self._get_summary(run_id)
+            return self._get_summary(run_id, groups=groups, use_cache=use_cache)
         except ValueError:
             return None
 
@@ -2078,8 +2227,7 @@ class RunLifecycleMixin:
         params.pop("worktree", None)
         return params
 
-    @staticmethod
-    def _worktree_intact(spec):
+    def _worktree_intact(self, spec, *, use_cache: bool = True):
         try:
             cwd = Path(spec["cwd"])
             if not cwd.is_dir() or _data_path_is_link(cwd) or cwd.resolve() != cwd:
@@ -2087,13 +2235,35 @@ class RunLifecycleMixin:
             wt = spec.get("worktree")
             if not wt:
                 return True
+            cache_key = None
+            now_mono = time.monotonic()
+            if use_cache:
+                cache_key = (
+                    str(cwd), str(wt.get("path") or ""), str(wt.get("branch") or ""),
+                    str(wt.get("base_repo") or ""), str(wt.get("git_common_dir") or ""),
+                    self._worktree_head_sig(cwd),
+                )
+                with self._cache_lock:
+                    cache = getattr(self, "_worktree_intact_cache", None)
+                    if cache is not None and (cached := cache.get(cache_key)) is not None:
+                        if now_mono - cached[0] < self._RECOVERY_CACHE_TTL_SEC:
+                            return cached[1]
             result = codex_run.run_git(cwd, ["symbolic-ref", "--quiet", "HEAD"], timeout=5)
             common = codex_run.run_git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=5)
             base = codex_run.run_git(Path(wt["base_repo"]), ["rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=5)
-            return (Path(wt["path"]) == cwd and result.returncode == common.returncode == base.returncode == 0
-                    and result.stdout.strip() == f"refs/heads/{wt['branch']}"
-                    and Path(common.stdout.strip()).resolve() == Path(base.stdout.strip()).resolve()
-                    and (not wt.get("git_common_dir") or Path(common.stdout.strip()).resolve() == Path(wt["git_common_dir"])))
+            intact = (Path(wt["path"]) == cwd and result.returncode == common.returncode == base.returncode == 0
+                      and result.stdout.strip() == f"refs/heads/{wt['branch']}"
+                      and Path(common.stdout.strip()).resolve() == Path(base.stdout.strip()).resolve()
+                      and (not wt.get("git_common_dir") or Path(common.stdout.strip()).resolve() == Path(wt["git_common_dir"])))
+            if cache_key is not None:
+                with self._cache_lock:
+                    cache = getattr(self, "_worktree_intact_cache", None)
+                    if cache is None:
+                        cache = self._worktree_intact_cache = {}
+                    cache[cache_key] = (now_mono, intact)
+                    if len(cache) > 256:
+                        cache.pop(next(iter(cache)))
+            return intact
         except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
             return False
 
@@ -2121,7 +2291,7 @@ class RunLifecycleMixin:
                                           if context_files else ["reply", run_id, prompt, images or []])
         if replay := self._check_replay(run_id, group_id, group, request_id, payload_hash):
             return replay
-        summary = self._summary_if_present(run_id)
+        summary = self._summary_if_present(run_id, groups=groups, use_cache=False)
         if group.get("closed"):
             return fail("closed", "Reopen this thread group before replying.")
         if group["head_run_id"] != run_id:
@@ -2139,7 +2309,7 @@ class RunLifecycleMixin:
         ):
             return fail("not_resumable", "The run has no resumable Codex session.")
         if not summary.get("can_resume_next_turn"):
-            if not self._worktree_intact(spec):
+            if not self._worktree_intact(spec, use_cache=False):
                 return fail("worktree_missing", "The original working directory or worktree branch no longer matches.")
             return fail("policy_changed", "The current launch policy differs from the frozen policy.")
         params = self._frozen_params(spec)
@@ -2147,8 +2317,11 @@ class RunLifecycleMixin:
         params.update(prompt=prompt, images=images, persist=spec.get("persist_requested", True),
                       context_files=context_files or [], acceptance_criteria=[], non_goals=[])
         transition = self._transition_data(groups, group_id, group, run_id, request_id, payload_hash)
+        turn_raw = True if not model_visible else bool(spec.get("raw", False))
+        lenient_handoff = bool(not model_visible and not spec.get("raw", False))
         transition.update(frozen=spec, session_id=codex_run.normalize_session_uuid(summary["session_id"]),
-                          backend=spec.get("backend", "exec"))
+                          backend=spec.get("backend", "exec"), turn_origin="agent" if model_visible else "user",
+                          turn_raw=turn_raw, lenient_handoff=lenient_handoff)
         try:
             state = self.start_run(params, bypass_enabled_check=not model_visible and spec["origin"] == "user",
                                    transition=transition)
@@ -2167,23 +2340,27 @@ class RunLifecycleMixin:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("'prompt' is required.")
         request_id = self._request_id(request_id)
-        self._maybe_prune_expired()
         with self._locked_groups() as groups:
-            return self._reply_locked(groups, run_id, prompt.strip(), request_id, images, context_files=context_files,
-                                      reply_token=reply_token, model_visible=model_visible)
+            res = self._reply_locked(groups, run_id, prompt.strip(), request_id, images, context_files=context_files,
+                                     reply_token=reply_token, model_visible=model_visible)
+        self._maybe_prune_expired()
+        return res
 
     def reply_session(self, session_id, prompt, images=None, *, reply_token=None):
         session_id = codex_run.normalize_session_uuid(session_id)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("'prompt' is required.")
-        self._maybe_prune_expired()
         with self._locked_groups() as groups:
             for group in groups.values():
                 if group.get("session_id") == session_id:
-                    return self._reply_locked(groups, group["head_run_id"], prompt.strip(), uuid.uuid4().hex,
-                                              images, reply_token=reply_token)
-        return self._transition_error(None, None, "session_scope_mismatch",
-                                      "Cannot verify conversation ownership for model-visible reply.")
+                    res = self._reply_locked(groups, group["head_run_id"], prompt.strip(), uuid.uuid4().hex,
+                                             images, reply_token=reply_token)
+                    break
+            else:
+                res = self._transition_error(None, None, "session_scope_mismatch",
+                                             "Cannot verify conversation ownership for model-visible reply.")
+        self._maybe_prune_expired()
+        return res
 
     def send_followup(self, run_id, prompt, images=None, request_id=None):
         return self.reply_run(run_id, prompt, uuid.uuid4().hex if request_id is None else request_id, images,
@@ -2212,8 +2389,12 @@ class RunLifecycleMixin:
             raise ValueError("'allow_in_place' must be a boolean.")
         if worktree is not None and (not isinstance(worktree, str) or not worktree.strip()):
             raise ValueError("'worktree' must be a non-empty name.")
-        self._maybe_prune_expired()
         with self._locked_groups() as groups:
+            res = self._retry_locked(groups, run_id, request_id, worktree=worktree, allow_in_place=allow_in_place)
+        self._maybe_prune_expired()
+        return res
+
+    def _retry_locked(self, groups, run_id, request_id, *, worktree=None, allow_in_place=False):
             group_id, group = self._group_for_run(groups, run_id)
             fail = lambda reason, error: self._transition_error(run_id, group_id, reason, error)
             if not group:
@@ -2227,7 +2408,7 @@ class RunLifecycleMixin:
             spec = self._read_launch_spec(run_id)
             if not spec:
                 return fail("expired", "The frozen launch contract has expired.")
-            if spec.get("worktree") and not self._worktree_intact(spec):
+            if spec.get("worktree") and not self._worktree_intact(spec, use_cache=False):
                 return fail("worktree_missing", "The original worktree branch or repository identity no longer matches.")
             cwd = Path(spec["cwd"])
             if not cwd.is_dir() or cwd.resolve() != cwd or _data_path_is_link(cwd):
@@ -2350,10 +2531,37 @@ class RunLifecycleMixin:
             return {"ok": True, "destroyed_ids": list(summaries), "thread_group_id": group_id,
                     "deleted_private_sessions": deleted}
 
-    def _apply_group_closure(self, runs, retention_hours):
-        groups = self._read_groups()
+    def _apply_group_metadata(self, runs, groups, retention_hours):
+        now = time.time()
         for run in runs:
-            self._summary_recovery(run, groups=groups, retention_hours=retention_hours)
+            group = groups.get(run.get("thread_group_id"))
+            if not group:
+                _, group = self._group_for_run(groups, run["run_id"])
+            if group:
+                for key in ("closed", "closed_at", "closed_by", "pinned", "pinned_at"):
+                    if key in group:
+                        run[key] = group[key]
+            if (run.get("backend") == "broker"
+                    and run.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES):
+                self._broker_merge(run)
+            run.update(_expiry_fields(
+                run.get("status", ""), run.get("pinned") is True,
+                run.get("closed_at") or run.get("finished_at") or run.get("started_at"),
+                retention_hours, now,
+            ))
+
+    def _apply_recovery_to_runs(self, runs, *, groups=None, retention_hours=None, use_cache: bool = True):
+        if not runs:
+            return
+        if groups is None:
+            groups = self._read_groups()
+        if retention_hours is None:
+            retention_hours = self._retention_hours()
+        for run in runs:
+            self._summary_recovery(run, groups=groups, retention_hours=retention_hours, use_cache=use_cache)
+
+    def _apply_group_closure(self, runs, retention_hours):
+        self._apply_recovery_to_runs(runs, retention_hours=retention_hours)
 
     def group_summaries(self, runs, *, model_visible=False, reply_token=None, cached_titles=None):
         runs = list(runs)
@@ -2370,7 +2578,7 @@ class RunLifecycleMixin:
             group = groups.get(group_id, {})
             head_id = group.get("head_run_id") or subset[0]["run_id"]
             turns = group.get("turns", [run["run_id"] for run in subset])
-            all_turns = {rid: run for rid in turns if (run := by_id.get(rid) or self._summary_if_present(rid))}
+            all_turns = {rid: run for rid in turns if (run := by_id.get(rid) or self._summary_if_present(rid, groups=groups))}
             head = all_turns.get(head_id) or subset[0]
             if model_visible and not self._reply_authorized(group, reply_token):
                 head = _apply_recovery(dict(head), authorized=False)

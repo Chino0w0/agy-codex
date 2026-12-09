@@ -1042,6 +1042,40 @@ for line in sys.stdin:
         journal = json.loads((self.data / "broker-control" / "grp-fifo.json").read_text(encoding="utf-8"))
         self.assertGreaterEqual(journal["runs"]["run-fifo"].get("completed_commands", 0), 1)
 
+    def test_lenient_handoff_accepts_plain_text_and_valid_json_without_false_failure(self):
+        broker = self.broker()
+        run_plain = broker.start_managed_turn(
+            "grp-lenient-plain", run_id="run-lenient-plain", prompt="human followup",
+            turn_options={"output_schema": None}, lenient_handoff=True, **self.launch,
+        )
+        self.peer(broker, run_plain).request("test/complete", {"final": "这里直接改第 12 行即可 {ok: true}"})
+        done_plain = eventually(
+            lambda: broker.get_run("run-lenient-plain")
+            if broker.get_run("run-lenient-plain")["status"] in ("done", "error") else None
+        )
+        self.assertEqual(done_plain["status"], "done")
+        self.assertIsNone(done_plain.get("reason_code"))
+        self.assertIsNone(done_plain.get("handoff_failure_reason"))
+        self.assertEqual(done_plain["result"], "这里直接改第 12 行即可 {ok: true}")
+
+        valid_handoff = json.dumps({
+            "status": "partial", "summary": "Checked files and left one note",
+            "changed_files": ["a.py"], "verification": [], "risks": [], "next_steps": ["verify"],
+        })
+        run_json = broker.start_managed_turn(
+            "grp-lenient-json", run_id="run-lenient-json", prompt="human followup json",
+            turn_options={"output_schema": None}, lenient_handoff=True, **self.launch,
+        )
+        self.peer(broker, run_json).request("test/complete", {"final": valid_handoff})
+        done_json = eventually(
+            lambda: broker.get_run("run-lenient-json")
+            if broker.get_run("run-lenient-json")["status"] in ("done", "partial", "error") else None
+        )
+        self.assertEqual(done_json["status"], "partial")
+        self.assertIsNone(done_json.get("handoff_failure_reason"))
+        self.assertIsInstance(done_json["result"], dict)
+        self.assertEqual(done_json["result"]["summary"], "Checked files and left one note")
+
 
 if __name__ == "__main__":
     unittest.main()

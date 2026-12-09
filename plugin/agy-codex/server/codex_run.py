@@ -308,11 +308,24 @@ def normalize_handoff_payload(raw_text: str | None, parsed: Any) -> tuple[Any, l
     return normalized, warnings
 def resolve_handoff_output_detailed(
     raw_output: str, last_agent_message: str, *, raw: bool, exit_code: int, timed_out: bool, cancelled: bool,
+    allow_structured_fallback: bool = False,
 ) -> tuple[Any, list[str], str | None]:
     """Resolve strict structured output while preserving the legacy two-value wrapper."""
     text = raw_output.strip() or last_agent_message.strip()
     if raw:
-        return ((raw_output.strip() if timed_out else text) or None), [], None
+        fallback_text = (raw_output.strip() if timed_out else text) or None
+        if (allow_structured_fallback and fallback_text and not timed_out and not cancelled
+                and exit_code == 0 and "{" in fallback_text):
+            import codex_handoff
+            try:
+                decoded, warnings, reason = codex_handoff.decode_structured_handoff(
+                    raw_output, last_agent_message, exit_code=exit_code, timed_out=timed_out, cancelled=cancelled,
+                )
+            except (ValueError, TypeError, RecursionError):
+                decoded, warnings, reason = None, [], "invalid_structured_handoff"
+            if decoded is not None and reason is None:
+                return decoded, warnings, None
+        return fallback_text, [], None
     import codex_handoff
     return codex_handoff.decode_structured_handoff(
         raw_output, last_agent_message, exit_code=exit_code, timed_out=timed_out, cancelled=cancelled,

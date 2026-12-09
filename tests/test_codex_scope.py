@@ -426,6 +426,28 @@ class TestCodexScope(unittest.TestCase):
                 "seq": 3,
             })
 
+    def test_title_sync_needed_respects_ttl_and_missing_candidates(self) -> None:
+        with TemporaryDirectory(dir=Path.cwd()) as td:
+            data = Path(td)
+            self.assertTrue(codex_scope.title_sync_needed(data, ("conv-1",)))
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.read.return_value = json.dumps({
+                "conversations": [{"id": "conv-1", "annotations": {"title": "主会话一"}}],
+            }).encode()
+            opener = mock.Mock()
+            opener.open.return_value = response
+            with mock.patch("codex_scope.urllib.request.build_opener", return_value=opener):
+                synced = codex_scope.sync_conversation_titles(
+                    data, ("conv-1",),
+                    env={"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:4321", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+                    cache_ttl_sec=60.0,
+                )
+            self.assertEqual(synced.get("conv-1"), "主会话一")
+            self.assertFalse(codex_scope.title_sync_needed(data, ("conv-1",), cache_ttl_sec=60.0))
+            self.assertTrue(codex_scope.title_sync_needed(data, ("conv-1", "conv-missing"), cache_ttl_sec=60.0))
+            self.assertTrue(codex_scope.title_sync_needed(data, ("conv-1",), cache_ttl_sec=0.0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -180,8 +180,12 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         self._control_journal_cache: dict[str, tuple[int, int, int, int, tuple[dict[str, Any], ...]]] = {}
         self._groups_cache: tuple[int, int, int, dict[str, dict[str, Any]]] | None = None
         self._persistence_meta_cache: dict[Any, dict[str, Any]] = {}
+        self._worktree_intact_cache: dict[tuple[Any, ...], tuple[float, bool]] = {}
+        self._policy_match_cache: dict[tuple[Any, ...], tuple[float, bool]] = {}
         self._rollout_usage_cache: dict[str, Any] = {}
         self._last_prune_ts: float = 0.0
+        self._prune_active: bool = False
+        self._prune_thread: threading.Thread | None = None
         self.last_private_home_prune: dict[str, Any] = {}
         self._lock = threading.Lock()
         self._cache_lock = threading.Lock()
@@ -194,10 +198,10 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         except (OSError, RuntimeError):
             self._resolved_runs_dir = self.runs_dir
 
-    def _summary_recovery(self, data, *, broker_view=None, **kwargs):
+    def _summary_recovery(self, data, *, broker_view=None, use_cache: bool = True, **kwargs):
         self._broker_merge(data, view=broker_view)
         restore = {key: data[key] for key in ("can_steer_live", "next_action") if key in data}
-        self._with_recovery(data, **kwargs)
+        self._with_recovery(data, use_cache=use_cache, **kwargs)
         if data.get("backend") == "broker" and data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
             data.update(restore)
         data["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(data)
@@ -467,8 +471,11 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         resume_sid_str = transition.get("session_id") if transition else None
         worktree_arg = params.get("worktree")
         search = bool(params.get("search", False))
-        raw = not native_review and bool(params.get("raw", False))
+        base_raw = not native_review and bool(params.get("raw", False))
+        raw = bool(transition.get("turn_raw")) if (transition and "turn_raw" in transition) else base_raw
         origin = "user" if params.get("origin") == "user" else "agent"
+        turn_origin = ((transition.get("turn_origin") if transition else None)
+                       if (transition and transition.get("turn_origin") in ("user", "agent")) else origin)
         raw_reply_token = secrets.token_urlsafe(24) if origin == "agent" and transition is None else None
         raw_add_dir = params.get("add_dir") or []
         add_dir = [str(d) for d in raw_add_dir if isinstance(d, str) and d.strip()]
@@ -752,7 +759,9 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 handoff_run_bytes=run_bytes,
                 review_target=meta.get("review_target"),
                 origin=origin,
+                turn_origin=turn_origin,
                 raw=raw,
+                lenient_handoff=bool(transition and transition.get("lenient_handoff")),
                 resume_session_id=resume_sid_str,
                 session_id=resume_sid_str,
                 title=title_str,
@@ -814,7 +823,7 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
             spec = {
                 "contract": contract, "cwd": str(cwd), "worktree": worktree_info,
                 "mode": state.mode, "config_mode": state.config_mode, "search": search, "add_dir": add_dir,
-                "timeout_sec": timeout, "raw": raw, "origin": origin, "requested": state.requested,
+                "timeout_sec": timeout, "raw": base_raw, "origin": origin, "turn_origin": turn_origin, "turn_raw": raw, "requested": state.requested,
                 "effective": eff, "preset": state.preset, "role": role_str, "title": title_str,
                 "images": state.images, "persist": persist, "codex_home_path": str(runtime_home), **persist_fields,
                 "handoff_batch_seq": batch_seq, "handoff_bytes_added": state.handoff_bytes_added,
@@ -959,7 +968,12 @@ class McpServer:
         self, *, status: str = "all", limit: int | None = 40, include_closed: bool = False,
         scope_sid: str | None = None,
     ) -> dict[str, Any]:
-        all_disk = self.manager.list_runs(limit=None, include_closed=True)
+        is_real_list = getattr(self.manager.list_runs, "__func__", None) is RunManager.list_runs
+        all_disk = (
+            self.manager.list_runs(limit=None, include_closed=True, _defer_recovery=True)
+            if is_real_list
+            else self.manager.list_runs(limit=None, include_closed=True)
+        )
         cached_titles = self.manager._apply_cached_session_titles(all_disk)
         all_unclosed = [r for r in all_disk if not r.get("closed")]
         all_unclosed.sort(key=lambda r: (0 if r.get("status") == "running" else 1,
@@ -975,6 +989,8 @@ class McpServer:
             source.sort(key=lambda r: -float(r.get("started_at") or 0))
         # An unclosed source (including filtered subsets) is already sorted.
         runs = source if limit is None else source[:limit]
+        if is_real_list:
+            self.manager._apply_recovery_to_runs(runs)
         return {
             "all_disk": all_disk,
             "all_unclosed": all_unclosed,
@@ -1160,8 +1176,6 @@ class McpServer:
                                                          model_visible=name == "show_codex_progress")
             if name == "get_progress_snapshot":
                 return self._tool_ok(payload)
-            if payload.get("conversation_id"):
-                self.manager.record_active_scope(payload.get("conversation_id"))
             brief = f"Codex progress: {payload['running_count']} running, {payload['done_count']} done, {payload['attention_count']} need attention."
             if payload["sidecar_ready"]:
                 brief += _SIDECAR_CAPSULE_HINT
@@ -1209,7 +1223,6 @@ class McpServer:
                 payload, = self.manager.redact_model_recovery([payload], reply_token=token)
             if req_timeout > 120:
                 payload["wait_timeout_clamped_sec"] = 120
-            refresh_scope(payload)
             return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=True))
 
         if name == "get_codex_task_status":
@@ -1230,7 +1243,6 @@ class McpServer:
             payload["runs"] = self.manager.redact_model_recovery(
                 payload["runs"], reply_token=token, strict_projection=True,
             )
-            refresh_scope(payload)
             return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=False))
 
         if name == "stop_codex_task":
@@ -1502,6 +1514,8 @@ class McpServer:
                 if scope_sid
                 else all_unclosed[:40]
             )
+            if getattr(self.manager.list_runs, "__func__", None) is RunManager.list_runs:
+                self.manager._apply_recovery_to_runs(runs)
             res.update(
                 **self._active_session_meta(all_unclosed, scope_sid=scope_sid, cached_titles=snapshot["cached_titles"]),
                 runs=runs, groups=self.manager.group_summaries(runs, cached_titles=snapshot["cached_titles"]),
@@ -1547,6 +1561,8 @@ class McpServer:
                 if scope_sid
                 else all_unclosed[:40]
             )
+            if getattr(self.manager.list_runs, "__func__", None) is RunManager.list_runs:
+                self.manager._apply_recovery_to_runs(runs)
             all_disk = snapshot["all_disk"]
             closed_24h = snapshot["closed_24h"]
             res.update(self._active_session_meta(all_unclosed, scope_sid=scope_sid, cached_titles=snapshot["cached_titles"]))

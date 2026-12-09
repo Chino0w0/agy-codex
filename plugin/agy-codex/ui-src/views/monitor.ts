@@ -39,6 +39,7 @@ export interface MonitorViewState {
   activeDetailTab?: "activity" | "prompt" | "diff" | "control";
   scopeSwitching?: boolean;
   scopeOptionsHtml?: string;
+  resumeAutoFollowBtnHtml?: string;
 }
 
 function shortScopeTitle(title: string, maxLen = 34): string {
@@ -261,6 +262,7 @@ export function renderMonitorOverview(
   scopeSwitching = false,
   scopeOptionsHtml = "",
   cliHint = "",
+  resumeAutoFollowBtnHtml = "",
 ): string {
   const scopeAction = scope?.mode === "session" && (scope.otherSessionsRuns ?? 0) > 0
     ? `<button type="button" data-toggle-scope class="scope-pill-btn is-scoped" title="其他并行对话另有 ${scope.otherSessionsRuns} 个活跃任务，点击查看全部">+${scope.otherSessionsRuns} 其他</button>`
@@ -270,7 +272,7 @@ export function renderMonitorOverview(
   const sessionBar = `<div class="overview-session-bar${scopeSwitching ? " is-switching" : ""}">
     <label class="scope-bar-label" for="overview-scope-select">会话</label>
     <select id="overview-scope-select" data-scope-select class="scope-select overview-scope-select" aria-label="切换监控会话">${scopeOptionsHtml}</select>
-    ${scopeAction}${scopeSwitching ? `<span class="overview-sync-pill">同步中…</span>` : ""}
+    ${scopeAction}${resumeAutoFollowBtnHtml}${scopeSwitching ? `<span class="overview-sync-pill">同步中…</span>` : ""}
   </div>`;
   if (groups.length === 0) {
     const isolatedOther = Boolean(scope?.sessionId && scope.mode === "session" && scope.otherSessionsRuns > 0);
@@ -323,7 +325,7 @@ export function renderMonitorView(st: MonitorViewState): string {
     <button type="button" data-nav-tab="models" class="btn btn-sm">前往设置安装</button>
   </div>` : "";
   if (st.monitorView !== "detail") {
-    return renderMonitorOverview(st.groups, st.activeRunId, st.scope, st.scopeSwitching, st.scopeOptionsHtml, cliHint);
+    return renderMonitorOverview(st.groups, st.activeRunId, st.scope, st.scopeSwitching, st.scopeOptionsHtml, cliHint, st.resumeAutoFollowBtnHtml ?? "");
   }
   if (st.groups.length === 0) {
     const isolatedOther = Boolean(st.scope?.sessionId && st.scope.mode === "session" && st.scope.otherSessionsRuns > 0);

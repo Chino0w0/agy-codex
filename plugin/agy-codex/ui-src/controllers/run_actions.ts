@@ -239,6 +239,8 @@ export function createRunActionsController(ctx: RunActionsContext) {
         const stored = ctx.followupDrafts.get(key);
         if (stored?.images.length || stored?.imageInput) ctx.followupDrafts.set(key, { ...stored, prompt: "" });
         else ctx.followupDrafts.delete(key);
+      ctx.clearTurnEndedNotice(runThreadId(run));
+      ctx.flushDeferredAutoFollow();
         ctx.transitionFeedback = { runId: run.run_id, error: "已送达", disposition: "accepted" };
       } else {
         ctx.transitionFeedback = { runId: run.run_id, error: "投递状态未知", disposition: "unknown" };
@@ -284,10 +286,24 @@ export function createRunActionsController(ctx: RunActionsContext) {
       const { ok: _ok, active_runs, max_concurrent_runs, ...snapshot } = result;
       if (typeof active_runs === "number") ctx.globalActiveRuns = active_runs;
       if (typeof max_concurrent_runs === "number") ctx.maxConcurrentRuns = max_concurrent_runs;
-      ctx.followupDrafts.delete(runThreadId(run));
+      const threadKey = runThreadId(run);
+      ctx.followupDrafts.delete(threadKey);
+      ctx.clearTurnEndedNotice(threadKey);
+      ctx.flushDeferredAutoFollow();
       ctx.transitionFeedback = null;
-      ctx.focusTransitionRun({ origin: run.origin, raw: run.raw, ...snapshot });
-      ctx.showToast("已在原 Codex 线程发起新轮次");
+      ctx.focusTransitionRun({
+        origin: run.origin,
+        turn_origin: "user",
+        task_prompt: prompt,
+        prompt,
+        prompt_preview: prompt.slice(0, 180),
+        started_at: Date.now() / 1000,
+        turn_index: (run.turn_index ?? 1) + 1,
+        thread_group_id: threadKey,
+        raw: run.raw,
+        ...snapshot,
+      });
+      ctx.showToast("已发送消息，正在同线程继续对话");
     } catch (err) {
       ctx.transitionFeedback = { runId: run.run_id, error: `同线程继续失败: ${ctx.errorText(err)}`, reasonCode: fromLateSteer ? "turn_already_completed" : undefined };
     } finally {
@@ -343,6 +359,7 @@ export function createRunActionsController(ctx: RunActionsContext) {
     const key = runThreadId(run);
     const prompt = form.querySelector<HTMLInputElement>("[data-steer-input]");
     if (!prompt) return;
+    prompt.addEventListener("focusout", () => setTimeout(() => ctx.flushDeferredAutoFollow(), 0));
     prompt.addEventListener("input", () => {
       const draft = ctx.followupDrafts.get(key) ?? { prompt: "", images: [] };
       ctx.followupDrafts.set(key, { ...draft, prompt: prompt.value });
@@ -370,7 +387,8 @@ export function createRunActionsController(ctx: RunActionsContext) {
       return next;
     };
     const prompt = form.querySelector<HTMLInputElement>("[data-followup-input]")!;
-    prompt.addEventListener("input", () => saveDraft({ prompt: prompt.value }));
+    prompt.addEventListener("focusout", () => setTimeout(() => ctx.flushDeferredAutoFollow(), 0));
+    prompt.addEventListener("input", () => { saveDraft({ prompt: prompt.value }); if (prompt.value.trim() === "") ctx.clearTurnEndedNotice(key); });
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const latest = ctx.findActionRun(runId) ?? run;
@@ -378,6 +396,7 @@ export function createRunActionsController(ctx: RunActionsContext) {
     });
     const imageInput = form.querySelector<HTMLInputElement>("#followup-image-input");
     imageInput?.addEventListener("input", () => saveDraft({ imageInput: imageInput.value }));
+    imageInput?.addEventListener("focusout", () => setTimeout(() => ctx.flushDeferredAutoFollow(), 0));
     form.querySelector<HTMLButtonElement>("#followup-toggle-images")?.addEventListener("click", () => {
       const draft = saveDraft({ imagesOpen: !ctx.followupDrafts.get(key)?.imagesOpen });
       ctx.render();

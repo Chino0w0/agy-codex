@@ -73,6 +73,7 @@ export interface HistoryViewState {
   openSessionIds: Set<string>;
   traceState: TraceViewState;
   retentionHours: number;
+  activeDetailTab?: "activity" | "prompt" | "diff" | "control";
 }
 
 export function renderHistoryView(st: HistoryViewState): string {
@@ -222,7 +223,12 @@ export function renderHistoryView(st: HistoryViewState): string {
   }
 
   const detailInnerHtml = selectedRun
-    ? `<div class="history-detail-trace">${renderTraceView(selectedRun, st.traceState, { readOnly: true, group: selectedGroup })}</div>`
+    ? `<div class="history-detail-trace">${renderTraceView(selectedRun, st.traceState, {
+        readOnly: true,
+        group: selectedGroup,
+        compact: true,
+        activeDetailTab: st.activeDetailTab ?? "activity",
+      })}</div>`
     : `<div class="empty-hint" style="padding:18px">点击左侧任意 Antigravity 会话下的子 Agent，查看它执行的具体任务和日志。</div>`;
 
   return `<div class="history-view${st.inspecting ? " is-inspecting" : ""}">

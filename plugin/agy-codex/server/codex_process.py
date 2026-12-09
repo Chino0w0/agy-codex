@@ -22,6 +22,8 @@ from typing import Any
 
 
 _ACTIVE_DISPATCH = threading.local()
+_FIND_CODEX_CACHE: tuple[tuple[str | None, str | None], float, str] | None = None
+_FIND_CODEX_CACHE_LOCK = threading.RLock()
 
 
 def _facade():
@@ -79,6 +81,17 @@ def _cli_install_dirs(env: Mapping[str, str]) -> list[Path]:
 @_facade_compatible("find_codex_bin")
 def find_codex_bin() -> str:
     """Locate the Codex CLI without picking PowerShell shims on Windows."""
+    global _FIND_CODEX_CACHE
+    key = (os.environ.get("CODEX_BIN"), os.environ.get("PATH"))
+    now = time.monotonic()
+    with _FIND_CODEX_CACHE_LOCK:
+        cached = _FIND_CODEX_CACHE
+        if cached is not None and cached[0] == key and now - cached[1] < 30.0:
+            cached_path = Path(cached[2])
+            if cached_path.is_file() and (
+                os.name != "nt" or cached_path.suffix.lower() not in (".cmd", ".bat") or _npm_codex_exe(cached_path) is None
+            ):
+                return cached[2]
     names = ("codex.exe", "codex.cmd", "codex.bat", "codex") if os.name == "nt" else ("codex",)
     candidates = [os.environ.get("CODEX_BIN"), *(shutil.which(name) for name in names)]
     candidates.extend(str(directory / name) for directory in _cli_install_dirs(os.environ) for name in names)
@@ -86,7 +99,10 @@ def find_codex_bin() -> str:
         if (candidate and not candidate.lower().endswith(".ps1") and Path(candidate).is_file()
                 and (os.name == "nt" or os.access(candidate, os.X_OK))):
             path = Path(candidate).absolute()
-            return str(_npm_codex_exe(path) or path)
+            resolved = str(_npm_codex_exe(path) or path)
+            with _FIND_CODEX_CACHE_LOCK:
+                _FIND_CODEX_CACHE = (key, time.monotonic(), resolved)
+            return resolved
     raise FileNotFoundError(
         "codex CLI executable not found. Checked CODEX_BIN, PATH, and standard OS install locations."
     )

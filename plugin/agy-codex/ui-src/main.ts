@@ -69,6 +69,10 @@ let scopeSessionTitle: string | null = null;
 let scopeSessionProject: string | null = null;
 let scopeMode: "session" | "all" = "all";
 let manualScopeOverride = false;
+let deferredAutoFollowSessionId: string | null = null;
+const runsCacheByScope = new Map<string, { runs: RunSnapshot[]; groups?: ThreadGroupSummary[] }>();
+const turnEndedWhileComposing = new Map<string, number>();
+let pendingSteerToFollowupFocus = false;
 let panelScopeInitialized = false;
 let attentionRuns: AttentionRunItem[] = [];
 const diffPreviewByRunId = new Map<string, { loading: boolean; error: string | null; payload: DiffPreviewPayload | null; expanded: boolean }>();
@@ -117,9 +121,19 @@ let panelShellMounted = false;
 const slotHtmlCache = new Map<string, string>();
 const traceSlotHtmlCache = new Map<string, string>();
 let mountedTraceRunId: string | null = null;
+let mountedTraceGroupId: string | null = null;
 let mountedCliHintHtml = "";
 let chatPreviewObserver: ResizeObserver | null = null;
 let observedChatBox: HTMLElement | null = null;
+const MAX_CACHED_TURNS = 120;
+const turnEventsCache = new Map<string, TimelineEvent[]>();
+const turnDetailCache = new Map<string, RunSnapshot>();
+const turnEventsLoading = new Set<string>();
+const detailInspectTurnIdByGroup = new Map<string, string>();
+const activeJumpAnchorByGroup = new Map<string, string>();
+let historyActiveDetailTab: "activity" | "prompt" | "diff" | "control" = "activity";
+let scrollSpyRafId: number | null = null;
+let jumpHighlightTimer: number | null = null;
 let pendingDestroyRunId: string | null = null;
 let destroyFromList = false;
 let lifecycleBusy = false;
@@ -292,9 +306,168 @@ function resolveSessionMeta(sid: string | null): { title: string | null; project
   return { title, project };
 }
 
+function touchBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_CACHED_TURNS): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function cacheTurnSnapshot(run: RunSnapshot | null | undefined, events?: TimelineEvent[] | null): void {
+  if (!run?.run_id) return;
+  touchBoundedMap(turnDetailCache, run.run_id, run);
+  const rawEvents = Array.isArray(events) ? events : Array.isArray(run.events) ? run.events : null;
+  if (rawEvents) {
+    const filtered = rawEvents.filter((ev) => ev.kind !== "session" && ev.kind !== "turn_done");
+    touchBoundedMap(turnEventsCache, run.run_id, filtered);
+  }
+}
+
+async function ensureTurnEventsLoaded(runId: string): Promise<void> {
+  if (!resourcesActive || !runId || turnEventsCache.has(runId) || turnEventsLoading.has(runId)) return;
+  turnEventsLoading.add(runId);
+  try {
+    const res = await callTool("get_run_events", { run_id: runId, since_seq: 0 });
+    const data = res?.structuredContent as RunSnapshot | undefined;
+    if (!res?.isError && data?.run_id === runId) {
+      const filtered = Array.isArray(data.events)
+        ? data.events.filter((ev) => ev.kind !== "session" && ev.kind !== "turn_done")
+        : [];
+      if (data.status !== "running") {
+        cacheTurnSnapshot(data, filtered);
+      } else {
+        touchBoundedMap(turnDetailCache, runId, data);
+      }
+      const idx = panelRuns.findIndex((r) => r.run_id === runId);
+      if (idx >= 0) panelRuns[idx] = { ...panelRuns[idx], ...data };
+    } else {
+      touchBoundedMap(turnEventsCache, runId, []);
+    }
+  } catch {
+    // Allow explicit retry on subsequent expand if network errored.
+  } finally {
+    turnEventsLoading.delete(runId);
+    if (resourcesActive && (viewMode === "inline" || activeTab === "subagents" || activeTab === "history")) {
+      render();
+    }
+  }
+}
+
+function ensureGroupOlderTurnsLoaded(group: ThreadGroupSummary | null | undefined, excludeRunId: string | null): void {
+  if (!group || group.runs.length <= 1) return;
+  const candidates = [...group.runs]
+    .filter(
+      (r) =>
+        r.run_id !== excludeRunId &&
+        !r.expired &&
+        r.status !== "running" &&
+        !turnEventsCache.has(r.run_id) &&
+        !turnEventsLoading.has(r.run_id),
+    )
+    .sort((a, b) => (b.turn_index ?? 0) - (a.turn_index ?? 0))
+    .slice(0, 8);
+  for (const turn of candidates) {
+    void ensureTurnEventsLoaded(turn.run_id);
+  }
+}
+
+function applyActiveJumpAnchorDom(shell: HTMLElement | null, anchorId: string | null): void {
+  if (!shell || !anchorId) return;
+  const groupId = shell.dataset.traceGroup;
+  if (groupId) activeJumpAnchorByGroup.set(groupId, anchorId);
+  const rail = shell.querySelector<HTMLElement>(".prompt-jump-rail");
+  if (!rail) return;
+  rail.querySelectorAll<HTMLElement>("[data-jump-anchor]").forEach((btn) => {
+    const active = btn.dataset.jumpAnchor === anchorId;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-current", active ? "true" : "false");
+  });
+}
+
+function syncPromptRailScrollSpy(box: HTMLElement): void {
+  if (!isTimelineVisible(box)) return;
+  const shell = box.closest<HTMLElement>(".trace-shell");
+  if (!shell || !shell.querySelector(".prompt-jump-rail")) return;
+  const anchors = Array.from(box.querySelectorAll<HTMLElement>("[data-prompt-anchor]"));
+  if (anchors.length < 2) return;
+  const boxRect = box.getBoundingClientRect();
+  const threshold = boxRect.top + Math.min(84, boxRect.height * 0.28);
+  let currentId = anchors[0].dataset.promptAnchor || anchors[0].id;
+  if (box.scrollHeight - box.scrollTop - box.clientHeight < 12) {
+    const last = anchors[anchors.length - 1];
+    currentId = last.dataset.promptAnchor || last.id;
+  } else {
+    for (const el of anchors) {
+      if (el.getBoundingClientRect().top <= threshold) {
+        currentId = el.dataset.promptAnchor || el.id;
+      } else {
+        break;
+      }
+    }
+  }
+  applyActiveJumpAnchorDom(shell, currentId);
+}
+
+function schedulePromptRailScrollSpy(box: HTMLElement): void {
+  if (scrollSpyRafId !== null) return;
+  scrollSpyRafId = window.requestAnimationFrame(() => {
+    scrollSpyRafId = null;
+    syncPromptRailScrollSpy(box);
+  });
+}
+
+function activeScopeCacheKey(): string {
+  return scopeMode === "session" && scopeSessionId ? scopeSessionId : "__all__";
+}
+
+function hasActiveComposerInputOrDraft(): boolean {
+  const active = document.activeElement;
+  if (active instanceof HTMLElement) {
+    if (active.matches("[data-steer-input], [data-followup-input], [data-question-input], #followup-image-input, [data-steer-form], [data-followup-form], [data-question-form]")) {
+      return true;
+    }
+    if (active.closest("[data-steer-form], [data-followup-form], [data-question-form]")) {
+      return true;
+    }
+  }
+  const activeRun = currentRun ?? (activeRunId ? panelRuns.find((run) => run.run_id === activeRunId) ?? null : null);
+  const key = activeRun ? runThreadId(activeRun) : null;
+  const draft = key ? followupDrafts.get(key) : null;
+  return Boolean(draft && (draft.prompt.trim() || draft.images.length > 0));
+}
+
+function flushDeferredAutoFollow(): void {
+  if (manualScopeOverride || !deferredAutoFollowSessionId || hasActiveComposerInputOrDraft()) return;
+  const target = deferredAutoFollowSessionId;
+  deferredAutoFollowSessionId = null;
+  if (latestSessionId !== target || (scopeMode === "session" && scopeSessionId === target)) return;
+  scopeSessionId = target;
+  const meta = resolveSessionMeta(target);
+  scopeSessionTitle = meta.title;
+  scopeSessionProject = meta.project;
+  scopeMode = "session";
+  clearMonitorForScopeSwitch();
+  void refreshMonitorRuns(true);
+}
+
+function clearTurnEndedNotice(key: string): void { turnEndedWhileComposing.delete(key); }
+
+function noteTurnEnded(previous: RunSnapshot | null | undefined, next: RunSnapshot): void {
+  const terminal = next.status === "done" || next.status === "partial" || next.status === "blocked" || next.status === "error" || next.status === "cancelled";
+  if (previous?.status !== "running" || !terminal || !activeRunId || next.run_id !== activeRunId) return;
+  const key = runThreadId(next);
+  const draft = followupDrafts.get(key);
+  const focused = document.activeElement instanceof HTMLElement && Boolean(document.activeElement.closest("[data-steer-input]"));
+  if (focused || Boolean(draft?.prompt.trim())) {
+    turnEndedWhileComposing.set(key, previous.turn_index ?? 1);
+    if (focused && (document.activeElement as HTMLElement).id === "steer-prompt") pendingSteerToFollowupFocus = true;
+  }
+}
+
 function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configReadSeq?: number): boolean {
-  const prevLatestId = latestSessionId;
-  const prevLatestSeq = latestSessionSeq;
   if (Array.isArray(data.active_sessions)) {
     activeSessions = data.active_sessions;
   }
@@ -332,24 +505,20 @@ function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configRea
   if ("retention_hours" in data && typeof data.retention_hours === "number") {
     retentionHours = data.retention_hours;
   }
-  const hostScopeChanged = Boolean(
-    latestSessionId && (
-      latestSessionId !== prevLatestId
-      || (latestSessionSeq !== null && latestSessionSeq !== prevLatestSeq)
-    ),
-  );
-  if (hostScopeChanged) {
-    manualScopeOverride = false;
-  }
   if (latestSessionId && !manualScopeOverride && (scopeMode !== "session" || scopeSessionId !== latestSessionId)) {
-    scopeSessionId = latestSessionId;
-    const meta = resolveSessionMeta(latestSessionId);
-    scopeSessionTitle = meta.title;
-    scopeSessionProject = meta.project;
-    scopeMode = "session";
-    // Discard runs belonging to the previous scope before re-fetching for the newly active conversation.
-    clearMonitorForScopeSwitch();
-    return true;
+    if (hasActiveComposerInputOrDraft()) {
+      deferredAutoFollowSessionId = latestSessionId;
+    } else {
+      deferredAutoFollowSessionId = null;
+      scopeSessionId = latestSessionId;
+      const meta = resolveSessionMeta(latestSessionId);
+      scopeSessionTitle = meta.title;
+      scopeSessionProject = meta.project;
+      scopeMode = "session";
+      // Discard runs belonging to the previous scope before re-fetching for the newly active conversation.
+      clearMonitorForScopeSwitch();
+      return true;
+    }
   }
   if (scopeSessionId) {
     const meta = resolveSessionMeta(scopeSessionId);
@@ -360,6 +529,7 @@ function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configRea
   if (Array.isArray(data.runs)) {
     panelRuns = data.runs;
     monitorServerGroups = data.groups;
+    runsCacheByScope.set(activeScopeCacheKey(), { runs: data.runs, groups: data.groups });
   }
   if (typeof data.active_runs === "number") {
     activeRunsCount = data.active_runs;
@@ -451,6 +621,7 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
             runRecoverySignature(merged) !== runRecoverySignature(previous);
           if (!pollInFlight && !monitorSelectionPending) void fetchIncrementalEvents();
         } else if (fresh.status !== previous.status || runRecoverySignature(merged) !== runRecoverySignature(previous)) {
+          noteTurnEnded(previous, fresh);
           await selectRun(activeRunId, true);
           return;
         }
@@ -497,9 +668,18 @@ async function selectRun(runId: string, force = false): Promise<void> {
     if (!res?.isError && data?.run_id === runId) {
       const previous = keepVisibleTrace ? currentRun : listRun;
       const snapshot = preserveControlCursor(data, previous);
-      resetRunTimeline({ ...previous, ...snapshot }, keepVisibleTrace);
+      noteTurnEnded(previous, snapshot);
+      const mergedRun = { ...previous, ...snapshot };
+      resetRunTimeline(mergedRun, keepVisibleTrace);
+      if (mergedRun.status !== "running") {
+        cacheTurnSnapshot(mergedRun, monitorTimeline);
+      } else {
+        touchBoundedMap(turnDetailCache, runId, mergedRun);
+      }
       const idx = panelRuns.findIndex((r) => r.run_id === runId);
       if (idx >= 0) panelRuns[idx] = { ...panelRuns[idx], ...snapshot };
+      const ownerGroup = getMonitorGroups().find((g) => g.runs.some((r) => r.run_id === runId));
+      ensureGroupOlderTurnsLoaded(ownerGroup, runId);
     }
   } catch (err) {
     if (force) throw err;
@@ -508,7 +688,17 @@ async function selectRun(runId: string, force = false): Promise<void> {
     if (token === selectRunSeq && activeRunId === runId) {
       monitorSelectionPending = false;
       syncPollingTimers();
-      if (viewMode === "inline" || activeTab === "subagents") render();
+      if (viewMode === "inline" || activeTab === "subagents") {
+        render();
+        if (pendingSteerToFollowupFocus) {
+          pendingSteerToFollowupFocus = false;
+          setTimeout(() => {
+            const field = document.getElementById("followup-prompt") as HTMLInputElement | null;
+            field?.focus({ preventScroll: true });
+            field?.setSelectionRange(field.value.length, field.value.length);
+          }, 0);
+        }
+      }
     }
   }
 }
@@ -608,6 +798,7 @@ async function loadHistory(focusRunId?: string): Promise<void> {
 
 async function loadHistoryRunDetail(runId: string): Promise<void> {
   const detailToken = ++historyDetailSeq;
+  const prevHistoryGroup = historySelectedRunDetail ? runThreadId(historySelectedRunDetail) : null;
   if (historySelectedRunId !== runId) {
     pendingWriteRetryRunId = null;
     pendingDestroyRunId = null;
@@ -615,6 +806,9 @@ async function loadHistoryRunDetail(runId: string): Promise<void> {
   historySelectedRunId = runId;
   const flatRuns = visibleHistorySessions(historyPayload, historyFilter).flatMap((s) => s.runs);
   const summaryRun = flatRuns.find((r) => r.run_id === runId) || null;
+  if (summaryRun && prevHistoryGroup && runThreadId(summaryRun) !== prevHistoryGroup) {
+    historyActiveDetailTab = "activity";
+  }
   if (historyTimelineRunId !== runId) {
     historySelectedRunDetail = summaryRun;
     populateHistoryTimelineFromRun(null);
@@ -635,10 +829,17 @@ async function loadHistoryRunDetail(runId: string): Promise<void> {
     if (!res?.isError && detail?.run_id === runId) {
       historySelectedRunDetail = { ...summaryRun, ...detail };
       populateHistoryTimelineFromRun(historySelectedRunDetail);
+      if (historySelectedRunDetail.status !== "running") {
+        cacheTurnSnapshot(historySelectedRunDetail, historyTimeline);
+      }
     } else {
       historySelectedRunDetail = summaryRun;
       populateHistoryTimelineFromRun(summaryRun);
     }
+    const historyGroup = visibleHistorySessions(historyPayload, historyFilter)
+      .flatMap((s) => s.groups)
+      .find((g) => g.runs.some((r) => r.run_id === runId));
+    ensureGroupOlderTurnsLoaded(historyGroup, runId);
   } catch {
     if (detailToken !== historyDetailSeq || historySelectedRunId !== runId) return;
     historySelectedRunDetail = summaryRun;
@@ -730,11 +931,20 @@ function revealMonitorRunScope(run: RunSnapshot): void {
 }
 
 function focusTransitionRun(run: RunSnapshot): void {
+  const previousRun = currentRun;
+  const targetGroupId = runThreadId(run);
+  const sameThread = Boolean(previousRun && runThreadId(previousRun) === targetGroupId);
+  if (previousRun && monitorTimelineLoadedRunId === previousRun.run_id) {
+    cacheTurnSnapshot(previousRun, monitorTimeline);
+  }
   activeTab = "subagents";
+  monitorView = "detail";
+  if (!sameThread) activeDetailTab = "activity";
+  detailInspectTurnIdByGroup.delete(targetGroupId);
   narrowPickerOpen = false;
   revealMonitorRunScope(run);
   monitorRunMutationSeq++;
-  const oldGroup = getMonitorGroups().find((group) => group.thread_group_id === runThreadId(run));
+  const oldGroup = getMonitorGroups().find((group) => group.thread_group_id === targetGroupId);
   panelRuns = [run, ...panelRuns.filter((previous) => previous.run_id !== run.run_id)];
   // 本地先合并新 head，保留截断列表中的总轮数，随后从服务端对账。
   if (run.thread_group_id) {
@@ -744,6 +954,7 @@ function focusTransitionRun(run: RunSnapshot): void {
   }
   activeRunsCount = panelRuns.filter((item) => item.status === "running").length;
   resetMonitorSelection(run.run_id, run);
+  monitorUserPinnedToBottom = true;
   if (Array.isArray(run.events)) resetRunTimeline(run);
   syncPollingTimers();
   void refreshMonitorRuns(true).catch((err) => showToast(`新轮次已启动，刷新失败: ${errorText(err)}`));
@@ -784,7 +995,8 @@ function switchTab(tab: PanelTab, focusHistoryRunId?: string): void {
   else if (tab === "models") void refreshWorkbenchConfig();
 }
 
-function getMonitorTraceViewState(): TraceViewState {
+function getMonitorTraceViewState(groupId?: string | null): TraceViewState {
+  const effectiveGroupId = groupId ?? (currentRun ? runThreadId(currentRun) : null);
   return {
     timelineEntries: monitorTimeline,
     timelineRunId: monitorTimelineLoadedRunId,
@@ -808,11 +1020,18 @@ function getMonitorTraceViewState(): TraceViewState {
     canSendMessage: canSendMessage(),
     retentionHours,
     actionFeedback,
+    turnEndedNoticeTurnIndex: currentRun ? turnEndedWhileComposing.get(runThreadId(currentRun)) ?? null : null,
     diffPreviewByRunId,
+    turnEventsByRunId: turnEventsCache,
+    turnDetailsByRunId: turnDetailCache,
+    turnLoadingIds: turnEventsLoading,
+    detailInspectTurnId: effectiveGroupId ? detailInspectTurnIdByGroup.get(effectiveGroupId) ?? null : null,
+    activeJumpAnchor: null,
   };
 }
 
-function getHistoryTraceViewState(): TraceViewState {
+function getHistoryTraceViewState(groupId?: string | null): TraceViewState {
+  const effectiveGroupId = groupId ?? (historySelectedRunDetail ? runThreadId(historySelectedRunDetail) : null);
   return {
     timelineEntries: historyTimeline,
     timelineRunId: historyTimelineRunId,
@@ -837,6 +1056,11 @@ function getHistoryTraceViewState(): TraceViewState {
     retentionHours,
     actionFeedback: null,
     diffPreviewByRunId,
+    turnEventsByRunId: turnEventsCache,
+    turnDetailsByRunId: turnDetailCache,
+    turnLoadingIds: turnEventsLoading,
+    detailInspectTurnId: effectiveGroupId ? detailInspectTurnIdByGroup.get(effectiveGroupId) ?? null : null,
+    activeJumpAnchor: null,
   };
 }
 function setNarrowPickerOpen(open: boolean, restoreFocus = false): void {
@@ -856,6 +1080,7 @@ function setNarrowPickerOpen(open: boolean, restoreFocus = false): void {
 function cacheMountedTraceSlots(shell: HTMLElement): void {
   traceSlotHtmlCache.clear();
   mountedTraceRunId = shell.dataset.traceRun ?? null;
+  mountedTraceGroupId = shell.dataset.traceGroup ?? null;
   shell.querySelectorAll<HTMLElement>("[data-trace-slot]").forEach((el) => {
     const key = el.dataset.traceSlot;
     if (key) traceSlotHtmlCache.set(key, el.innerHTML);
@@ -873,6 +1098,8 @@ function patchMonitorTraceSlots(shell: HTMLElement, slots: TraceSlots): HTMLElem
     traceSlotHtmlCache.set(key, nextHtml);
     patched.push(el);
   }
+  const stage = shell.querySelector<HTMLElement>(".trace-activity-stage");
+  if (stage) stage.classList.toggle("has-jump-rail", Boolean(slots.jumpRail));
   shell.querySelectorAll<HTMLElement>("[data-detail-panel]").forEach((panel) => {
     if (panel.dataset.detailPanel === activeDetailTab) panel.removeAttribute("hidden");
     else if (!panel.hasAttribute("hidden")) panel.setAttribute("hidden", "until-found");
@@ -941,7 +1168,9 @@ function render(): void {
   };
   const activityWasVisible = Boolean(existingBox && isTimelineVisible(existingBox));
   const currentMonitorId = trace?.dataset.traceMode === "monitor" ? trace.dataset.traceRun : undefined;
+  const currentMonitorGroup = trace?.dataset.traceMode === "monitor" ? trace.dataset.traceGroup : undefined;
   const previousMessages = new Set(Array.from(existingBox?.querySelectorAll<HTMLElement>("[data-chat-message]") ?? [], (el) => el.dataset.chatMessage));
+  const previousTurnBlocks = new Set(Array.from(existingBox?.querySelectorAll<HTMLElement>("[data-trace-turn]") ?? [], (el) => el.dataset.traceTurn));
   if (existingBox && trace && activityWasVisible) {
     if (trace.dataset.traceMode === "history" && trace.dataset.traceRun === historySelectedRunId) {
       historySavedScrollTop = existingBox.scrollTop;
@@ -954,12 +1183,26 @@ function render(): void {
   const finishTimelinePatch = (changed: boolean) => {
     const box = document.getElementById("timeline-box");
     observeChatPreviews(box);
-    if (!box || !isTimelineVisible(box) || (!changed && activityWasVisible)) return;
+    if (!box || !isTimelineVisible(box)) return;
+    if (!changed && activityWasVisible) {
+      const shell = box.closest<HTMLElement>(".trace-shell");
+      const savedAnchor = shell?.dataset.traceGroup ? activeJumpAnchorByGroup.get(shell.dataset.traceGroup) : null;
+      if (savedAnchor) applyActiveJumpAnchorDom(shell, savedAnchor);
+      return;
+    }
     refreshChatPreviewToggles(box);
     // A native event replacing its legacy receipt has the same rendered key.
-    const sameMonitor = Boolean(currentMonitorId && currentMonitorId === box.closest<HTMLElement>('[data-trace-mode="monitor"]')?.dataset.traceRun);
-    const newMessage = sameMonitor && Array.from(box.querySelectorAll<HTMLElement>("[data-chat-message]")).some((el) => !previousMessages.has(el.dataset.chatMessage));
+    const nextTrace = box.closest<HTMLElement>('[data-trace-mode="monitor"]');
+    const sameMonitor = Boolean(
+      (currentMonitorId && currentMonitorId === nextTrace?.dataset.traceRun) ||
+      (currentMonitorGroup && currentMonitorGroup === nextTrace?.dataset.traceGroup),
+    );
+    const newMessage = sameMonitor && (
+      Array.from(box.querySelectorAll<HTMLElement>("[data-chat-message]")).some((el) => !previousMessages.has(el.dataset.chatMessage)) ||
+      Array.from(box.querySelectorAll<HTMLElement>("[data-trace-turn]")).some((el) => !previousTurnBlocks.has(el.dataset.traceTurn))
+    );
     restoreTimelineScroll(box, newMessage);
+    syncPromptRailScrollSpy(box);
   };
 
   disconnectAllTablistObservers();
@@ -978,7 +1221,7 @@ function render(): void {
     const opts = { inline: true, compact: true, activeDetailTab };
     if (!wasPanel && trace && currentMonitorId === currentRun.run_id && mountedTraceRunId === currentRun.run_id) {
       const patched = patchMonitorTraceSlots(trace, renderTraceSlots(currentRun, state, opts));
-      const changed = patched.some((el) => el.dataset.traceSlot === "tabActivity");
+      const changed = patched.some((el) => el.dataset.traceSlot === "tabActivity" || el.dataset.traceSlot === "jumpRail");
       if (changed) restorePreviews();
       paintLiveTimers();
       for (const container of patched) bindInteractions(container);
@@ -1023,11 +1266,13 @@ function render(): void {
         ? `<button type="button" id="wide-scope-toggle" data-toggle-scope class="scope-pill-btn" title="切回仅看当前对话">仅本对话</button>`
         : "")
     : "";
+  const resumeAutoFollowBtnHtml = manualScopeOverride && latestSessionId && (scopeMode === "all" || scopeSessionId !== latestSessionId)
+    ? `<button type="button" class="scope-pill-btn is-resume-follow" data-resume-auto-follow title="当前已手动锁定视图；点击切回并恢复自动跟随当前 Antigravity 主对话">回当前对话</button>` : "";
   const narrowScopeBarHtml = isMonitor && monitorView === "detail"
     ? `<div id="narrow-scope-bar" class="narrow-only-nav monitor-scope-bar">
         <label class="scope-bar-label" for="monitor-scope-select">会话</label>
         <select id="monitor-scope-select" data-scope-select class="scope-select" aria-label="按 Antigravity 大对话隔离子 Agent">${scopeSelectOptionsHtml}</select>
-        ${narrowScopePillHtml}
+        ${narrowScopePillHtml}${resumeAutoFollowBtnHtml}
       </div>`
     : "";
   const slotTooltip = scopeSessionId && scopeMode === "session"
@@ -1107,7 +1352,7 @@ function render(): void {
         <div id="wide-agent-tablist" class="agent-tablist" role="tablist" aria-label="活跃子 Agent 对话标签">${wideTablistHtml}</div>
         <div class="wide-subagent-right">
           <select id="wide-scope-select" data-scope-select class="scope-select" aria-label="按 Antigravity 大对话隔离子 Agent">${scopeSelectOptionsHtml}</select>
-          ${wideScopePillHtml}
+          ${wideScopePillHtml}${resumeAutoFollowBtnHtml}
         </div>
       </div>`
     : "";
@@ -1115,11 +1360,12 @@ function render(): void {
   let bodyHtml = "";
   if (activeTab === "subagents") {
     const fleetHtml = monitorView === "overview" ? renderAttentionQueue(attentionRuns, scopeSessionId, activeRunId) : "";
+    const activeGroup = groups.find((g) => g.runs.some((r) => r.run_id === activeRunId)) ?? groups[0];
     bodyHtml = renderMonitorView({
       groups,
       activeRunId,
       currentRun,
-      traceState: getMonitorTraceViewState(),
+      traceState: getMonitorTraceViewState(activeGroup?.thread_group_id),
       retentionHours,
       scope: scopeInfo,
       onboarding: workbenchData?.doctor?.onboarding,
@@ -1127,9 +1373,14 @@ function render(): void {
       activeDetailTab,
       scopeSwitching,
       scopeOptionsHtml: scopeSelectOptionsHtml,
+      resumeAutoFollowBtnHtml,
     });
     bodyHtml = fleetHtml + bodyHtml;
   } else if (activeTab === "history") {
+    const historySessions = visibleHistorySessions(historyPayload, historyFilter);
+    const historyGroup = historySessions
+      .flatMap((s) => s.groups)
+      .find((g) => g.runs.some((r) => r.run_id === historySelectedRunId)) ?? historySessions[0]?.groups[0];
     bodyHtml = renderHistoryView({
       query: historyQuery,
       filter: historyFilter,
@@ -1140,8 +1391,9 @@ function render(): void {
       selectedRunDetail: historySelectedRunDetail,
       inspecting: historyInspecting,
       openSessionIds,
-      traceState: getHistoryTraceViewState(),
+      traceState: getHistoryTraceViewState(historyGroup?.thread_group_id),
       retentionHours,
+      activeDetailTab: historyActiveDetailTab,
     });
   } else if (activeTab === "stats") {
     bodyHtml = renderStatsView({
@@ -1218,15 +1470,22 @@ function render(): void {
     const onboarding = workbenchData?.doctor?.onboarding;
     const cliHintHtml = onboarding && onboarding.status !== "ready" ? onboarding.title : "";
     const existingShell = bodySlot.querySelector<HTMLElement>(".trace-shell-compact");
+    const targetGroupId = activeGroup.thread_group_id || (targetRun ? runThreadId(targetRun) : "");
     if (
       targetRun &&
       existingShell &&
-      existingShell.dataset.traceRun === targetRun.run_id &&
-      mountedTraceRunId === targetRun.run_id &&
+      (existingShell.dataset.traceRun === targetRun.run_id ||
+        (Boolean(targetGroupId) &&
+          existingShell.dataset.traceGroup === targetGroupId &&
+          mountedTraceGroupId === targetGroupId)) &&
       mountedCliHintHtml === cliHintHtml
     ) {
       usedSubSlotPatch = true;
-      const slots = renderTraceSlots(targetRun, getMonitorTraceViewState(), {
+      if (existingShell.dataset.traceRun !== targetRun.run_id) {
+        existingShell.dataset.traceRun = targetRun.run_id;
+        mountedTraceRunId = targetRun.run_id;
+      }
+      const slots = renderTraceSlots(targetRun, getMonitorTraceViewState(targetGroupId), {
         readOnly: false,
         group: activeGroup,
         compact: true,
@@ -1234,7 +1493,7 @@ function render(): void {
       });
       const tracePatched = patchMonitorTraceSlots(existingShell, slots);
       patchedContainers.push(...tracePatched);
-      timelinePatched = tracePatched.some((el) => el.dataset.traceSlot === "tabActivity");
+      timelinePatched = tracePatched.some((el) => el.dataset.traceSlot === "tabActivity" || el.dataset.traceSlot === "jumpRail");
       slotHtmlCache.set("body", "__subslot__");
     }
   }
@@ -1252,6 +1511,7 @@ function render(): void {
         mountedCliHintHtml = onboarding && onboarding.status !== "ready" ? onboarding.title : "";
       } else {
         mountedTraceRunId = null;
+        mountedTraceGroupId = null;
         mountedCliHintHtml = "";
       }
     }
@@ -1374,10 +1634,19 @@ function bindInteractions(scope: ParentNode = document): void {
     });
   });
   qAll<HTMLElement>("[data-detail-tab]").forEach((tab) => {
+    const setDetailTab = (val: typeof activeDetailTab) => {
+      if (viewMode === "panel" && activeTab === "history") {
+        if (val === historyActiveDetailTab) return false;
+        historyActiveDetailTab = val;
+      } else {
+        if (val === activeDetailTab) return false;
+        activeDetailTab = val;
+      }
+      return true;
+    };
     tab.addEventListener("click", () => {
       const value = tab.getAttribute("data-detail-tab") as typeof activeDetailTab | null;
-      if (!value || value === activeDetailTab) return;
-      activeDetailTab = value;
+      if (!value || !setDetailTab(value)) return;
       render();
       const panelWrap = document.querySelector<HTMLElement>(".detail-tab-panels");
       if (panelWrap) panelWrap.scrollTop = 0;
@@ -1398,7 +1667,7 @@ function bindInteractions(scope: ParentNode = document): void {
         const nextTab = tabs[nextIdx];
         const nextVal = nextTab.getAttribute("data-detail-tab") as typeof activeDetailTab | null;
         if (nextVal) {
-          activeDetailTab = nextVal;
+          setDetailTab(nextVal);
           render();
           document.querySelector<HTMLElement>(`[data-detail-tab="${nextVal}"]`)?.focus({ preventScroll: true });
         }
@@ -1408,7 +1677,53 @@ function bindInteractions(scope: ParentNode = document): void {
   qAll<HTMLElement>("[data-detail-panel]").forEach((panel) => {
     panel.addEventListener("beforematch", () => {
       const value = panel.getAttribute("data-detail-panel") as typeof activeDetailTab | null;
-      if (value) { activeDetailTab = value; render(); }
+      if (!value) return;
+      if (viewMode === "panel" && activeTab === "history") historyActiveDetailTab = value;
+      else activeDetailTab = value;
+      render();
+    });
+  });
+  qAll<HTMLSelectElement>("[data-detail-turn-select]").forEach((select) => {
+    select.addEventListener("change", () => {
+      const runId = select.value;
+      const groupId = select.closest<HTMLElement>(".trace-shell")?.dataset.traceGroup;
+      if (!runId || !groupId) return;
+      detailInspectTurnIdByGroup.set(groupId, runId);
+      if (!turnEventsCache.has(runId) && runId !== monitorTimelineLoadedRunId && runId !== historyTimelineRunId) {
+        void ensureTurnEventsLoaded(runId);
+      }
+      render();
+    });
+  });
+  qAll<HTMLElement>("[data-jump-anchor]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const anchorId = btn.getAttribute("data-jump-anchor");
+      if (!anchorId) return;
+      const shell = btn.closest<HTMLElement>(".trace-shell") ?? document.querySelector<HTMLElement>(".trace-shell");
+      const box = shell?.querySelector<HTMLElement>("#timeline-box") ?? document.getElementById("timeline-box");
+      const target = box ? document.getElementById(anchorId) : null;
+      if (!box || !target || !box.contains(target)) return;
+      monitorUserPinnedToBottom = false;
+      const prefersReducedMotion =
+        typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      target.scrollIntoView({ behavior: prefersReducedMotion ? "auto" : "smooth", block: "start" });
+      applyActiveJumpAnchorDom(shell, anchorId);
+      box.querySelectorAll<HTMLElement>(".is-jump-highlight").forEach((el) => el.classList.remove("is-jump-highlight"));
+      void target.offsetWidth;
+      target.classList.add("is-jump-highlight");
+      if (jumpHighlightTimer !== null) window.clearTimeout(jumpHighlightTimer);
+      jumpHighlightTimer = window.setTimeout(() => {
+        jumpHighlightTimer = null;
+        target.classList.remove("is-jump-highlight");
+      }, 1100);
+      window.setTimeout(() => {
+        if (viewMode === "panel" && activeTab === "history") {
+          historySavedScrollTop = box.scrollTop;
+        } else {
+          monitorSavedScrollTop = box.scrollTop;
+        }
+        updateJumpButtonVisibility(box);
+      }, prefersReducedMotion ? 0 : 280);
     });
   });
 
@@ -1449,10 +1764,29 @@ function bindInteractions(scope: ParentNode = document): void {
     switchTab("history");
   });
 
+  qAll<HTMLElement>("[data-resume-auto-follow]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      manualScopeOverride = false;
+      deferredAutoFollowSessionId = null;
+      if (!latestSessionId) return;
+      scopeMode = "session";
+      scopeSessionId = latestSessionId;
+      const meta = resolveSessionMeta(latestSessionId);
+      scopeSessionTitle = meta.title;
+      scopeSessionProject = meta.project;
+      clearMonitorForScopeSwitch();
+      syncPollingTimers();
+      render();
+      void refreshMonitorRuns(true);
+      showToast("已切回并恢复跟随当前主对话");
+    });
+  });
+
   qAll<HTMLSelectElement>("[data-scope-select]").forEach((select) => {
     select.addEventListener("change", () => {
       const value = select.value;
       if (!value || value === "__current__") return;
+      deferredAutoFollowSessionId = null;
       if (value === "__all__") {
         scopeMode = "all";
         manualScopeOverride = true;
@@ -1494,6 +1828,7 @@ function bindInteractions(scope: ParentNode = document): void {
         scopeSessionProject = meta.project;
         scopeMode = "session";
         manualScopeOverride = sid !== latestSessionId;
+        deferredAutoFollowSessionId = null;
         clearMonitorForScopeSwitch();
         syncPollingTimers();
         render();
@@ -1506,6 +1841,7 @@ function bindInteractions(scope: ParentNode = document): void {
 
   qAll<HTMLElement>("[data-toggle-scope]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      deferredAutoFollowSessionId = null;
       if (scopeMode === "session") {
         scopeMode = "all";
         manualScopeOverride = true;
@@ -1628,6 +1964,7 @@ function bindInteractions(scope: ParentNode = document): void {
           timelineBox.scrollHeight - timelineBox.scrollTop - timelineBox.clientHeight < 36;
       }
       updateJumpButtonVisibility(timelineBox);
+      schedulePromptRailScrollSpy(timelineBox);
     });
   }
 
@@ -1746,18 +2083,15 @@ function bindInteractions(scope: ParentNode = document): void {
     btn.addEventListener("click", () => {
       const id = btn.getAttribute("data-toggle-trace");
       if (!id) return;
-      const targetRun =
-        viewMode === "panel" && activeTab === "history" ? historySelectedRunDetail : currentRun;
-      const defaultOpen =
-        targetRun?.status === "running" ||
-        targetRun?.status === "partial" ||
-        targetRun?.status === "blocked" ||
-        targetRun?.status === "error" ||
-        targetRun?.status === "cancelled";
-      const curOpen = traceExpandedOverrides.has(id)
-        ? traceExpandedOverrides.get(id)!
-        : Boolean(defaultOpen);
-      traceExpandedOverrides.set(id, !curOpen);
+      const curOpenAttr = btn.getAttribute("data-current-open");
+      const curOpen = curOpenAttr != null
+        ? curOpenAttr === "1"
+        : Boolean(traceExpandedOverrides.get(id));
+      const nextOpen = !curOpen;
+      traceExpandedOverrides.set(id, nextOpen);
+      if (nextOpen && !turnEventsCache.has(id) && id !== monitorTimelineLoadedRunId && id !== historyTimelineRunId) {
+        void ensureTurnEventsLoaded(id);
+      }
       render();
     });
   });
@@ -1842,6 +2176,10 @@ function bindInteractions(scope: ParentNode = document): void {
 
   bindSteer(scope);
   bindFollowup(scope);
+  qAll<HTMLElement>("[data-question-input]").forEach((input) => {
+    input.addEventListener("focusout", () => setTimeout(() => flushDeferredAutoFollow(), 0));
+  });
+  qAll<HTMLElement>("[data-dismiss-turn-ended]").forEach((btn) => btn.addEventListener("click", () => { const key = btn.getAttribute("data-dismiss-turn-ended"); if (key) { clearTurnEndedNotice(key); render(); } }));
   qAll<HTMLButtonElement>("[data-send-next-turn]").forEach((button) => {
     button.addEventListener("click", () => {
       const id = button.dataset.sendNextTurn;
@@ -2487,6 +2825,7 @@ async function fetchIncrementalEvents(): Promise<void> {
     if (idx >= 0) {
       panelRuns[idx] = { ...panelRuns[idx], ...data };
     }
+    const previousRun = currentRun;
     const prevStatus = currentRun?.status;
     const prevTokens = currentRun?.tokens_used ?? null;
     const prevError = currentRun?.error ?? null;
@@ -2498,6 +2837,7 @@ async function fetchIncrementalEvents(): Promise<void> {
     const incomingEvents = Array.isArray(data.events) ? data.events : [];
     const firstTimelineLoad = monitorTimelineLoadedRunId !== targetRunId;
 
+    noteTurnEnded(previousRun, data);
     currentRun = { ...currentRun, ...data };
     monitorTimelineLoadedRunId = targetRunId;
     updateLocalTiming(data);
@@ -2516,11 +2856,15 @@ async function fetchIncrementalEvents(): Promise<void> {
       runNativeResultSignature(currentRun) !== prevNativeResult ||
       latestSeq !== prevSeq;
 
+    if (data.status !== "running") {
+      cacheTurnSnapshot(currentRun, monitorTimeline);
+    }
     if (data.status !== "running" && viewMode === "panel" && prevStatus === "running") {
       void refreshMonitorRuns();
     }
     if (changed && (viewMode === "inline" || activeTab === "subagents")) {
       render();
+      if (pendingSteerToFollowupFocus) { pendingSteerToFollowupFocus = false; setTimeout(() => { const field = document.getElementById("followup-prompt") as HTMLInputElement | null; field?.focus({ preventScroll: true }); field?.setSelectionRange(field.value.length, field.value.length); }, 0); }
     }
   } catch {
     // Ignore transient reload errors
@@ -2565,6 +2909,8 @@ async function fetchHistoryLiveMetrics(): Promise<void> {
 function clearMonitorForScopeSwitch(): void {
   narrowPickerOpen = false;
   monitorRunMutationSeq++;
+  const cached = runsCacheByScope.get(activeScopeCacheKey());
+  if (cached) { panelRuns = cached.runs; monitorServerGroups = cached.groups; }
   // Stale-while-revalidate: keep the visible list and detail while the new scope resolves.
   scopeSwitching = true;
 }
@@ -2596,6 +2942,7 @@ Object.defineProperties(controllerContext, {
   batchProbeProgress: { enumerable: true, get: () => batchProbeProgress, set: (value: any) => { batchProbeProgress = value; } },
   callTool: { enumerable: true, get: () => callTool },
   checkVersionMismatch: { enumerable: true, get: () => checkVersionMismatch },
+  clearTurnEndedNotice: { enumerable: true, get: () => clearTurnEndedNotice },
   cliConfirmOpen: { enumerable: true, get: () => cliConfirmOpen, set: (value: any) => { cliConfirmOpen = value; } },
   cliInstall: { enumerable: true, get: () => cliInstall, set: (value: any) => { cliInstall = value; } },
   cliInstallPollTimer: { enumerable: true, get: () => cliInstallPollTimer, set: (value: any) => { cliInstallPollTimer = value; } },
@@ -2615,6 +2962,7 @@ Object.defineProperties(controllerContext, {
   excludeOrchestratorModels: { enumerable: true, get: () => excludeOrchestratorModels, set: (value: any) => { excludeOrchestratorModels = value; } },
   extractToolErrorMessage: { enumerable: true, get: () => extractToolErrorMessage },
   findActionRun: { enumerable: true, get: () => findActionRun },
+  flushDeferredAutoFollow: { enumerable: true, get: () => flushDeferredAutoFollow },
   focusTransitionRun: { enumerable: true, get: () => focusTransitionRun },
   followupDrafts: { enumerable: true, get: () => followupDrafts },
   followupSending: { enumerable: true, get: () => followupSending, set: (value: any) => { followupSending = value; } },
@@ -2772,16 +3120,11 @@ function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
   if (Array.isArray(sc.attention_runs)) {
     attentionRuns = sc.attention_runs as AttentionRunItem[];
   }
-  const hostScopeChanged = Boolean(
-    latestSessionId && (
-      latestSessionId !== prevLatestId
-      || (latestSessionSeq !== null && latestSessionSeq !== prevLatestSeq)
-    ),
-  );
-  if (hostScopeChanged) {
-    manualScopeOverride = false;
+  const activeComposingGuard = panelScopeInitialized && !manualScopeOverride && hasActiveComposerInputOrDraft();
+  if (activeComposingGuard && latestSessionId && (scopeMode !== "session" || scopeSessionId !== latestSessionId)) {
+    deferredAutoFollowSessionId = latestSessionId;
   }
-  const preserveManualScope = panelScopeInitialized && manualScopeOverride;
+  const preserveManualScope = panelScopeInitialized && (manualScopeOverride || activeComposingGuard);
   if (!panelScopeInitialized) {
     monitorView = typeof sc.selected_run_id === "string" && Boolean(sc.selected_run_id) ? "detail" : "overview";
     activeDetailTab = "activity";
@@ -2933,7 +3276,16 @@ function cleanupUiResources(): void {
   slotHtmlCache.clear();
   traceSlotHtmlCache.clear();
   mountedTraceRunId = null;
+  mountedTraceGroupId = null;
   mountedCliHintHtml = "";
+  if (scrollSpyRafId !== null) {
+    window.cancelAnimationFrame(scrollSpyRafId);
+    scrollSpyRafId = null;
+  }
+  if (jumpHighlightTimer !== null) {
+    window.clearTimeout(jumpHighlightTimer);
+    jumpHighlightTimer = null;
+  }
   selectRunSeq++;
   historyDetailSeq++;
   historyMutationSeq++;

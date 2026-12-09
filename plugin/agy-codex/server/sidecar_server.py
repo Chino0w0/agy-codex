@@ -64,7 +64,8 @@ TEXT_FIELDS = {
     "run_id": MAX_ID, "thread_group_id": MAX_ID, "parent_session_id": MAX_ID,
     "title": 140, "role": 140, "status": 32, "health": 32, "health_reason": 140,
     "model": 128, "effort": 32, "mode": 32, "parent_session_title": 140, "work_digest": 140,
-    "active_turn_id": MAX_ID, "transport_state": 32, "forked_from_run_id": MAX_ID,
+    "active_turn_id": MAX_ID,
+    "turn_origin": 16, "transport_state": 32, "forked_from_run_id": MAX_ID,
     "next_action": 32, "backend": 16, "live_phase": 32, "steer_unavailable_reason": 256, "codex_home_mode": 32, "persist_fallback_reason": 256,
 }
 
@@ -327,6 +328,8 @@ def _iter_runs(data_dir: Path, manager: mcp_server.RunManager | None = None) -> 
     runs_dir = data_dir / "runs"
     if _regular_stat(data_dir, stat.S_ISDIR) is None or _regular_stat(runs_dir, stat.S_ISDIR) is None:
         return
+    groups = manager._read_groups() if manager is not None else None
+    retention_hours = manager._retention_hours() if manager is not None else None
     try:
         for run_dir in runs_dir.iterdir():
             if _regular_stat(run_dir, stat.S_ISDIR) is not None:
@@ -334,7 +337,9 @@ def _iter_runs(data_dir: Path, manager: mcp_server.RunManager | None = None) -> 
                 if state:
                     if manager is not None and state.get("backend") == "broker":
                         try:
-                            state = manager._get_summary(run_dir.name)
+                            state = manager._get_summary(
+                                run_dir.name, groups=groups, retention_hours=retention_hours,
+                            )
                         except (OSError, ValueError):
                             pass
                     turn_index = state.get("turn_index") if type(state.get("turn_index")) is int else 1
@@ -711,13 +716,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("'arguments' must be an object.")
             sync_titles = tool in _TITLE_SYNC_TOOLS
             host_available = sync_titles and _has_title_sync_env()
-            if sync_titles:
-                active_id = codex_scope.read_active_scope(self.server.data_dir)[0] if host_available else None
+            candidates: tuple[str, ...] = ()
+            cached_titles: dict[str, str] = {}
+            if host_available:
+                active_id = codex_scope.read_active_scope(self.server.data_dir)[0]
                 candidates = tuple(dict.fromkeys(
                     cid for value in (arguments.get("parent_session_id"), arguments.get("conversation_id"), active_id)
                     if (cid := codex_scope._valid_conversation_id(value))
                 ))
-                cached_titles = codex_scope.sync_conversation_titles(self.server.data_dir, candidates, timeout=0.4)
+                cached_titles = codex_scope.read_cached_titles(self.server.data_dir)
+                if codex_scope.title_sync_needed(self.server.data_dir, candidates):
+                    self.server._sync_titles_in_background(candidates)
             result = self.server.mcp_server._call_tool(tool, arguments)
             if host_available and not result.get("isError"):
                 payload = result["structuredContent"]

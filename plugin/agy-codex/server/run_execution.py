@@ -352,11 +352,17 @@ class RunExecutionMixin:
         else:
             result = view.get("result")
             diag = codex_catalog._clean_optional_str(view.get("diagnostic_output"))
+            handoff_reason = view.get("handoff_failure_reason")
+            raw_last_msg = view.get("last_agent_message")
             data.update(finished_at=view.get("finished_at"), result=result, reverse_handoff=view.get("reverse_handoff"),
                         exit_code=0 if status in ("done", "partial", "blocked") else None,
                         error=(codex_run.truncate_text(diag, 400) if diag else (view.get("reason_code") or "Codex turn failed.")) if status == "error" else None,
                         diagnostic_output=diag or data.get("diagnostic_output"),
-                        handoff_failure_reason=view.get("handoff_failure_reason"))
+                        handoff_failure_reason=handoff_reason)
+            if (handoff_reason in ("missing_structured_handoff", "incomplete_structured_handoff",
+                                   "malformed_structured_handoff", "invalid_structured_handoff")
+                    and result is None and isinstance(raw_last_msg, str) and raw_last_msg.strip()):
+                data["last_agent_message"] = _redact_credentials_text(raw_last_msg)[:16000]
             if isinstance(result, dict) and result.get("summary"):
                 data["work_digest"] = codex_run.truncate_text(result["summary"], 120)
             if data.get("ephemeral_broker"):
@@ -554,6 +560,7 @@ class RunExecutionMixin:
                                   "effort": state.effort, "model": state.model},
                     artifact_registry=self.artifact_registry, initial_handoff_batch_seq=state.handoff_batch_seq,
                     initial_handoff_bytes=state.handoff_run_bytes, worktree=state.worktree, timeout_sec=state.timeout_sec,
+                    **({"lenient_handoff": True} if state.lenient_handoff else {}),
                 )
             with state.lock:
                 state.launch_confirmed = bool(view.get("status") or view.get("reason_code") == "transport_lost")
@@ -586,6 +593,8 @@ class RunExecutionMixin:
                 restored = self._broker_merge(state.to_summary_dict(), view=view)
                 for field in ("status", "session_id", "result", "exit_code", "error", "finished_at", "reverse_handoff", "handoff_failure_reason", "diagnostic_output", "live_phase", "ephemeral_broker"):
                     setattr(state, field, restored.get(field))
+                if isinstance(restored.get("last_agent_message"), str) and restored["last_agent_message"].strip():
+                    state.last_agent_message = restored["last_agent_message"]
                 if restored.get("live_diff_preview"):
                     state.live_diff_preview = str(restored["live_diff_preview"])
                 if isinstance(restored.get("observed"), dict):
@@ -974,9 +983,14 @@ class RunExecutionMixin:
                 )
             elif not state.saw_turn_failed:
                 try:
+                    resolve_kwargs: dict[str, Any] = {
+                        "raw": state.raw, "exit_code": state.exit_code,
+                        "timed_out": timed_out, "cancelled": cancelled,
+                    }
+                    if state.lenient_handoff:
+                        resolve_kwargs["allow_structured_fallback"] = True
                     state.result, warnings, state.handoff_failure_reason = codex_run.resolve_handoff_output_detailed(
-                        raw_output or "", state.last_agent_message, raw=state.raw, exit_code=state.exit_code,
-                        timed_out=timed_out, cancelled=cancelled,
+                        raw_output or "", state.last_agent_message, **resolve_kwargs,
                     )
                     state.warnings.extend(warnings)
                 except (ValueError, TypeError, RecursionError) as exc:
@@ -984,6 +998,12 @@ class RunExecutionMixin:
                     state.warnings.append(f"Failed to parse handoff output: {exc}")
                 if state.handoff_failure_reason and not cancelled:
                     state.diagnostic_output = codex_run.truncate_text(state.last_agent_message or raw_output or "", 600) or None
+                    # Keep the full natural-language reply in the summary path; the
+                    # durable state layer redacts and caps it for authorized UI use.
+                    if (state.result is None and state.exit_code in (0, None)
+                            and isinstance(state.last_agent_message, str)
+                            and state.last_agent_message.strip()):
+                        state.last_agent_message = state.last_agent_message[:16000]
 
             if cancelled:
                 state.status = "cancelled"
@@ -1006,8 +1026,12 @@ class RunExecutionMixin:
                 elif state.review_result is not None and state.review_result["verdict"] == "inconclusive":
                     state.status, state.error = "error", error or state.review_result["summary"]
                 else:
+                    classify_raw = (
+                        (state.raw and not (state.lenient_handoff and isinstance(state.result, dict)))
+                        or state.review_result is not None
+                    )
                     state.status, state.error = codex_run.classify_terminal_result(
-                        raw=state.raw or state.review_result is not None, exit_code=state.exit_code, timed_out=timed_out,
+                        raw=classify_raw, exit_code=state.exit_code, timed_out=timed_out,
                         cancelled=False, parsed_result=state.result, error=error,
                     )
             if proc is not None and state.status in codex_recovery.TERMINAL_RUN_STATUSES:

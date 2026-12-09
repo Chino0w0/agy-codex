@@ -195,6 +195,7 @@ export interface RunSnapshot extends RunLifecycle, RunMetrics {
   steer_unavailable_reason?: string | null;
   ephemeral_broker?: boolean;
   origin?: "agent" | "user";
+  turn_origin?: "agent" | "user";
   raw?: boolean;
   status: "running" | "done" | "partial" | "error" | "cancelled" | "blocked";
   active_turn_id?: string | null;
@@ -261,6 +262,10 @@ export interface RunSnapshot extends RunLifecycle, RunMetrics {
   reverse_handoff?: ReverseHandoff | null;
   review_result?: NativeReviewResult | null;
   error?: string | null;
+  exit_code?: number | null;
+  handoff_failure_reason?: string | null;
+  diagnostic_output?: string | null;
+  last_agent_message?: string | null;
   events?: TimelineEvent[];
   latest_seq?: number;
   // v1.1 lifecycle & Antigravity linkage fields

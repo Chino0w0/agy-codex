@@ -300,11 +300,15 @@ class TestMcpSecurityAndBroker(McpServerTestBase):
         self.assertEqual(by_sid[conv_a]["title"], "Conversation Alpha")
         self.assertEqual(by_sid[conv_b]["group_count"], 1)
 
-        # Calling show_codex_progress from conv_a switches latest_session_id to conv_a while keeping its title.
+        # Read-only show_codex_progress from conv_a must NOT hijack active-scope.json away from conv_b.
+        before_scope = mcp_server.codex_scope.read_active_scope_meta(self.data_dir)
         self._call_tool_raw(905, "show_codex_progress", {"run_ids": [run_a["run_id"]], "conversation_id": conv_a})
+        after_scope = mcp_server.codex_scope.read_active_scope_meta(self.data_dir)
+        self.assertEqual(after_scope["conversation_id"], conv_b)
+        self.assertEqual(after_scope["seq"], before_scope["seq"])
         listed = self._call_tool_raw(906, "list_runs", {"parent_session_id": conv_a})["result"]["structuredContent"]
-        self.assertEqual(listed["latest_session_id"], conv_a)
-        self.assertEqual(listed["latest_session_title"], "Conversation Alpha")
+        self.assertEqual(listed["latest_session_id"], conv_b)
+        self.assertEqual(listed["latest_session_title"], "Conversation Beta")
         self.assertEqual([r["run_id"] for r in listed["runs"]], [run_a["run_id"]])
         self.assertGreaterEqual(listed["other_sessions_runs"], 1)
         self.assertGreaterEqual(len(listed["active_sessions"]), 2)
@@ -314,19 +318,24 @@ class TestMcpSecurityAndBroker(McpServerTestBase):
         scope_file = self.data_dir / "active-scope.json"
         with mock.patch.object(mcp_server, "_data_path_is_link", side_effect=lambda p: p == scope_file):
             self.manager.record_active_scope("conv-evil", "Evil")
-        self.assertEqual(self.manager.read_active_scope()[0], conv_a)
+        self.assertEqual(self.manager.read_active_scope()[0], conv_b)
         with mock.patch.object(mcp_server, "_data_path_is_link", side_effect=lambda p: p == self.data_dir):
             self.assertEqual(self.manager.read_active_scope(), (None, None))
         with mock.patch.object(mcp_server, "_data_path_is_link", side_effect=PermissionError("denied")):
             self.manager.record_active_scope("conv-perm", "Perm")
 
-        # show_codex_progress records authoritative host scope only after validation succeeds.
+        # Read-only polling tools (show_codex_progress / wait_codex_task / get_codex_task_status)
+        # must never overwrite active-scope.json or bump its seq.
+        before_poll = mcp_server.codex_scope.read_active_scope_meta(self.data_dir)
         bad_prog = self._call_tool_raw(907, "show_codex_progress", {"run_ids": [], "conversation_id": "conv-bad"})
         self.assertIn("error", bad_prog)
-        self.assertEqual(self.manager.read_active_scope()[0], conv_a)
-        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": conv_b}):
-            self._call_tool_raw(908, "show_codex_progress", {"run_ids": [run_b["run_id"]], "conversation_id": conv_a})
-        self.assertEqual(self.manager.read_active_scope()[0], conv_b)
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": conv_a}):
+            self._call_tool_raw(908, "show_codex_progress", {"run_ids": [run_a["run_id"]], "conversation_id": conv_a})
+            self._call_tool_raw(911, "wait_codex_task", {"run_ids": [run_a["run_id"]], "timeout": 1})
+            self._call_tool_raw(912, "get_codex_task_status", {"run_ids": [run_a["run_id"]]})
+        after_poll = mcp_server.codex_scope.read_active_scope_meta(self.data_dir)
+        self.assertEqual(after_poll["conversation_id"], conv_b)
+        self.assertEqual(after_poll["seq"], before_poll["seq"])
 
         # Long conversation IDs sharing a 128-char prefix stay distinct and round-trip into list_runs.
         prefix = "x" * 130

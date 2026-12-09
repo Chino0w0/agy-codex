@@ -164,6 +164,7 @@ class _Run:
     questions: dict[str, _QuestionRPC] = field(default_factory=dict)
     leased: bool = False
     structured: bool = False
+    lenient_handoff: bool = False
     worktree: Mapping[str, str] | None = None
     timeout_timer: threading.Timer | None = None
     timeout_sec: int = 0
@@ -236,6 +237,7 @@ class RuntimeBroker:
                         run_dir=Path(raw_run_dir) if isinstance(raw_run_dir, str) and raw_run_dir else None,
                         worktree=dict(raw_wt) if isinstance(raw_wt, Mapping) else None,
                         structured=bool(record.get("structured", False)),
+                        lenient_handoff=bool(record.get("lenient_handoff", False)),
                     )
         except BaseException:
             self.owner.release()
@@ -331,7 +333,8 @@ class RuntimeBroker:
                            fork_from_thread_id: str | None = None, fork_last_turn_id: str | None = None,
                            initial_handoff_batch_seq: int = 0, initial_handoff_bytes: int = 0,
                            worktree: Mapping[str, str] | None = None, timeout_sec: int = 0,
-                           artifact_registry: Mapping[str, Path] | None = None) -> dict[str, Any]:
+                           artifact_registry: Mapping[str, Path] | None = None,
+                           lenient_handoff: bool = False) -> dict[str, Any]:
         """Start a turn once. Launch options are trusted host inputs, not MCP tool arguments."""
         if (type(initial_handoff_batch_seq) is not int or initial_handoff_batch_seq < 0
                 or type(initial_handoff_bytes) is not int or not 0 <= initial_handoff_bytes <= _MAX_HANDOFF_BYTES
@@ -393,9 +396,12 @@ class RuntimeBroker:
                         "turn_id": None, "started_at": time.time(), "batch_seq": initial_handoff_batch_seq,
                         "staged_bytes": initial_handoff_bytes, "cwd": str(workdir), "run_dir": str(staged),
                         "worktree": dict(worktree) if worktree else None,
-                        "structured": turn_params.get("output_schema") is not None, "ephemeral": bool(thread_params.get("ephemeral", False))},
+                        "structured": turn_params.get("output_schema") is not None,
+                        "lenient_handoff": bool(lenient_handoff),
+                        "ephemeral": bool(thread_params.get("ephemeral", False))},
                        pool_key=key, cwd=workdir, run_dir=staged, worktree=dict(worktree) if worktree else None,
                        artifact_registry=dict(artifact_registry or {}), structured=turn_params.get("output_schema") is not None,
+                       lenient_handoff=bool(lenient_handoff),
                        timeout_sec=timeout_sec, last_activity_at=0.0, env_secrets=env_secrets)
             run.last_activity_at = run.record["started_at"]
             with self._table_lock:
@@ -641,7 +647,22 @@ class RuntimeBroker:
                     reason = "invalid_structured_handoff"
                 status = final["status"] if final else "error"
         elif status == "done":
-            final = encoded[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore") or None
+            text = encoded[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore")
+            decoded = None
+            if run.lenient_handoff and len(encoded) <= _MAX_FINAL_BYTES and "{" in text:
+                try:
+                    candidate, _, decode_err = codex_handoff.decode_structured_handoff(
+                        "", text, exit_code=0, timed_out=False, cancelled=False,
+                    )
+                    if candidate is not None and decode_err is None:
+                        decoded = candidate
+                except (ValueError, TypeError, RecursionError):
+                    decoded = None
+            if decoded is not None:
+                final = decoded
+                status = decoded["status"]
+            else:
+                final = text or None
         self._close_questions(group, run, "question_expired", respond=run.transport == "attached")
         turn_err = turn.get("error")
         turn_err_msg = ""
