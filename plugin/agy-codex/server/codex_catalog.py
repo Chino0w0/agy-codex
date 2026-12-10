@@ -18,7 +18,7 @@ import stat
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -382,6 +382,8 @@ def discover_models_and_config(
     include_excluded: bool = True,
 ) -> dict[str, Any]:
     """Discover models, providers, effective defaults, and workbench presets cleanly."""
+    from codex_catalog_sync import inspect_catalog_writability
+
     chome = get_codex_home(codex_home)
     ddir = get_plugin_data_dir(data_dir)
 
@@ -397,6 +399,10 @@ def discover_models_and_config(
 
     all_models, src_meta = _collect_all_models(chome, base_cfg, worker_cfg, wb_cfg)
     warnings.extend(src_meta["warnings"])
+    unres_cat, res_cat, catalog_writable, catalog_writable_reason = inspect_catalog_writability(
+        chome, base_cfg, worker_cfg, wb_cfg,
+    )
+    catalog_file = unres_cat or res_cat
 
     resolved = resolve_effective_run_config(
         chome, ddir, enforce_orchestrator_guard=False
@@ -443,6 +449,10 @@ def discover_models_and_config(
         ),
         "retention_hours": int((wb_cfg.get("mapping") or {}).get("retention_hours", 24)),
         "models": filtered,
+        "hidden_models": [
+            m for m in all_models if m.get("visibility") == "hide"
+            and (not prov_filter or m.get("provider") in (None, prov_filter))
+        ],
         "all_models_count": len(all_models),
         "catalog_empty": len(all_models) == 0,
         "default_model_blocked": bool(resolved.get("default_model_blocked", False)),
@@ -455,6 +465,9 @@ def discover_models_and_config(
         "max_concurrent_runs": (wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5),
         "catalog_mode": (wb_cfg.get("mapping") or {}).get("catalog_mode", "auto"),
         "catalog_path": src_meta["catalog_path"],
+        "catalog_filename": catalog_file.name if catalog_file is not None else None,
+        "catalog_writable": catalog_writable,
+        "catalog_writable_reason": catalog_writable_reason,
         "catalog_loaded": src_meta["catalog_loaded"],
         "models_cache_loaded": src_meta["models_cache_loaded"],
         "effective_defaults": effective_defaults,
@@ -1083,12 +1096,15 @@ def apply_catalog_sync(
     add: Any = (),
     unhide: Any = (),
     hide: Any = (),
+    update: Sequence[Mapping[str, Any]] = (),
+    remove_custom: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Facade wrapper for :func:`codex_catalog_sync.apply_catalog_sync`."""
     import codex_catalog_sync
 
     return codex_catalog_sync.apply_catalog_sync(
         codex_home, data_dir, target=target, provider=provider, add=add, unhide=unhide, hide=hide,
+        update=update, remove_custom=remove_custom,
     )
 
 

@@ -1,167 +1,455 @@
 // Workbench configuration, model settings, CLI installation, and private OAuth actions.
-import { CATALOG_SYNC_EFFORTS, catalogSyncApplyDisabled, catalogSyncCount, catalogSyncHasGateway,
-  catalogSyncProvider, catalogSyncSelection, isBuiltinPreset, visibleCatalogModels } from "../views/models";
-import type { CatalogSyncApplyInput, CatalogSyncApplyPayload, CatalogSyncEffortPreset, CatalogSyncGroup,
-  CatalogSyncPreviewInput, CatalogSyncPreviewPayload, CatalogSyncUiState } from "../types";
-import type { CatalogModel, CliInstallStatus, CommandPreviewPayload, DoctorReport, ModelProbeState, PrivateOAuthState, ServerToolName, WorkbenchConfig, WorkbenchPayload } from "../types";
+import {
+  activeCatalogModels,
+  buildUnifiedManagerModels,
+  CATALOG_SYNC_EFFORTS,
+  catalogSyncHasGateway,
+  catalogSyncProvider,
+  isBuiltinPreset,
+  managerCanToggle,
+  managerCatalogTarget,
+  managerCatalogWritable,
+  managerPrefix,
+} from "../views/models";
+import type {
+  CatalogModel,
+  CatalogSyncAddInput,
+  CatalogSyncApplyInput,
+  CatalogSyncApplyPayload,
+  CatalogSyncEffortPreset,
+  CatalogSyncPreviewInput,
+  CatalogSyncPreviewPayload,
+  CatalogSyncUpdateInput,
+  CliInstallStatus,
+  CommandPreviewPayload,
+  DoctorReport,
+  ModelManagerFilter,
+  ModelManagerParams,
+  ModelManagerUiState,
+  ModelProbeState,
+  PrivateOAuthState,
+  ServerToolName,
+  UnifiedModelRow,
+  WorkbenchConfig,
+  WorkbenchPayload,
+} from "../types";
 
 export interface SettingsContext { [key: string]: any; }
 
 type ConfigFlags = Pick<WorkbenchConfig, "enabled" | "intercept_native_subagents" | "exclude_orchestrator_models">;
 
-export function createCatalogSyncState(preview: CatalogSyncPreviewPayload | null = null): CatalogSyncUiState {
+export function validManagerContextWindow(raw: string | number): number | null {
+  const text = typeof raw === "number" ? String(raw) : raw.trim();
+  if (!/^\d+$/.test(text)) return null;
+  const parsed = Number.parseInt(text, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 1024 && parsed <= 10000000 ? parsed : null;
+}
+
+export function createModelManagerState(): ModelManagerUiState {
   return {
-    loading: false, applying: false, error: null, preview,
-    target: preview?.catalog_writable ? "codex_catalog" : "workbench_only",
-    selectedAdded: new Set(preview?.added.map((item) => item.slug)),
-    selectedUnhidden: new Set(preview?.unhidden.map((item) => item.slug)),
-    selectedHide: new Set(preview?.missing_upstream.filter((item) => !item.is_active_default).map((item) => item.slug)),
-    addedEdits: new Map(preview?.added.map((item) => [item.slug, {
-      context_window: item.context_window, effortPreset: "remote",
-      default_reasoning_level: item.default_reasoning_level,
-      supported_reasoning_levels: [...item.supported_reasoning_levels],
-    }])),
+    open: false,
+    provider: "",
+    loading: false,
+    error: null,
+    preview: null,
+    target: null,
+    filter: "all",
+    query: "",
+    pendingSlugs: new Set(),
+    pendingEnabled: new Map(),
+    editing: new Map(),
+    manual: { slug: "", contextWindow: "200000", effort: "standard" },
   };
 }
 
-export function setCatalogSyncEffort(state: CatalogSyncUiState, slug: string, preset: CatalogSyncEffortPreset): void {
-  const edit = state.addedEdits.get(slug);
-  const item = state.preview?.added.find((row) => row.slug === slug);
-  if (!edit || !item) return;
-  edit.effortPreset = preset;
-  edit.default_reasoning_level = preset === "remote" ? item.default_reasoning_level : "medium";
-  edit.supported_reasoning_levels = [...(preset === "remote" ? item.supported_reasoning_levels : CATALOG_SYNC_EFFORTS[preset].levels)];
-}
-
-export function setCatalogSyncTarget(state: CatalogSyncUiState, target: string): void {
-  if (target === "workbench_only" || (target === "codex_catalog" && state.preview?.catalog_writable)) state.target = target;
-}
-
-export function setCatalogSyncGroup(state: CatalogSyncUiState, group: CatalogSyncGroup, selectAll: boolean): void {
-  const selection = catalogSyncSelection(state, group);
-  selection.clear();
-  if (!selectAll || !state.preview) return;
-  const { added, unhidden, missing_upstream } = state.preview;
-  (group === "added" ? added : group === "unhidden" ? unhidden : missing_upstream)
-    .forEach((item) => selection.add(item.slug));
+function buildAddInputFromRow(row: UnifiedModelRow, overrides?: { contextWindow?: number; effortPreset?: CatalogSyncEffortPreset }): CatalogSyncAddInput {
+  const preset = overrides?.effortPreset;
+  const supported = preset
+    ? [...CATALOG_SYNC_EFFORTS[preset].levels]
+    : row.supported_reasoning_levels.length
+      ? [...row.supported_reasoning_levels]
+      : [...CATALOG_SYNC_EFFORTS.standard.levels];
+  const defLevel = preset ? "medium" : (row.default_reasoning_level || (supported.includes("medium") ? "medium" : supported[0]));
+  return {
+    slug: row.slug,
+    display_name: row.display_name || row.slug,
+    context_window: overrides?.contextWindow ?? row.context_window ?? 200000,
+    default_reasoning_level: defLevel,
+    supported_reasoning_levels: supported,
+  };
 }
 
 export function createSettingsController(ctx: SettingsContext) {
-  let catalogSync = createCatalogSyncState();
-  let catalogSyncRequestedProvider: string | null = null;
+  const modelManager = createModelManagerState();
+  let managerWriteQueue: Promise<void> = Promise.resolve();
+  let managerSyncSeq = 0;
+  let managerOpSeq = 0;
+  const slugOpTokens = new Map<string, number>();
 
-  function getCatalogSync(): CatalogSyncUiState {
-    return catalogSync;
+  function getModelManager(): ModelManagerUiState {
+    return modelManager;
   }
 
-  function cancelCatalogSync(): void {
-    if (catalogSync.applying) return;
-    catalogSync = createCatalogSyncState();
-    catalogSyncRequestedProvider = null;
+  function applyWorkbenchSnapshot(workbench: WorkbenchPayload): void {
+    const keepDraft = isWorkbenchDirty();
+    const saved = cloneConfig(workbench.workbench_config);
+    ctx.workbenchData = workbench;
+    if (keepDraft && ctx.workbenchDraft) {
+      ctx.workbenchDraft.custom_models = saved.custom_models;
+      ctx.workbenchDraft.excluded_models = saved.excluded_models;
+    } else {
+      ctx.workbenchDraft = saved;
+    }
+    ctx.maxConcurrentRuns = workbench.max_concurrent_runs || ctx.maxConcurrentRuns;
+    if (typeof workbench.retention_hours === "number") ctx.retentionHours = workbench.retention_hours;
+    applyConfigFlags(workbench);
+  }
+
+  function currentManagerRows(): UnifiedModelRow[] {
+    if (!ctx.workbenchData || !ctx.workbenchDraft) return [];
+    return buildUnifiedManagerModels(ctx.workbenchData, ctx.workbenchDraft, modelManager, ctx.excludeOrchestratorModels);
+  }
+
+  function openModelManager(initialFilter?: ModelManagerFilter): void {
+    if (!ctx.workbenchData) return;
+    if (ctx.activeTab === "models") syncDraftFromDom();
+    modelManager.open = true;
+    if (initialFilter) modelManager.filter = initialFilter;
+    const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
+    if (modelManager.provider !== provider) {
+      modelManager.provider = provider;
+      modelManager.preview = null;
+      modelManager.error = null;
+    }
+    ctx.render();
+    if (catalogSyncHasGateway(ctx.workbenchData, provider) && !modelManager.preview && !modelManager.loading) {
+      void syncProviderModels();
+    }
+  }
+
+  function closeModelManager(): void {
+    if (!modelManager.open) return;
+    modelManager.open = false;
     ctx.render();
   }
 
-  function cancelStaleCatalogSync(provider: string): boolean {
-    if (catalogSyncRequestedProvider && provider !== catalogSyncRequestedProvider && !catalogSync.applying) {
-      cancelCatalogSync();
-      return true;
+  function toggleModelManager(): void {
+    if (modelManager.open) closeModelManager();
+    else openModelManager();
+  }
+
+  function syncModelManagerProvider(provider: string): void {
+    if (!ctx.workbenchData) return;
+    if (modelManager.provider === provider) return;
+    modelManager.provider = provider;
+    modelManager.preview = null;
+    modelManager.error = null;
+    modelManager.loading = false;
+    managerSyncSeq++;
+    if (modelManager.open) {
+      if (catalogSyncHasGateway(ctx.workbenchData, provider)) {
+        void syncProviderModels();
+      } else {
+        ctx.render();
+      }
     }
-    return false;
+  }
+
+  function setModelManagerTarget(target: string): void {
+    if (!ctx.workbenchData) return;
+    if (target === "workbench_only") {
+      modelManager.target = "workbench_only";
+      ctx.render();
+    } else if (target === "codex_catalog" && managerCatalogWritable(ctx.workbenchData, modelManager)) {
+      modelManager.target = "codex_catalog";
+      ctx.render();
+    }
+  }
+
+  function setModelManagerFilter(filter: ModelManagerFilter): void {
+    modelManager.filter = filter;
+    ctx.render();
+  }
+
+  function setModelManagerQuery(query: string): void {
+    modelManager.query = query;
+  }
+
+  function toggleManagerRowEdit(slug: string): void {
+    if (modelManager.editing.has(slug)) {
+      modelManager.editing.delete(slug);
+    } else {
+      const row = currentManagerRows().find((item) => item.slug === slug);
+      if (!row || row.locked) return;
+      modelManager.editing.set(slug, {
+        contextWindow: String(row.context_window ?? 200000),
+        effort: "keep",
+      });
+    }
+    ctx.render();
+  }
+
+  function setManagerRowDraft(slug: string, patch: Partial<ModelManagerParams>): void {
+    const existing = modelManager.editing.get(slug);
+    if (existing) Object.assign(existing, patch);
+  }
+
+  function setManagerManualDraft(patch: Partial<ModelManagerUiState["manual"]>): void {
+    Object.assign(modelManager.manual, patch);
   }
 
   async function syncProviderModels(): Promise<void> {
-    if (!canUseSettings() || ctx.configWritePending || catalogSync.loading || catalogSync.applying || !ctx.workbenchData) return;
+    if (!canUseSettings() || !ctx.workbenchData) return;
     syncDraftFromDom();
     const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
     if (!catalogSyncHasGateway(ctx.workbenchData, provider)) return;
-    catalogSyncRequestedProvider = provider;
-    const pending = catalogSync = createCatalogSyncState();
-    pending.loading = true;
+    const seq = ++managerSyncSeq;
+    modelManager.provider = provider;
+    modelManager.loading = true;
+    modelManager.error = null;
     ctx.render();
     try {
       const params: CatalogSyncPreviewInput = { provider };
       const res = await ctx.callTool("sync_provider_models", params);
-      if (catalogSync !== pending || !ctx.resourcesActive) return;
+      if (seq !== managerSyncSeq || !ctx.resourcesActive) return;
       const preview = res?.structuredContent as CatalogSyncPreviewPayload | undefined;
-      if (res?.isError || !preview?.ok) throw new Error(preview?.error || ctx.extractToolErrorMessage(res, "未收到网关模型差异"));
-      if (!preview.added.length && !preview.unhidden.length && !preview.missing_upstream.length) {
-        catalogSyncRequestedProvider = null;
-        ctx.showToast(`当前目录与网关可见模型已完全同步（共 ${preview.unchanged_count} 个）`);
-      } else {
-        catalogSync = createCatalogSyncState(preview);
+      if (res?.isError || !preview?.ok) {
+        throw new Error(preview?.error || ctx.extractToolErrorMessage(res, "未收到网关模型列表"));
       }
+      modelManager.preview = preview;
+      modelManager.error = null;
     } catch (err) {
-      if (catalogSync !== pending || !ctx.resourcesActive) return;
-      pending.error = ctx.errorText(err);
-      ctx.showToast(`同步网关模型失败：${pending.error}`);
+      if (seq !== managerSyncSeq || !ctx.resourcesActive) return;
+      modelManager.error = ctx.errorText(err);
+      ctx.showToast(`拉取网关模型失败：${modelManager.error}`);
     } finally {
-      pending.loading = false;
-      if (canUseSettings()) ctx.render();
+      if (seq === managerSyncSeq) {
+        modelManager.loading = false;
+        if (canUseSettings()) ctx.render();
+      }
     }
   }
 
-  async function applyCatalogSync(): Promise<void> {
-    const state = catalogSync;
-    const preview = state.preview;
-    if (!canUseSettings() || !preview || !ctx.workbenchData || catalogSyncApplyDisabled(state, ctx.configWritePending)) return;
-    if (!beginConfigWrite()) return;
-    state.applying = true;
-    state.error = null;
-    let refreshAfterWrite = false;
-    try {
-      if (catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft) !== catalogSyncRequestedProvider) {
-        state.preview = null;
-        throw new Error("当前 Provider 已更改，请重新预览");
+  function enqueueManagerWrite(
+    slugs: string[],
+    optimisticEnabled: Map<string, boolean>,
+    action: () => Promise<{ payload: CatalogSyncApplyPayload; toast: string }>,
+    onSuccess?: () => void,
+  ): Promise<void> {
+    const token = ++managerOpSeq;
+    for (const slug of slugs) {
+      modelManager.pendingSlugs.add(slug);
+      slugOpTokens.set(slug, token);
+      if (optimisticEnabled.has(slug)) {
+        modelManager.pendingEnabled.set(slug, optimisticEnabled.get(slug)!);
       }
-      ctx.render();
-      const params: CatalogSyncApplyInput = {
-        target: state.target,
-        provider: preview.provider,
-        add: preview.added.filter((item) => state.selectedAdded.has(item.slug)).map(({ slug, display_name }) => {
-          const { context_window, default_reasoning_level, supported_reasoning_levels } = state.addedEdits.get(slug)!;
-          return { slug, display_name, context_window, default_reasoning_level, supported_reasoning_levels };
-        }),
-        unhide: [...state.selectedUnhidden],
-        hide: [...state.selectedHide],
-      };
-      const res = await ctx.callTool("apply_catalog_sync", params);
+    }
+    if (canUseSettings()) ctx.render();
+
+    const job = managerWriteQueue.then(async () => {
       if (!ctx.resourcesActive) return;
-      const data = res?.structuredContent as CatalogSyncApplyPayload | undefined;
-      if (res?.isError || !data?.ok) throw new Error(data?.error || ctx.extractToolErrorMessage(res, "服务端未确认模型同步"));
-      if (data.workbench) {
-        const keepDraft = isWorkbenchDirty();
-        const saved = cloneConfig(data.workbench.workbench_config);
-        ctx.workbenchData = data.workbench;
-        if (keepDraft && ctx.workbenchDraft) {
-          ctx.workbenchDraft.custom_models = saved.custom_models;
-          ctx.workbenchDraft.excluded_models = saved.excluded_models;
+      ctx.configMutationSeq++;
+      let refreshAfter = false;
+      try {
+        const { payload, toast } = await action();
+        if (!ctx.resourcesActive) return;
+        if (payload.workbench) {
+          applyWorkbenchSnapshot(payload.workbench);
         } else {
-          ctx.workbenchDraft = saved;
+          refreshAfter = true;
         }
-        ctx.maxConcurrentRuns = data.workbench.max_concurrent_runs || ctx.maxConcurrentRuns;
-        if (typeof data.workbench.retention_hours === "number") ctx.retentionHours = data.workbench.retention_hours;
-        applyConfigFlags(data.workbench);
-      } else {
-        refreshAfterWrite = true;
+        onSuccess?.();
+        ctx.showToast(toast);
+      } catch (err) {
+        if (ctx.resourcesActive) ctx.showToast(`操作失败：${ctx.errorText(err)}`);
+      } finally {
+        ctx.configMutationSeq++;
+        for (const slug of slugs) {
+          if (slugOpTokens.get(slug) === token) {
+            slugOpTokens.delete(slug);
+            modelManager.pendingSlugs.delete(slug);
+            modelManager.pendingEnabled.delete(slug);
+          }
+        }
+        if (canUseSettings()) ctx.render();
+        if (refreshAfter) void refreshWorkbenchConfig(true);
       }
-      catalogSync = createCatalogSyncState();
-      catalogSyncRequestedProvider = null;
-      ctx.showToast(`已同步：新增 ${data.added_count}、恢复 ${data.unhidden_count}、隐藏 ${data.hidden_count}${data.backup_path ? "（已自动备份）" : ""}`);
-    } catch (err) {
-      state.error = ctx.errorText(err);
-      ctx.showToast(`应用同步失败：${state.error}`);
-    } finally {
-      state.applying = false;
-      endConfigWrite();
-      if (refreshAfterWrite) void refreshWorkbenchConfig(true);
-    }
+    });
+    managerWriteQueue = job.catch(() => {});
+    return job;
   }
 
-  function updateCatalogSyncApplyButton(form: ParentNode): void {
-    const button = form.querySelector<HTMLButtonElement>("#apply-catalog-sync-btn");
-    if (!button || catalogSync.applying) return;
-    button.disabled = catalogSyncApplyDisabled(catalogSync, ctx.configWritePending);
-    button.textContent = `应用同步（共 ${catalogSyncCount(catalogSync)} 项）`;
+  function runApplySync(params: CatalogSyncApplyInput): Promise<CatalogSyncApplyPayload> {
+    return ctx.callTool("apply_catalog_sync", params).then((res: any) => {
+      const data = res?.structuredContent as CatalogSyncApplyPayload | undefined;
+      if (res?.isError || !data?.ok) {
+        throw new Error(data?.error || ctx.extractToolErrorMessage(res, "服务端未确认模型更改"));
+      }
+      return data;
+    });
+  }
+
+  function toggleModelEnabled(slug: string, enabled: boolean): Promise<void> {
+    if (!ctx.workbenchData || !ctx.workbenchDraft) return Promise.resolve();
+    const row = currentManagerRows().find((item) => item.slug === slug);
+    if (!row || row.locked || modelManager.pendingSlugs.has(slug)) return Promise.resolve();
+    if (!enabled && row.isDefault) {
+      ctx.showToast("请先将其他模型设为默认后再隐藏");
+      return Promise.resolve();
+    }
+    if (row.enabled === enabled) return Promise.resolve();
+
+    const target = managerCatalogTarget(ctx.workbenchData, modelManager);
+    const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
+    const params: CatalogSyncApplyInput = { target, provider, add: [], unhide: [], hide: [] };
+    let toast = "";
+    if (enabled) {
+      if (row.inCatalog || row.origin === "excluded") {
+        params.unhide = [slug];
+      } else {
+        params.add = [buildAddInputFromRow(row)];
+      }
+      toast = `已启用 ${slug}`;
+    } else if (row.source === "custom") {
+      params.remove_custom = [slug];
+      toast = `已移除 ${slug}`;
+    } else {
+      params.hide = [slug];
+      toast = `已隐藏 ${slug}`;
+    }
+
+    return enqueueManagerWrite([slug], new Map([[slug, enabled]]), async () => {
+      const payload = await runApplySync(params);
+      return { payload, toast };
+    });
+  }
+
+  function toggleManagerGroup(prefix: string, enabled: boolean): Promise<void> {
+    if (!ctx.workbenchData || !ctx.workbenchDraft) return Promise.resolve();
+    const groupRows = currentManagerRows().filter((row) => managerPrefix(row.slug) === prefix);
+    const candidates = groupRows.filter((row) => managerCanToggle(row, modelManager, enabled));
+    if (!candidates.length) return Promise.resolve();
+
+    const target = managerCatalogTarget(ctx.workbenchData, modelManager);
+    const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
+    const add: CatalogSyncAddInput[] = [];
+    const unhide: string[] = [];
+    const hide: string[] = [];
+    const removeCustom: string[] = [];
+    const optimistic = new Map<string, boolean>();
+
+    for (const row of candidates) {
+      optimistic.set(row.slug, enabled);
+      if (enabled) {
+        if (row.inCatalog || row.origin === "excluded") unhide.push(row.slug);
+        else add.push(buildAddInputFromRow(row));
+      } else if (row.source === "custom") {
+        removeCustom.push(row.slug);
+      } else {
+        hide.push(row.slug);
+      }
+    }
+
+    const keptDefault = !enabled && groupRows.some((row) => row.enabled && row.isDefault);
+    const params: CatalogSyncApplyInput = { target, provider, add, unhide, hide };
+    if (removeCustom.length) params.remove_custom = removeCustom;
+    const toast = enabled
+      ? `已启用 ${prefix} 组 ${candidates.length} 个模型`
+      : `已隐藏 ${prefix} 组 ${candidates.length} 个模型${keptDefault ? "（已保留默认模型）" : ""}`;
+
+    return enqueueManagerWrite(candidates.map((row) => row.slug), optimistic, async () => {
+      const payload = await runApplySync(params);
+      return { payload, toast };
+    });
+  }
+
+  function saveManagerRowParams(slug: string): Promise<void> {
+    if (!ctx.workbenchData || !ctx.workbenchDraft) return Promise.resolve();
+    const draft = modelManager.editing.get(slug);
+    const row = currentManagerRows().find((item) => item.slug === slug);
+    if (!draft || !row || row.locked || modelManager.pendingSlugs.has(slug)) return Promise.resolve();
+
+    const cw = validManagerContextWindow(draft.contextWindow);
+    if (cw === null) {
+      ctx.showToast("上下文窗口必须是 1024 到 10000000 之间的整数");
+      return Promise.resolve();
+    }
+    const effortPreset: CatalogSyncEffortPreset | undefined =
+      draft.effort === "standard" || draft.effort === "extended" || draft.effort === "full"
+        ? draft.effort
+        : undefined;
+    const target = managerCatalogTarget(ctx.workbenchData, modelManager);
+    const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
+
+    const optimistic = new Map<string, boolean>();
+    const params: CatalogSyncApplyInput = { target, provider, add: [], unhide: [], hide: [] };
+    if (row.isNewRemote) {
+      params.add = [buildAddInputFromRow(row, { contextWindow: cw, effortPreset })];
+      optimistic.set(slug, true);
+    } else {
+      const updateItem: CatalogSyncUpdateInput = { slug, context_window: cw };
+      if (effortPreset) {
+        updateItem.default_reasoning_level = "medium";
+        updateItem.supported_reasoning_levels = [...CATALOG_SYNC_EFFORTS[effortPreset].levels];
+      }
+      params.update = [updateItem];
+    }
+
+    return enqueueManagerWrite(
+      [slug],
+      optimistic,
+      async () => {
+        const payload = await runApplySync(params);
+        return { payload, toast: row.isNewRemote ? `已启用并保存 ${slug} 参数` : `已保存 ${slug} 参数` };
+      },
+      () => {
+        modelManager.editing.delete(slug);
+      },
+    );
+  }
+
+  function addManualModel(): Promise<void> {
+    if (!ctx.workbenchData || !ctx.workbenchDraft) return Promise.resolve();
+    const slug = modelManager.manual.slug.trim();
+    if (!slug || slug.length > 160 || /[\s\x00-\x1f\x7f]/.test(slug)) {
+      ctx.showToast("请输入有效的模型 slug（不含空格）");
+      return Promise.resolve();
+    }
+    const cw = validManagerContextWindow(modelManager.manual.contextWindow);
+    if (cw === null) {
+      ctx.showToast("上下文窗口必须是 1024 到 10000000 之间的整数");
+      return Promise.resolve();
+    }
+    if (modelManager.pendingSlugs.has(slug)) return Promise.resolve();
+
+    const target = managerCatalogTarget(ctx.workbenchData, modelManager);
+    const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
+    const effortPreset = modelManager.manual.effort;
+    const params: CatalogSyncApplyInput = {
+      target,
+      provider,
+      add: [{
+        slug,
+        display_name: slug,
+        context_window: cw,
+        default_reasoning_level: "medium",
+        supported_reasoning_levels: [...CATALOG_SYNC_EFFORTS[effortPreset].levels],
+      }],
+      unhide: [],
+      hide: [],
+    };
+
+    return enqueueManagerWrite(
+      [slug],
+      new Map([[slug, true]]),
+      async () => {
+        const payload = await runApplySync(params);
+        return { payload, toast: `已添加并启用 ${slug}` };
+      },
+      () => {
+        modelManager.manual.slug = "";
+      },
+    );
   }
 
   function cloneConfig(cfg: WorkbenchConfig): WorkbenchConfig {
@@ -454,8 +742,12 @@ export function createSettingsController(ctx: SettingsContext) {
       return;
     }
     if (!canUseSettings() || ctx.probingModel || ctx.configWritePending || !ctx.workbenchData || !ctx.workbenchDraft) return;
-    const queue = visibleCatalogModels(ctx.workbenchData.models, ctx.modelSearchQuery).filter((model) =>
-      !ctx.workbenchDraft!.excluded_models.includes(model.slug) && !(ctx.excludeOrchestratorModels && model.orchestrator_excluded));
+    const queue = activeCatalogModels(
+      ctx.workbenchData.models,
+      ctx.workbenchDraft.excluded_models,
+      ctx.excludeOrchestratorModels,
+      ctx.modelSearchQuery,
+    );
     if (!queue.length) return;
     const batch = new AbortController();
     ctx.batchProbeAbort = batch;
@@ -650,5 +942,47 @@ export function createSettingsController(ctx: SettingsContext) {
       }
     }
   }
-  return { getCatalogSync, syncProviderModels, applyCatalogSync, cancelCatalogSync, cancelStaleCatalogSync, updateCatalogSyncApplyButton, acceptCliInstall, applyConfigFlags, beginConfigWrite, canUseSettings, cloneConfig, comparableWorkbenchConfig, currentConfigFlags, endConfigWrite, handlePrivateOAuthAction, installCli, isWorkbenchDirty, loadWorkbenchConfig, pollCliInstall, previewWorkbenchCommand, probeModel, refreshWorkbenchConfig, runDoctorCheck, saveWorkbenchConfig, scheduleCliInstallPolling, stopCliInstallPolling, suspendSettingsWork, syncDraftFromDom, toggleBatchProbe, toggleConfigFlag, updateDirtySaveBar };
+  return {
+    getModelManager,
+    openModelManager,
+    closeModelManager,
+    toggleModelManager,
+    syncModelManagerProvider,
+    setModelManagerTarget,
+    setModelManagerFilter,
+    setModelManagerQuery,
+    toggleManagerRowEdit,
+    setManagerRowDraft,
+    setManagerManualDraft,
+    syncProviderModels,
+    toggleModelEnabled,
+    toggleManagerGroup,
+    saveManagerRowParams,
+    addManualModel,
+    acceptCliInstall,
+    applyConfigFlags,
+    beginConfigWrite,
+    canUseSettings,
+    cloneConfig,
+    comparableWorkbenchConfig,
+    currentConfigFlags,
+    endConfigWrite,
+    handlePrivateOAuthAction,
+    installCli,
+    isWorkbenchDirty,
+    loadWorkbenchConfig,
+    pollCliInstall,
+    previewWorkbenchCommand,
+    probeModel,
+    refreshWorkbenchConfig,
+    runDoctorCheck,
+    saveWorkbenchConfig,
+    scheduleCliInstallPolling,
+    stopCliInstallPolling,
+    suspendSettingsWork,
+    syncDraftFromDom,
+    toggleBatchProbe,
+    toggleConfigFlag,
+    updateDirtySaveBar,
+  };
 }

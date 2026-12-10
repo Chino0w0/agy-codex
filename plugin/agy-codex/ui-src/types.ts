@@ -683,6 +683,10 @@ export interface WorkbenchPayload extends RuntimeVersion, PrivatePersistence {
   default_cwd?: string;
   plugin_version?: string;
   models: CatalogModel[];
+  hidden_models?: CatalogModel[];
+  catalog_writable?: boolean;
+  catalog_writable_reason?: string | null;
+  catalog_filename?: string | null;
   all_models_count: number;
   visible_models_count: number;
   hidden_models_count: number;
@@ -710,8 +714,7 @@ export interface WorkbenchPayload extends RuntimeVersion, PrivatePersistence {
 }
 
 export type CatalogSyncTarget = "codex_catalog" | "workbench_only";
-export type CatalogSyncGroup = "added" | "unhidden" | "missing";
-export type CatalogSyncEffortPreset = "standard" | "extended" | "full" | "remote";
+export type CatalogSyncEffortPreset = "standard" | "extended" | "full";
 
 export interface CatalogSyncAddInput {
   slug: string;
@@ -757,6 +760,7 @@ export interface CatalogSyncPreviewPayload {
   catalog_writable: boolean;
   catalog_writable_reason?: string | null;
   remote_count: number;
+  remote_models?: CatalogSyncAddedItem[];
   unchanged_count: number;
   added: CatalogSyncAddedItem[];
   unhidden: CatalogSyncUnhiddenItem[];
@@ -765,12 +769,22 @@ export interface CatalogSyncPreviewPayload {
   error?: string | null;
 }
 
+export interface CatalogSyncUpdateInput {
+  slug: string;
+  display_name?: string;
+  context_window?: number;
+  default_reasoning_level?: string;
+  supported_reasoning_levels?: string[];
+}
+
 export interface CatalogSyncApplyInput {
   target: CatalogSyncTarget;
   provider?: string;
   add: CatalogSyncAddInput[];
   unhide: string[];
   hide: string[];
+  update?: CatalogSyncUpdateInput[];
+  remove_custom?: string[];
 }
 
 export interface CatalogSyncApplyPayload {
@@ -782,27 +796,44 @@ export interface CatalogSyncApplyPayload {
   added_count: number;
   unhidden_count: number;
   hidden_count: number;
+  updated_count?: number;
+  removed_custom_count?: number;
   workbench?: WorkbenchPayload;
   error?: string | null;
 }
 
-export interface CatalogSyncAddedEdit {
-  context_window: number;
-  effortPreset: CatalogSyncEffortPreset;
-  default_reasoning_level: string;
-  supported_reasoning_levels: string[];
+export type ModelManagerFilter = "all" | "on" | "off" | `prefix:${string}`;
+
+export interface UnifiedModelRow extends CatalogModel {
+  enabled: boolean;
+  locked: boolean;
+  isDefault: boolean;
+  inCatalog: boolean;
+  inRemote: boolean;
+  isNewRemote: boolean;
+  missingUpstream: boolean;
+  origin: "local" | "excluded" | "hidden" | "remote";
+  owned_by?: string | null;
 }
 
-export interface CatalogSyncUiState {
+export interface ModelManagerParams {
+  contextWindow: string;
+  effort: string;
+}
+
+export interface ModelManagerUiState {
+  open: boolean;
+  provider: string;
   loading: boolean;
-  applying: boolean;
   error: string | null;
   preview: CatalogSyncPreviewPayload | null;
-  target: CatalogSyncTarget;
-  selectedAdded: Set<string>;
-  selectedUnhidden: Set<string>;
-  selectedHide: Set<string>;
-  addedEdits: Map<string, CatalogSyncAddedEdit>;
+  target: CatalogSyncTarget | null;
+  filter: ModelManagerFilter;
+  query: string;
+  pendingSlugs: Set<string>;
+  pendingEnabled: Map<string, boolean>;
+  editing: Map<string, ModelManagerParams>;
+  manual: { slug: string; contextWindow: string; effort: CatalogSyncEffortPreset };
 }
 
 export interface CommandPreviewPayload {

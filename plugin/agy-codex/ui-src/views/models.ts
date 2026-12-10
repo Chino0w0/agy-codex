@@ -1,4 +1,4 @@
-import type { CatalogSyncEffortPreset, CatalogSyncGroup, CatalogSyncUiState } from "../types";
+import type { CatalogSyncEffortPreset, CatalogSyncTarget, ModelManagerFilter, ModelManagerUiState, UnifiedModelRow } from "../types";
 import type { CatalogModel, CliInstallStatus, DoctorReport, CommandPreviewPayload, UpdateCheckPayload, UpdateStatusPayload, WorkbenchConfig, WorkbenchPayload } from "../types";
 import { escapeHtml, formatNumber, formatTimestamp, renderCodexToggleButton, renderHelpTip } from "../utils";
 
@@ -130,8 +130,7 @@ function renderCliCard(doctor: DoctorReport | undefined, install: CliInstallStat
 
 export interface ModelsViewState {
   data: WorkbenchPayload | null;
-  catalogSync?: CatalogSyncUiState;
-  configWritePending?: boolean;
+  modelManager?: ModelManagerUiState;
   draft: WorkbenchConfig | null;
   preview: CommandPreviewPayload | null;
   previewLoading: boolean;
@@ -166,9 +165,20 @@ function selectOptions(current: string | null | undefined, inherit: string, choi
     (current && !choices.some(({ value }) => current === value) ? option(current, `${current}（当前配置）`) : "");
 }
 
-export function visibleCatalogModels(models: CatalogModel[], query: string): CatalogModel[] {
+function orchestratorLocked(model: Pick<CatalogModel, "slug" | "display_name" | "orchestrator_excluded">, guard: boolean): boolean {
+  return guard && Boolean(model.orchestrator_excluded || /orchestrator/i.test(`${model.slug} ${model.display_name}`));
+}
+
+export function activeCatalogModels(models: CatalogModel[], excludedModels: string[], excludeOrchestratorModels: boolean, query: string): CatalogModel[] {
+  const excluded = new Set(excludedModels);
   const q = query.trim().toLowerCase();
-  return q ? models.filter((model) => [model.slug, model.display_name, model.provider].some((field) => field?.toLowerCase().includes(q))) : models;
+  return models.filter((model) => model.visibility !== "hide" && !excluded.has(model.slug) &&
+    !orchestratorLocked(model, excludeOrchestratorModels) &&
+    (!q || [model.slug, model.display_name, model.provider].some((field) => field?.toLowerCase().includes(q))));
+}
+
+function defaultModel(data: WorkbenchPayload, draft: WorkbenchConfig, slug: string): boolean {
+  return slug === data.effective_defaults?.model || slug === data.workbench_config.defaults.model || slug === draft.defaults.model;
 }
 
 function probeBadge(model: CatalogModel): string {
@@ -234,111 +244,183 @@ export const CATALOG_SYNC_EFFORTS = {
   full: { label: "完整 (含 none / max)", levels: ["none", "low", "medium", "high", "xhigh", "max"] },
 };
 
-const syncEffortPresets = Object.keys(CATALOG_SYNC_EFFORTS) as Array<Exclude<CatalogSyncEffortPreset, "remote">>;
+const syncEffortPresets = Object.keys(CATALOG_SYNC_EFFORTS) as CatalogSyncEffortPreset[];
 export const NO_SYNC_GATEWAY = "当前 Provider 未配置自定义网关地址";
+export const DEFAULT_MODEL_HIDE_HINT = "请先将其他模型设为默认后再隐藏";
 
 export function catalogSyncProvider(data: WorkbenchPayload, draft: WorkbenchConfig | null): string {
-  return draft?.defaults.provider || String(data.effective_defaults?.provider || "") || "openai";
+  return draft?.defaults.provider || String(data.effective_defaults?.provider || "openai");
 }
 
 export function catalogSyncHasGateway(data: WorkbenchPayload, provider: string): boolean {
-  return Boolean(data.providers.find((item) => item.id === provider)?.base_url?.trim());
+  return Boolean(data.providers.find((entry) => entry.id === provider)?.base_url?.trim());
 }
 
-export function catalogSyncSelection(state: CatalogSyncUiState, group: CatalogSyncGroup): Set<string> {
-  return group === "added" ? state.selectedAdded : group === "unhidden" ? state.selectedUnhidden : state.selectedHide;
-}
-
-export function catalogSyncCount(state: CatalogSyncUiState): number {
-  return state.selectedAdded.size + state.selectedUnhidden.size + state.selectedHide.size;
-}
-
-export function validCatalogSyncContext(value: number): boolean {
-  return Number.isInteger(value) && value >= 1024 && value <= 10000000;
-}
-
-export function catalogSyncApplyDisabled(state: CatalogSyncUiState, writePending = false): boolean {
-  return !state.preview || state.loading || state.applying || writePending || catalogSyncCount(state) === 0 ||
-    Array.from(state.selectedAdded).some((slug) => !validCatalogSyncContext(state.addedEdits.get(slug)?.context_window ?? NaN));
-}
-
-function redactedSyncEndpoint(endpoint?: string | null): string {
+export function redactedSyncEndpoint(endpoint?: string | null): string {
   if (!endpoint) return "";
   try {
     const url = new URL(endpoint);
-    // Omit credentials, query, fragment and custom path segments, which can carry gateway tokens.
-    const suffix = url.pathname.endsWith("/v1/models") ? "/v1/models" : url.pathname.endsWith("/models") ? "/models" : "";
-    return /^(https?):$/.test(url.protocol) ? `${url.origin}${suffix}` : "";
-  } catch {
-    return "";
-  }
+    if (url.protocol !== "https:" && url.protocol !== "http:") return "";
+    const path = url.pathname.replace(/\/+$/, "");
+    return url.origin + (/\/v1\/models$/i.test(path) ? "/v1/models" : /\/models$/i.test(path) ? "/models" : "");
+  } catch { return ""; }
 }
 
-export function renderCatalogSyncPanel(state?: CatalogSyncUiState, writePending = false): string {
-  if (!state || (!state.preview && !state.error)) return "";
-  const { preview } = state;
-  const busy = state.applying || state.loading;
-  const disabled = busy ? " disabled" : "";
-  const check = (group: CatalogSyncGroup, slug: string, detail = "") => `<label class="catalog-sync-choice">
-    <input type="checkbox" data-sync-check="${group}" data-sync-slug="${escapeHtml(slug)}"${catalogSyncSelection(state, group).has(slug) ? " checked" : ""}${disabled}>
-    <span><code>${escapeHtml(slug)}</code>${detail}</span>
-  </label>`;
-  const group = (key: CatalogSyncGroup, legend: string, rows: string[]) => `<fieldset class="catalog-sync-group">
-    <legend>${legend}</legend>
-    <div class="catalog-sync-actions">
-      <button type="button" class="btn btn-ghost btn-sm" data-sync-group-toggle="${key}" data-sync-select="all"${rows.length ? disabled : " disabled"}>全选</button>
-      <button type="button" class="btn btn-ghost btn-sm" data-sync-group-toggle="${key}" data-sync-select="none"${rows.length ? disabled : " disabled"}>全不选</button>
+export function managerCatalogWritable(data: WorkbenchPayload, state?: ModelManagerUiState): boolean {
+  return data.catalog_writable ?? state?.preview?.catalog_writable ?? false;
+}
+
+export function managerCatalogTarget(data: WorkbenchPayload, state: ModelManagerUiState): CatalogSyncTarget {
+  return managerCatalogWritable(data, state) && state.target !== "workbench_only" ? "codex_catalog" : "workbench_only";
+}
+
+export function managerPrefix(slug: string): string {
+  const slash = slug.indexOf("/");
+  return slash > 0 ? slug.slice(0, slash) : "其他";
+}
+
+export function buildUnifiedManagerModels(data: WorkbenchPayload, draft: WorkbenchConfig, state: ModelManagerUiState, guard = draft.exclude_orchestrator_models ?? data.exclude_orchestrator_models ?? true): UnifiedModelRow[] {
+  const rows = new Map<string, UnifiedModelRow>();
+  const excluded = new Set(draft.excluded_models);
+  const preview = catalogSyncProvider(data, draft) === state.provider ? state.preview : null;
+  const remote = new Map((preview?.remote_models ?? preview?.added ?? []).map((model) => [model.slug, model]));
+  for (const model of [...data.models, ...(data.hidden_models ?? [])]) {
+    if (rows.has(model.slug)) continue;
+    const hidden = model.visibility === "hide";
+    const isExcluded = excluded.has(model.slug);
+    const locked = orchestratorLocked(model, guard);
+    const upstream = remote.get(model.slug);
+    rows.set(model.slug, { ...model, enabled: !locked && (state.pendingEnabled.get(model.slug) ?? (!hidden && !isExcluded)),
+      locked, isDefault: defaultModel(data, draft, model.slug), inCatalog: hidden || model.source === "catalog",
+      inRemote: Boolean(upstream), isNewRemote: false, missingUpstream: Boolean(preview?.remote_models && !upstream),
+      origin: isExcluded ? "excluded" : hidden ? "hidden" : "local", owned_by: upstream?.owned_by });
+  }
+  for (const model of remote.values()) {
+    if (rows.has(model.slug)) continue;
+    const locked = orchestratorLocked(model, guard);
+    rows.set(model.slug, { ...model, source: "gateway", enabled: !locked && (state.pendingEnabled.get(model.slug) ?? false),
+      locked, isDefault: defaultModel(data, draft, model.slug), inCatalog: false, inRemote: true, isNewRemote: true,
+      missingUpstream: false, origin: "remote" });
+  }
+  return [...rows.values()].sort((a, b) => {
+    const pa = managerPrefix(a.slug);
+    const pb = managerPrefix(b.slug);
+    if (pa !== pb) {
+      if (pa === "其他") return 1;
+      if (pb === "其他") return -1;
+      return pa.localeCompare(pb);
+    }
+    return Number(b.isDefault) - Number(a.isDefault) || a.slug.localeCompare(b.slug);
+  });
+}
+
+export function managerCanToggle(row: UnifiedModelRow, state: ModelManagerUiState, enabled: boolean): boolean {
+  return row.enabled !== enabled && !row.locked && !state.pendingSlugs.has(row.slug) && (enabled || !row.isDefault);
+}
+
+export function managerEffortChoices(row: UnifiedModelRow): string[] {
+  const supported = row.supported_reasoning_levels.length ? row.supported_reasoning_levels : CATALOG_SYNC_EFFORTS.standard.levels;
+  return [...new Set(row.default_reasoning_level ? [...supported, row.default_reasoning_level] : supported)];
+}
+
+function renderManagerRow(row: UnifiedModelRow, state: ModelManagerUiState): string {
+  const slug = escapeHtml(row.slug);
+  const pending = state.pendingSlugs.has(row.slug);
+  const edit = state.editing.get(row.slug);
+  const inputKey = encodeURIComponent(row.slug);
+  const protectedDefault = row.enabled && row.isDefault;
+  const meta = [row.context_window ? `上下文 ${formatNumber(row.context_window)}` : "",
+    row.supported_reasoning_levels.join(" / ")].filter(Boolean).join(" | ");
+  return `<div class="manager-row" aria-busy="${pending}">
+    <div class="manager-row-info">
+      <div class="manager-row-title"><code title="${escapeHtml(row.display_name)}">${slug}</code>
+        ${row.isDefault ? '<span class="badge badge-accent">默认</span>' : ""}
+        ${row.isNewRemote ? '<span class="badge badge-accent">网关新发现</span>' : ""}
+        ${row.missingUpstream ? '<span class="badge badge-warn">网关未返回</span>' : ""}
+        ${row.source === "custom" ? '<span class="badge">自定义</span>' : ""}
+        ${row.locked ? '<span class="badge">已保护</span>' : ""}
+      </div>${meta ? `<div class="trace-muted">${escapeHtml(meta)}</div>` : ""}
     </div>
-    ${rows.join("") || '<p class="catalog-sync-note">无变更</p>'}
-  </fieldset>`;
-  const filename = preview?.catalog_filename || preview?.catalog_path?.split(/[\\/]/).pop();
-  const endpoint = redactedSyncEndpoint(preview?.endpoint);
-  const unavailable = preview?.catalog_writable_reason || "Codex 目录不可写";
-  return `<section id="catalog-sync-panel" class="catalog-sync-panel" aria-labelledby="catalog-sync-heading">
-    <h3 id="catalog-sync-heading">网关模型同步预览</h3>
-    <form id="catalog-sync-form" aria-labelledby="catalog-sync-heading" novalidate${state.applying ? ' aria-busy="true"' : ""}>
-      ${state.error ? `<div class="banner-warn" role="alert">${escapeHtml(state.error)}</div>` : ""}
-      ${preview ? `<div class="catalog-sync-meta">
-        <span>来源: <code>${escapeHtml(preview.provider)}</code></span>
-        ${endpoint ? `<code>${escapeHtml(endpoint)}</code>` : ""}
-        <span>网关返回 ${preview.remote_count} 个</span>
-        ${filename ? `<span>目标文件: <code>${escapeHtml(filename)}</code></span>` : ""}
+    <div class="manager-row-actions">
+      <button type="button" class="btn btn-sm" data-manager-edit-toggle="${slug}" aria-expanded="${Boolean(edit)}"${row.locked || pending ? " disabled" : ""}>参数</button>
+      <input type="checkbox" switch role="switch" class="switch-sm" data-manager-switch="${slug}" aria-label="启用或隐藏 ${slug}"${row.enabled ? " checked" : ""}${row.locked || pending || protectedDefault ? " disabled" : ""}${protectedDefault ? ` title="${DEFAULT_MODEL_HIDE_HINT}"` : ""}>
+    </div>
+    ${edit ? `<div class="manager-fields manager-inline-edit">
+      <label>上下文<input id="manager-context-${inputKey}" type="number" min="1024" max="10000000" step="1" required list="catalog-sync-context-suggestions" data-manager-context="${slug}" value="${escapeHtml(edit.contextWindow)}"${pending ? " disabled" : ""}></label>
+      <label>推理档位<select id="manager-effort-${inputKey}" data-manager-effort="${slug}"${pending ? " disabled" : ""}>
+        <option value="keep"${edit.effort === "keep" ? " selected" : ""}>保持当前</option>
+        ${syncEffortPresets.map((key) => `<option value="${key}"${edit.effort === key ? " selected" : ""}>${CATALOG_SYNC_EFFORTS[key].label}</option>`).join("")}
+      </select></label>
+      <button type="button" class="btn btn-primary btn-sm" data-manager-save-params="${slug}"${pending ? " disabled" : ""}>保存参数</button>
+    </div>` : ""}
+  </div>`;
+}
+
+export function renderModelManagerPanel(data: WorkbenchPayload, draft: WorkbenchConfig, state: ModelManagerUiState, guard: boolean): string {
+  if (!state.open) return "";
+  const rows = buildUnifiedManagerModels(data, draft, state, guard);
+  const groups = new Map<string, UnifiedModelRow[]>();
+  const displayed = new Map<string, UnifiedModelRow[]>();
+  const query = state.query.trim().toLowerCase();
+  for (const row of rows) {
+    const prefix = managerPrefix(row.slug);
+    if (!groups.has(prefix)) groups.set(prefix, []);
+    groups.get(prefix)?.push(row);
+    if (state.filter !== "all" && state.filter !== `prefix:${prefix}` && state.filter !== (row.enabled ? "on" : "off")) continue;
+    if (query && ![row.slug, row.display_name, row.owned_by].some((field) => field?.toLowerCase().includes(query))) continue;
+    if (!displayed.has(prefix)) displayed.set(prefix, []);
+    displayed.get(prefix)?.push(row);
+  }
+  const pills: Array<[ModelManagerFilter, string, number]> = [["all", "全部", rows.length],
+    ["on", "已启用", rows.filter((row) => row.enabled).length], ["off", "未启用", rows.filter((row) => !row.enabled).length]];
+  if (groups.size >= 2) for (const [prefix, group] of groups) pills.push([`prefix:${prefix}`, prefix, group.length]);
+  const canRefresh = catalogSyncHasGateway(data, catalogSyncProvider(data, draft));
+  const loading = canRefresh && state.loading;
+  const endpoint = redactedSyncEndpoint(state.preview?.endpoint);
+  const writable = managerCatalogWritable(data, state);
+  const target = managerCatalogTarget(data, state);
+  const filename = data.catalog_filename ?? state.preview?.catalog_filename;
+  const reason = data.catalog_writable_reason ?? state.preview?.catalog_writable_reason ?? "当前目录不可写";
+  const manualPending = state.pendingSlugs.has(state.manual.slug.trim());
+  return `<section id="model-manager-panel" aria-labelledby="model-manager-title">
+    <div class="manager-header">
+      <div><h3 id="model-manager-title">管理模型</h3>
+        <div class="trace-muted" role="status">${loading ? "正在拉取网关..." : canRefresh && state.preview ? `网关已同步 (${state.preview.remote_count})${endpoint ? ` | <code>${escapeHtml(endpoint)}</code>` : ""}` : "仅本地目录"}</div>
       </div>
-      ${(preview.warnings ?? []).map((warning) => `<div class="banner-warn">${escapeHtml(warning)}</div>`).join("")}
-      <datalist id="catalog-sync-context-suggestions">${[128000, 200000, 272000, 400000, 1000000].map((value) => `<option value="${value}"></option>`).join("")}</datalist>
-      ${group("added", `网关新增（+${preview.added.length}）`, preview.added.map((item) => {
-        const edit = state.addedEdits.get(item.slug);
-        const preset = edit?.effortPreset ?? "remote";
-        const cw = edit?.context_window ?? item.context_window;
-        const slug = escapeHtml(item.slug);
-        return `<div class="catalog-sync-row">
-          ${check("added", item.slug, item.owned_by ? `<small>${escapeHtml(item.owned_by)}</small>` : "")}
-          <div class="catalog-sync-edits">
-            <label><span>上下文</span><input type="number" min="1024" max="10000000" step="1" required list="catalog-sync-context-suggestions" value="${Number.isFinite(cw) ? cw : ""}" data-sync-add-cw="${slug}" aria-label="${slug} 上下文" title="输入 1024 到 10000000 之间的整数"${disabled}></label>
-            <label><span>推理档位</span><select data-sync-add-effort="${slug}" aria-label="${slug} 推理档位"${disabled}>
-              ${syncEffortPresets.map((name) => `<option value="${name}"${preset === name ? " selected" : ""}>${CATALOG_SYNC_EFFORTS[name].label}</option>`).join("")}
-              <option value="remote"${preset === "remote" ? " selected" : ""}>保留网关档位</option>
-            </select></label>
-          </div>
-        </div>`;
-      }))}
-      ${group("unhidden", `恢复可见（${preview.unhidden.length}，原为 hide）`, preview.unhidden.map((item) =>
-        `<div class="catalog-sync-row">${check("unhidden", item.slug, "<small>无损保留原有 Codex 配置</small>")}</div>`))}
-      ${group("missing", `网关未返回（${preview.missing_upstream.length}，疑似已隐藏或下线）`, preview.missing_upstream.map((item) =>
-        `<div class="catalog-sync-row">${check("missing", item.slug, item.is_active_default ? '<span class="badge badge-warn">当前默认模型</span>' : "")}</div>`))}
-      <fieldset class="catalog-sync-targets">
-        <legend>同步目标</legend>
-        <label class="catalog-sync-choice"><input type="radio" name="catalog-sync-target" value="codex_catalog"${preview.catalog_writable && state.target === "codex_catalog" ? " checked" : ""}${preview.catalog_writable ? disabled : ' disabled aria-describedby="catalog-sync-target-reason"'}><span>
-          同步到 Codex 目录（推荐，Codex 与插件同时生效）
-          <small id="catalog-sync-target-reason">${preview.catalog_writable ? `${filename ? `${escapeHtml(filename)}；` : ""}自动生成 <code>.agy-sync.bak</code> 备份` : escapeHtml(unavailable)}</small>
-        </span></label>
-        <label class="catalog-sync-choice"><input type="radio" name="catalog-sync-target" value="workbench_only"${(!preview.catalog_writable || state.target === "workbench_only") ? " checked" : ""}${disabled}><span>仅同步到插件工作台（不修改 ~/.codex 文件）</span></label>
-      </fieldset>` : ""}
-      <div class="catalog-sync-actions">
-        ${preview ? `<button type="submit" id="apply-catalog-sync-btn" class="btn btn-primary btn-sm"${catalogSyncApplyDisabled(state, writePending) ? " disabled" : ""}>${state.applying ? "应用中..." : `应用同步（共 ${catalogSyncCount(state)} 项）`}</button>` : ""}
-        <button type="button" id="cancel-catalog-sync-btn" class="btn btn-ghost btn-sm"${disabled}>取消</button>
+      <div class="section-actions">
+        <button type="button" class="btn btn-sm" id="sync-provider-models-btn"${!canRefresh || loading ? " disabled" : ""}${!canRefresh ? ` title="${NO_SYNC_GATEWAY}"` : ""}${loading ? ' aria-busy="true"' : ""}>刷新网关</button>
+        <button type="button" class="btn btn-primary btn-sm" id="close-model-manager-btn">完成</button>
       </div>
-    </form>
+    </div>
+    ${canRefresh && state.error ? `<div class="banner-warn" role="alert">${escapeHtml(state.error)}</div>` : ""}
+    <fieldset class="model-manager-targets">
+      <legend>同步目标</legend>
+      <label><input type="radio" name="catalog-sync-target" value="codex_catalog"${target === "codex_catalog" ? " checked" : ""}${writable ? "" : " disabled"} aria-describedby="model-manager-target-note"><span>同步到 Codex 目录（推荐）
+        <small id="model-manager-target-note">${writable ? `${filename ? `${escapeHtml(filename)}；` : ""}自动生成 <code>.agy-sync.bak</code> 备份` : escapeHtml(reason)}</small></span></label>
+      <label><input type="radio" name="catalog-sync-target" value="workbench_only"${target === "workbench_only" ? " checked" : ""}><span>仅插件工作台（不改 ~/.codex）</span></label>
+    </fieldset>
+    <input type="search" id="manager-search-input" aria-label="搜索管理模型" placeholder="搜索 slug、名称或归属" value="${escapeHtml(state.query)}">
+    <div class="manager-filter-pills" role="group" aria-label="筛选模型">${pills.map(([key, label, count]) =>
+      `<button type="button" class="btn btn-sm" data-manager-filter="${escapeHtml(key)}" aria-pressed="${state.filter === key}">${escapeHtml(label)} <span>${count}</span></button>`).join("")}</div>
+    <details class="manager-add-box" id="manager-add-box">
+      <summary>+ 手动添加自定义模型</summary>
+      <div class="manager-fields manager-add-fields">
+        <label>模型 slug<input type="text" id="manager-add-slug" value="${escapeHtml(state.manual.slug)}" placeholder="my-gateway/model" required${manualPending ? " disabled" : ""}></label>
+        <label>上下文<input type="number" id="manager-add-cw" min="1024" max="10000000" value="${escapeHtml(state.manual.contextWindow)}" list="catalog-sync-context-suggestions" required${manualPending ? " disabled" : ""}></label>
+        <label>推理档位<select id="manager-add-effort"${manualPending ? " disabled" : ""}>${syncEffortPresets.map((key) =>
+          `<option value="${key}"${state.manual.effort === key ? " selected" : ""}>${CATALOG_SYNC_EFFORTS[key].label}</option>`).join("")}</select></label>
+        <button type="button" class="btn btn-sm" id="manager-add-submit"${manualPending ? " disabled" : ""}>添加并启用</button>
+      </div>
+    </details>
+    <datalist id="catalog-sync-context-suggestions"><option value="128000"><option value="200000"><option value="272000"><option value="400000"><option value="1000000"></datalist>
+    <div class="manager-groups">${[...displayed].map(([prefix, visible]) => {
+      const group = groups.get(prefix) ?? [];
+      return `<section class="manager-group">
+        <div class="manager-group-head"><strong>${escapeHtml(prefix)} <span class="trace-muted">${group.filter((row) => row.enabled).length}/${group.length}</span></strong>
+          <div class="section-actions">${(["on", "off"] as const).map((action) => `<button type="button" class="btn btn-sm" data-manager-group-toggle="${escapeHtml(prefix)}" data-manager-group-action="${action}"${group.some((row) => managerCanToggle(row, state, action === "on")) ? "" : " disabled"}>${action === "on" ? "全开" : "全关"}</button>`).join("")}</div>
+        </div>${visible.map((row) => renderManagerRow(row, state)).join("")}
+      </section>`;
+    }).join("") || '<div class="empty-hint">没有匹配的模型。</div>'}</div>
   </section>`;
 }
 
@@ -426,8 +508,7 @@ export function renderModelsView(st: ModelsViewState): string {
   </div>`;
 
   // Defaults and retention
-  const modelChoices = d.models
-    .filter((m) => !(m.orchestrator_excluded && st.excludeOrchestratorModels))
+  const modelChoices = activeCatalogModels(d.models, cfg.excluded_models, st.excludeOrchestratorModels, "")
     .map((m) => ({ value: m.slug, label: `${m.slug}${m.display_name && m.display_name !== m.slug ? ` (${m.display_name})` : ""}` }));
   const providerChoices = d.providers.map((p) => ({ value: p.id, label: p.name && p.name !== p.id ? `${p.id} (${p.name})` : p.id }));
 
@@ -602,15 +683,18 @@ export function renderModelsView(st: ModelsViewState): string {
   </div>`;
 
   // Models Catalog Card
-  const visibleModels = visibleCatalogModels(d.models, st.searchQuery);
-  const excludedSet = new Set(cfg.excluded_models || []);
-
-  const canSyncGateway = catalogSyncHasGateway(d, catalogSyncProvider(d, cfg));
-  const syncLoading = st.catalogSync?.loading;
+  const manager = st.modelManager;
+  const activeModels = activeCatalogModels(d.models, cfg.excluded_models, st.excludeOrchestratorModels, st.searchQuery)
+    .filter((model) => manager?.pendingEnabled.get(model.slug) !== false);
+  const excludedSet = new Set(cfg.excluded_models);
+  const hiddenSlugs = new Set((d.hidden_models ?? []).map((model) => model.slug));
+  for (const model of d.models) {
+    if (model.visibility === "hide" || excludedSet.has(model.slug)) hiddenSlugs.add(model.slug);
+  }
   const catalogCardHtml = `<div class="section-card s-card">
     <div class="section-title section-card-head">
       <div class="label-with-tip">
-        <span>可用模型与连通性探测 (${visibleModels.length})</span>
+        <span>可用模型 (${activeModels.length})</span>
         ${renderHelpTip(
           "direct-mode",
           "模型与工具兼容性",
@@ -619,28 +703,24 @@ export function renderModelsView(st: ModelsViewState): string {
       </div>
       <div class="catalog-tools">
         <input type="search" id="model-search-input" value="${escapeHtml(st.searchQuery)}" placeholder="搜索模型名称…" aria-label="搜索模型" />
-        <button type="button" id="batch-probe-btn" class="btn btn-sm"${st.batchProgress?.stopping || (!st.batchProgress && (st.probingModel || !visibleModels.some((m) => !excludedSet.has(m.slug) && !(m.orchestrator_excluded && st.excludeOrchestratorModels)))) ? " disabled" : ""}>${st.batchProgress ? `${st.batchProgress.stopping ? "正在停止" : "停止测试"} (${st.batchProgress.done}/${st.batchProgress.total})` : "批量测试"}</button>
-        <button type="button" id="sync-provider-models-btn" class="btn btn-sm"${!canSyncGateway || syncLoading || st.catalogSync?.applying || st.configWritePending ? " disabled" : ""}${canSyncGateway ? "" : ` title="${NO_SYNC_GATEWAY}"`}${syncLoading ? ' aria-busy="true"' : ""}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 8a7 7 0 0 1 12-2l2 6M4 12l2 6a7 7 0 0 0 12-2"/></svg><span>${syncLoading ? "同步中..." : "同步网关模型"}</span></button>
+        <button type="button" id="batch-probe-btn" class="btn btn-sm"${st.batchProgress?.stopping || (!st.batchProgress && (st.probingModel || !activeModels.length)) ? " disabled" : ""}>${st.batchProgress ? `${st.batchProgress.stopping ? "正在停止" : "停止测试"} (${st.batchProgress.done}/${st.batchProgress.total})` : "批量测试"}</button>
+        <button type="button" id="manage-models-btn" class="btn btn-sm${manager?.open ? " btn-primary" : ""}" aria-expanded="${Boolean(manager?.open)}">管理模型</button>
       </div>
     </div>
-    ${renderCatalogSyncPanel(st.catalogSync, st.configWritePending)}
+    ${manager ? renderModelManagerPanel(d, cfg, manager, st.excludeOrchestratorModels) : ""}
     <div class="catalog-list">
       ${
-        visibleModels.length === 0
+        activeModels.length === 0
           ? `<div class="empty-hint">没有匹配的可见模型。</div>`
-          : visibleModels
+          : activeModels
               .map((m) => {
                 const testing = st.probingModel === m.slug;
-                const isDefault = activeEffModel === m.slug;
-                const isExcl = excludedSet.has(m.slug);
-                const isOrchGuarded = Boolean(m.orchestrator_excluded) && st.excludeOrchestratorModels;
+                const isDefault = defaultModel(d, cfg, m.slug);
                 const isDirectRestricted =
                   m.tool_mode === "direct" || m.supports_search_tool === false;
 
                 let compatBadge = `<span class="badge badge-ok">MCP 兼容</span>`;
-                if (isOrchGuarded) {
-                  compatBadge = `<span class="badge badge-err">已排除 (Orchestrator 保护)</span>`;
-                } else if (isDirectRestricted) {
+                if (isDirectRestricted) {
                   compatBadge = `<span class="badge badge-warn">工具受限</span>`;
                 }
 
@@ -662,24 +742,20 @@ export function renderModelsView(st: ModelsViewState): string {
                       ${isDefault ? `<span class="badge badge-accent">默认</span>` : ""}
                       ${probeBadge(m)}
                       ${compatBadge}
-                      ${isExcl && !isOrchGuarded ? `<span class="badge badge-warn">已排除</span>` : ""}
                     </div>
                     <div class="catalog-row-meta">${escapeHtml(metaParts.join(" | "))}</div>
                     ${m.probe?.status === "failed" && m.probe.error_summary ? `<div class="probe-error">${escapeHtml(m.probe.error_summary)}</div>` : ""}
                   </div>
                   <div class="catalog-row-actions">
                     <button type="button" class="btn btn-sm" data-probe-model="${escapeHtml(m.slug)}"${st.batchProgress || st.probingModel || st.saving ? " disabled" : ""}${testing ? ' aria-busy="true"' : ""}>${testing ? '<span class="probe-spinner" aria-hidden="true"></span>测试中' : "测试"}</button>
-                    ${
-                      isOrchGuarded
-                        ? `<span class="badge">保护开关已锁定</span>`
-                        : `<button type="button" class="btn btn-sm" data-pick-default-model="${escapeHtml(m.slug)}"${isDefault ? " disabled" : ""}>${isDefault ? "当前默认" : "设为默认"}</button>
-                           <button type="button" class="btn btn-sm" data-toggle-exclude="${escapeHtml(m.slug)}">${isExcl ? "取消排除" : "排除"}</button>`
-                    }
+                    <button type="button" class="btn btn-sm" data-pick-default-model="${escapeHtml(m.slug)}"${isDefault ? " disabled" : ""}>${isDefault ? "当前默认" : "设为默认"}</button>
+                    <button type="button" class="btn btn-sm" data-hide-model="${escapeHtml(m.slug)}"${isDefault ? ` disabled title="${DEFAULT_MODEL_HIDE_HINT}"` : manager?.pendingSlugs.has(m.slug) ? " disabled" : ""}>${m.source === "custom" ? "移除" : "隐藏"}</button>
                   </div>
                 </div>`;
               })
               .join("")
       }
+      ${hiddenSlugs.size && !manager?.open ? `<div class="catalog-hidden-note trace-muted">另有 ${hiddenSlugs.size} 个模型未启用 <button type="button" class="link-btn" data-open-model-manager="off">在管理模型中查看</button></div>` : ""}
     </div>
   </div>`;
 
@@ -723,33 +799,6 @@ export function renderModelsView(st: ModelsViewState): string {
       <button type="button" class="btn btn-sm" id="add-preset-btn">+ 新增预设</button>
     </div>
     <div>${presetsRows}</div>
-  </div>`;
-
-  // Custom Models + Doctor & Preview
-  const customModelsHtml = `<div class="section-card s-card">
-    <div class="section-title section-card-head">
-      <span>自定义模型映射 (${(cfg.custom_models || []).length})</span>
-      <span class="trace-muted">适用于自定义网关模型</span>
-    </div>
-    <div class="custom-model-form">
-      <input type="text" id="new-cm-slug" placeholder="模型 slug (如 my-gateway/gpt-5)" />
-      <input type="text" id="new-cm-provider" placeholder="Provider (可选)" />
-      <input type="text" id="new-cm-efforts" placeholder="支持档位 (如 low,medium,high)" />
-      <button type="button" class="btn btn-sm" id="add-custom-model-btn">+ 添加</button>
-    </div>
-    ${
-      (cfg.custom_models || []).length > 0
-        ? `<div class="chip-row" style="margin-top:8px">
-            ${cfg.custom_models
-              .map(
-                (cm) => `<span class="badge">${escapeHtml(cm.slug)}${cm.provider ? ` (${escapeHtml(cm.provider)})` : ""}
-                  <button type="button" class="chip-del-btn" data-del-custom="${escapeHtml(cm.slug)}" aria-label="删除 ${escapeHtml(cm.slug)}">×</button>
-                </span>`,
-              )
-              .join("")}
-          </div>`
-        : ""
-    }
   </div>`;
 
   const docBadges = doc
@@ -804,7 +853,6 @@ export function renderModelsView(st: ModelsViewState): string {
       ${catalogCardHtml}
       ${presetsCardHtml}
       ${mcpCardHtml}
-      ${customModelsHtml}
       ${doctorPreviewCardHtml}
       ${updateCard}
     </div>

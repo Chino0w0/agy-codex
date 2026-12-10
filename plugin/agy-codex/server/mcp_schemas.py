@@ -89,6 +89,23 @@ _APPLY_CATALOG_SYNC_SCHEMA = {
         },
         "unhide": {"type": "array", "maxItems": 500, "items": {"type": "string", "minLength": 1, "maxLength": 256}},
         "hide": {"type": "array", "maxItems": 500, "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+        "update": {
+            "type": "array", "maxItems": 500,
+            "items": {
+                "type": "object", "additionalProperties": False, "required": ["slug"],
+                "properties": {
+                    "slug": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "display_name": {"type": "string", "maxLength": 256},
+                    "context_window": {"type": "integer", "minimum": 1024, "maximum": 10000000},
+                    "default_reasoning_level": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$"},
+                    "supported_reasoning_levels": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "remove_custom": {
+            "type": "array", "maxItems": 500,
+            "items": {"type": "string", "minLength": 1, "maxLength": 256},
+        },
     },
 }
 

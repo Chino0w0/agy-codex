@@ -1110,6 +1110,7 @@ class McpServer:
             active_runs = self.manager.active_count()
             brief = format_models_brief(payload, active_runs=active_runs)
             payload.pop("hidden_models_count", None)
+            payload.pop("hidden_models", None)
             payload["all_models_count"] = payload["visible_models_count"]
             payload["active_runs"] = active_runs
             payload["recommended_wait_timeout_sec"] = 120
@@ -1147,7 +1148,7 @@ class McpServer:
                 return self._tool_ok(payload, text="Provider model diff preview ready.")
             self.manager._require_writable_storage()
             if name == "apply_catalog_sync":
-                if arguments.keys() - {"target", "provider", "add", "unhide", "hide"}:
+                if arguments.keys() - {"target", "provider", "add", "unhide", "hide", "update", "remove_custom"}:
                     raise ValueError("Unexpected apply_catalog_sync argument.")
                 if "target" not in arguments:
                     raise ValueError("'target' is required.")
@@ -1158,6 +1159,8 @@ class McpServer:
                     add=arguments.get("add") or (),
                     unhide=arguments.get("unhide") or (),
                     hide=arguments.get("hide") or (),
+                    update=arguments.get("update", ()),
+                    remove_custom=arguments.get("remove_custom", ()),
                 )
                 payload["workbench"] = self._build_workbench_payload(chome, ddir, include_hidden=False)
                 return self._tool_ok(payload, text="Model catalog sync applied.")
@@ -1749,7 +1752,8 @@ class McpServer:
                 "intercept_native_subagents": bool(wb_cfg.get("intercept_native_subagents", True)),
                 "exclude_orchestrator_models": bool(wb_cfg.get("exclude_orchestrator_models", True)),
                 "native_passthrough_subagents": list(mapping.get("native_passthrough_subagents") or []),
-                "models": [], "providers": [], "mcp_servers": [], "presets": wb_cfg["presets"],
+                "models": [], "hidden_models": [], "providers": [], "mcp_servers": [], "presets": wb_cfg["presets"],
+                "catalog_writable": False, "catalog_writable_reason": None, "catalog_filename": None,
                 "workbench_config": wb_cfg, "effective_defaults": {},
                 "catalog_mode": mapping.get("catalog_mode", "auto"), "catalog_path": None,
                 "catalog_loaded": False, "models_cache_loaded": False, "catalog_empty": True,
@@ -1763,9 +1767,10 @@ class McpServer:
             if doc["checks"]["config"]["error"] and doc["onboarding"]["status"] != "config_error":
                 doc["onboarding"].update(status="config_error", title="配置需要修复",
                                          detail="检查下方诊断，修复配置或本地运行环境后重试。")
-        disc["models"] = codex_probe.attach_probe_states(
-            disc["models"], ddir, disc["providers"], disc["effective_defaults"],
-        )
+        for key in ("models", "hidden_models"):
+            disc[key] = codex_probe.attach_probe_states(
+                disc.get(key, []), ddir, disc["providers"], disc["effective_defaults"],
+            )
         version_meta = _runtime_version_meta()
         return {
             **disc, "doctor": doc,

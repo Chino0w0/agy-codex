@@ -204,6 +204,17 @@ class CatalogSyncTests(unittest.TestCase):
         self.assertTrue(res_data["catalog_writable"])
         self.assertEqual(res_data["remote_count"], 3)
         self.assertEqual(res_data["unchanged_count"], 1)
+        self.assertEqual([m["slug"] for m in res_data["remote_models"]], [
+            "axon/unchanged", "axon/was-hidden", "axon/brand-new",
+        ])
+        self.assertEqual(res_data["remote_models"][0], {
+            "slug": "axon/unchanged",
+            "display_name": "axon/unchanged",
+            "owned_by": "magpie",
+            "context_window": codex_catalog_sync.DEFAULT_CONTEXT_WINDOW,
+            "default_reasoning_level": codex_catalog_sync.DEFAULT_REASONING_LEVEL,
+            "supported_reasoning_levels": list(codex_catalog_sync.DEFAULT_REASONING_LEVELS),
+        })
         self.assertEqual([m["slug"] for m in res_data["added"]], ["axon/brand-new"])
         self.assertEqual(res_data["added"][0]["context_window"], 400000)
         self.assertEqual([m["slug"] for m in res_data["unhidden"]], ["axon/was-hidden"])
@@ -223,6 +234,12 @@ class CatalogSyncTests(unittest.TestCase):
         self.assertEqual(res_models["added"][0]["context_window"], 512000)
         self.assertEqual(res_models["added"][0]["default_reasoning_level"], "high")
         self.assertEqual(res_models["added"][0]["supported_reasoning_levels"], ["low", "high"])
+        self.assertEqual(res_models["remote_models"][-1], res_models["added"][0])
+        self.assertEqual(set(res_models), {
+            "ok", "provider", "endpoint", "catalog_path", "catalog_filename", "catalog_writable",
+            "catalog_writable_reason", "remote_count", "remote_models", "unchanged_count", "added",
+            "unhidden", "missing_upstream", "warnings", "error",
+        })
 
     def test_sync_blocks_redirects_invalid_urls_errors_and_caps_500_models(self) -> None:
         secret = "sk-redirect-secret-token-xyz"
@@ -310,6 +327,7 @@ class CatalogSyncTests(unittest.TestCase):
         res_bad = codex_catalog.sync_provider_models(self.codex_home, self.data_dir)
         self.assertFalse(res_bad["ok"])
         self.assertIn("JSON", res_bad["error"])
+        self.assertEqual(res_bad["remote_models"], [])
 
         # 5) Oversize (> 2 MiB)
         behavior["mode"] = "oversize"
@@ -329,6 +347,7 @@ class CatalogSyncTests(unittest.TestCase):
         self.assertTrue(res_many["ok"])
         self.assertEqual(res_many["remote_count"], 500)
         self.assertEqual(len(res_many["added"]), 500)
+        self.assertEqual(len(res_many["remote_models"]), 500)
         self.assertTrue(any("500" in w for w in res_many["warnings"]))
 
         # 8) Embedded credentials or invalid scheme in base_url rejected
@@ -337,6 +356,171 @@ class CatalogSyncTests(unittest.TestCase):
         self.assertFalse(res_cred_url["ok"])
         self.assertIn("内嵌", res_cred_url["error"])
         self.assertNotIn("pass", json.dumps(res_cred_url, ensure_ascii=False))
+
+    def test_discovery_reports_hidden_models_independent_of_query_and_exclusions(self) -> None:
+        self._write_config(port=None)
+        _write_json(self.catalog_path, {"models": [
+            _rich_model("axon/visible"),
+            {**_rich_model("axon/hidden", visibility="hide"), "provider": "custom"},
+            {**_rich_model("axon/other", visibility="hide"), "provider": "other"},
+            _rich_model("axon/providerless", visibility="hide"),
+        ]})
+        codex_catalog.save_workbench_config({"excluded_models": ["axon/hidden"]}, self.data_dir)
+        disc = codex_catalog.discover_models_and_config(
+            self.codex_home, self.data_dir, query="visible", provider="custom", include_excluded=False,
+        )
+        self.assertEqual([m["slug"] for m in disc["models"]], ["axon/visible"])
+        self.assertEqual([m["slug"] for m in disc["hidden_models"]], ["axon/hidden", "axon/providerless"])
+        self.assertTrue(disc["catalog_writable"])
+        self.assertIsNone(disc["catalog_writable_reason"])
+        self.assertEqual(disc["catalog_filename"], self.catalog_path.name)
+
+        self.catalog_path.unlink()
+        missing = codex_catalog.discover_models_and_config(self.codex_home, self.data_dir)
+        self.assertFalse(missing["catalog_writable"])
+        self.assertTrue(missing["catalog_writable_reason"])
+        self.assertEqual(missing["catalog_filename"], self.catalog_path.name)
+
+    def test_catalog_update_is_lossless_and_reconciles_reasoning_fields(self) -> None:
+        model = _rich_model("axon/tune", priority=1940)
+        untouched = _rich_model("axon/stay", visibility="hide")
+        original = {"catalog_meta": {"keep": [1, None]}, "models": [model, untouched]}
+        _write_json(self.catalog_path, original)
+        self._write_config(port=None)
+        before = self.catalog_path.read_bytes()
+        with mock.patch.object(codex_catalog, "save_workbench_config") as save:
+            result = codex_catalog.apply_catalog_sync(
+                self.codex_home, self.data_dir, target="codex_catalog",
+                update=[{"slug": model["slug"], "context_window": 420000,
+                         "supported_reasoning_levels": [" low ", "low", {"effort": "xhigh"}]}],
+            )
+            save.assert_not_called()
+        self.assertEqual(result["updated_count"], 1)
+        self.assertEqual(Path(result["backup_path"]).read_bytes(), before)
+        expected = copy.deepcopy(original)
+        expected["models"][0].update(context_window=420000, max_context_window=420000,
+                                     supported_reasoning_levels=[
+            {"effort": lv, "description": codex_catalog_sync._EFFORT_DESCRIPTIONS[lv]}
+            for lv in ("low", "xhigh", "high")
+        ])
+        self.assertEqual(self.catalog_path.read_bytes(),
+                         (json.dumps(expected, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+        result = codex_catalog.apply_catalog_sync(
+            self.codex_home, self.data_dir, target="codex_catalog",
+            update=[{"slug": model["slug"], "default_reasoning_level": "medium"}],
+        )
+        self.assertEqual(result["updated_count"], 1)
+        updated = json.loads(self.catalog_path.read_text(encoding="utf-8"))["models"][0]
+        self.assertEqual(updated["default_reasoning_level"], "medium")
+        levels_before = expected["models"][0]["supported_reasoning_levels"]
+        self.assertEqual(updated["supported_reasoning_levels"][:-1], levels_before)
+        self.assertEqual(updated["supported_reasoning_levels"][-1]["effort"], "medium")
+
+        with mock.patch.object(codex_catalog_sync._storage, "atomic_write_text") as write:
+            noop = codex_catalog.apply_catalog_sync(
+                self.codex_home, self.data_dir, target="codex_catalog",
+                update=[{"slug": model["slug"], "default_reasoning_level": "medium"}],
+            )
+            write.assert_not_called()
+        self.assertEqual(noop["updated_count"], 0)
+        self.assertIsNone(noop["backup_path"])
+
+    def test_scheme_a_cleans_workbench_overrides_and_retains_fallback_exclusion(self) -> None:
+        _write_json(self.catalog_path, {"models": [
+            _rich_model("axon/add-existing", visibility="hide"),
+            _rich_model("axon/unhide", visibility="hide"),
+            _rich_model("axon/hide-catalog"),
+        ]})
+        cfg_path = self._write_config(port=None, default_model="axon/fallback")
+        stale = ["axon/add-existing", "axon/add-new", "axon/unhide", "axon/hide-catalog", "axon/hide-custom",
+                 "axon/orphan"]
+        codex_catalog.save_workbench_config({
+            "custom_models": [{"slug": slug} for slug in stale] + [{"slug": "axon/local-edit", "context_window": 8192}],
+            "excluded_models": stale + ["axon/exclude-only", "axon/unrelated"],
+        }, self.data_dir)
+        protected = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (cfg_path, self.auth_path)}
+        result = codex_catalog.apply_catalog_sync(
+            self.codex_home, self.data_dir, target="codex_catalog",
+            add=[{"slug": "axon/add-existing"}, {"slug": "axon/add-new"}], unhide=["axon/unhide"],
+            hide=["axon/hide-catalog", "axon/hide-custom", "axon/fallback"],
+            remove_custom=["axon/hide-catalog", "axon/orphan", "axon/exclude-only"],
+            update=[{"slug": "axon/add-new", "display_name": "New Name"},
+                    {"slug": "axon/local-edit", "default_reasoning_level": "high"}],
+        )
+        self.assertEqual(result["added_count"], 1)
+        self.assertEqual(result["hidden_count"], 3)
+        self.assertEqual(result["updated_count"], 2)
+        self.assertEqual(result["removed_custom_count"], 2)
+        wb = codex_catalog.load_workbench_config(self.data_dir)
+        self.assertEqual(wb["excluded_models"], ["axon/unrelated", "axon/fallback"])
+        self.assertEqual(len(wb["custom_models"]), 1)
+        self.assertEqual(wb["custom_models"][0]["slug"], "axon/local-edit")
+        self.assertEqual(wb["custom_models"][0]["context_window"], 8192)
+        self.assertEqual(wb["custom_models"][0]["supported_reasoning_levels"], ["high"])
+        visible = {m["slug"]: m for m in result["discover"]["models"]}
+        self.assertEqual(visible["axon/add-new"]["display_name"], "New Name")
+        self.assertIn("axon/add-existing", visible)
+        self.assertIn("axon/unhide", visible)
+        self.assertNotIn("axon/hide-catalog", visible)
+        self.assertNotIn("axon/hide-custom", visible)
+        self.assertTrue(visible["axon/fallback"]["excluded"])
+        for path, previous in protected.items():
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), previous)
+
+    def test_catalog_custom_only_changes_create_no_catalog_backup(self) -> None:
+        self._write_config(port=None)
+        _write_json(self.catalog_path, {"models": []})
+        before = self.catalog_path.read_bytes(), self.catalog_path.stat().st_mtime_ns
+        codex_catalog.save_workbench_config({
+            "custom_models": [{"slug": "axon/update"}, {"slug": "axon/remove"}],
+            "excluded_models": ["axon/remove"],
+        }, self.data_dir)
+        updated = codex_catalog.apply_catalog_sync(
+            self.codex_home, self.data_dir, target="codex_catalog",
+            update=[{"slug": "axon/update", "context_window": 8192}], hide=["axon/unknown"],
+        )
+        self.assertEqual(updated["updated_count"], 1)
+        self.assertIsNone(updated["backup_path"])
+        codex_catalog.save_workbench_config({"mapping": {"catalog_mode": "off"}}, self.data_dir)
+        removed = codex_catalog.apply_catalog_sync(
+            self.codex_home, self.data_dir, target="codex_catalog", remove_custom=["axon/remove"],
+        )
+        self.assertEqual(removed["removed_custom_count"], 1)
+        self.assertIsNone(removed["backup_path"])
+        self.assertFalse(removed["discover"]["catalog_writable"])
+        self.assertEqual(removed["discover"]["excluded_models"], ["axon/unknown"])
+        self.assertEqual((self.catalog_path.read_bytes(), self.catalog_path.stat().st_mtime_ns), before)
+
+    def test_apply_update_validates_fields_and_conflicting_operations(self) -> None:
+        invalid_items = [None, {}, {"slug": ""}, {"slug": "m", "context_window": 1024.5},
+                         {"slug": "m", "context_window": True}, {"slug": "m", "context_window": 1023},
+                         {"slug": "m", "display_name": "x" * 257}, {"slug": "m", "display_name": "bad\n"},
+                         {"slug": "m", "default_reasoning_level": "bad effort"},
+                         {"slug": "m", "supported_reasoning_levels": "high"}]
+        invalid_ops = [{"update": [item]} for item in invalid_items] + [
+            {"update": [{"slug": "m"}] * (codex_catalog_sync.MAX_SYNC_MODELS + 1)},
+            {"update": [{"slug": "m"}], "hide": ["m"]},
+            {"update": [{"slug": "m"}], "remove_custom": ["m"]},
+            {"add": [{"slug": "m"}], "remove_custom": ["m"]},
+            {"unhide": ["m"], "remove_custom": ["m"]},
+        ]
+        for ops in invalid_ops:
+            with self.subTest(ops=repr(ops)[:120]), self.assertRaises(ValueError):
+                codex_catalog.apply_catalog_sync(self.codex_home, self.data_dir, target="workbench_only", **ops)
+
+    def test_auth_json_cannot_be_configured_as_a_writable_catalog(self) -> None:
+        self._write_config(port=None, include_catalog=False)
+        _write_json(self.auth_path, {"models": []})
+        codex_catalog.save_workbench_config({"mapping": {
+            "catalog_mode": "custom", "catalog_path_override": str(self.auth_path),
+        }}, self.data_dir)
+        before = self.auth_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, r"auth\.json"):
+            codex_catalog.apply_catalog_sync(
+                self.codex_home, self.data_dir, target="codex_catalog", add=[{"slug": "axon/new"}],
+            )
+        self.assertEqual(self.auth_path.read_bytes(), before)
 
     def test_apply_codex_catalog_lossless_merge_rolling_backups_and_never_touches_config_or_auth(self) -> None:
         keep_visible = _rich_model("axon/keep-visible", visibility="list", priority=1000)
@@ -478,6 +662,62 @@ class CatalogSyncTests(unittest.TestCase):
         self.assertEqual((cfg_path.read_bytes(), cfg_path.stat().st_mtime_ns), cfg_before)
         self.assertEqual((self.auth_path.read_bytes(), self.auth_path.stat().st_mtime_ns), auth_before)
 
+    def test_workbench_only_updates_overlays_and_distinguishes_backing_sources(self) -> None:
+        _write_json(self.catalog_path, {"models": [_rich_model("axon/catalog"), _rich_model("axon/tune")]})
+        cache = self.codex_home / "models_cache.json"
+        _write_json(cache, {"models": [_rich_model("axon/cache")]})
+        cfg_path = self._write_config(port=None, default_model="axon/config")
+        protected = {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                     for path in (self.catalog_path, cfg_path, self.auth_path, cache)}
+        hide = ["axon/custom-only", "axon/catalog", "axon/cache", "axon/config"]
+        codex_catalog.save_workbench_config({
+            "custom_models": [{"slug": slug} for slug in hide + ["axon/edit", "axon/remove", "axon/upsert"]],
+            "excluded_models": ["axon/custom-only", "axon/remove", "axon/tune", "axon/edit", "axon/upsert"],
+        }, self.data_dir)
+        result = codex_catalog.apply_catalog_sync(
+            self.codex_home, self.data_dir, target="workbench_only", hide=hide,
+            remove_custom=["axon/remove", "axon/catalog"],
+            add=[{"slug": "axon/upsert", "display_name": "Upserted"}],
+            update=[{"slug": "axon/tune", "context_window": 420000,
+                     "supported_reasoning_levels": ["xhigh"], "default_reasoning_level": "low"},
+                    {"slug": "axon/edit", "display_name": "Edited"}],
+        )
+        self.assertIsNone(result["backup_path"])
+        self.assertEqual((result["hidden_count"], result["updated_count"], result["removed_custom_count"]), (4, 2, 2))
+        wb = codex_catalog.load_workbench_config(self.data_dir)
+        self.assertEqual(set(wb["excluded_models"]), {"axon/catalog", "axon/cache", "axon/config", "axon/edit"})
+        custom = {m["slug"]: m for m in wb["custom_models"]}
+        self.assertEqual(set(custom), {"axon/edit", "axon/tune", "axon/upsert"})
+        self.assertEqual(custom["axon/edit"]["display_name"], "Edited")
+        self.assertEqual(custom["axon/upsert"]["display_name"], "Upserted")
+        self.assertEqual(custom["axon/tune"]["display_name"], "[Axon]axon/tune")
+        self.assertEqual(custom["axon/tune"]["context_window"], 420000)
+        self.assertEqual(custom["axon/tune"]["supported_reasoning_levels"], ["xhigh", "low"])
+        for path, previous in protected.items():
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), previous)
+
+        # workbench_only unhide on a catalog-hidden model must create an enabled workbench override without touching ~/.codex.
+        _write_json(self.catalog_path, {
+            "models": [_rich_model("axon/catalog"), _rich_model("axon/cat-hidden", visibility="hide")],
+        })
+        cat_snap = (self.catalog_path.read_bytes(), self.catalog_path.stat().st_mtime_ns)
+        unhide_res = codex_catalog.apply_catalog_sync(
+            self.codex_home, self.data_dir, target="workbench_only", unhide=["axon/cat-hidden"],
+        )
+        self.assertEqual(unhide_res["unhidden_count"], 1)
+        self.assertIn("axon/cat-hidden", [m["slug"] for m in unhide_res["discover"]["models"]])
+        self.assertEqual((self.catalog_path.read_bytes(), self.catalog_path.stat().st_mtime_ns), cat_snap)
+
+        # codex_catalog update on a config-only model promotes it cleanly into models-catelog.local.json.
+        promo_res = codex_catalog.apply_catalog_sync(
+            self.codex_home, self.data_dir, target="codex_catalog",
+            update=[{"slug": "axon/config", "context_window": 320000}],
+        )
+        self.assertEqual(promo_res["updated_count"], 1)
+        promo_doc = json.loads(self.catalog_path.read_text(encoding="utf-8"))
+        promo_entry = next(m for m in promo_doc["models"] if m["slug"] == "axon/config")
+        self.assertEqual(promo_entry["context_window"], 320000)
+
     def test_non_sidecar_mcp_rejects_private_sync_tools_and_sidecar_allows_them(self) -> None:
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -492,7 +732,10 @@ class CatalogSyncTests(unittest.TestCase):
                 self.wfile.write(raw)
 
         port = self._start_mock_server(Handler)
-        _write_json(self.catalog_path, {"models": [_rich_model("axon/keep")]})
+        _write_json(self.catalog_path, {"models": [
+            _rich_model("axon/keep"), _rich_model("axon/sidecar-hidden", visibility="hide"),
+        ]})
+        codex_catalog.save_workbench_config({"custom_models": [{"slug": "axon/orphan"}]}, self.data_dir)
         self._write_config(port=port, env_key=None)
 
         mgr = mcp_server.RunManager(self.data_dir, self.codex_home, enable_broker=False)
@@ -556,6 +799,8 @@ class CatalogSyncTests(unittest.TestCase):
             apply_resp = post_tool("apply_catalog_sync", {
                 "target": "codex_catalog",
                 "add": [{"slug": "axon/sidecar-new", "context_window": 272000}],
+                "update": [{"slug": "axon/keep", "context_window": 420000}],
+                "remove_custom": ["axon/orphan"],
             })
             self.assertFalse(apply_resp.get("isError"), apply_resp)
             sc = apply_resp["structuredContent"]
@@ -563,6 +808,10 @@ class CatalogSyncTests(unittest.TestCase):
             self.assertEqual(sc["added_count"], 1)
             self.assertIn("workbench", sc)
             self.assertIn("axon/sidecar-new", [m["slug"] for m in sc["workbench"]["models"]])
+            self.assertEqual((sc["updated_count"], sc["removed_custom_count"]), (1, 1))
+            hidden = sc["workbench"]["hidden_models"]
+            self.assertEqual([m["slug"] for m in hidden], ["axon/sidecar-hidden"])
+            self.assertEqual(hidden[0]["probe"]["status"], "untested")
 
 
 if __name__ == "__main__":

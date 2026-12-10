@@ -611,15 +611,31 @@ console.log("TRACE_RUNTIME_OK");
         css = (self.source / "styles.css").read_text(encoding="utf-8")
         self.assertIn('| "sync_provider_models"', types)
         self.assertIn('| "apply_catalog_sync"', types)
-        for marker in ('id="sync-provider-models-btn"', 'id="catalog-sync-form"', 'data-sync-group-toggle',
-                       'id="apply-catalog-sync-btn"', 'id="cancel-catalog-sync-btn"', 'name="catalog-sync-target"'):
+        for marker in (
+            'id="manage-models-btn"',
+            'id="model-manager-panel"',
+            'id="sync-provider-models-btn"',
+            'id="close-model-manager-btn"',
+            'id="manager-search-input"',
+            'id="manager-add-box"',
+            'id="manager-add-submit"',
+            'data-hide-model',
+            'data-manager-switch',
+            'data-manager-group-toggle',
+            'data-manager-edit-toggle',
+            'data-manager-save-params',
+            'name="catalog-sync-target"',
+        ):
             self.assertIn(marker, self.models)
             self.assertIn(marker, self.app)
         self.assertIn("当前 Provider 未配置自定义网关地址", self.models)
-        self.assertLess(self.models.index('id="batch-probe-btn"'), self.models.index('id="sync-provider-models-btn"'))
-        self.assertLess(self.models.index("renderCatalogSyncPanel(st.catalogSync"), self.models.index('class="catalog-list"'))
-        self.assertIn('syncForm?.addEventListener("submit"', self.main)
-        self.assertIn('accent-color: var(--agy-accent)', css)
+        self.assertNotIn("add-custom-model-btn", self.models)
+        self.assertNotIn("data-toggle-exclude", self.models)
+        self.assertLess(self.models.index('id="batch-probe-btn"'), self.models.index('id="manage-models-btn"'))
+        self.assertLess(self.models.index("renderModelManagerPanel("), self.models.index('class="catalog-list"'))
+        self.assertIn('qId("manage-models-btn")?.addEventListener("click"', self.main)
+        self.assertIn('accent-color: var(--agy-accent-strong)', css)
+        self.assertIn('.manager-fields input:user-invalid', css)
 
     def test_catalog_sync_preview_and_apply_runtime(self) -> None:
         node = shutil.which("node")
@@ -637,91 +653,172 @@ const built = await esbuild.build({ absWorkingDir: ui, stdin: {
   resolveDir: ui,
 }, bundle: true, format: 'esm', write: false });
 const api = await import('data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64'));
-const config = () => ({ defaults: { provider: null, config_mode: 'inherit' }, mapping: {},
-  custom_models: [], excluded_models: [], presets: {} });
-const data = { effective_defaults: { provider: 'gateway' }, providers: [{ id: 'gateway', base_url: 'https://example.test' }],
-  models: [], workbench_config: config(), all_models_count: 0, visible_models_count: 0,
-  excluded_models: [], standard_efforts: [], presets: {} };
-const item = (slug) => ({ slug, display_name: slug, context_window: 128000, default_reasoning_level: 'high',
-  supported_reasoning_levels: ['high', 'custom'] });
-const preview = { ok: true, provider: 'gateway', catalog_writable: true, remote_count: 2, unchanged_count: 0,
-  added: [item('new-model')], unhidden: [{ ...item('old-model'), current_visibility: 'hide' }],
-  missing_upstream: [{ ...item('current'), is_active_default: true }, item('other')],
+const config = () => ({
+  defaults: { model: 'axon/default', provider: null, effort: null, config_mode: 'isolated' },
+  mapping: { catalog_mode: 'auto', forwarded_mcp_servers: [], extra_whitelist_keys: [] },
+  custom_models: [{ slug: 'agy/stale', display_name: 'agy/stale', provider: 'gateway', default_reasoning_level: 'medium', supported_reasoning_levels: ['low', 'medium'], context_window: 1000000 }],
+  excluded_models: ['axon/excluded-one'],
+  presets: {},
+  disabled_presets: [],
+});
+const makeModel = (slug, extra = {}) => ({
+  slug, display_name: slug, visibility: 'list', source: 'catalog',
+  context_window: 200000, default_reasoning_level: 'medium',
+  supported_reasoning_levels: ['low', 'medium', 'high'],
+  excluded: false, orchestrator_excluded: false, ...extra,
+});
+const baseData = () => ({
+  effective_defaults: { model: 'axon/default', provider: 'gateway' },
+  providers: [{ id: 'gateway', base_url: 'http://127.0.0.1:4002/v1' }, { id: 'openai', base_url: null }],
+  models: [
+    makeModel('axon/default'),
+    makeModel('axon/excluded-one', { excluded: true }),
+    makeModel('agy/stale', { source: 'custom', context_window: 1000000 }),
+  ],
+  hidden_models: [makeModel('axon/was-hidden', { visibility: 'hide' })],
+  catalog_writable: true,
+  catalog_filename: 'models-catelog.local.json',
+  workbench_config: config(),
+  all_models_count: 4, visible_models_count: 3, hidden_models_count: 1,
+  excluded_models: ['axon/excluded-one'],
+  standard_efforts: ['low', 'medium', 'high', 'xhigh'],
+  presets: {},
+});
+const preview = {
+  ok: true, provider: 'gateway', catalog_writable: true, catalog_filename: 'models-catelog.local.json',
   endpoint: 'https://user:password@example.test/private-secret/v1/models?key=secret#token',
-  catalog_filename: 'models.json', warnings: ['检查目标'] };
-const state = api.createCatalogSyncState(preview);
-const render = (catalogSync = state, draft = config()) => api.renderModelsView({ data, draft, catalogSync,
-  searchQuery: '', update: {}, enabled: true });
-const tag = (html, marker) => html.match(new RegExp('<(?:input|button)[^>]*' + marker + '[^>]*>'))?.[0] ?? '';
-let html = render();
-assert.doesNotMatch(tag(html, 'id="sync-provider-models-btn"'), /disabled/);
-const disabledDraft = config(); disabledDraft.defaults.provider = 'openai';
-assert.match(tag(render(state, disabledDraft), 'id="sync-provider-models-btn"'), /disabled.*当前 Provider 未配置自定义网关地址/);
-assert.match(tag(render({ ...state, loading: true }), 'id="sync-provider-models-btn"'), /aria-busy="true"/);
-assert.match(html, /<form id="catalog-sync-form"/);
-assert.ok(html.indexOf('id="catalog-sync-panel"') < html.indexOf('class="catalog-list"'));
-assert.equal((html.match(/class="catalog-sync-group"/g) || []).length, 3);
-for (const group of ['added', 'unhidden', 'missing']) {
-  assert.equal((html.match(new RegExp(`data-sync-group-toggle="${group}"`, 'g')) || []).length, 2);
-}
-for (const slug of ['new-model', 'old-model', 'other']) assert.match(tag(html, `data-sync-slug="${slug}"`), /\bchecked\b/);
-assert.doesNotMatch(tag(html, 'data-sync-slug="current"'), /\bchecked\b/);
-assert.match(html, /class="badge badge-warn">当前默认模型/);
-api.setCatalogSyncGroup(state, 'missing', true);
-assert.match(tag(render(), 'data-sync-slug="current"'), /\bchecked\b/);
-api.setCatalogSyncGroup(state, 'missing', false);
-assert.doesNotMatch(tag(render(), 'data-sync-slug="other"'), /\bchecked\b/);
-assert.match(tag(render(), 'data-sync-slug="old-model"'), /\bchecked\b/);
+  remote_count: 3, unchanged_count: 1,
+  added: [makeModel('axon/new-remote', { context_window: 400000 })],
+  unhidden: [], missing_upstream: [],
+  remote_models: [
+    makeModel('axon/default'),
+    makeModel('axon/new-remote', { context_window: 400000 }),
+    makeModel('go/new-flash', { context_window: 1000000 }),
+  ],
+};
+
+// 1. Main active list MUST exclude excluded/hidden models and offer 1-click hide/remove
+const data = baseData();
+const draft = config();
+const closedMgr = api.createModelManagerState();
+let html = api.renderModelsView({ data, draft, modelManager: closedMgr, searchQuery: '', update: {}, enabled: true, excludeOrchestratorModels: true });
+assert.match(html, /可用模型 \(2\)/);
+assert.match(html, /data-hide-model="axon\/default"[^>]*disabled/);
+assert.match(html, /data-hide-model="agy\/stale"[^>]*>移除<\/button>/);
+assert.doesNotMatch(html, /axon\/excluded-one/);
+assert.doesNotMatch(html, /已排除/);
+assert.match(html, /另有 2 个模型未启用/);
+assert.match(html, /data-open-model-manager="off"/);
+
+// 2. Unified manager merges visible + hidden + remote; newly scanned gateway models start OFF by default
+const openMgr = { ...api.createModelManagerState(), open: true, provider: 'gateway', preview };
+const unified = api.buildUnifiedManagerModels(data, draft, openMgr, true);
+const bySlug = Object.fromEntries(unified.map((r) => [r.slug, r]));
+assert.equal(bySlug['axon/default'].enabled, true);
+assert.equal(bySlug['agy/stale'].enabled, true);
+assert.equal(bySlug['axon/was-hidden'].enabled, false);
+assert.equal(bySlug['axon/excluded-one'].enabled, false);
+assert.equal(bySlug['axon/new-remote'].enabled, false);
+assert.equal(bySlug['axon/new-remote'].isNewRemote, true);
+assert.equal(bySlug['go/new-flash'].enabled, false);
+assert.equal(bySlug['agy/stale'].missingUpstream, true);
+
+// Row & group order must remain 100% invariant when a remote model is promoted into local models (prevents misclicks on rapid toggles)
+const beforeOrder = unified.map((r) => r.slug);
+const promotedData = structuredClone(data);
+promotedData.models.push(makeModel('axon/new-remote', { context_window: 400000 }));
+assert.deepEqual(
+  api.buildUnifiedManagerModels(promotedData, draft, openMgr, true).map((r) => r.slug),
+  beforeOrder,
+);
+
+html = api.renderModelsView({ data, draft, modelManager: openMgr, searchQuery: '', update: {}, enabled: true, excludeOrchestratorModels: true });
+assert.ok(html.indexOf('id="model-manager-panel"') < html.indexOf('class="catalog-list"'));
 assert.match(html, /https:\/\/example\.test\/v1\/models/);
 assert.doesNotMatch(html, /private-secret|password|key=secret/);
-assert.match(tag(html, 'value="codex_catalog"'), /checked/);
-api.setCatalogSyncTarget(state, 'workbench_only');
-assert.match(tag(render(), 'value="workbench_only"'), /checked/);
-const readOnly = api.createCatalogSyncState({ ...preview, catalog_writable: false, catalog_writable_reason: '目录只读' });
-api.setCatalogSyncTarget(readOnly, 'codex_catalog');
-html = render(readOnly);
-assert.match(tag(html, 'value="codex_catalog"'), /disabled/);
-assert.doesNotMatch(tag(html, 'value="codex_catalog"'), /checked/);
-assert.match(tag(html, 'value="workbench_only"'), /checked/);
-assert.match(html, /目录只读/);
-assert.doesNotMatch(api.renderCatalogSyncPanel(api.createCatalogSyncState()), /catalog-sync-panel/);
-assert.match(api.renderCatalogSyncPanel({ ...api.createCatalogSyncState(), error: '网关失败' }), /role="alert"/);
+assert.match(html, /data-manager-filter="prefix:axon"/);
+assert.match(html, /data-manager-filter="prefix:agy"/);
+assert.match(html, /data-manager-filter="prefix:go"/);
+assert.match(html, /data-manager-switch="axon\/new-remote"/);
+assert.doesNotMatch(html, /data-manager-switch="axon\/new-remote"[^>]*\bchecked\b/);
+assert.match(html, /data-manager-switch="axon\/default"[^>]*disabled/);
+assert.equal(api.redactedSyncEndpoint('http://127.0.0.1:4002/models'), 'http://127.0.0.1:4002/models');
 
+// 3. Controller 1-click toggle, serialized queue, inline param update, group bulk, and manual add
 const calls = [], toasts = [];
-globalThis.document = { getElementById: () => null, querySelectorAll: () => [] };
-Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
-let result = { ...preview, added: [], unhidden: [], missing_upstream: [], unchanged_count: 7 };
-const saved = { ...data, models: [item('new-model')], workbench_config: { ...config(), custom_models: [item('new-model')] } };
-const ctx = { workbenchData: data, workbenchDraft: config(), resourcesActive: true, activeTab: 'models', viewMode: 'panel',
-  configMutationSeq: 0, render() {}, errorText: String, showToast: (message) => toasts.push(message),
-  callTool: async (tool, args) => { calls.push([tool, args]); return { structuredContent: tool === 'sync_provider_models'
-    ? result : { ok: true, workbench: saved, added_count: 1, unhidden_count: 1, hidden_count: 1, backup_path: 'backup' } }; },
+globalThis.document = { getElementById: () => null, querySelectorAll: () => [], hidden: false };
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true } });
+let wbState = baseData();
+const ctx = {
+  workbenchData: wbState, workbenchDraft: config(), resourcesActive: true, activeTab: 'models', viewMode: 'panel',
+  configMutationSeq: 0, excludeOrchestratorModels: true, render() {}, errorText: String,
+  showToast: (m) => toasts.push(m), extractToolErrorMessage: (_r, fb) => fb,
+  callTool: async (tool, args) => {
+    calls.push([tool, args]);
+    if (tool === 'sync_provider_models') return { structuredContent: preview };
+    if (tool === 'apply_catalog_sync') {
+      const next = structuredClone(ctx.workbenchData);
+      for (const rm of args.remove_custom || []) {
+        next.models = next.models.filter((m) => m.slug !== rm);
+        next.workbench_config.custom_models = next.workbench_config.custom_models.filter((m) => m.slug !== rm);
+      }
+      for (const add of args.add || []) {
+        next.models.push(makeModel(add.slug, { context_window: add.context_window, supported_reasoning_levels: add.supported_reasoning_levels }));
+      }
+      for (const un of args.unhide || []) {
+        const hit = next.hidden_models.find((m) => m.slug === un);
+        if (hit) {
+          next.hidden_models = next.hidden_models.filter((m) => m.slug !== un);
+          next.models.push({ ...hit, visibility: 'list' });
+        }
+        next.workbench_config.excluded_models = next.workbench_config.excluded_models.filter((s) => s !== un);
+      }
+      return { structuredContent: { ok: true, target: args.target, added_count: (args.add || []).length, unhidden_count: (args.unhide || []).length, hidden_count: (args.hide || []).length, updated_count: (args.update || []).length, removed_custom_count: (args.remove_custom || []).length, workbench: next } };
+    }
+    return { structuredContent: {} };
+  },
 };
-const controller = api.createSettingsController(ctx);
-await controller.syncProviderModels();
-assert.equal(controller.getCatalogSync().preview, null);
-assert.match(toasts.at(-1), /已完全同步（共 7 个）/);
-result = preview;
-await controller.syncProviderModels();
-assert.deepEqual(calls.at(-1), ['sync_provider_models', { provider: 'gateway' }]);
-const pending = controller.getCatalogSync();
-assert.deepEqual([...pending.selectedHide], ['other']);
-pending.addedEdits.get('new-model').context_window = NaN;
-assert.equal(api.catalogSyncApplyDisabled(pending), true);
-pending.addedEdits.get('new-model').context_window = 272000;
-api.setCatalogSyncEffort(pending, 'new-model', 'full');
-api.setCatalogSyncTarget(pending, 'workbench_only');
-ctx.workbenchDraft.presets.unsaved = { label: 'keep' };
-await controller.applyCatalogSync();
-assert.deepEqual(calls.at(-1), ['apply_catalog_sync', { provider: 'gateway', target: 'workbench_only',
-  add: [{ ...item('new-model'), context_window: 272000, default_reasoning_level: 'medium',
-    supported_reasoning_levels: ['none', 'low', 'medium', 'high', 'xhigh', 'max'] }],
-  unhide: ['old-model'], hide: ['other'] }]);
-assert.equal(ctx.workbenchData, saved);
-assert.equal(ctx.workbenchDraft.custom_models[0].slug, 'new-model');
-assert.equal(ctx.workbenchDraft.presets.unsaved.label, 'keep');
-assert.equal(controller.getCatalogSync().preview, null);
-assert.match(toasts.at(-1), /已自动备份/);
+const ctrl = api.createSettingsController(ctx);
+ctrl.openModelManager();
+await new Promise((r) => setTimeout(r, 10));
+assert.equal(calls[0][0], 'sync_provider_models');
+assert.equal(ctrl.getModelManager().preview.remote_count, 3);
+
+// Rapid parallel 1-click toggles execute sequentially without losing any click
+ctx.workbenchDraft.presets.unsaved = { label: 'keep-me' };
+const p1 = ctrl.toggleModelEnabled('agy/stale', false);
+const p2 = ctrl.toggleModelEnabled('axon/new-remote', true);
+const p3 = ctrl.toggleModelEnabled('axon/was-hidden', true);
+await Promise.all([p1, p2, p3]);
+assert.deepEqual(calls.slice(1).map(([, a]) => ({ remove_custom: a.remove_custom, add: a.add?.map((x) => x.slug), unhide: a.unhide })), [
+  { remove_custom: ['agy/stale'], add: [], unhide: [] },
+  { remove_custom: undefined, add: ['axon/new-remote'], unhide: [] },
+  { remove_custom: undefined, add: [], unhide: ['axon/was-hidden'] },
+]);
+assert.equal(ctx.workbenchDraft.presets.unsaved.label, 'keep-me');
+
+// Inline parameter update on existing model sends lossless update
+ctrl.toggleManagerRowEdit('axon/default');
+ctrl.setManagerRowDraft('axon/default', { contextWindow: '512000', effort: 'extended' });
+await ctrl.saveManagerRowParams('axon/default');
+assert.deepEqual(calls.at(-1)[1].update, [{
+  slug: 'axon/default', context_window: 512000,
+  default_reasoning_level: 'medium', supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh'],
+}]);
+
+// Group bulk OFF skips active default model
+await ctrl.toggleManagerGroup('axon', false);
+const bulkArgs = calls.at(-1)[1];
+assert.ok(!bulkArgs.hide.includes('axon/default'));
+assert.ok(bulkArgs.hide.includes('axon/new-remote'));
+assert.match(toasts.at(-1), /已保留默认模型/);
+
+// Manual add creates and enables immediately
+ctrl.setManagerManualDraft({ slug: 'manual/test-1', contextWindow: '272000', effort: 'full' });
+await ctrl.addManualModel();
+assert.equal(calls.at(-1)[1].add[0].slug, 'manual/test-1');
+assert.equal(calls.at(-1)[1].add[0].context_window, 272000);
+assert.equal(ctrl.getModelManager().manual.slug, '');
 """
         result = subprocess.run(
             [node, "--input-type=module", "-e", script, str(self.source)],

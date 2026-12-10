@@ -22,6 +22,7 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from unicodedata import category
 from urllib.parse import urlsplit, urlunsplit
 
 import codex_storage as _storage
@@ -75,6 +76,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
+        fp.close()
         raise _RedirectBlockedError(code)
 
 
@@ -381,6 +383,12 @@ def _inspect_catalog_writability(
     except ValueError:
         return unres_path, resolved_path, False, "目标模型目录路径为符号链接或重解析点，出于安全拒绝写入，请改用「仅同步到插件工作台」。"
 
+    except OSError:
+        return unres_path, resolved_path, False, "无法访问目标 model_catalog_json 文件。"
+
+    if resolved_path.name.casefold() in {"config.toml", "worker.config.toml", "auth.json"}:
+        return unres_path, resolved_path, False, "config.toml、worker.config.toml 和 auth.json 不能作为可写模型目录。"
+
     try:
         raw_bytes = _storage.read_regular_file_bytes(unres_path)
         doc = json.loads(raw_bytes.decode("utf-8-sig"), parse_constant=_storage._reject_json_constant)
@@ -391,6 +399,25 @@ def _inspect_catalog_writability(
         return unres_path, resolved_path, False, "目标 model_catalog_json 顶层缺少 models 数组，无法无损写回，请改用「仅同步到插件工作台」。"
 
     return unres_path, resolved_path, True, None
+
+
+def inspect_catalog_writability(
+    codex_home: Path,
+    base_cfg: Mapping[str, Any],
+    worker_cfg: Mapping[str, Any],
+    wb_cfg: Mapping[str, Any],
+) -> tuple[Path | None, Path | None, bool, str | None]:
+    """Return the configured and resolved paths, writability, and any rejection reason."""
+    return _inspect_catalog_writability(codex_home, base_cfg, worker_cfg, wb_cfg)
+
+
+def _with_remote_defaults(model: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        **model,
+        "context_window": model["context_window"] or DEFAULT_CONTEXT_WINDOW,
+        "default_reasoning_level": model["default_reasoning_level"] or DEFAULT_REASONING_LEVEL,
+        "supported_reasoning_levels": list(model["supported_reasoning_levels"] or DEFAULT_REASONING_LEVELS),
+    }
 
 
 def sync_provider_models(
@@ -438,7 +465,7 @@ def sync_provider_models(
     target_provider = _wb._clean_optional_str(provider) or resolved_eff_provider or "openai"
     provider_cfg = codex_catalog._merged_provider_config(base_cfg, worker_cfg, target_provider)
 
-    unres_catalog, resolved_catalog, catalog_writable, catalog_writable_reason = _inspect_catalog_writability(
+    unres_catalog, resolved_catalog, catalog_writable, catalog_writable_reason = inspect_catalog_writability(
         chome, base_cfg, worker_cfg, wb_cfg,
     )
     display_catalog_path = str(unres_catalog) if unres_catalog is not None else (
@@ -458,6 +485,7 @@ def sync_provider_models(
             "catalog_writable": catalog_writable,
             "catalog_writable_reason": catalog_writable_reason,
             "remote_count": 0,
+            "remote_models": [],
             "unchanged_count": 0,
             "added": [],
             "unhidden": [],
@@ -516,16 +544,7 @@ def sync_provider_models(
             slug = rm["slug"]
             local_entry = local_by_slug.get(slug)
             if local_entry is None:
-                added.append(
-                    {
-                        "slug": slug,
-                        "display_name": rm["display_name"],
-                        "owned_by": rm["owned_by"],
-                        "context_window": rm["context_window"] or DEFAULT_CONTEXT_WINDOW,
-                        "default_reasoning_level": rm["default_reasoning_level"] or DEFAULT_REASONING_LEVEL,
-                        "supported_reasoning_levels": rm["supported_reasoning_levels"] or list(DEFAULT_REASONING_LEVELS),
-                    }
-                )
+                added.append(_with_remote_defaults(rm))
             elif local_entry.get("visibility") == "hide":
                 unhidden.append(
                     {
@@ -577,16 +596,7 @@ def sync_provider_models(
                     }
                 )
             elif slug not in custom_by_slug:
-                added.append(
-                    {
-                        "slug": slug,
-                        "display_name": rm["display_name"],
-                        "owned_by": rm["owned_by"],
-                        "context_window": rm["context_window"] or DEFAULT_CONTEXT_WINDOW,
-                        "default_reasoning_level": rm["default_reasoning_level"] or DEFAULT_REASONING_LEVEL,
-                        "supported_reasoning_levels": rm["supported_reasoning_levels"] or list(DEFAULT_REASONING_LEVELS),
-                    }
-                )
+                added.append(_with_remote_defaults(rm))
             else:
                 unchanged_count += 1
 
@@ -613,6 +623,7 @@ def sync_provider_models(
         "catalog_writable": catalog_writable,
         "catalog_writable_reason": catalog_writable_reason,
         "remote_count": len(remote_models),
+        "remote_models": [_with_remote_defaults(model) for model in remote_models],
         "unchanged_count": unchanged_count,
         "added": added,
         "unhidden": unhidden,
@@ -667,6 +678,50 @@ def _normalize_add_items(raw_add: Any) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+def _normalize_update_items(raw_update: Any) -> list[dict[str, Any]]:
+    if raw_update is None:
+        return []
+    if not isinstance(raw_update, (list, tuple)):
+        raise ValueError("'update' must be a list of model objects.")
+    if len(raw_update) > MAX_SYNC_MODELS:
+        raise ValueError(f"'update' exceeds maximum of {MAX_SYNC_MODELS} items.")
+    out: dict[str, dict[str, Any]] = {}
+    for item in raw_update:
+        if not isinstance(item, dict):
+            raise ValueError("Each item in 'update' must be an object.")
+        slug = _clean_slug(item.get("slug"))
+        if not slug:
+            raise ValueError("Each item in 'update' requires a valid non-empty 'slug'.")
+        patch: dict[str, Any] = {"slug": slug}
+        if "display_name" in item:
+            raw_name = item["display_name"]
+            if (not isinstance(raw_name, str) or len(raw_name) > 256
+                    or any(category(ch) == "Cc" for ch in raw_name)):
+                raise ValueError(f"Invalid display_name for '{slug}'.")
+            patch["display_name"] = raw_name
+        if "context_window" in item:
+            cw = item["context_window"]
+            if type(cw) is not int or not MIN_CONTEXT_WINDOW <= cw <= MAX_CONTEXT_WINDOW:
+                raise ValueError(f"Invalid context_window for '{slug}': must be an integer between "
+                                 f"{MIN_CONTEXT_WINDOW} and {MAX_CONTEXT_WINDOW}.")
+            patch["context_window"] = cw
+        if "default_reasoning_level" in item:
+            default = item["default_reasoning_level"]
+            if not isinstance(default, str) or not _wb.EFFORT_RE.fullmatch(default):
+                raise ValueError(f"Invalid default_reasoning_level for '{slug}'.")
+            patch["default_reasoning_level"] = default
+        if "supported_reasoning_levels" in item:
+            raw_levels = item["supported_reasoning_levels"]
+            if not isinstance(raw_levels, list):
+                raise ValueError(f"Invalid supported_reasoning_levels for '{slug}': must be a list.")
+            levels = _wb._normalize_efforts_list(raw_levels)
+            if (default := patch.get("default_reasoning_level")) and default not in levels:
+                levels.append(default)
+            patch["supported_reasoning_levels"] = levels
+        out.setdefault(slug, patch)
+    return list(out.values())
 
 
 def _normalize_slug_list(raw_list: Any, field: str) -> list[str]:
@@ -756,6 +811,154 @@ def _build_codex_catalog_entry(
     }
 
 
+def _catalog_effort(level: str) -> dict[str, str]:
+    return {
+        "effort": level,
+        "description": _EFFORT_DESCRIPTIONS.get(level, f"Reasoning effort: {level}"),
+    }
+
+
+def _patch_model_parameters(entry: dict[str, Any], item: Mapping[str, Any], *, catalog: bool) -> bool:
+    patch = {key: value for key, value in item.items() if key != "slug"}
+    if catalog and "context_window" in patch:
+        patch["max_context_window"] = patch["context_window"]
+
+    effort_key = "supported_reasoning_levels"
+    default_key = "default_reasoning_level"
+    default = patch.get(default_key, entry.get(default_key))
+    if effort_key in patch:
+        levels = list(patch[effort_key])
+        if isinstance(default, str) and _wb.EFFORT_RE.fullmatch(default) and default not in levels:
+            levels.append(default)
+        patch[effort_key] = [_catalog_effort(lv) for lv in levels] if catalog else levels
+    elif default_key in patch:
+        original_levels = entry.get(effort_key)
+        if default not in _wb._normalize_efforts_list(original_levels):
+            # A default-only edit keeps the original entries, including their descriptions.
+            levels = list(original_levels) if isinstance(original_levels, list) else []
+            patch[effort_key] = levels + [_catalog_effort(default) if catalog else default]
+
+    changed = any(key not in entry or entry[key] != value or type(entry[key]) is not type(value)
+                  for key, value in patch.items())
+    if changed:
+        entry.update(patch)
+    return changed
+
+
+def _workbench_entry(model: Mapping[str, Any], *, provider: str | None) -> dict[str, Any]:
+    return {
+        "slug": model["slug"],
+        "display_name": model.get("display_name") or model["slug"],
+        "provider": model.get("provider") or provider,
+        "context_window": model.get("context_window"),
+        "default_reasoning_level": model.get("default_reasoning_level"),
+        "supported_reasoning_levels": list(model.get("supported_reasoning_levels") or []),
+        "visibility": model.get("visibility", "list"),
+    }
+
+
+def _apply_workbench_changes(
+    chome: Path,
+    ddir: Path,
+    base_cfg: dict[str, Any],
+    worker_cfg: dict[str, Any],
+    wb_cfg: dict[str, Any],
+    *,
+    catalog_slugs: set[str] | None,
+    provider: str | None,
+    add_items: list[dict[str, Any]],
+    unhide_slugs: list[str],
+    hide_slugs: list[str],
+    update_items: list[dict[str, Any]],
+    remove_slugs: list[str],
+) -> tuple[int, int, set[str], int, int]:
+    import codex_catalog
+
+    original_custom = wb_cfg.get("custom_models") or []
+    original_excluded = wb_cfg.get("excluded_models") or []
+    custom = {m["slug"]: dict(m) for m in original_custom}
+    excluded = dict.fromkeys(original_excluded)
+    original_custom_slugs = set(custom)
+    hide_set = set(hide_slugs)
+    removed_custom_count = sum(slug in custom for slug in remove_slugs)
+    hidden: set[str] = set()
+    added_count = unhidden_count = updated_count = 0
+
+    # Remove explicit orphans first, so a simultaneous hide still takes effect on backing models.
+    for slug in remove_slugs:
+        custom.pop(slug, None)
+        if slug not in hide_set:
+            excluded.pop(slug, None)
+
+    if catalog_slugs is None:
+        backed: dict[str, dict[str, Any]] = {}
+        if update_items or unhide_slugs or (hide_set & original_custom_slugs):
+            # Check non-custom sources independently, including cache entries hidden by cache policy.
+            models, _ = codex_catalog._collect_all_models(chome, base_cfg, worker_cfg, {
+                **wb_cfg, "custom_models": [],
+                "mapping": {**(wb_cfg.get("mapping") or {}), "include_models_cache": True},
+            })
+            backed = {m["slug"]: m for m in models}
+        for item in add_items:
+            slug = item["slug"]
+            added_count += slug not in custom
+            custom[slug] = _workbench_entry(item, provider=provider)
+            excluded.pop(slug, None)
+        for slug in unhide_slugs:
+            if slug in excluded:
+                excluded.pop(slug, None)
+                unhidden_count += 1
+            if slug in custom and custom[slug].get("visibility") == "hide":
+                custom[slug]["visibility"] = "list"
+                unhidden_count += 1
+            elif backed.get(slug, {}).get("visibility") == "hide" and slug not in custom:
+                custom[slug] = {**_workbench_entry(backed[slug], provider=provider), "visibility": "list"}
+                unhidden_count += 1
+        for slug in hide_slugs:
+            custom.pop(slug, None)
+            if slug in original_custom_slugs or slug not in excluded:
+                hidden.add(slug)
+            if slug in original_custom_slugs and slug not in backed:
+                excluded.pop(slug, None)
+            else:
+                excluded[slug] = None
+        for item in update_items:
+            slug = item["slug"]
+            if slug not in custom:
+                custom[slug] = _workbench_entry(backed.get(slug, {"slug": slug}), provider=provider)
+                excluded.pop(slug, None)
+                _patch_model_parameters(custom[slug], item, catalog=False)
+                updated_count += 1
+            else:
+                updated_count += _patch_model_parameters(custom[slug], item, catalog=False)
+    else:
+        for slug in [*(item["slug"] for item in add_items), *unhide_slugs]:
+            excluded.pop(slug, None)
+            if slug in catalog_slugs:
+                custom.pop(slug, None)
+        for slug in hide_slugs:
+            custom.pop(slug, None)
+            if slug in original_custom_slugs:
+                hidden.add(slug)
+            if slug in catalog_slugs or slug in original_custom_slugs:
+                excluded.pop(slug, None)
+            elif slug not in excluded:
+                excluded[slug] = None
+                hidden.add(slug)
+        for item in update_items:
+            slug = item["slug"]
+            if slug not in catalog_slugs and slug in custom:
+                updated_count += _patch_model_parameters(custom[slug], item, catalog=False)
+
+    next_custom = list(custom.values())
+    next_excluded = list(excluded)
+    if next_custom != original_custom or next_excluded != original_excluded:
+        codex_catalog.save_workbench_config(
+            {"custom_models": next_custom, "excluded_models": next_excluded}, ddir,
+        )
+    return added_count, unhidden_count, hidden, updated_count, removed_custom_count
+
+
 def apply_catalog_sync(
     codex_home: Path | str | None = None,
     data_dir: Path | str | None = None,
@@ -765,8 +968,10 @@ def apply_catalog_sync(
     add: Sequence[Mapping[str, Any]] = (),
     unhide: Sequence[str] = (),
     hide: Sequence[str] = (),
+    update: Sequence[Mapping[str, Any]] = (),
+    remove_custom: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Apply user-confirmed model sync changes to either Codex's catalog JSON or workbench config."""
+    """Apply user-confirmed changes to the Codex catalog and/or workbench config."""
     import codex_catalog
 
     if target not in ("codex_catalog", "workbench_only"):
@@ -775,13 +980,18 @@ def apply_catalog_sync(
     add_items = _normalize_add_items(add)
     unhide_slugs = _normalize_slug_list(unhide, "unhide")
     hide_slugs = _normalize_slug_list(hide, "hide")
+    update_items = _normalize_update_items(update)
+    remove_slugs = _normalize_slug_list(remove_custom, "remove_custom")
 
     add_set = {item["slug"] for item in add_items}
     unhide_set = set(unhide_slugs)
     hide_set = set(hide_slugs)
-
+    update_set = {item["slug"] for item in update_items}
+    remove_set = set(remove_slugs)
     if (add_set & hide_set) or (unhide_set & hide_set) or (add_set & unhide_set):
         raise ValueError("同步操作列表中存在冲突的重复模型（add / unhide / hide 不可重叠）。")
+    if update_set & (hide_set | remove_set) or remove_set & (add_set | unhide_set):
+        raise ValueError("同步操作列表中存在冲突的重复模型（update / remove_custom 操作重叠）。")
 
     chome = _storage.get_codex_home(codex_home)
     ddir = _storage.get_plugin_data_dir(data_dir)
@@ -795,14 +1005,29 @@ def apply_catalog_sync(
         base_provider=base_cfg.get("model_provider"),
     )
 
-    added_count = 0
-    unhidden_count = 0
-    hidden_count = 0
+    added_count = unhidden_count = updated_count = 0
+    hidden: set[str] = set()
     backup_path: str | None = None
     applied_catalog_path: str | None = None
 
-    if target == "codex_catalog":
-        unres_catalog, resolved_catalog, writable, reason = _inspect_catalog_writability(
+    def apply_workbench(catalog_slugs: set[str] | None, config: dict[str, Any]) -> int:
+        nonlocal added_count, unhidden_count, updated_count
+        added, unhidden, wb_hidden, updated, removed = _apply_workbench_changes(
+            chome, ddir, base_cfg, worker_cfg, config, catalog_slugs=catalog_slugs, provider=resolved_provider,
+            add_items=add_items, unhide_slugs=unhide_slugs, hide_slugs=hide_slugs,
+            update_items=update_items, remove_slugs=remove_slugs,
+        )
+        added_count += added
+        unhidden_count += unhidden
+        updated_count += updated
+        hidden.update(wb_hidden)
+        return removed
+
+    remove_only = remove_slugs and not (add_items or unhide_slugs or hide_slugs or update_items)
+    if target == "workbench_only" or remove_only:
+        removed_custom_count = apply_workbench(None if target == "workbench_only" else set(), wb_cfg)
+    else:
+        unres_catalog, resolved_catalog, writable, reason = inspect_catalog_writability(
             chome, base_cfg, worker_cfg, wb_cfg,
         )
         if not writable or unres_catalog is None or resolved_catalog is None:
@@ -824,98 +1049,82 @@ def apply_catalog_sync(
             models_list: list[Any] = doc["models"]
             existing_by_slug: dict[str, dict[str, Any]] = {}
             for entry in models_list:
-                if not isinstance(entry, dict):
-                    continue
-                slug = _clean_slug(entry.get("slug") or entry.get("id"))
-                if slug and slug not in existing_by_slug:
-                    existing_by_slug[slug] = entry
+                if isinstance(entry, dict) and (slug := _clean_slug(entry.get("slug") or entry.get("id"))):
+                    existing_by_slug.setdefault(slug, entry)
 
-            # 1) Lossless visibility toggles: mutate ONLY `visibility`.
             for slug in unhide_slugs:
                 entry = existing_by_slug.get(slug)
                 if entry is not None and entry.get("visibility") != "list":
                     entry["visibility"] = "list"
                     unhidden_count += 1
-
             for slug in hide_slugs:
                 entry = existing_by_slug.get(slug)
                 if entry is not None and entry.get("visibility") != "hide":
                     entry["visibility"] = "hide"
-                    hidden_count += 1
+                    hidden.add(slug)
 
-            # 2) Append brand-new models conforming to Codex CLI catalog schema.
-            base_instructions, truncation_policy, next_priority = _extract_catalog_template_defaults(models_list)
-            for item in add_items:
-                slug = item["slug"]
-                existing = existing_by_slug.get(slug)
-                if existing is not None:
-                    if existing.get("visibility") == "hide":
-                        existing["visibility"] = "list"
-                        unhidden_count += 1
-                    continue
-                new_entry = _build_codex_catalog_entry(
-                    item,
-                    provider=resolved_provider,
-                    base_instructions=base_instructions,
-                    truncation_policy=truncation_policy,
-                    priority=next_priority,
-                )
-                next_priority += 1
-                models_list.append(new_entry)
-                existing_by_slug[slug] = new_entry
-                added_count += 1
+            if add_items:
+                base_instructions, truncation_policy, next_priority = _extract_catalog_template_defaults(models_list)
+                for item in add_items:
+                    slug = item["slug"]
+                    existing = existing_by_slug.get(slug)
+                    if existing is not None:
+                        if existing.get("visibility") != "list":
+                            existing["visibility"] = "list"
+                            unhidden_count += 1
+                        continue
+                    new_entry = _build_codex_catalog_entry(
+                        item, provider=resolved_provider, base_instructions=base_instructions,
+                        truncation_policy=truncation_policy, priority=next_priority,
+                    )
+                    next_priority += 1
+                    models_list.append(new_entry)
+                    existing_by_slug[slug] = new_entry
+                    added_count += 1
 
-            if added_count > 0 or unhidden_count > 0 or hidden_count > 0:
+            if update_items:
+                missing_update_slugs = [item["slug"] for item in update_items if item["slug"] not in existing_by_slug]
+                wb_snapshot = codex_catalog.load_workbench_config(ddir)
+                wb_custom_slugs = {m["slug"] for m in (wb_snapshot.get("custom_models") or []) if isinstance(m, Mapping) and m.get("slug")}
+                promote_candidates = [slug for slug in missing_update_slugs if slug not in wb_custom_slugs]
+                backed_for_promote: dict[str, dict[str, Any]] = {}
+                if promote_candidates:
+                    models_all, _ = codex_catalog._collect_all_models(chome, base_cfg, worker_cfg, {
+                        **wb_snapshot, "custom_models": [],
+                        "mapping": {**(wb_snapshot.get("mapping") or {}), "include_models_cache": True},
+                    })
+                    backed_for_promote = {m["slug"]: m for m in models_all}
+                    base_instructions, truncation_policy, next_priority = _extract_catalog_template_defaults(models_list)
+                for item in update_items:
+                    slug = item["slug"]
+                    entry = existing_by_slug.get(slug)
+                    if entry is not None:
+                        updated_count += _patch_model_parameters(entry, item, catalog=True)
+                    elif slug in backed_for_promote:
+                        base_item = backed_for_promote[slug]
+                        merged_spec = _normalize_add_items([{
+                            "slug": slug,
+                            "display_name": item.get("display_name") or base_item.get("display_name") or slug,
+                            "context_window": item.get("context_window") or base_item.get("context_window") or DEFAULT_CONTEXT_WINDOW,
+                            "default_reasoning_level": item.get("default_reasoning_level") or base_item.get("default_reasoning_level") or DEFAULT_REASONING_LEVEL,
+                            "supported_reasoning_levels": item.get("supported_reasoning_levels") or base_item.get("supported_reasoning_levels") or list(DEFAULT_REASONING_LEVELS),
+                        }])[0]
+                        new_entry = _build_codex_catalog_entry(
+                            merged_spec, provider=resolved_provider, base_instructions=base_instructions,
+                            truncation_policy=truncation_policy, priority=next_priority,
+                        )
+                        next_priority += 1
+                        models_list.append(new_entry)
+                        existing_by_slug[slug] = new_entry
+                        updated_count += 1
+
+            if added_count or unhidden_count or hidden or updated_count:
                 bak = _storage.create_rolling_backup(unres_catalog, suffix=".agy-sync.bak", max_backups=3)
                 backup_path = str(bak)
                 serialized = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
                 _storage.atomic_write_text(unres_catalog, serialized)
-    else:
-        # target == "workbench_only": never touch ~/.codex, update only workbench-config.json.
-        custom_models = [
-            dict(m) for m in (wb_cfg.get("custom_models") or []) if isinstance(m, dict) and m.get("slug")
-        ]
-        custom_by_slug = {str(m["slug"]): m for m in custom_models}
-        excluded_list = [str(s) for s in (wb_cfg.get("excluded_models") or []) if isinstance(s, str) and s.strip()]
-        excluded_set = set(excluded_list)
 
-        for item in add_items:
-            slug = item["slug"]
-            if slug not in custom_by_slug:
-                entry = {
-                    "slug": slug,
-                    "display_name": item["display_name"],
-                    "provider": resolved_provider,
-                    "default_reasoning_level": item["default_reasoning_level"],
-                    "supported_reasoning_levels": list(item["supported_reasoning_levels"]),
-                    "context_window": item["context_window"],
-                }
-                custom_models.append(entry)
-                custom_by_slug[slug] = entry
-                added_count += 1
-            if slug in excluded_set:
-                excluded_set.remove(slug)
-
-        for slug in unhide_slugs:
-            if slug in excluded_set:
-                excluded_set.remove(slug)
-                unhidden_count += 1
-
-        for slug in hide_slugs:
-            if slug not in excluded_set:
-                excluded_set.add(slug)
-                hidden_count += 1
-
-        next_excluded = [s for s in excluded_list if s in excluded_set]
-        for slug in hide_slugs:
-            if slug in excluded_set and slug not in next_excluded:
-                next_excluded.append(slug)
-
-        if added_count > 0 or unhidden_count > 0 or hidden_count > 0:
-            codex_catalog.save_workbench_config(
-                {"custom_models": custom_models, "excluded_models": next_excluded},
-                ddir,
-            )
+            removed_custom_count = apply_workbench(set(existing_by_slug), codex_catalog.load_workbench_config(ddir))
 
     refreshed = codex_catalog.discover_models_and_config(
         chome, ddir, include_hidden=False, include_excluded=True,
@@ -928,7 +1137,9 @@ def apply_catalog_sync(
         "backup_path": backup_path,
         "added_count": added_count,
         "unhidden_count": unhidden_count,
-        "hidden_count": hidden_count,
+        "hidden_count": len(hidden),
+        "updated_count": updated_count,
+        "removed_custom_count": removed_custom_count,
         "discover": refreshed,
         "error": None,
     }
