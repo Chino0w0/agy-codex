@@ -1,3 +1,4 @@
+import type { CatalogSyncEffortPreset, CatalogSyncGroup, CatalogSyncUiState } from "../types";
 import type { CatalogModel, CliInstallStatus, DoctorReport, CommandPreviewPayload, UpdateCheckPayload, UpdateStatusPayload, WorkbenchConfig, WorkbenchPayload } from "../types";
 import { escapeHtml, formatNumber, formatTimestamp, renderCodexToggleButton, renderHelpTip } from "../utils";
 
@@ -129,6 +130,8 @@ function renderCliCard(doctor: DoctorReport | undefined, install: CliInstallStat
 
 export interface ModelsViewState {
   data: WorkbenchPayload | null;
+  catalogSync?: CatalogSyncUiState;
+  configWritePending?: boolean;
   draft: WorkbenchConfig | null;
   preview: CommandPreviewPayload | null;
   previewLoading: boolean;
@@ -222,6 +225,120 @@ function renderPrivateOAuthCard(data: WorkbenchPayload, busy: boolean): string {
     ${message ? `<div class="trace-muted" role="status">${escapeHtml(message)}</div>` : ""}
     ${state === "ready" || state === "running" || state === "verification_required" ? "" : '<div class="trace-muted">不会复制个人 auth.json；取消登录不影响默认执行。</div>'}
     <div class="section-actions">${actionsHtml}</div>
+  </section>`;
+}
+
+export const CATALOG_SYNC_EFFORTS = {
+  standard: { label: "标准", levels: ["low", "medium", "high"] },
+  extended: { label: "扩展 (含 xhigh)", levels: ["low", "medium", "high", "xhigh"] },
+  full: { label: "完整 (含 none / max)", levels: ["none", "low", "medium", "high", "xhigh", "max"] },
+};
+
+const syncEffortPresets = Object.keys(CATALOG_SYNC_EFFORTS) as Array<Exclude<CatalogSyncEffortPreset, "remote">>;
+export const NO_SYNC_GATEWAY = "当前 Provider 未配置自定义网关地址";
+
+export function catalogSyncProvider(data: WorkbenchPayload, draft: WorkbenchConfig | null): string {
+  return draft?.defaults.provider || String(data.effective_defaults?.provider || "") || "openai";
+}
+
+export function catalogSyncHasGateway(data: WorkbenchPayload, provider: string): boolean {
+  return Boolean(data.providers.find((item) => item.id === provider)?.base_url?.trim());
+}
+
+export function catalogSyncSelection(state: CatalogSyncUiState, group: CatalogSyncGroup): Set<string> {
+  return group === "added" ? state.selectedAdded : group === "unhidden" ? state.selectedUnhidden : state.selectedHide;
+}
+
+export function catalogSyncCount(state: CatalogSyncUiState): number {
+  return state.selectedAdded.size + state.selectedUnhidden.size + state.selectedHide.size;
+}
+
+export function validCatalogSyncContext(value: number): boolean {
+  return Number.isInteger(value) && value >= 1024 && value <= 10000000;
+}
+
+export function catalogSyncApplyDisabled(state: CatalogSyncUiState, writePending = false): boolean {
+  return !state.preview || state.loading || state.applying || writePending || catalogSyncCount(state) === 0 ||
+    Array.from(state.selectedAdded).some((slug) => !validCatalogSyncContext(state.addedEdits.get(slug)?.context_window ?? NaN));
+}
+
+function redactedSyncEndpoint(endpoint?: string | null): string {
+  if (!endpoint) return "";
+  try {
+    const url = new URL(endpoint);
+    // Omit credentials, query, fragment and custom path segments, which can carry gateway tokens.
+    const suffix = url.pathname.endsWith("/v1/models") ? "/v1/models" : url.pathname.endsWith("/models") ? "/models" : "";
+    return /^(https?):$/.test(url.protocol) ? `${url.origin}${suffix}` : "";
+  } catch {
+    return "";
+  }
+}
+
+export function renderCatalogSyncPanel(state?: CatalogSyncUiState, writePending = false): string {
+  if (!state || (!state.preview && !state.error)) return "";
+  const { preview } = state;
+  const busy = state.applying || state.loading;
+  const disabled = busy ? " disabled" : "";
+  const check = (group: CatalogSyncGroup, slug: string, detail = "") => `<label class="catalog-sync-choice">
+    <input type="checkbox" data-sync-check="${group}" data-sync-slug="${escapeHtml(slug)}"${catalogSyncSelection(state, group).has(slug) ? " checked" : ""}${disabled}>
+    <span><code>${escapeHtml(slug)}</code>${detail}</span>
+  </label>`;
+  const group = (key: CatalogSyncGroup, legend: string, rows: string[]) => `<fieldset class="catalog-sync-group">
+    <legend>${legend}</legend>
+    <div class="catalog-sync-actions">
+      <button type="button" class="btn btn-ghost btn-sm" data-sync-group-toggle="${key}" data-sync-select="all"${rows.length ? disabled : " disabled"}>全选</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-sync-group-toggle="${key}" data-sync-select="none"${rows.length ? disabled : " disabled"}>全不选</button>
+    </div>
+    ${rows.join("") || '<p class="catalog-sync-note">无变更</p>'}
+  </fieldset>`;
+  const filename = preview?.catalog_filename || preview?.catalog_path?.split(/[\\/]/).pop();
+  const endpoint = redactedSyncEndpoint(preview?.endpoint);
+  const unavailable = preview?.catalog_writable_reason || "Codex 目录不可写";
+  return `<section id="catalog-sync-panel" class="catalog-sync-panel" aria-labelledby="catalog-sync-heading">
+    <h3 id="catalog-sync-heading">网关模型同步预览</h3>
+    <form id="catalog-sync-form" aria-labelledby="catalog-sync-heading" novalidate${state.applying ? ' aria-busy="true"' : ""}>
+      ${state.error ? `<div class="banner-warn" role="alert">${escapeHtml(state.error)}</div>` : ""}
+      ${preview ? `<div class="catalog-sync-meta">
+        <span>来源: <code>${escapeHtml(preview.provider)}</code></span>
+        ${endpoint ? `<code>${escapeHtml(endpoint)}</code>` : ""}
+        <span>网关返回 ${preview.remote_count} 个</span>
+        ${filename ? `<span>目标文件: <code>${escapeHtml(filename)}</code></span>` : ""}
+      </div>
+      ${(preview.warnings ?? []).map((warning) => `<div class="banner-warn">${escapeHtml(warning)}</div>`).join("")}
+      <datalist id="catalog-sync-context-suggestions">${[128000, 200000, 272000, 400000, 1000000].map((value) => `<option value="${value}"></option>`).join("")}</datalist>
+      ${group("added", `网关新增（+${preview.added.length}）`, preview.added.map((item) => {
+        const edit = state.addedEdits.get(item.slug);
+        const preset = edit?.effortPreset ?? "remote";
+        const cw = edit?.context_window ?? item.context_window;
+        const slug = escapeHtml(item.slug);
+        return `<div class="catalog-sync-row">
+          ${check("added", item.slug, item.owned_by ? `<small>${escapeHtml(item.owned_by)}</small>` : "")}
+          <div class="catalog-sync-edits">
+            <label><span>上下文</span><input type="number" min="1024" max="10000000" step="1" required list="catalog-sync-context-suggestions" value="${Number.isFinite(cw) ? cw : ""}" data-sync-add-cw="${slug}" aria-label="${slug} 上下文" title="输入 1024 到 10000000 之间的整数"${disabled}></label>
+            <label><span>推理档位</span><select data-sync-add-effort="${slug}" aria-label="${slug} 推理档位"${disabled}>
+              ${syncEffortPresets.map((name) => `<option value="${name}"${preset === name ? " selected" : ""}>${CATALOG_SYNC_EFFORTS[name].label}</option>`).join("")}
+              <option value="remote"${preset === "remote" ? " selected" : ""}>保留网关档位</option>
+            </select></label>
+          </div>
+        </div>`;
+      }))}
+      ${group("unhidden", `恢复可见（${preview.unhidden.length}，原为 hide）`, preview.unhidden.map((item) =>
+        `<div class="catalog-sync-row">${check("unhidden", item.slug, "<small>无损保留原有 Codex 配置</small>")}</div>`))}
+      ${group("missing", `网关未返回（${preview.missing_upstream.length}，疑似已隐藏或下线）`, preview.missing_upstream.map((item) =>
+        `<div class="catalog-sync-row">${check("missing", item.slug, item.is_active_default ? '<span class="badge badge-warn">当前默认模型</span>' : "")}</div>`))}
+      <fieldset class="catalog-sync-targets">
+        <legend>同步目标</legend>
+        <label class="catalog-sync-choice"><input type="radio" name="catalog-sync-target" value="codex_catalog"${preview.catalog_writable && state.target === "codex_catalog" ? " checked" : ""}${preview.catalog_writable ? disabled : ' disabled aria-describedby="catalog-sync-target-reason"'}><span>
+          同步到 Codex 目录（推荐，Codex 与插件同时生效）
+          <small id="catalog-sync-target-reason">${preview.catalog_writable ? `${filename ? `${escapeHtml(filename)}；` : ""}自动生成 <code>.agy-sync.bak</code> 备份` : escapeHtml(unavailable)}</small>
+        </span></label>
+        <label class="catalog-sync-choice"><input type="radio" name="catalog-sync-target" value="workbench_only"${(!preview.catalog_writable || state.target === "workbench_only") ? " checked" : ""}${disabled}><span>仅同步到插件工作台（不修改 ~/.codex 文件）</span></label>
+      </fieldset>` : ""}
+      <div class="catalog-sync-actions">
+        ${preview ? `<button type="submit" id="apply-catalog-sync-btn" class="btn btn-primary btn-sm"${catalogSyncApplyDisabled(state, writePending) ? " disabled" : ""}>${state.applying ? "应用中..." : `应用同步（共 ${catalogSyncCount(state)} 项）`}</button>` : ""}
+        <button type="button" id="cancel-catalog-sync-btn" class="btn btn-ghost btn-sm"${disabled}>取消</button>
+      </div>
+    </form>
   </section>`;
 }
 
@@ -488,6 +605,8 @@ export function renderModelsView(st: ModelsViewState): string {
   const visibleModels = visibleCatalogModels(d.models, st.searchQuery);
   const excludedSet = new Set(cfg.excluded_models || []);
 
+  const canSyncGateway = catalogSyncHasGateway(d, catalogSyncProvider(d, cfg));
+  const syncLoading = st.catalogSync?.loading;
   const catalogCardHtml = `<div class="section-card s-card">
     <div class="section-title section-card-head">
       <div class="label-with-tip">
@@ -501,8 +620,10 @@ export function renderModelsView(st: ModelsViewState): string {
       <div class="catalog-tools">
         <input type="search" id="model-search-input" value="${escapeHtml(st.searchQuery)}" placeholder="搜索模型名称…" aria-label="搜索模型" />
         <button type="button" id="batch-probe-btn" class="btn btn-sm"${st.batchProgress?.stopping || (!st.batchProgress && (st.probingModel || !visibleModels.some((m) => !excludedSet.has(m.slug) && !(m.orchestrator_excluded && st.excludeOrchestratorModels)))) ? " disabled" : ""}>${st.batchProgress ? `${st.batchProgress.stopping ? "正在停止" : "停止测试"} (${st.batchProgress.done}/${st.batchProgress.total})` : "批量测试"}</button>
+        <button type="button" id="sync-provider-models-btn" class="btn btn-sm"${!canSyncGateway || syncLoading || st.catalogSync?.applying || st.configWritePending ? " disabled" : ""}${canSyncGateway ? "" : ` title="${NO_SYNC_GATEWAY}"`}${syncLoading ? ' aria-busy="true"' : ""}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 8a7 7 0 0 1 12-2l2 6M4 12l2 6a7 7 0 0 0 12-2"/></svg><span>${syncLoading ? "同步中..." : "同步网关模型"}</span></button>
       </div>
     </div>
+    ${renderCatalogSyncPanel(st.catalogSync, st.configWritePending)}
     <div class="catalog-list">
       ${
         visibleModels.length === 0

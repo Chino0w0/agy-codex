@@ -44,7 +44,8 @@ from codex_storage import (
     PRIVATE_HOME_RECEIPT, _PRIVATE_HOME_ID_RE, _PRIVATE_HOME_CONTAINER, _WINDOWS_DEVICE_NAMES,
     SIDECAR_READY_FILENAME, _WORKBENCH_CONFIG_FILENAME, _WORKBENCH_LOCK_FILENAME, _LEGACY_DATA_ENTRIES,
     get_codex_home, get_plugin_data_dir, get_private_codex_home, get_private_codex_home_by_id,
-    data_dir_fingerprint, atomic_write_text, _workbench_config_lock, _reject_json_constant,
+    data_dir_fingerprint, atomic_write_bytes, atomic_write_text, verify_non_link_regular_file,
+    read_regular_file_bytes, file_lock, create_rolling_backup, _workbench_config_lock, _reject_json_constant,
     _is_link_or_reparse_point, _read_json_object, _private_home_overlaps,
     is_managed_private_codex_home, _check_private_local_path, _check_private_directory_chain,
     _read_private_receipt_json, _private_home_is_protected, _read_private_home_receipt,
@@ -1054,5 +1055,40 @@ def read_install_receipt(plugin_root: Path | None = None) -> dict[str, Any]:
     """Compatibility facade for the storage receipt reader."""
     root = plugin_root if plugin_root is not None else Path(__file__).resolve().parent.parent
     return _storage.read_install_receipt(root)
+
+
+def sync_provider_models(
+    codex_home: Path | str | None = None,
+    data_dir: Path | str | None = None,
+    *,
+    provider: str | None = None,
+    timeout: float | int | None = None,
+    env: Mapping[str, str] | None = None,
+    opener_factory: Any = None,
+) -> dict[str, Any]:
+    """Facade wrapper for :func:`codex_catalog_sync.sync_provider_models`."""
+    import codex_catalog_sync
+
+    return codex_catalog_sync.sync_provider_models(
+        codex_home, data_dir, provider=provider, timeout=timeout, env=env, opener_factory=opener_factory,
+    )
+
+
+def apply_catalog_sync(
+    codex_home: Path | str | None = None,
+    data_dir: Path | str | None = None,
+    *,
+    target: str,
+    provider: str | None = None,
+    add: Any = (),
+    unhide: Any = (),
+    hide: Any = (),
+) -> dict[str, Any]:
+    """Facade wrapper for :func:`codex_catalog_sync.apply_catalog_sync`."""
+    import codex_catalog_sync
+
+    return codex_catalog_sync.apply_catalog_sync(
+        codex_home, data_dir, target=target, provider=provider, add=add, unhide=unhide, hide=hide,
+    )
 
 

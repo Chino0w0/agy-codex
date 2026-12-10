@@ -56,11 +56,50 @@ _STEER_SCHEMA = {
     },
 }
 _OAUTH_DEVICE_SCHEMA = {"type": "object", "additionalProperties": False, "properties": {"device_auth": {"type": "boolean"}}}
+_SYNC_PROVIDER_MODELS_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "provider": {"type": ["string", "null"]},
+        "timeout": {"type": "number", "minimum": 1, "maximum": 10},
+    },
+}
+_APPLY_CATALOG_SYNC_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["target"],
+    "properties": {
+        "target": {"type": "string", "enum": ["codex_catalog", "workbench_only"]},
+        "provider": {"type": ["string", "null"]},
+        "add": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["slug"],
+                "properties": {
+                    "slug": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "display_name": {"type": ["string", "null"]},
+                    "context_window": {"type": ["integer", "null"], "minimum": 1024, "maximum": 10000000},
+                    "default_reasoning_level": {"type": ["string", "null"]},
+                    "supported_reasoning_levels": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "unhide": {"type": "array", "maxItems": 500, "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+        "hide": {"type": "array", "maxItems": 500, "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+    },
+}
 
 TOOLS_DEF: list[dict[str, Any]] = [
     {"name": "steer_codex_task", "description": "Steer the active turn or answer its pending question.", "inputSchema": _STEER_SCHEMA},
     {"name": "steer_run", "description": "Supplement a live turn as the user.", "inputSchema": _STEER_SCHEMA,
      "_meta": {"ui": {"visibility": ["app"]}}},
+    {"name": "sync_provider_models", "description": "Sidecar-only: fetch /models from the active provider and preview 4-state catalog diff.",
+     "inputSchema": _SYNC_PROVIDER_MODELS_SCHEMA, "_meta": {"ui": {"visibility": ["app"]}}},
+    {"name": "apply_catalog_sync", "description": "Sidecar-only: losslessly apply confirmed model catalog sync changes.",
+     "inputSchema": _APPLY_CATALOG_SYNC_SCHEMA, "_meta": {"ui": {"visibility": ["app"]}}},
     *[{"name": name, "description": description,
        "inputSchema": _OAUTH_DEVICE_SCHEMA if name == "start_private_oauth_login" else
        {"type": "object", "additionalProperties": False, "properties": {}}, "_meta": {"ui": {"visibility": ["app"]}}}

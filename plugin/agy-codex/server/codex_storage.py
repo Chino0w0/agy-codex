@@ -81,12 +81,12 @@ def data_dir_fingerprint(data_dir: Path) -> str:
     """Fingerprint the canonical data root used to scope a Sidecar heartbeat."""
     return hashlib.sha256(str(Path(data_dir).expanduser().resolve()).encode("utf-8")).hexdigest()[:16]
 
-def atomic_write_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 LF text file with Windows transient-lock retries."""
+def atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """Atomically write raw bytes with Windows transient-lock retries."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        tmp.write_text(text, encoding="utf-8", newline="\n")
+        tmp.write_bytes(payload)
         last_exc: OSError | None = None
         for attempt in range(5):
             try:
@@ -105,6 +105,102 @@ def atomic_write_text(path: Path, text: str) -> None:
                 tmp.unlink()
             except OSError:
                 pass
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 LF text file with Windows transient-lock retries."""
+    atomic_write_bytes(path, text.replace("\r\n", "\n").encode("utf-8"))
+
+
+def verify_non_link_regular_file(path: Path) -> os.stat_result:
+    """Reject symlinks, reparse points, parent traversal, UNC/ADS, and non-regular files."""
+    _check_private_local_path(path)
+    _check_private_directory_chain(path.parent)
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError(f"目标文件不存在: {path}") from exc
+    if stat.S_ISLNK(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    ):
+        raise ValueError(f"拒绝写入符号链接或重解析点: {path}")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"目标路径不是普通文件: {path}")
+    return info
+
+
+def read_regular_file_bytes(path: Path, *, max_bytes: int = 16 * 1024 * 1024) -> bytes:
+    """TOCTOU-hardened read of a non-linked regular file."""
+    expected = verify_non_link_regular_file(path)
+    if expected.st_size > max_bytes:
+        raise ValueError(f"文件超过大小上限 ({max_bytes} bytes): {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        actual = os.fstat(fd)
+        if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(expected, actual):
+            raise ValueError(f"目标文件在打开过程中发生变化: {path}")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"文件超过大小上限 ({max_bytes} bytes): {path}")
+        return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+@contextmanager
+def file_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-process exclusive lock on a non-linked local lock file."""
+    _check_private_local_path(lock_path)
+    _check_private_directory_chain(lock_path.parent)
+    if _is_link_or_reparse_point(lock_path):
+        raise ValueError(f"锁文件不能为符号链接或重解析点: {lock_path}")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        finfo = os.fstat(fd)
+        pinfo = lock_path.lstat()
+        if not stat.S_ISREG(finfo.st_mode) or not os.path.samestat(finfo, pinfo):
+            raise ValueError(f"锁文件校验失败: {lock_path}")
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def create_rolling_backup(
+    path: Path, *, suffix: str = ".agy-sync.bak", max_backups: int = 3,
+) -> Path:
+    """Create a rolling backup (<name>.agy-sync.bak, .1, .2) keeping at most max_backups."""
+    if max_backups < 1:
+        raise ValueError("max_backups must be >= 1.")
+    raw_bytes = read_regular_file_bytes(path)
+    slots = [
+        path.with_name(f"{path.name}{suffix}" if idx == 0 else f"{path.name}{suffix}.{idx}")
+        for idx in range(max_backups)
+    ]
+    for slot in slots:
+        if _is_link_or_reparse_point(slot):
+            raise ValueError(f"备份路径不能为符号链接或重解析点: {slot}")
+    for idx in range(max_backups - 1, 0, -1):
+        src, dst = slots[idx - 1], slots[idx]
+        if src.exists():
+            if not src.is_file():
+                raise ValueError(f"备份路径不是普通文件: {src}")
+            os.replace(src, dst)
+    atomic_write_bytes(slots[0], raw_bytes)
+    return slots[0]
 
 @contextmanager
 def _workbench_config_lock(data_dir: Path) -> Iterator[None]:

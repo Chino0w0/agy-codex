@@ -50,7 +50,7 @@ SIDECAR_ALLOWED_TOOLS = frozenset({
     "run_doctor", "probe_model_connectivity", "start_cli_install", "get_cli_install_status",
     "start_user_task", "send_followup", "retry_run", "get_clone_draft", "close_run",
     "reopen_run", "pin_run", "destroy_run", "get_run_diff_preview", "cancel_run", "check_for_updates", "start_plugin_update", "get_update_status",
-    "steer_run", "restart_sidecar", "start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth",
+    "steer_run", "restart_sidecar", "sync_provider_models", "apply_catalog_sync", "start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth",
 })
 MAX_TOOL_BODY_BYTES = 256 * 1024
 _TITLE_SYNC_TOOLS = frozenset({"list_runs", "get_history", "open_codex_panel"})

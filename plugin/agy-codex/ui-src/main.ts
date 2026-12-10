@@ -1,3 +1,4 @@
+import type { CatalogSyncGroup } from "./types";
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import type {
   ActiveSessionSummary,
@@ -28,7 +29,7 @@ import type {
 } from "./types";
 import { buildThreadGroups, createClientRequestId, escapeHtml, formatDuration, formatSessionLabel, getRunShortTitle, groupHead, groupRunning, MAX_RUN_IMAGES, renderCodexToggleButton, runThreadId } from "./utils";
 import { renderHistoryView, visibleHistorySessions, type HistoryFilter } from "./views/history";
-import { isBuiltinPreset, isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning, visibleCatalogModels } from "./views/models";
+import { NO_SYNC_GATEWAY, catalogSyncHasGateway, catalogSyncProvider, catalogSyncSelection, isBuiltinPreset, isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning, visibleCatalogModels } from "./views/models";
 import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, renderScopeSelectOptions } from "./views/monitor";
 import { renderAttentionQueue, renderFleetRail } from "./views/fleet";
 import { renderStatsView } from "./views/stats";
@@ -38,7 +39,7 @@ import { createWorkbenchTransport, createRefreshQueue } from "./transport";
 import { createPopoverController, cleanupPopoverResources } from "./popover";
 import { createUpdaterController } from "./controllers/updater";
 import { createRunActionsController } from "./controllers/run_actions";
-import { createSettingsController } from "./controllers/settings";
+import { createSettingsController, setCatalogSyncEffort, setCatalogSyncGroup, setCatalogSyncTarget } from "./controllers/settings";
 
 const isSidecarSurface = document.querySelector('meta[name="agy-codex-surface"]')?.getAttribute("content") === "sidecar";
 const app = new App({ name: "Agy Codex", version: UI_VERSION }, {}, { autoResize: false });
@@ -1462,6 +1463,8 @@ function render(): void {
     bodyHtml = renderModelsView({
       data: workbenchData,
       draft: workbenchDraft,
+      catalogSync: getCatalogSync(),
+      configWritePending,
       preview: previewPayload,
       previewLoading,
       previewError,
@@ -2413,9 +2416,19 @@ function bindInteractions(scope: ParentNode = document): void {
     const configRoot = scope.querySelector<HTMLElement>(".config-view-root");
     if (configRoot) {
       wireHelpTips(configRoot);
-      const updateDraft = () => {
+      const updateDraft = (event: Event) => {
+        if ((event.target as Element | null)?.closest("#catalog-sync-form")) return;
         syncDraftFromDom();
         updateDirtySaveBar();
+        const button = qId("sync-provider-models-btn") as HTMLButtonElement | null;
+        if (!button || !workbenchData) return;
+        const provider = catalogSyncProvider(workbenchData, workbenchDraft);
+        if (cancelStaleCatalogSync(provider)) return;
+        const available = catalogSyncHasGateway(workbenchData, provider);
+        const state = getCatalogSync();
+        button.disabled = !available || state.loading || state.applying || configWritePending;
+        if (available) button.removeAttribute("title");
+        else button.title = NO_SYNC_GATEWAY;
       };
       configRoot.addEventListener("input", updateDraft);
       configRoot.addEventListener("change", updateDraft);
@@ -2453,6 +2466,54 @@ function bindInteractions(scope: ParentNode = document): void {
     });
   });
   qId("batch-probe-btn")?.addEventListener("click", () => void toggleBatchProbe());
+  qId("sync-provider-models-btn")?.addEventListener("click", () => void syncProviderModels());
+  qId("cancel-catalog-sync-btn")?.addEventListener("click", () => {
+    cancelCatalogSync();
+    document.getElementById("sync-provider-models-btn")?.focus({ preventScroll: true });
+  });
+  const syncForm = qId("catalog-sync-form");
+  syncForm?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    void applyCatalogSync();
+  });
+  if (syncForm) {
+    const checks = Array.from(syncForm.querySelectorAll<HTMLInputElement>("[data-sync-check]"));
+    checks.forEach((input) => input.addEventListener("change", () => {
+      const state = getCatalogSync();
+      if (state.applying || state.loading) return;
+      const selection = catalogSyncSelection(state, input.dataset.syncCheck as CatalogSyncGroup);
+      const slug = input.dataset.syncSlug!;
+      if (input.checked) selection.add(slug);
+      else selection.delete(slug);
+      updateCatalogSyncApplyButton(syncForm);
+    }));
+    syncForm.querySelectorAll<HTMLButtonElement>("[data-sync-group-toggle]").forEach((button) => button.addEventListener("click", () => {
+      const state = getCatalogSync();
+      if (state.applying || state.loading) return;
+      const group = button.dataset.syncGroupToggle as CatalogSyncGroup;
+      const selectAll = button.dataset.syncSelect === "all";
+      setCatalogSyncGroup(state, group, selectAll);
+      checks.forEach((input) => {
+        if (input.dataset.syncCheck === group) input.checked = selectAll;
+      });
+      updateCatalogSyncApplyButton(syncForm);
+    }));
+    syncForm.querySelectorAll<HTMLInputElement>("[data-sync-add-cw]").forEach((input) => input.addEventListener("input", () => {
+      const edit = getCatalogSync().addedEdits.get(input.dataset.syncAddCw!);
+      if (edit) edit.context_window = input.valueAsNumber;
+      updateCatalogSyncApplyButton(syncForm);
+    }));
+    syncForm.querySelectorAll<HTMLSelectElement>("[data-sync-add-effort]").forEach((select) => select.addEventListener("change", () => {
+      const preset = select.value;
+      if (preset === "remote" || preset === "standard" || preset === "extended" || preset === "full") {
+        setCatalogSyncEffort(getCatalogSync(), select.dataset.syncAddEffort!, preset);
+      }
+    }));
+    syncForm.querySelectorAll<HTMLInputElement>('input[name="catalog-sync-target"]').forEach((input) => input.addEventListener("change", () => {
+      if (input.checked) setCatalogSyncTarget(getCatalogSync(), input.value);
+    }));
+  }
+
   qAll<HTMLButtonElement>("[data-probe-model]").forEach((button) => {
     button.addEventListener("click", () => {
       if (!canUseSettings() || probingModel || batchProbeAbort || configWritePending) return;
@@ -3111,7 +3172,8 @@ const { cloneConfig, comparableWorkbenchConfig, isWorkbenchDirty, updateDirtySav
   applyConfigFlags, beginConfigWrite, endConfigWrite, toggleConfigFlag, refreshWorkbenchConfig,
   loadWorkbenchConfig, canUseSettings, stopCliInstallPolling, suspendSettingsWork, scheduleCliInstallPolling,
   acceptCliInstall, pollCliInstall, installCli, runDoctorCheck, probeModel, toggleBatchProbe,
-  handlePrivateOAuthAction, syncDraftFromDom, saveWorkbenchConfig, previewWorkbenchCommand } = settingsController;
+  handlePrivateOAuthAction, syncDraftFromDom, saveWorkbenchConfig, previewWorkbenchCommand,
+  getCatalogSync, syncProviderModels, applyCatalogSync, cancelCatalogSync, cancelStaleCatalogSync, updateCatalogSyncApplyButton } = settingsController;
 const { getUpdateViewState, checkForUpdates, stopUpdatePolling, scheduleUpdatePolling, applyUpdateStatus,
   refreshUpdateStatus, startPluginUpdate, hasUpdateNotice, renderUpdateBanner, bindUpdateActions,
   renderUpdateUi } = updaterController;

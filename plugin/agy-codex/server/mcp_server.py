@@ -1136,7 +1136,31 @@ class McpServer:
                                              images=arguments.get("images", ()), context_files=arguments.get("context_files", ()))
             refresh_scope(payload, allow_payload_inference=True); return self._tool_ok(payload)
         if name in _SIDECAR_PRIVATE_TOOLS:
+            if name == "sync_provider_models":
+                if arguments.keys() - {"provider", "timeout"}:
+                    raise ValueError("Unexpected sync_provider_models argument.")
+                payload = codex_catalog.sync_provider_models(
+                    chome, ddir,
+                    provider=arguments.get("provider"),
+                    timeout=arguments.get("timeout"),
+                )
+                return self._tool_ok(payload, text="Provider model diff preview ready.")
             self.manager._require_writable_storage()
+            if name == "apply_catalog_sync":
+                if arguments.keys() - {"target", "provider", "add", "unhide", "hide"}:
+                    raise ValueError("Unexpected apply_catalog_sync argument.")
+                if "target" not in arguments:
+                    raise ValueError("'target' is required.")
+                payload = codex_catalog.apply_catalog_sync(
+                    chome, ddir,
+                    target=arguments["target"],
+                    provider=arguments.get("provider"),
+                    add=arguments.get("add") or (),
+                    unhide=arguments.get("unhide") or (),
+                    hide=arguments.get("hide") or (),
+                )
+                payload["workbench"] = self._build_workbench_payload(chome, ddir, include_hidden=False)
+                return self._tool_ok(payload, text="Model catalog sync applied.")
             if name == "start_private_oauth_login":
                 if arguments.keys() - {"device_auth"}:
                     raise ValueError("Unexpected private login argument.")

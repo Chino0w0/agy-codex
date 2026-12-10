@@ -88,7 +88,8 @@ def _plugin_root() -> Path:
 _BROKER_ERRORS = (AppServerError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException)
 
 _SIDECAR_PRIVATE_TOOLS = frozenset({"steer_run", "start_private_oauth_login", "get_private_oauth_status",
-                                    "cancel_private_oauth_login", "logout_private_oauth"})
+                                    "cancel_private_oauth_login", "logout_private_oauth",
+                                    "sync_provider_models", "apply_catalog_sync"})
 
 _CONTROL_KINDS = {"steer", "interrupt", "question_pending", "question_answer", "question_expired", "question_disconnected"}
 

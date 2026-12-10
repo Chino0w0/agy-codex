@@ -606,6 +606,129 @@ console.log("TRACE_RUNTIME_OK");
         self.assertNotIn("Math.floor((r.duration_sec", self.main)
         self.assertNotIn("formatDuration(run.total_tokens)", (self.source / "views" / "monitor.ts").read_text(encoding="utf-8"))
 
+    def test_catalog_sync_static_contract(self) -> None:
+        types = (self.source / "types.ts").read_text(encoding="utf-8")
+        css = (self.source / "styles.css").read_text(encoding="utf-8")
+        self.assertIn('| "sync_provider_models"', types)
+        self.assertIn('| "apply_catalog_sync"', types)
+        for marker in ('id="sync-provider-models-btn"', 'id="catalog-sync-form"', 'data-sync-group-toggle',
+                       'id="apply-catalog-sync-btn"', 'id="cancel-catalog-sync-btn"', 'name="catalog-sync-target"'):
+            self.assertIn(marker, self.models)
+            self.assertIn(marker, self.app)
+        self.assertIn("当前 Provider 未配置自定义网关地址", self.models)
+        self.assertLess(self.models.index('id="batch-probe-btn"'), self.models.index('id="sync-provider-models-btn"'))
+        self.assertLess(self.models.index("renderCatalogSyncPanel(st.catalogSync"), self.models.index('class="catalog-list"'))
+        self.assertIn('syncForm?.addEventListener("submit"', self.main)
+        self.assertIn('accent-color: var(--agy-accent)', css)
+
+    def test_catalog_sync_preview_and_apply_runtime(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable for catalog sync behavioral test")
+        script = r"""
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+const ui = process.argv[1];
+const require = createRequire(path.join(ui, 'build.mjs'));
+const esbuild = require('esbuild');
+const built = await esbuild.build({ absWorkingDir: ui, stdin: {
+  contents: `export * from './views/models'; export * from './controllers/settings';`,
+  resolveDir: ui,
+}, bundle: true, format: 'esm', write: false });
+const api = await import('data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64'));
+const config = () => ({ defaults: { provider: null, config_mode: 'inherit' }, mapping: {},
+  custom_models: [], excluded_models: [], presets: {} });
+const data = { effective_defaults: { provider: 'gateway' }, providers: [{ id: 'gateway', base_url: 'https://example.test' }],
+  models: [], workbench_config: config(), all_models_count: 0, visible_models_count: 0,
+  excluded_models: [], standard_efforts: [], presets: {} };
+const item = (slug) => ({ slug, display_name: slug, context_window: 128000, default_reasoning_level: 'high',
+  supported_reasoning_levels: ['high', 'custom'] });
+const preview = { ok: true, provider: 'gateway', catalog_writable: true, remote_count: 2, unchanged_count: 0,
+  added: [item('new-model')], unhidden: [{ ...item('old-model'), current_visibility: 'hide' }],
+  missing_upstream: [{ ...item('current'), is_active_default: true }, item('other')],
+  endpoint: 'https://user:password@example.test/private-secret/v1/models?key=secret#token',
+  catalog_filename: 'models.json', warnings: ['检查目标'] };
+const state = api.createCatalogSyncState(preview);
+const render = (catalogSync = state, draft = config()) => api.renderModelsView({ data, draft, catalogSync,
+  searchQuery: '', update: {}, enabled: true });
+const tag = (html, marker) => html.match(new RegExp('<(?:input|button)[^>]*' + marker + '[^>]*>'))?.[0] ?? '';
+let html = render();
+assert.doesNotMatch(tag(html, 'id="sync-provider-models-btn"'), /disabled/);
+const disabledDraft = config(); disabledDraft.defaults.provider = 'openai';
+assert.match(tag(render(state, disabledDraft), 'id="sync-provider-models-btn"'), /disabled.*当前 Provider 未配置自定义网关地址/);
+assert.match(tag(render({ ...state, loading: true }), 'id="sync-provider-models-btn"'), /aria-busy="true"/);
+assert.match(html, /<form id="catalog-sync-form"/);
+assert.ok(html.indexOf('id="catalog-sync-panel"') < html.indexOf('class="catalog-list"'));
+assert.equal((html.match(/class="catalog-sync-group"/g) || []).length, 3);
+for (const group of ['added', 'unhidden', 'missing']) {
+  assert.equal((html.match(new RegExp(`data-sync-group-toggle="${group}"`, 'g')) || []).length, 2);
+}
+for (const slug of ['new-model', 'old-model', 'other']) assert.match(tag(html, `data-sync-slug="${slug}"`), /\bchecked\b/);
+assert.doesNotMatch(tag(html, 'data-sync-slug="current"'), /\bchecked\b/);
+assert.match(html, /class="badge badge-warn">当前默认模型/);
+api.setCatalogSyncGroup(state, 'missing', true);
+assert.match(tag(render(), 'data-sync-slug="current"'), /\bchecked\b/);
+api.setCatalogSyncGroup(state, 'missing', false);
+assert.doesNotMatch(tag(render(), 'data-sync-slug="other"'), /\bchecked\b/);
+assert.match(tag(render(), 'data-sync-slug="old-model"'), /\bchecked\b/);
+assert.match(html, /https:\/\/example\.test\/v1\/models/);
+assert.doesNotMatch(html, /private-secret|password|key=secret/);
+assert.match(tag(html, 'value="codex_catalog"'), /checked/);
+api.setCatalogSyncTarget(state, 'workbench_only');
+assert.match(tag(render(), 'value="workbench_only"'), /checked/);
+const readOnly = api.createCatalogSyncState({ ...preview, catalog_writable: false, catalog_writable_reason: '目录只读' });
+api.setCatalogSyncTarget(readOnly, 'codex_catalog');
+html = render(readOnly);
+assert.match(tag(html, 'value="codex_catalog"'), /disabled/);
+assert.doesNotMatch(tag(html, 'value="codex_catalog"'), /checked/);
+assert.match(tag(html, 'value="workbench_only"'), /checked/);
+assert.match(html, /目录只读/);
+assert.doesNotMatch(api.renderCatalogSyncPanel(api.createCatalogSyncState()), /catalog-sync-panel/);
+assert.match(api.renderCatalogSyncPanel({ ...api.createCatalogSyncState(), error: '网关失败' }), /role="alert"/);
+
+const calls = [], toasts = [];
+globalThis.document = { getElementById: () => null, querySelectorAll: () => [] };
+Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
+let result = { ...preview, added: [], unhidden: [], missing_upstream: [], unchanged_count: 7 };
+const saved = { ...data, models: [item('new-model')], workbench_config: { ...config(), custom_models: [item('new-model')] } };
+const ctx = { workbenchData: data, workbenchDraft: config(), resourcesActive: true, activeTab: 'models', viewMode: 'panel',
+  configMutationSeq: 0, render() {}, errorText: String, showToast: (message) => toasts.push(message),
+  callTool: async (tool, args) => { calls.push([tool, args]); return { structuredContent: tool === 'sync_provider_models'
+    ? result : { ok: true, workbench: saved, added_count: 1, unhidden_count: 1, hidden_count: 1, backup_path: 'backup' } }; },
+};
+const controller = api.createSettingsController(ctx);
+await controller.syncProviderModels();
+assert.equal(controller.getCatalogSync().preview, null);
+assert.match(toasts.at(-1), /已完全同步（共 7 个）/);
+result = preview;
+await controller.syncProviderModels();
+assert.deepEqual(calls.at(-1), ['sync_provider_models', { provider: 'gateway' }]);
+const pending = controller.getCatalogSync();
+assert.deepEqual([...pending.selectedHide], ['other']);
+pending.addedEdits.get('new-model').context_window = NaN;
+assert.equal(api.catalogSyncApplyDisabled(pending), true);
+pending.addedEdits.get('new-model').context_window = 272000;
+api.setCatalogSyncEffort(pending, 'new-model', 'full');
+api.setCatalogSyncTarget(pending, 'workbench_only');
+ctx.workbenchDraft.presets.unsaved = { label: 'keep' };
+await controller.applyCatalogSync();
+assert.deepEqual(calls.at(-1), ['apply_catalog_sync', { provider: 'gateway', target: 'workbench_only',
+  add: [{ ...item('new-model'), context_window: 272000, default_reasoning_level: 'medium',
+    supported_reasoning_levels: ['none', 'low', 'medium', 'high', 'xhigh', 'max'] }],
+  unhide: ['old-model'], hide: ['other'] }]);
+assert.equal(ctx.workbenchData, saved);
+assert.equal(ctx.workbenchDraft.custom_models[0].slug, 'new-model');
+assert.equal(ctx.workbenchDraft.presets.unsaved.label, 'keep');
+assert.equal(controller.getCatalogSync().preview, null);
+assert.match(toasts.at(-1), /已自动备份/);
+"""
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script, str(self.source)],
+            cwd=self.source, capture_output=True, encoding="utf-8", errors="replace", timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
     def test_ui_build_static_undeclared_symbol_gate(self) -> None:
         build = subprocess.run(
             ["node", str(self.source / "build.mjs"), "--check"],

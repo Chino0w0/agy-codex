@@ -1,12 +1,169 @@
 // Workbench configuration, model settings, CLI installation, and private OAuth actions.
-import { isBuiltinPreset, visibleCatalogModels } from "../views/models";
+import { CATALOG_SYNC_EFFORTS, catalogSyncApplyDisabled, catalogSyncCount, catalogSyncHasGateway,
+  catalogSyncProvider, catalogSyncSelection, isBuiltinPreset, visibleCatalogModels } from "../views/models";
+import type { CatalogSyncApplyInput, CatalogSyncApplyPayload, CatalogSyncEffortPreset, CatalogSyncGroup,
+  CatalogSyncPreviewInput, CatalogSyncPreviewPayload, CatalogSyncUiState } from "../types";
 import type { CatalogModel, CliInstallStatus, CommandPreviewPayload, DoctorReport, ModelProbeState, PrivateOAuthState, ServerToolName, WorkbenchConfig, WorkbenchPayload } from "../types";
 
 export interface SettingsContext { [key: string]: any; }
 
 type ConfigFlags = Pick<WorkbenchConfig, "enabled" | "intercept_native_subagents" | "exclude_orchestrator_models">;
 
+export function createCatalogSyncState(preview: CatalogSyncPreviewPayload | null = null): CatalogSyncUiState {
+  return {
+    loading: false, applying: false, error: null, preview,
+    target: preview?.catalog_writable ? "codex_catalog" : "workbench_only",
+    selectedAdded: new Set(preview?.added.map((item) => item.slug)),
+    selectedUnhidden: new Set(preview?.unhidden.map((item) => item.slug)),
+    selectedHide: new Set(preview?.missing_upstream.filter((item) => !item.is_active_default).map((item) => item.slug)),
+    addedEdits: new Map(preview?.added.map((item) => [item.slug, {
+      context_window: item.context_window, effortPreset: "remote",
+      default_reasoning_level: item.default_reasoning_level,
+      supported_reasoning_levels: [...item.supported_reasoning_levels],
+    }])),
+  };
+}
+
+export function setCatalogSyncEffort(state: CatalogSyncUiState, slug: string, preset: CatalogSyncEffortPreset): void {
+  const edit = state.addedEdits.get(slug);
+  const item = state.preview?.added.find((row) => row.slug === slug);
+  if (!edit || !item) return;
+  edit.effortPreset = preset;
+  edit.default_reasoning_level = preset === "remote" ? item.default_reasoning_level : "medium";
+  edit.supported_reasoning_levels = [...(preset === "remote" ? item.supported_reasoning_levels : CATALOG_SYNC_EFFORTS[preset].levels)];
+}
+
+export function setCatalogSyncTarget(state: CatalogSyncUiState, target: string): void {
+  if (target === "workbench_only" || (target === "codex_catalog" && state.preview?.catalog_writable)) state.target = target;
+}
+
+export function setCatalogSyncGroup(state: CatalogSyncUiState, group: CatalogSyncGroup, selectAll: boolean): void {
+  const selection = catalogSyncSelection(state, group);
+  selection.clear();
+  if (!selectAll || !state.preview) return;
+  const { added, unhidden, missing_upstream } = state.preview;
+  (group === "added" ? added : group === "unhidden" ? unhidden : missing_upstream)
+    .forEach((item) => selection.add(item.slug));
+}
+
 export function createSettingsController(ctx: SettingsContext) {
+  let catalogSync = createCatalogSyncState();
+  let catalogSyncRequestedProvider: string | null = null;
+
+  function getCatalogSync(): CatalogSyncUiState {
+    return catalogSync;
+  }
+
+  function cancelCatalogSync(): void {
+    if (catalogSync.applying) return;
+    catalogSync = createCatalogSyncState();
+    catalogSyncRequestedProvider = null;
+    ctx.render();
+  }
+
+  function cancelStaleCatalogSync(provider: string): boolean {
+    if (catalogSyncRequestedProvider && provider !== catalogSyncRequestedProvider && !catalogSync.applying) {
+      cancelCatalogSync();
+      return true;
+    }
+    return false;
+  }
+
+  async function syncProviderModels(): Promise<void> {
+    if (!canUseSettings() || ctx.configWritePending || catalogSync.loading || catalogSync.applying || !ctx.workbenchData) return;
+    syncDraftFromDom();
+    const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
+    if (!catalogSyncHasGateway(ctx.workbenchData, provider)) return;
+    catalogSyncRequestedProvider = provider;
+    const pending = catalogSync = createCatalogSyncState();
+    pending.loading = true;
+    ctx.render();
+    try {
+      const params: CatalogSyncPreviewInput = { provider };
+      const res = await ctx.callTool("sync_provider_models", params);
+      if (catalogSync !== pending || !ctx.resourcesActive) return;
+      const preview = res?.structuredContent as CatalogSyncPreviewPayload | undefined;
+      if (res?.isError || !preview?.ok) throw new Error(preview?.error || ctx.extractToolErrorMessage(res, "未收到网关模型差异"));
+      if (!preview.added.length && !preview.unhidden.length && !preview.missing_upstream.length) {
+        catalogSyncRequestedProvider = null;
+        ctx.showToast(`当前目录与网关可见模型已完全同步（共 ${preview.unchanged_count} 个）`);
+      } else {
+        catalogSync = createCatalogSyncState(preview);
+      }
+    } catch (err) {
+      if (catalogSync !== pending || !ctx.resourcesActive) return;
+      pending.error = ctx.errorText(err);
+      ctx.showToast(`同步网关模型失败：${pending.error}`);
+    } finally {
+      pending.loading = false;
+      if (canUseSettings()) ctx.render();
+    }
+  }
+
+  async function applyCatalogSync(): Promise<void> {
+    const state = catalogSync;
+    const preview = state.preview;
+    if (!canUseSettings() || !preview || !ctx.workbenchData || catalogSyncApplyDisabled(state, ctx.configWritePending)) return;
+    if (!beginConfigWrite()) return;
+    state.applying = true;
+    state.error = null;
+    let refreshAfterWrite = false;
+    try {
+      if (catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft) !== catalogSyncRequestedProvider) {
+        state.preview = null;
+        throw new Error("当前 Provider 已更改，请重新预览");
+      }
+      ctx.render();
+      const params: CatalogSyncApplyInput = {
+        target: state.target,
+        provider: preview.provider,
+        add: preview.added.filter((item) => state.selectedAdded.has(item.slug)).map(({ slug, display_name }) => {
+          const { context_window, default_reasoning_level, supported_reasoning_levels } = state.addedEdits.get(slug)!;
+          return { slug, display_name, context_window, default_reasoning_level, supported_reasoning_levels };
+        }),
+        unhide: [...state.selectedUnhidden],
+        hide: [...state.selectedHide],
+      };
+      const res = await ctx.callTool("apply_catalog_sync", params);
+      if (!ctx.resourcesActive) return;
+      const data = res?.structuredContent as CatalogSyncApplyPayload | undefined;
+      if (res?.isError || !data?.ok) throw new Error(data?.error || ctx.extractToolErrorMessage(res, "服务端未确认模型同步"));
+      if (data.workbench) {
+        const keepDraft = isWorkbenchDirty();
+        const saved = cloneConfig(data.workbench.workbench_config);
+        ctx.workbenchData = data.workbench;
+        if (keepDraft && ctx.workbenchDraft) {
+          ctx.workbenchDraft.custom_models = saved.custom_models;
+          ctx.workbenchDraft.excluded_models = saved.excluded_models;
+        } else {
+          ctx.workbenchDraft = saved;
+        }
+        ctx.maxConcurrentRuns = data.workbench.max_concurrent_runs || ctx.maxConcurrentRuns;
+        if (typeof data.workbench.retention_hours === "number") ctx.retentionHours = data.workbench.retention_hours;
+        applyConfigFlags(data.workbench);
+      } else {
+        refreshAfterWrite = true;
+      }
+      catalogSync = createCatalogSyncState();
+      catalogSyncRequestedProvider = null;
+      ctx.showToast(`已同步：新增 ${data.added_count}、恢复 ${data.unhidden_count}、隐藏 ${data.hidden_count}${data.backup_path ? "（已自动备份）" : ""}`);
+    } catch (err) {
+      state.error = ctx.errorText(err);
+      ctx.showToast(`应用同步失败：${state.error}`);
+    } finally {
+      state.applying = false;
+      endConfigWrite();
+      if (refreshAfterWrite) void refreshWorkbenchConfig(true);
+    }
+  }
+
+  function updateCatalogSyncApplyButton(form: ParentNode): void {
+    const button = form.querySelector<HTMLButtonElement>("#apply-catalog-sync-btn");
+    if (!button || catalogSync.applying) return;
+    button.disabled = catalogSyncApplyDisabled(catalogSync, ctx.configWritePending);
+    button.textContent = `应用同步（共 ${catalogSyncCount(catalogSync)} 项）`;
+  }
+
   function cloneConfig(cfg: WorkbenchConfig): WorkbenchConfig {
     return JSON.parse(JSON.stringify(cfg)) as WorkbenchConfig;
   }
@@ -493,5 +650,5 @@ export function createSettingsController(ctx: SettingsContext) {
       }
     }
   }
-  return { acceptCliInstall, applyConfigFlags, beginConfigWrite, canUseSettings, cloneConfig, comparableWorkbenchConfig, currentConfigFlags, endConfigWrite, handlePrivateOAuthAction, installCli, isWorkbenchDirty, loadWorkbenchConfig, pollCliInstall, previewWorkbenchCommand, probeModel, refreshWorkbenchConfig, runDoctorCheck, saveWorkbenchConfig, scheduleCliInstallPolling, stopCliInstallPolling, suspendSettingsWork, syncDraftFromDom, toggleBatchProbe, toggleConfigFlag, updateDirtySaveBar };
+  return { getCatalogSync, syncProviderModels, applyCatalogSync, cancelCatalogSync, cancelStaleCatalogSync, updateCatalogSyncApplyButton, acceptCliInstall, applyConfigFlags, beginConfigWrite, canUseSettings, cloneConfig, comparableWorkbenchConfig, currentConfigFlags, endConfigWrite, handlePrivateOAuthAction, installCli, isWorkbenchDirty, loadWorkbenchConfig, pollCliInstall, previewWorkbenchCommand, probeModel, refreshWorkbenchConfig, runDoctorCheck, saveWorkbenchConfig, scheduleCliInstallPolling, stopCliInstallPolling, suspendSettingsWork, syncDraftFromDom, toggleBatchProbe, toggleConfigFlag, updateDirtySaveBar };
 }

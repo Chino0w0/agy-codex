@@ -709,6 +709,102 @@ export interface WorkbenchPayload extends RuntimeVersion, PrivatePersistence {
   cli_install?: CliInstallStatus;
 }
 
+export type CatalogSyncTarget = "codex_catalog" | "workbench_only";
+export type CatalogSyncGroup = "added" | "unhidden" | "missing";
+export type CatalogSyncEffortPreset = "standard" | "extended" | "full" | "remote";
+
+export interface CatalogSyncAddInput {
+  slug: string;
+  display_name: string;
+  context_window: number;
+  default_reasoning_level: string;
+  supported_reasoning_levels: string[];
+}
+
+export interface CatalogSyncAddedItem extends CatalogSyncAddInput {
+  owned_by?: string | null;
+}
+
+export interface CatalogSyncUnhiddenItem {
+  slug: string;
+  display_name: string;
+  context_window?: number | null;
+  default_reasoning_level?: string | null;
+  supported_reasoning_levels: string[];
+  current_visibility: string;
+}
+
+export interface CatalogSyncMissingItem {
+  slug: string;
+  display_name: string;
+  context_window?: number | null;
+  default_reasoning_level?: string | null;
+  supported_reasoning_levels: string[];
+  is_active_default?: boolean;
+}
+
+export interface CatalogSyncPreviewInput {
+  provider?: string;
+  timeout?: number;
+}
+
+export interface CatalogSyncPreviewPayload {
+  ok: boolean;
+  provider: string;
+  endpoint?: string | null;
+  catalog_path?: string | null;
+  catalog_filename?: string | null;
+  catalog_writable: boolean;
+  catalog_writable_reason?: string | null;
+  remote_count: number;
+  unchanged_count: number;
+  added: CatalogSyncAddedItem[];
+  unhidden: CatalogSyncUnhiddenItem[];
+  missing_upstream: CatalogSyncMissingItem[];
+  warnings?: string[];
+  error?: string | null;
+}
+
+export interface CatalogSyncApplyInput {
+  target: CatalogSyncTarget;
+  provider?: string;
+  add: CatalogSyncAddInput[];
+  unhide: string[];
+  hide: string[];
+}
+
+export interface CatalogSyncApplyPayload {
+  ok: boolean;
+  target: CatalogSyncTarget;
+  provider?: string | null;
+  catalog_path?: string | null;
+  backup_path?: string | null;
+  added_count: number;
+  unhidden_count: number;
+  hidden_count: number;
+  workbench?: WorkbenchPayload;
+  error?: string | null;
+}
+
+export interface CatalogSyncAddedEdit {
+  context_window: number;
+  effortPreset: CatalogSyncEffortPreset;
+  default_reasoning_level: string;
+  supported_reasoning_levels: string[];
+}
+
+export interface CatalogSyncUiState {
+  loading: boolean;
+  applying: boolean;
+  error: string | null;
+  preview: CatalogSyncPreviewPayload | null;
+  target: CatalogSyncTarget;
+  selectedAdded: Set<string>;
+  selectedUnhidden: Set<string>;
+  selectedHide: Set<string>;
+  addedEdits: Map<string, CatalogSyncAddedEdit>;
+}
+
 export interface CommandPreviewPayload {
   command: string[];
   command_line: string;
@@ -800,6 +896,8 @@ export type ServerToolName =
   | "get_stats"
   | "get_workbench_config"
   | "save_workbench_config"
+  | "sync_provider_models"
+  | "apply_catalog_sync"
   | "toggle_codex_enabled"
   | "toggle_exclude_orchestrator"
   | "toggle_intercept_native_subagents"
