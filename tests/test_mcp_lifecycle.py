@@ -8,6 +8,7 @@ except ImportError:  # pragma: no cover - supports direct test-file execution
     from _mcp_test_base import *  # noqa: F401,F403
 
 import run_execution
+import tempfile
 
 
 class TestMcpLifecycleRegressions(unittest.TestCase):
@@ -322,18 +323,20 @@ class TestMcpLifecycleRegressions(unittest.TestCase):
         self.assertEqual(run_execution._decode_worker_line("中文".encode("cp936"), is_stderr=True), "中文")
         self.assertEqual(run_execution._decode_worker_line("中文".encode("utf-8"), is_stderr=False), "中文")
         manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
-        manager._events_path = mock.Mock(return_value=Path("missing") / "events.jsonl")
-        state = mcp_server.RunState(
-            run_id="events-warning", cwd=".", mode="read-only", config_mode="isolated",
-            model=None, provider=None, effort=None, preset=None, prompt="test",
-        )
-        with mock.patch.object(Path, "open", side_effect=OSError("read-only")):
-            manager._append_event(state, {"kind": "log", "text": "one"})
-            manager._append_event(state, {"kind": "log", "text": "two"})
-        self.assertTrue(state.events_persistence_degraded)
-        self.assertEqual([w for w in state.warnings if w.startswith("events_persistence_degraded:")], [
-            "events_persistence_degraded: failed to persist run events to events.jsonl",
-        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            manager._events_path = mock.Mock(return_value=Path(tmp) / "missing" / "events.jsonl")
+            state = mcp_server.RunState(
+                run_id="events-warning", cwd=".", mode="read-only", config_mode="isolated",
+                model=None, provider=None, effort=None, preset=None, prompt="test",
+            )
+            with mock.patch.object(Path, "open", side_effect=OSError("read-only")):
+                manager._append_event(state, {"kind": "log", "text": "one"})
+                manager._append_event(state, {"kind": "log", "text": "two"})
+            self.assertTrue(state.events_persistence_degraded)
+            self.assertEqual([w for w in state.warnings if w.startswith("events_persistence_degraded:")], [
+                "events_persistence_degraded: failed to persist run events to events.jsonl",
+            ])
+
 
 
 class TestMcpLifecycle(McpServerTestBase):

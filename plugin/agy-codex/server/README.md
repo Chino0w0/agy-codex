@@ -7,7 +7,7 @@
 
 ---
 
-## 分层模块清单（29 个模块）
+## 分层模块清单（30 个模块）
 
 ### 1. 宿主路由与会话作用域层
 | 模块 | 职责 |
@@ -46,7 +46,8 @@
 | 模块 | 职责 |
 | :--- | :--- |
 | `codex_catalog.py` | **目录发现与白名单总门面**：`discover_models_and_config`、`resolve_effective_run_config`、Orchestrator/排除模型守卫、Provider 认证检查与 `collect_isolated_overrides` |
-| `codex_storage.py` | 插件数据目录与私有 `CODEX_HOME` 路径/回执校验、`.workbench-config.lock` 跨进程锁、防符号链接检查、Windows 重试原子写、`check_sidecar_ready`、`read_install_receipt` |
+| `codex_catalog_sync.py` | 活动 Provider `/models` 拉取与安全解析、OpenAI/Magpie/LiteLLM 兼容、`model_catalog_json` 无损合并、备份与 `workbench_only` 变更应用 |
+| `codex_storage.py` | 插件数据目录与私有 `CODEX_HOME` 路径/回执校验、配置跨进程锁、防符号链接检查、Windows 重试原子写、同步备份与 `check_sidecar_ready`、`read_install_receipt` |
 | `codex_workbench_config.py` | TOML 读写与字面量编码、敏感键/URL 脱敏校验、`DEFAULT_WORKBENCH_CONFIG` 与 `DEFAULT_PRESETS` 定义、`workbench-config.json` 规范化与持久化 |
 
 ### 6. 交接、恢复、统计与留存层（原 `codex_telemetry.py` 拆分）
@@ -61,7 +62,7 @@
 ### 7. Sidecar HTTP、OAuth、探针与在线更新层
 | 模块 | 职责 |
 | :--- | :--- |
-| `sidecar_server.py` | 仅绑定 `127.0.0.1` 的本机工作台 HTTP 服务：基于 `(port, token)` 的确定性会话令牌与严格 Origin 校验、`/api/snapshot` 单次分组投影、后台非阻塞标题同步、`/api/tool` 白名单转发（含 `restart_sidecar` 一键热重载）与 `sidecar-ready.json` 心跳 |
+| `sidecar_server.py` | 仅绑定 `127.0.0.1` 的本机工作台 HTTP 服务：基于 `(port, token)` 的确定性会话令牌与严格 Origin 校验、`/api/snapshot` 单次分组投影、后台非阻塞标题同步、`/api/tool` 白名单转发（含 `sync_provider_models`、`apply_catalog_sync` 与 `restart_sidecar`）与 `sidecar-ready.json` 心跳 |
 | `codex_oauth.py` | 在带回执的插件私有 `CODEX_HOME` 中运行官方 Codex 独立登录/状态轮询/登出，绝不读取或复制个人 `auth.json` |
 | `codex_probe.py` | 隔离模型连通性探测（`model-probes.json` 并发锁缓存）与需用户显式确认的 Codex CLI 安装器（`CliInstaller`） |
 | `codex_updater.py` | 基于标准库的 GitHub Releases 更新检查、安全下载校验与安装器编排 |

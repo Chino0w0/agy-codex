@@ -59,6 +59,8 @@ class TestWorkbenchUiContract(unittest.TestCase):
         cls.run_actions = (cls.source / "controllers" / "run_actions.ts").read_text(encoding="utf-8")
         cls.settings = (cls.source / "controllers" / "settings.ts").read_text(encoding="utf-8")
         cls.models = (cls.source / "views" / "models.ts").read_text(encoding="utf-8")
+        cls.model_manager = (cls.source / "views" / "model_manager.ts").read_text(encoding="utf-8")
+        cls.model_manager_settings = (cls.source / "controllers" / "model_manager.ts").read_text(encoding="utf-8")
         cls.app = re.sub(r"\\u([0-9A-Fa-f]{4})", lambda match: chr(int(match[1], 16)), asset)
 
     def test_persistence_badges_and_wrapping(self) -> None:
@@ -626,13 +628,14 @@ console.log("TRACE_RUNTIME_OK");
             'data-manager-save-params',
             'name="catalog-sync-target"',
         ):
-            self.assertIn(marker, self.models)
+            self.assertIn(marker, self.models + self.model_manager)
             self.assertIn(marker, self.app)
-        self.assertIn("当前 Provider 未配置自定义网关地址", self.models)
+        self.assertIn("当前 Provider 未配置自定义网关地址", self.models + self.model_manager)
         self.assertNotIn("add-custom-model-btn", self.models)
         self.assertNotIn("data-toggle-exclude", self.models)
         self.assertLess(self.models.index('id="batch-probe-btn"'), self.models.index('id="manage-models-btn"'))
         self.assertLess(self.models.index("renderModelManagerPanel("), self.models.index('class="catalog-list"'))
+        self.assertIn("export function renderModelManagerPanel(", self.model_manager)
         self.assertIn('qId("manage-models-btn")?.addEventListener("click"', self.main)
         self.assertIn('accent-color: var(--agy-accent-strong)', css)
         self.assertIn('.manager-fields input:user-invalid', css)
@@ -645,12 +648,13 @@ console.log("TRACE_RUNTIME_OK");
         self.assertNotIn("scrollIntoView", jump)
         self.assertNotIn("void target.offsetWidth", jump)
         self.assertNotIn('classList.add("is-dismissed")', rail)
-        self.assertIn('if (target === "workbench_only")', self.settings)
-        self.assertIn('if (!ctx.workbenchData || modelManager.pendingSlugs.size > 0) return;', self.settings)
-        self.assertIn('state.pendingSlugs.size > 0', self.models)
-        self.assertIn('hiddenCatalogSlugs.has(model.slug)', self.models)
+        self.assertIn('if (target === "workbench_only")', self.model_manager_settings)
+        self.assertIn("createModelManagerController", self.settings)
+        self.assertIn('if (!ctx.workbenchData || modelManager.pendingSlugs.size > 0) return;', self.model_manager_settings)
+        self.assertIn('state.pendingSlugs.size > 0', self.model_manager)
+        self.assertIn('hiddenCatalogSlugs.has(model.slug)', self.model_manager)
         self.assertIn('const tablistObservers = new Map<HTMLElement, IntersectionObserver>();', (self.source / "popover.ts").read_text(encoding="utf-8"))
-        keep_draft = self.settings.split("function applyWorkbenchSnapshot", 1)[1].split("function currentManagerRows", 1)[0]
+        keep_draft = self.settings.split("function applyWorkbenchSnapshot", 1)[1].split("const modelManagerController", 1)[0]
         self.assertIn("const keepDraft = isWorkbenchDirty();", keep_draft)
         self.assertIn("if (keepDraft && ctx.workbenchDraft)", keep_draft)
 
@@ -1082,7 +1086,7 @@ class TestSidecar(unittest.TestCase):
         asset.parent.mkdir()
         asset.write_text("<!doctype html><html><head><title>Fixture</title></head><body>FULL WORKBENCH</body></html>", encoding="utf-8")
         write_json(receipt, {"product": "agy-codex", "commitSha": "a" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.8.1"})
+        write_json(plugin / "plugin.json", {"version": "1.8.2"})
         self._launch(server=installed_server)
         write_json(receipt, {"product": "agy-codex", "commitSha": "b" * 40})
         write_json(plugin / "plugin.json", {"version": "1.9.0"})
@@ -1093,7 +1097,7 @@ class TestSidecar(unittest.TestCase):
         status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
         self.assertEqual(status, 200)
         payload = json.loads(body)
-        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.8.1", "a" * 40))
+        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.8.2", "a" * 40))
         self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.9.0", "b" * 40))
 
     def test_sidecar_alone_syncs_native_titles_for_snapshots_tools_and_mcp_starts(self) -> None:
@@ -1405,7 +1409,7 @@ class TestSidecar(unittest.TestCase):
         code, panel = tool("open_codex_panel")
         self.assertEqual(code, 200)
         self.assertIs(panel["structuredContent"]["enabled"], False)
-        self.assertEqual(panel["structuredContent"]["server_version"], "1.8.1")
+        self.assertEqual(panel["structuredContent"]["server_version"], "1.8.2")
         out, err = self._stop(proc)
         self.assertEqual(proc.returncode, 0, err)
         self.assertNotIn(sid, out + err)

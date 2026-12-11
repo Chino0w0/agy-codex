@@ -19,6 +19,8 @@
 
 ## 修改插件时的硬性检查点
 
-1. **版本同步**：升级版本时必须同步 `plugin.json`、`server/mcp_server.py`、`server/sidecar_server.py`、`server/runtime_broker.py`、`server/codex_app_server_client.py`、`ui-src/package.json`、`ui-src/version.ts`，并重跑 `npm run build`。
+发布 `v1.8.2` 时，README、CHANGELOG、文档、`plugin.json`、服务端版本与 UI 版本必须保持一致，并通过 `node plugin/agy-codex/ui-src/build.mjs --check`。
+
+1. **版本同步**：升级版本时必须同步 `plugin.json`、`server/mcp_server.py`、`server/sidecar_server.py`、`server/runtime_broker.py`、`server/codex_app_server_client.py`、`ui-src/package.json`、`ui-src/version.ts`，并重跑 `npm run build`，同时运行 `node plugin/agy-codex/ui-src/build.mjs --check`。
 2. **禁止 `U+00B7`（Unicode 中点字符）**：前端源码、构建产物与工作台文案统一避免 Unicode 中点字符，以兼容 Windows 控制台与渲染契约。
 3. **重装生效**：修改完成后在仓库根目录运行 `python install.py` 重装至本机插件目录并确认 `doctor` 为 `ok: true`。

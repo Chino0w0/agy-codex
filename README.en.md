@@ -4,12 +4,12 @@
 
 # Agy Codex
 
-**Bidirectional Real-Time Collaboration Between Antigravity (Neon) and Local Codex CLI (v1.8.1)**
+**Bidirectional Real-Time Collaboration Between Antigravity (Neon) and Local Codex CLI (v1.8.2)**
 
 [简体中文](README.md) | [English](README.en.md) | [Changelog](CHANGELOG.md) | [Architecture Guide](docs/ARCHITECTURE.md) | [Agent Install Guide](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
-[![Release](https://img.shields.io/badge/Release-v1.8.1-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.1)
+[![Release](https://img.shields.io/badge/Release-v1.8.2-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.2)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
@@ -50,6 +50,12 @@ flowchart LR
 | **Personal Isolation** | Pollutes personal Codex Desktop history | Plugin-private `CODEX_HOME` with 24h auto-TTL (plus Pin to keep forever) leaves personal Codex Desktop completely clean |
 
 ---
+
+## v1.8.2 Model Management and Stability
+
+- **Active Provider sync and Magpie-style one-click model management**: sync visible models from the active Provider `/models` endpoint with OpenAI, Magpie, and LiteLLM compatibility; merge `model_catalog_json` losslessly with cross-process locking, three rotating `.agy-sync.bak` backups, atomic writes, symlink rejection, and no changes to `config.toml` or `auth.json`.
+- **Unified model manager**: show enabled models by default with prefix filter pills, native toggles, one-click hide/remove, serialized optimistic writes, deterministic sorting, inline parameter editing, and a `workbench_only` fallback.
+- **Concurrency and interaction hardening**: fixes admission and rollback races, Broker lock contention, Windows descendant cleanup, fast-turn usage backfill, same-session telemetry, PowerShell encoding fallback, hovercard scrolling, model-toggle rollback, and related UI modularization.
 
 ## Feature Overview
 
@@ -93,9 +99,9 @@ Agy Codex runs on a zero-dependency Python 3.11+ standard-library backend and a 
 | **MCP Orchestration & State** | `server/mcp_server.py`, `mcp_schemas.py`, `run_state.py`, `run_execution.py`, `run_lifecycle.py`, `codex_briefs.py` | Exposes strictly 10 model-visible tools plus app-only workbench tools, managing state, Broker/CLI execution, offline self-heal, lifecycle mutations, and read-only diff previews |
 | **Runtime Broker** | `server/runtime_broker.py`, `broker_storage.py`, `broker_ipc.py`, `codex_app_server_client.py`, `codex_broker_telemetry.py` | OS-ACL local IPC daemon managing `codex app-server --stdio` pools, live steering, pending questions, terminal writeback, ephemeral threads, and normalized telemetry |
 | **CLI, Process, Git & Doctor** | `server/codex_run.py`, `codex_process.py`, `codex_git.py`, `codex_doctor.py` | Command construction, verified process-tree management (Windows silent spawns), Git worktree isolation, image validation, and `doctor` diagnostics |
-| **Catalog, Config & Storage** | `server/codex_catalog.py`, `codex_storage.py`, `codex_workbench_config.py`, `codex_oauth.py` | Model discovery, isolated allowlist presets, receipt-backed private `CODEX_HOME` locks, and isolated private OAuth login |
+| **Catalog, Config & Storage** | `server/codex_catalog.py`, `codex_catalog_sync.py`, `codex_storage.py`, `codex_workbench_config.py`, `codex_oauth.py` | Model discovery, isolated allowlist presets, receipt-backed private `CODEX_HOME` locks, and isolated private OAuth login |
 | **Handoff, Recovery & Stats** | `server/codex_handoff.py`, `codex_recovery.py`, `codex_telemetry.py`, `codex_local_sessions.py`, `codex_retention.py`, `codex_probe.py`, `codex_updater.py` | Strict handoff decoding and redaction, persistence policy, SQLite/rollout scanning, ledger metrics, 24h TTL cleanup, probes, and GitHub self-updater |
-| **Sidecar HTTP & UI** | `server/sidecar_server.py` + `ui-src/` (`styles.css`, `transport.ts`, `popover.ts`, `controllers/`, `views/`) | Authenticated loopback Sidecar HTTP server with one-click hot reload and continuous-chat 4-tab UI bundled inline into `assets/app.html` |
+| **Sidecar HTTP & UI** | `server/sidecar_server.py` + `ui-src/` (`styles.css`, `transport.ts`, `popover.ts`, `controllers/`, `views/`, including `views/model_manager.ts` and `controllers/model_manager.ts`) | Authenticated loopback Sidecar HTTP server with one-click hot reload and continuous-chat 4-tab UI bundled inline into `assets/app.html` |
 
 Per-directory developer & AI guides: [docs/README.md](docs/README.md) | [plugin/agy-codex/README.md](plugin/agy-codex/README.md) | [server/README.md](plugin/agy-codex/server/README.md) | [ui-src/README.md](plugin/agy-codex/ui-src/README.md) | [tests/README.md](tests/README.md) | [profiles/README.md](profiles/README.md)
 

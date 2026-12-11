@@ -4,6 +4,8 @@
 
 ## 当前有效文档（优先阅读）
 
+`v1.8.2` 新增活动 Provider 模型同步与 Magpie 风格一键模型管理；模块与测试清单以磁盘源码为准。
+
 | 文档 | 目标读者 | 说明 |
 | :--- | :--- | :--- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 开发者 / AI Agent | **代码修改总导航**：分层架构图、“改什么去哪里”速查表、数据目录布局与不可破坏的安全红线 |
@@ -19,4 +21,4 @@
 ## 历史归档（`superpowers/` — 仅供参考，勿当作当前契约）
 
 > [!NOTE]
-> `docs/superpowers/specs/` 与 `docs/superpowers/plans/` 保存的是 `v1.6`–`v1.7.x` 演进期间的阶段性设计稿与实现计划。当前 `v1.8.0` 及后续模块化结构的真实契约请一律以 [ARCHITECTURE.md](ARCHITECTURE.md)、各目录 `README.md` 及源码为准。
+> `docs/superpowers/specs/` 与 `docs/superpowers/plans/` 保存的是 `v1.6`–`v1.7.x` 演进期间的阶段性设计稿与实现计划。当前 `v1.8.x` 及后续模块化结构的真实契约请一律以 [ARCHITECTURE.md](ARCHITECTURE.md)、各目录 `README.md` 及源码为准。

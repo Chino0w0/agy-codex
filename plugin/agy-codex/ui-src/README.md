@@ -40,7 +40,8 @@ node build.mjs --check  # 仅检查构建与 progress.html 体积预算，不落
 | 文件 | 职责 |
 | :--- | :--- |
 | `controllers/run_actions.ts` | 盘中实时插话（`submitSteer`，含迟到拒绝保留草稿与“作为下一轮发送”）、同线程续聊（`submitFollowup`）、新任务重试（`submitRetry`）、归档/重开/Pin/销毁 |
-| `controllers/settings.ts` | 工作台配置草稿比对/校验/保存、命令预览、CLI 安装状态轮询、Doctor 体检、单模型与批量连通性探测、隔离私有 OAuth 登录操作 |
+| `controllers/settings.ts` | 工作台配置草稿比对/校验/保存、命令预览、CLI 安装状态轮询、Doctor 体检、连通性探测、隔离私有 OAuth 与模型同步目标操作 |
+| `controllers/model_manager.ts` | Magpie 风格模型管理交互：串行写队列、乐观更新、启用/隐藏/移除、参数编辑与稳定排序 |
 | `controllers/updater.ts` | 插件在线更新检查、后台轮询、一键更新触发与更新横幅渲染/绑定 |
 
 ### 纯视图渲染器（`views/`）
@@ -52,7 +53,8 @@ node build.mjs --check  # 仅检查构建与 progress.html 体积预算，不落
 | `views/trace.ts` | 同线程连续对话流（Turn 1 -> Turn N）、左侧悬浮 Prompt 定位条与磨砂预览卡、思考阶段心跳、命令/MCP/文件变更步骤流、自由文本末尾去重与空步骤条隐藏、琥珀色 `未附 JSON` 降噪与底部统一自然聊天框 |
 | `views/history.ts` | 24h 历史对话按 Antigravity 会话分组视图与筛选 |
 | `views/stats.ts` | 统计报表标签页（总览指标、按模型/预设维度成功率与耗时分布） |
-| `views/models.ts` | 模型目录、隔离白名单预设编辑器、私有 OAuth 登录卡与更新设置卡 |
+| `views/models.ts` | 模型目录容器、隔离白名单预设编辑器、私有 OAuth 登录卡与更新设置卡 |
+| `views/model_manager.ts` | 统一 `#model-manager-panel`：前缀筛选胶囊、原生开关、一键隐藏/移除、行内参数编辑与 `workbench_only` 状态 |
 
 ---
 

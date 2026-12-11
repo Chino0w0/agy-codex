@@ -1,7 +1,7 @@
 {
   "name": "agy-codex",
   "displayName": "Agy Codex",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "description": "Bidirectional Antigravity <-> Codex CLI subagent workbench: automatic lifecycle routing, live mid-flight steer & pending-question bridge, continuous multi-turn chat stream with floating prompt jump rail, parallel Git worktrees, Broker offline self-heal, one-click Sidecar hot reload, and zero personal Codex history pollution.",
   "logo": "assets/logo.svg",
   "author": {

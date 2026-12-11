@@ -13,11 +13,11 @@ agy-codex/
 ├── uninstall.ps1 / uninstall.sh
 ├── profiles/                        # ~/.codex/worker.config.toml 模板（见 profiles/README.md）
 ├── docs/                            # 架构导航、安装引导与历史归档（见 docs/README.md）
-├── tests/                           # 21 个纯标准库 unittest 测试与发布门禁（见 tests/README.md）
+├── tests/                           # 20 个纯标准库 unittest 测试与发布门禁（见 tests/README.md）
 └── plugin/agy-codex/                # 插件源码包（见 plugin/agy-codex/README.md）
     ├── rules/AGENTS.md              # 常驻路由桩（严格 < 560 字符）
     ├── skills/*/SKILL.md            # 按需加载的派发/并行/对抗审查技能
-    ├── server/                      # 29 个纯 Python 3.11+ 模块（见 server/README.md）
+    ├── server/                      # 30 个纯 Python 3.11+ 模块（见 server/README.md）
     ├── ui-src/                      # TypeScript + CSS 工作台源码（见 ui-src/README.md）
     ├── assets/                      # esbuild 编译出的单文件 app.html / progress.html（勿手改）
     └── sidecars/workbench/          # Sidecar 启动清单
@@ -38,7 +38,7 @@ flowchart TB
     BRK --> APP["codex_app_server_client.py\n+ codex_broker_telemetry.py"]
     APP --> CLI["codex app-server --stdio"]
     MCP -- "Fallback exec" --> RUN["codex_run.py\ncodex_process + codex_git + codex_doctor"]
-    MCP --> CAT["codex_catalog.py\ncodex_storage + codex_workbench_config"]
+    MCP --> CAT["codex_catalog.py + codex_catalog_sync.py\ncodex_storage + codex_workbench_config"]
     MCP --> TEL["codex_telemetry.py\ncodex_local_sessions + codex_retention"]
     MCP --> HO["codex_handoff.py + codex_recovery.py + codex_briefs.py"]
 ```
@@ -57,6 +57,7 @@ flowchart TB
 | 修改实时 Token / 上下文百分比 / MCP 步骤流 | `server/codex_broker_telemetry.py`、`server/run_execution.py` | `tests.test_codex_broker_telemetry` |
 | 修改历史对话 / 归档 / 续聊 / Diff 预览 / 待办提醒 | `server/run_lifecycle.py`、`server/run_state.py` | `tests.test_mcp_lifecycle`、`tests.test_mcp_security_and_broker` |
 | 修改模型目录发现 / 白名单隔离 / 预设 / 私有目录回执 | `server/codex_catalog.py`、`server/codex_workbench_config.py`、`server/codex_storage.py` | `tests.test_catalog_and_whitelist` |
+| 修改活动 Provider 模型同步与一键模型管理 | `server/codex_catalog_sync.py`、`ui-src/views/model_manager.ts`、`ui-src/controllers/model_manager.ts`、`server/sidecar_server.py` | `tests.test_catalog_sync`、`tests.test_sidecar` |
 | 修改 Handoff JSON 容错解码 / Diff 凭据脱敏 | `server/codex_handoff.py`、`server/run_state.py` | `tests.test_codex_handoff` |
 | 修改统计报表 / SQLite 扫描 / 24h 自动销毁 | `server/codex_telemetry.py`、`server/codex_local_sessions.py`、`server/codex_retention.py` | `tests.test_telemetry`、`tests.test_codex_recovery` |
 | 修改 Doctor 体检 / 图片校验 / 进程强杀 | `server/codex_doctor.py`、`server/codex_process.py` | `tests.test_probe_and_onboarding` |

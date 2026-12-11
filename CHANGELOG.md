@@ -2,6 +2,18 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.8.2
+
+- **Active Provider Gateway Sync & 1-Click Magpie-Style Model Manager (`codex_catalog_sync.py`, `codex_storage.py`, `sidecar_server.py`, `ui-src/views/model_manager.ts`, `ui-src/controllers/model_manager.ts`)**:
+  - Added Sidecar-private `sync_provider_models` and `apply_catalog_sync` tools fetching `{base_url}/models` directly over loopback (bypassing system proxies for local gateways, blocking credential-forwarding redirects, merging `model_providers.*.query_params`, and supporting OpenAI, Magpie, and LiteLLM payloads).
+  - Implemented lossless merge writes to `model_catalog_json` (preserving all existing model metadata fields, cross-process file lock, 3-file rotating `.agy-sync.bak` backups, atomic UTF-8 replace, symlink/reparse-point rejection, never touching `config.toml` or `auth.json`) alongside a `workbench_only` target.
+  - Redesigned the Models catalog into an active-only main list with 1-click hide/remove plus a unified `#model-manager-panel` featuring prefix filter pills, native switches, serialized write queue with optimistic updates, deterministic stable sorting, inline context/effort editing, and Scheme A auto-cleanup of redundant custom overrides.
+- **Targeted Concurrency, Telemetry & UI Reliability Fixes (`mcp_server.py`, `run_execution.py`, `run_lifecycle.py`, `runtime_broker.py`, `codex_app_server_client.py`, `ui-src/`)**:
+  - Added atomic concurrency slot admission (`capacity_exhausted`) and pre-start failure rollback preventing `stale_head` / `not_resumable` thread lockouts, plus `group["session_id"]` inheritance on failed follow-up turns.
+  - Shrunk Broker `group.lock` critical sections across `start_managed_turn`, `reconcile_run`, and `interrupt_turn` so mid-flight stop/steer is never blocked by slow RPCs, and wired `AppServerClient.close()` to `codex_process.terminate_process_tree()` to clean Windows descendant processes.
+  - Backfilled private rollout `usage` on ultra-fast 1-2s terminal turns (strictly separating `total_token_usage` and `last_token_usage`), retained full telemetry on same-owner `get_codex_task_status(run_ids=[...])` queries while keeping foreign sessions redacted, added Windows PowerShell stderr UTF-8 -> locale/mbcs fallback, and added bounded one-time `events_persistence_degraded` warnings.
+  - Fixed Chromium `.prompt-rail-item` jump scrolling via `box.scrollTo` + deferred popover dismissal, eliminated overlapping `catalog + custom_models` switch rebound, made `workbench_only` custom model hiding reversible, locked the sync-target radio while writes are pending, keyed `popover.ts` `tablistObservers` by element instance, extracted `views/model_manager.ts` and `controllers/model_manager.ts`, removed dead legacy CSS, and isolated test temp paths.
+
 ## v1.8.1
 
 - **Continuous Thread Chat Stream & Floating Prompt Jump Rail (`ui-src/`)**:

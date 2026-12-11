@@ -114,7 +114,7 @@ for _source_module in (_mcp_schemas, _run_state):
 
 
 _LOG = logging.getLogger(__name__)
-SERVER_VERSION = "1.8.1"
+SERVER_VERSION = "1.8.2"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 
