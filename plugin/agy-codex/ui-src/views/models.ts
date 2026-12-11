@@ -284,6 +284,9 @@ export function buildUnifiedManagerModels(data: WorkbenchPayload, draft: Workben
   const excluded = new Set(draft.excluded_models);
   const preview = catalogSyncProvider(data, draft) === state.provider ? state.preview : null;
   const remote = new Map((preview?.remote_models ?? preview?.added ?? []).map((model) => [model.slug, model]));
+  const hiddenCatalogSlugs = new Set(
+    (data.hidden_models ?? []).filter((model) => model.source !== "custom").map((model) => model.slug),
+  );
   for (const model of [...data.models, ...(data.hidden_models ?? [])]) {
     if (rows.has(model.slug)) continue;
     const hidden = model.visibility === "hide";
@@ -291,7 +294,8 @@ export function buildUnifiedManagerModels(data: WorkbenchPayload, draft: Workben
     const locked = orchestratorLocked(model, guard);
     const upstream = remote.get(model.slug);
     rows.set(model.slug, { ...model, enabled: !locked && (state.pendingEnabled.get(model.slug) ?? (!hidden && !isExcluded)),
-      locked, isDefault: defaultModel(data, draft, model.slug), inCatalog: hidden || model.source === "catalog",
+      locked, isDefault: defaultModel(data, draft, model.slug),
+      inCatalog: model.source === "catalog" || (model.source !== "custom" && hidden) || hiddenCatalogSlugs.has(model.slug),
       inRemote: Boolean(upstream), isNewRemote: false, missingUpstream: Boolean(preview?.remote_models && !upstream),
       origin: isExcluded ? "excluded" : hidden ? "hidden" : "local", owned_by: upstream?.owned_by });
   }
@@ -382,6 +386,7 @@ export function renderModelManagerPanel(data: WorkbenchPayload, draft: Workbench
   const filename = data.catalog_filename ?? state.preview?.catalog_filename;
   const reason = data.catalog_writable_reason ?? state.preview?.catalog_writable_reason ?? "当前目录不可写";
   const manualPending = state.pendingSlugs.has(state.manual.slug.trim());
+  const managerPending = state.pendingSlugs.size > 0;
   return `<section id="model-manager-panel" aria-labelledby="model-manager-title">
     <div class="manager-header">
       <div><h3 id="model-manager-title">管理模型</h3>
@@ -395,9 +400,9 @@ export function renderModelManagerPanel(data: WorkbenchPayload, draft: Workbench
     ${canRefresh && state.error ? `<div class="banner-warn" role="alert">${escapeHtml(state.error)}</div>` : ""}
     <fieldset class="model-manager-targets">
       <legend>同步目标</legend>
-      <label><input type="radio" name="catalog-sync-target" value="codex_catalog"${target === "codex_catalog" ? " checked" : ""}${writable ? "" : " disabled"} aria-describedby="model-manager-target-note"><span>同步到 Codex 目录（推荐）
+      <label><input type="radio" name="catalog-sync-target" value="codex_catalog"${target === "codex_catalog" ? " checked" : ""}${writable && !managerPending ? "" : " disabled"} aria-describedby="model-manager-target-note"><span>同步到 Codex 目录（推荐）
         <small id="model-manager-target-note">${writable ? `${filename ? `${escapeHtml(filename)}；` : ""}自动生成 <code>.agy-sync.bak</code> 备份` : escapeHtml(reason)}</small></span></label>
-      <label><input type="radio" name="catalog-sync-target" value="workbench_only"${target === "workbench_only" ? " checked" : ""}><span>仅插件工作台（不改 ~/.codex）</span></label>
+      <label><input type="radio" name="catalog-sync-target" value="workbench_only"${target === "workbench_only" ? " checked" : ""}${managerPending ? " disabled" : ""}><span>仅插件工作台（不改 ~/.codex）</span></label>
     </fieldset>
     <input type="search" id="manager-search-input" aria-label="搜索管理模型" placeholder="搜索 slug、名称或归属" value="${escapeHtml(state.query)}">
     <div class="manager-filter-pills" role="group" aria-label="筛选模型">${pills.map(([key, label, count]) =>

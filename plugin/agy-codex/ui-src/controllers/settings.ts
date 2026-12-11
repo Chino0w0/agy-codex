@@ -156,7 +156,7 @@ export function createSettingsController(ctx: SettingsContext) {
   }
 
   function setModelManagerTarget(target: string): void {
-    if (!ctx.workbenchData) return;
+    if (!ctx.workbenchData || modelManager.pendingSlugs.size > 0) return;
     if (target === "workbench_only") {
       modelManager.target = "workbench_only";
       ctx.render();
@@ -304,15 +304,21 @@ export function createSettingsController(ctx: SettingsContext) {
     const params: CatalogSyncApplyInput = { target, provider, add: [], unhide: [], hide: [] };
     let toast = "";
     if (enabled) {
-      if (row.inCatalog || row.origin === "excluded") {
+      if (row.inCatalog || row.origin === "excluded" || row.origin === "hidden") {
         params.unhide = [slug];
       } else {
         params.add = [buildAddInputFromRow(row)];
       }
       toast = `已启用 ${slug}`;
     } else if (row.source === "custom") {
-      params.remove_custom = [slug];
-      toast = `已移除 ${slug}`;
+      if (target === "codex_catalog" || row.inCatalog) {
+        params.hide = [slug];
+        params.remove_custom = [slug];
+        toast = `已移除 ${slug}`;
+      } else {
+        params.hide = [slug];
+        toast = `已隐藏 ${slug}`;
+      }
     } else {
       params.hide = [slug];
       toast = `已隐藏 ${slug}`;
@@ -341,10 +347,11 @@ export function createSettingsController(ctx: SettingsContext) {
     for (const row of candidates) {
       optimistic.set(row.slug, enabled);
       if (enabled) {
-        if (row.inCatalog || row.origin === "excluded") unhide.push(row.slug);
+        if (row.inCatalog || row.origin === "excluded" || row.origin === "hidden") unhide.push(row.slug);
         else add.push(buildAddInputFromRow(row));
       } else if (row.source === "custom") {
-        removeCustom.push(row.slug);
+        hide.push(row.slug);
+        if (target === "codex_catalog" || row.inCatalog) removeCustom.push(row.slug);
       } else {
         hide.push(row.slug);
       }

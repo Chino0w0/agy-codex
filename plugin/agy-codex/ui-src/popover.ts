@@ -7,7 +7,7 @@ let popoverAbortController: AbortController | null = null;
 let interestPolyfillActiveTip: HTMLElement | null = null;
 let interestCloseTimer: number | null = null;
 let interestOpenTimer: number | null = null;
-const tablistObservers = new Map<string, IntersectionObserver>();
+const tablistObservers = new Map<HTMLElement, IntersectionObserver>();
 
 export function createPopoverController(ctx: PopoverContext) {
   function setupPopoverAndInterestSupport(): void {
@@ -238,11 +238,10 @@ export function createPopoverController(ctx: PopoverContext) {
 
   function attachTablistOverflowHints(tablist: HTMLElement | null): void {
     if (!tablist) return;
-    const key = tablist.id || "__default__";
-    const prev = tablistObservers.get(key);
+    const prev = tablistObservers.get(tablist);
     if (prev) {
       prev.disconnect();
-      tablistObservers.delete(key);
+      tablistObservers.delete(tablist);
     }
     if (typeof CSS !== "undefined" && CSS.supports && CSS.supports("animation-timeline", "scroll()")) {
       return;
@@ -268,7 +267,7 @@ export function createPopoverController(ctx: PopoverContext) {
     );
     observer.observe(first);
     observer.observe(last);
-    tablistObservers.set(key, observer);
+    tablistObservers.set(tablist, observer);
   }
   return { setupPopoverAndInterestSupport, positionTipFallback, wireHelpTips, disconnectAllTablistObservers, attachTablistOverflowHints };
 }

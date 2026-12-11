@@ -173,6 +173,7 @@ class _Run:
     timeout_sec: int = 0
     prior_turn_ids: frozenset[str] = field(default_factory=frozenset)
     completing: bool = False
+    cancel_requested: bool = False
     last_activity_at: float = field(default_factory=time.time)
     completed_commands: int = 0
     in_flight_command: str | None = None
@@ -416,7 +417,7 @@ class RuntimeBroker:
                            worktree: Mapping[str, str] | None = None, timeout_sec: int = 0,
                            artifact_registry: Mapping[str, Path] | None = None,
                            lenient_handoff: bool = False) -> dict[str, Any]:
-        """Start a turn once. Launch options are trusted host inputs, not MCP tool arguments."""
+        """Start a turn once, never holding the group lock across app-server RPCs."""
         if (type(initial_handoff_batch_seq) is not int or initial_handoff_batch_seq < 0
                 or type(initial_handoff_bytes) is not int or not 0 <= initial_handoff_bytes <= _MAX_HANDOFF_BYTES
                 or (initial_handoff_bytes and not initial_handoff_batch_seq)):
@@ -437,8 +438,6 @@ class RuntimeBroker:
         launch_env = dict(env) if env is not None else dict(os.environ)
         env_secrets = _env_secret_values(launch_env)
         if pool_key is None:
-            # Never reuse a client across implicit launch/environment changes. This
-            # identity remains in memory only; explicit keys carry a credential generation.
             generation = hashlib.sha256(_json(launch_env).encode()).hexdigest()
             policy = hashlib.sha256(_json([list(cmd), str(workdir)]).encode()).hexdigest()
             key = ("default", generation, policy, "unknown", group_id)
@@ -451,6 +450,8 @@ class RuntimeBroker:
         if ephemeral and (fork_from_thread_id or thread_id):
             raise ValueError("ephemeral threads cannot fork or resume an existing thread")
         inputs = input_items if input_items is not None else AppServerClient.build_user_inputs(prompt)
+
+        # Only validation, run registration, and the initial journal write happen under group.lock.
         with group.lock:
             if self._closing:
                 return {"run_id": run_id, "reason_code": "broker_closing"}
@@ -478,12 +479,12 @@ class RuntimeBroker:
                         "staged_bytes": initial_handoff_bytes, "cwd": str(workdir), "run_dir": str(staged),
                         "worktree": dict(worktree) if worktree else None,
                         "structured": turn_params.get("output_schema") is not None,
-                        "lenient_handoff": bool(lenient_handoff),
-                        "ephemeral": bool(thread_params.get("ephemeral", False))},
-                       pool_key=key, cwd=workdir, run_dir=staged, worktree=dict(worktree) if worktree else None,
+                        "lenient_handoff": bool(lenient_handoff), "ephemeral": ephemeral},
+                       pool_key=key, cwd=workdir, run_dir=staged,
+                       worktree=dict(worktree) if worktree else None,
                        artifact_registry=dict(artifact_registry or {}), structured=turn_params.get("output_schema") is not None,
-                       lenient_handoff=bool(lenient_handoff),
-                       timeout_sec=timeout_sec, last_activity_at=0.0, env_secrets=env_secrets)
+                       lenient_handoff=bool(lenient_handoff), timeout_sec=timeout_sec,
+                       last_activity_at=0.0, env_secrets=env_secrets)
             run.last_activity_at = run.record["started_at"]
             with self._table_lock:
                 if run_key in self._runs:
@@ -492,69 +493,91 @@ class RuntimeBroker:
                     return {"run_id": run_id, "reason_code": "pool_key_conflict"}
                 group.save_run(run.record, head=True)
                 self._runs[run_key] = run
-            self._notify()
-            def acquire_client() -> AppServerClient:
-                # Each process keeps its own callback binding, even after a retry.
-                binding: dict[str, AppServerClient] = {}
-                client = self.pool.get_or_create(
-                    key, cmd=cmd, cwd=workdir, env=launch_env, lease=True,
-                    on_notification=lambda method, params: self._on_notification(group, binding, method, params),
-                    on_question_pending=lambda rpc_id, params: self._on_question(group, binding, rpc_id, params),
-                    on_disconnect=lambda reason: self._on_disconnect(group, binding),
-                )
-                binding["client"] = run.client = client
+        self._notify()
+
+        def acquire_client() -> AppServerClient:
+            binding: dict[str, AppServerClient] = {}
+            client = self.pool.get_or_create(
+                key, cmd=cmd, cwd=workdir, env=launch_env, lease=True,
+                on_notification=lambda method, params: self._on_notification(group, binding, method, params),
+                on_question_pending=lambda rpc_id, params: self._on_question(group, binding, rpc_id, params),
+                on_disconnect=lambda reason: self._on_disconnect(group, binding),
+            )
+            with group.lock:
+                binding["client"] = client
+                if run.record["status"] in _TERMINAL or self._closing:
+                    self.pool.release_lease(key)
+                    raise AppServerError("run was cancelled during startup", reason_code="transport_lost")
+                run.client = client
                 run.leased = True
-                return client
+            return client
 
-            def evict_idle_group_clients(*, exclude_key: tuple[Any, ...] | None = None) -> None:
-                evict = getattr(self.pool, "evict_idle_for_group", None)
-                if callable(evict):
-                    evicted = evict(group_id) if exclude_key is None else evict(group_id, exclude_key=exclude_key)
-                    with self._table_lock:
-                        for old_key in evicted or ():
-                            # Keep the current key reserved across the retry.
-                            if old_key != key and self._key_owners.get(old_key) == group_id:
-                                self._key_owners.pop(old_key, None)
+        def evict_idle_group_clients(*, exclude_key: tuple[Any, ...] | None = None) -> None:
+            evict = getattr(self.pool, "evict_idle_for_group", None)
+            if callable(evict):
+                evicted = evict(group_id) if exclude_key is None else evict(group_id, exclude_key=exclude_key)
+                with self._table_lock:
+                    for old_key in evicted or ():
+                        if old_key != key and self._key_owners.get(old_key) == group_id:
+                            self._key_owners.pop(old_key, None)
 
-            sent_start = False
-            if self._pool_owned:
-                self.pool.max_clients = max(self.pool.max_clients, _configured_max_clients(self.data_dir))
-            try:
-                evict_idle_group_clients(exclude_key=key)
-                client = acquire_client()
-                if not getattr(client, "_broker_initialized", False):
-                    client.initialize()
-                    client._broker_initialized = True
-                if fork_from_thread_id:
-                    if thread_params.get("sandbox") != "read-only":
-                        raise ValueError("a fork requires the read-only sandbox")
-                    reply = run.client.thread_fork(fork_from_thread_id, last_turn_id=fork_last_turn_id,
-                                                   cwd=str(workdir), sandbox="read-only")
-                elif thread_id:
-                    try:
-                        reply = run.client.thread_resume(thread_id, cwd=str(workdir), **thread_params)
-                    except AppServerError as exc:
-                        if not _is_active_writer_conflict(exc):
-                            raise
+        def cancel_before_thread() -> bool:
+            with group.lock:
+                if run.cancel_requested and run.record["status"] not in _TERMINAL:
+                    run.transport = "lost"
+                    self._save_run(group, run, status="cancelled", reason_code="cancelled", finished_at=time.time())
+                    self._release(run)
+                    run.client = None
+                    return True
+                return run.record["status"] in _TERMINAL
+
+        sent_start = False
+        pending_complete: dict[str, Any] | None = None
+        if self._pool_owned:
+            self.pool.max_clients = max(self.pool.max_clients, _configured_max_clients(self.data_dir))
+        try:
+            evict_idle_group_clients(exclude_key=key)
+            client = acquire_client()
+            if not getattr(client, "_broker_initialized", False):
+                client.initialize()
+                client._broker_initialized = True
+            if cancel_before_thread():
+                with group.lock:
+                    return self._view(group, run)
+            if fork_from_thread_id:
+                if thread_params.get("sandbox") != "read-only":
+                    raise ValueError("a fork requires the read-only sandbox")
+                reply = client.thread_fork(fork_from_thread_id, last_turn_id=fork_last_turn_id,
+                                           cwd=str(workdir), sandbox="read-only")
+            elif thread_id:
+                try:
+                    reply = client.thread_resume(thread_id, cwd=str(workdir), **thread_params)
+                except AppServerError as exc:
+                    if not _is_active_writer_conflict(exc):
+                        raise
+                    with group.lock:
                         self._release(run)
-                        evict_key = getattr(self.pool, "evict_key", None)
-                        if callable(evict_key):
-                            evict_key(key, force=False)
-                        evict_idle_group_clients()
-                        time.sleep(0.05)
-                        replacement = acquire_client()
-                        if replacement is client:
-                            # Another lease may still protect the original client.
-                            raise
+                        run.client = None
+                    evict_key = getattr(self.pool, "evict_key", None)
+                    if callable(evict_key):
+                        evict_key(key, force=False)
+                    evict_idle_group_clients()
+                    time.sleep(0.05)
+                    replacement = acquire_client()
+                    if replacement is client:
+                        raise AppServerError("active writer client could not be replaced", reason_code="pool_exhausted")
+                    if not getattr(replacement, "_broker_initialized", False):
                         replacement.initialize()
                         replacement._broker_initialized = True
-                        reply = replacement.thread_resume(thread_id, cwd=str(workdir), **thread_params)
-                else:
-                    reply = run.client.thread_start(cwd=str(workdir), **thread_params)
-                actual_thread = reply.get("thread", {}).get("id")
-                if (not isinstance(actual_thread, str) or not actual_thread or (thread_id and thread_id != actual_thread)
-                        or actual_thread == fork_from_thread_id):
-                    raise AppServerError("thread identity unavailable", reason_code="thread_mismatch")
+                    client = replacement
+                    reply = client.thread_resume(thread_id, cwd=str(workdir), **thread_params)
+            else:
+                reply = client.thread_start(cwd=str(workdir), **thread_params)
+            actual_thread = reply.get("thread", {}).get("id")
+            if (not isinstance(actual_thread, str) or not actual_thread or (thread_id and thread_id != actual_thread)
+                    or actual_thread == fork_from_thread_id):
+                raise AppServerError("thread identity unavailable", reason_code="thread_mismatch")
+            with group.lock:
                 prior_ids = {
                     rec["turn_id"] for rec in group.runs()
                     if rec.get("thread_id") == actual_thread and isinstance(rec.get("turn_id"), str) and rec["turn_id"]
@@ -564,41 +587,59 @@ class RuntimeBroker:
                         prior_ids.add(hist["id"])
                 run.prior_turn_ids = frozenset(prior_ids)
                 self._save_run(group, run, thread_id=actual_thread)
-                sent_start = True
-                reply = run.client.turn_start(actual_thread, inputs, **turn_params)
-                turn = reply.get("turn", {})
-                actual_turn = turn.get("id")
-                if not isinstance(actual_turn, str) or not actual_turn:
-                    raise AppServerError("turn identity unavailable", reason_code="delivery_unknown")
+                if run.cancel_requested:
+                    run.transport = "attached"
+            sent_start = True
+            reply = client.turn_start(actual_thread, inputs, **turn_params)
+            turn = reply.get("turn", {})
+            actual_turn = turn.get("id")
+            if not isinstance(actual_turn, str) or not actual_turn:
+                raise AppServerError("turn identity unavailable", reason_code="delivery_unknown")
+            interrupt_after_start = False
+            with group.lock:
+                if run.record["status"] in _TERMINAL:
+                    return self._view(group, run)
                 run.transport = "attached"
                 self._save_run(group, run, turn_id=actual_turn, status="running")
-                pending_complete: dict[str, Any] | None = None
+                interrupt_after_start = run.cancel_requested
                 if turn.get("status") in _END_REMOTE:
                     run.completing = True
                     pending_complete = self._prepare_complete(group, run, turn)
-                else:
+                elif not interrupt_after_start:
                     self._arm_timeout(run)
-            except (AppServerError, OSError, ValueError, TypeError) as exc:
-                pending_complete = None
-                reason = self._app_reason(exc)
-                diag = _format_exc_diagnostic(exc, reason=reason, secrets=env_secrets)
-                stderr_lines: list[str] = []
-                if run.client is not None and callable(getattr(run.client, "stderr_tail", None)):
-                    stderr_lines = run.client.stderr_tail(16)
-                    if not stderr_lines:
-                        time.sleep(0.03)
-                        stderr_lines = run.client.stderr_tail(16)
-                _append_broker_log(
-                    run.run_dir,
-                    [f"[broker] start_managed_turn failed run={run_id}: {diag}",
-                     *(f"[app-server stderr] {line}" for line in stderr_lines)],
-                    secrets=env_secrets,
-                )
-                if sent_start and reason in ("delivery_unknown", "transport_lost", "timeout"):
-                    recovered = None
-                    if run.client is not None and self.pool._client_alive(run.client):
-                        with suppress(AppServerError, OSError):
-                            recovered = self._read_latest_turn(run)
+            if interrupt_after_start and pending_complete is None:
+                # The starting interrupt intent is honored immediately after delivery.
+                self.interrupt_turn(run_id)
+                with group.lock:
+                    if run.record["status"] in _TERMINAL:
+                        return self._view(group, run)
+
+        except (AppServerError, OSError, ValueError, TypeError) as exc:
+            reason = self._app_reason(exc)
+            diag = _format_exc_diagnostic(exc, reason=reason, secrets=env_secrets)
+            stderr_lines: list[str] = []
+            with group.lock:
+                diagnostic_client = run.client
+            if diagnostic_client is not None and callable(getattr(diagnostic_client, "stderr_tail", None)):
+                stderr_lines = diagnostic_client.stderr_tail(16)
+                if not stderr_lines:
+                    time.sleep(0.03)
+                    stderr_lines = diagnostic_client.stderr_tail(16)
+            _append_broker_log(
+                run.run_dir,
+                [f"[broker] start_managed_turn failed run={run_id}: {diag}",
+                 *(f"[app-server stderr] {line}" for line in stderr_lines)],
+                secrets=env_secrets,
+            )
+            with group.lock:
+                sent = sent_start
+                probe_client = run.client if run.client is not None and self.pool._client_alive(run.client) else None
+            recovered = None
+            if sent and reason in ("delivery_unknown", "transport_lost", "timeout") and probe_client is not None:
+                with suppress(AppServerError, OSError):
+                    recovered = self._read_latest_turn(run, client=probe_client)
+            with group.lock:
+                if sent and reason in ("delivery_unknown", "transport_lost", "timeout"):
                     if recovered and recovered.get("status") in _END_REMOTE:
                         if isinstance(recovered.get("id"), str) and recovered["id"]:
                             self._save_run(group, run, turn_id=recovered["id"])
@@ -615,19 +656,23 @@ class RuntimeBroker:
                         if reason == "transport_lost" or run.client is None or not self.pool._client_alive(run.client):
                             self._release(run)
                         else:
-                            # Schedule bounded reconciliation so a wedged turn/start never leaks a pool slot forever.
                             reconcile_delay = min(15.0, float(timeout_sec)) if timeout_sec else 15.0
                             run.timeout_timer = threading.Timer(reconcile_delay, self._reconcile_ambiguous_start, args=(run_id,))
                             run.timeout_timer.daemon = True
                             run.timeout_timer.start()
                 else:
-                    self._save_run(group, run, status="error", reason_code=reason, diagnostic_output=diag, finished_at=time.time())
+                    status = "cancelled" if run.cancel_requested else "error"
+                    self._save_run(group, run, status=status, reason_code=("cancelled" if run.cancel_requested else reason),
+                                   diagnostic_output=diag, finished_at=time.time())
                     self._release(run)
-            if pending_complete is None:
+                    run.client = None
+        if pending_complete is None:
+            with group.lock:
                 return self._view(group, run)
-        # Collect Git reverse handoff strictly outside group.lock.
         reverse = self._collect_reverse(pending_complete)
         with group.lock:
+            if run.record["status"] in _TERMINAL:
+                return self._view(group, run)
             self._finish_complete(group, run, pending_complete, reverse)
             return self._view(group, run)
 
@@ -1257,41 +1302,55 @@ class RuntimeBroker:
         if run is None:
             return {"run_id": run_id, "reason_code": "run_not_found"}
         group = self._group(run.record["group_id"])
-        pending_complete: dict[str, Any] | None = None
         with group.lock:
-            if run.record["status"] in _TERMINAL:
-                return self._view(group, run)
-            if run.completing:
+            if run.record["status"] in _TERMINAL or run.completing:
                 return self._view(group, run)
             run.transport = "reconciling"
             if run.client is not None and not self.pool._client_alive(run.client):
                 self._release(run)
                 run.client = None
-            temp_client: AppServerClient | None = None
-            verified_read = False
-            try:
-                if run.client is None and cmd and run.record.get("thread_id") and run.cwd is not None:
-                    launch_env = dict(env) if env is not None else dict(os.environ)
-                    if self._require_private_home:
-                        home = _directory(Path(launch_env["CODEX_HOME"]))
-                        home_id = str(pool_key[0]) if pool_key and len(pool_key) == 5 else "default"
-                        expected = _directory(codex_catalog.get_private_codex_home_by_id(self.data_dir, home_id))
-                        if home != expected:
-                            raise ValueError("not the managed private home")
-                        codex_catalog._read_private_home_receipt(home, home_id)
-                    temp_client = self.pool.client_factory(cmd, cwd=run.cwd, env=launch_env)
-                    temp_client.initialize()
-                reader = temp_client or run.client
-                if run.record.get("turn_id"):
-                    turn, verified_read = self._read_turn_with_status(run, client=reader)
+            reader_client = run.client
+            thread_id = run.record.get("thread_id")
+            turn_id = run.record.get("turn_id")
+            cwd = run.cwd
+            prior_turn_ids = run.prior_turn_ids
+            record_snapshot = copy.deepcopy(run.record)
+
+        temp_client: AppServerClient | None = None
+        turn: dict[str, Any] | None = None
+        verified_read = False
+        try:
+            if reader_client is None and cmd and thread_id and cwd is not None:
+                launch_env = dict(env) if env is not None else dict(os.environ)
+                if self._require_private_home:
+                    home = _directory(Path(launch_env["CODEX_HOME"]))
+                    home_id = str(pool_key[0]) if pool_key and len(pool_key) == 5 else "default"
+                    expected = _directory(codex_catalog.get_private_codex_home_by_id(self.data_dir, home_id))
+                    if home != expected:
+                        raise ValueError("not the managed private home")
+                    codex_catalog._read_private_home_receipt(home, home_id)
+                temp_client = self.pool.client_factory(cmd, cwd=cwd, env=launch_env)
+                temp_client.initialize()
+                reader_client = temp_client
+            if reader_client is not None and thread_id:
+                snapshot = _Run(record_snapshot, client=reader_client, cwd=cwd,
+                                prior_turn_ids=prior_turn_ids)
+                if turn_id:
+                    turn, verified_read = self._read_turn_with_status(snapshot, client=reader_client)
                 else:
-                    turn, verified_read = self._read_latest_turn_with_status(run, client=reader)
-            except (AppServerError, OSError, KeyError, ValueError):
-                turn, verified_read = None, False
-            finally:
-                if temp_client is not None:
-                    with suppress(Exception):
-                        temp_client.close()
+                    turn, verified_read = self._read_latest_turn_with_status(snapshot, client=reader_client)
+        except (AppServerError, OSError, KeyError, ValueError):
+            turn, verified_read = None, False
+        finally:
+            if temp_client is not None:
+                with suppress(Exception):
+                    temp_client.close()
+
+        pending_complete: dict[str, Any] | None = None
+        with group.lock:
+            # A notification, interrupt, or another reconciliation may have won while the read RPC ran.
+            if run.record["status"] in _TERMINAL or run.completing:
+                return self._view(group, run)
             if turn and turn.get("status") in _ACTIVE_REMOTE:
                 if run.client is not None and self.pool._client_alive(run.client):
                     run.transport = "attached"
@@ -1299,7 +1358,6 @@ class RuntimeBroker:
                         self._save_run(group, run, turn_id=turn["id"], status="running")
                         self._arm_timeout(run)
                 else:
-                    # Remote work is active, but this broker no longer owns a live pipe.
                     if run.client is not None:
                         self._release(run)
                         run.client = None
@@ -1312,8 +1370,6 @@ class RuntimeBroker:
                 pending_complete = self._prepare_complete(group, run, turn)
             else:
                 if run.client is None and cmd is not None and verified_read:
-                    # Verified thread/read succeeded and confirmed no active turn remains after broker crash;
-                    # finalize to a resumable terminal state so this group is unblocked.
                     self._finalize_lost_run(group, run, reason_code="transport_lost", status="error")
                 else:
                     run.transport = "lost"
@@ -1327,9 +1383,11 @@ class RuntimeBroker:
                 if run.transport == "lost" and not view["reason_code"]:
                     view["reason_code"] = "transport_lost"
                 return view
-        # Collect Git reverse handoff strictly outside group.lock.
+
         reverse = self._collect_reverse(pending_complete)
         with group.lock:
+            if run.record["status"] in _TERMINAL:
+                return self._view(group, run)
             self._finish_complete(group, run, pending_complete, reverse)
             return self._view(group, run)
 
@@ -1341,6 +1399,14 @@ class RuntimeBroker:
         with group.lock:
             if run.record["status"] in _TERMINAL:
                 return self._view(group, run)
+            if run.record["status"] == "starting":
+                # Startup RPCs run without group.lock; leave an intent for the starter
+                # to honor after it receives a thread/turn identity.
+                run.cancel_requested = True
+                if run.client is None:
+                    run.transport = "lost"
+                self._notify()
+                return self._view(group, run)
             if run.client is None or run.transport != "attached":
                 self._finalize_lost_run(group, run, reason_code="transport_lost", status="cancelled")
                 group.append_event("broker", "interrupt", "accepted", "transport_lost",
@@ -1350,13 +1416,20 @@ class RuntimeBroker:
                 return self._view(group, run)
             if run.record["status"] != "running":
                 return self._view(group, run)
+            client = run.client
+            thread_id = run.record.get("thread_id")
+            turn_id = run.record.get("turn_id")
             self._save_run(group, run, status="interrupting")
-            try:
-                run.client.turn_interrupt(run.record["thread_id"], run.record["turn_id"])
-            except (AppServerError, OSError) as exc:
-                reason = self._app_reason(exc)
-                disposition = "unknown" if reason in ("transport_lost", "timeout") else "rejected"
-                if disposition == "rejected":
+
+        try:
+            client.turn_interrupt(thread_id, turn_id)
+        except (AppServerError, OSError) as exc:
+            reason = self._app_reason(exc)
+            disposition = "unknown" if reason in ("transport_lost", "timeout") else "rejected"
+            with group.lock:
+                if run.record["status"] in _TERMINAL:
+                    return self._view(group, run)
+                if run.record["status"] == "interrupting" and disposition == "rejected":
                     self._save_run(group, run, status="running")
                 run.last_activity_at = time.time()
                 group.append_event("broker", "interrupt", disposition, reason,
@@ -1364,6 +1437,10 @@ class RuntimeBroker:
                                    prompt_preview=_sanitize_control_preview(reason or "", secrets=run.env_secrets))
                 self._notify()
                 return {**self._view(group, run), "reason_code": reason}
+
+        with group.lock:
+            if run.record["status"] in _TERMINAL:
+                return self._view(group, run)
             self._close_questions(group, run, "question_expired", respond=True)
             run.last_activity_at = time.time()
             group.append_event("broker", "interrupt", "accepted",

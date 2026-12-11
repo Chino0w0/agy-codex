@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from unicodedata import category
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import codex_storage as _storage
 import codex_workbench_config as _wb
@@ -114,7 +114,9 @@ def _scrub_secrets(text: str, secrets: Sequence[str]) -> str:
     return cleaned.replace("\u00b7", " ").strip()
 
 
-def _build_models_endpoint(raw_base_url: Any) -> tuple[str, str]:
+def _build_models_endpoint(
+    raw_base_url: Any, query_params: Mapping[str, Any] | None = None,
+) -> tuple[str, str]:
     text = _wb._clean_optional_str(raw_base_url)
     if not text:
         raise ValueError("当前 Provider 未配置自定义网关地址 (base_url)")
@@ -135,8 +137,52 @@ def _build_models_endpoint(raw_base_url: Any) -> tuple[str, str]:
         raise ValueError("Provider base_url 端口无效") from exc
     path = parsed.path.rstrip("/")
     models_path = path if path.lower().endswith("/models") else f"{path}/models"
-    endpoint = urlunsplit((scheme, parsed.netloc, models_path, parsed.query, ""))
+    pairs: list[tuple[str, str]] = []
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        if _CONTROL_CHAR_RE.search(key) or _CONTROL_CHAR_RE.search(value):
+            continue
+        pairs.append((key, value))
+    if isinstance(query_params, Mapping):
+        for raw_key, raw_value in query_params.items():
+            if not isinstance(raw_key, str) or _CONTROL_CHAR_RE.search(raw_key):
+                continue
+            if isinstance(raw_value, bool):
+                value = str(raw_value)
+            elif isinstance(raw_value, str):
+                value = raw_value
+            elif isinstance(raw_value, (int, float)) and not isinstance(raw_value, bool):
+                if isinstance(raw_value, float) and not math.isfinite(raw_value):
+                    continue
+                value = str(raw_value)
+            else:
+                continue
+            if _CONTROL_CHAR_RE.search(value):
+                continue
+            pairs = [(key, old_value) for key, old_value in pairs if key != raw_key]
+            pairs.append((raw_key, value))
+    endpoint = urlunsplit((scheme, parsed.netloc, models_path, urlencode(pairs), ""))
     return endpoint, hostname
+
+
+def _endpoint_query_secrets(endpoint: str) -> list[str]:
+    return list(dict.fromkeys(value for _, value in parse_qsl(urlsplit(endpoint).query, keep_blank_values=True) if value))
+
+
+def _redact_models_endpoint(endpoint: str | None) -> str | None:
+    """Redact the display URL while retaining a harmless api-version hint."""
+    if not endpoint:
+        return None
+    try:
+        redacted = _wb.redact_url(endpoint) or "<redacted>"
+        safe_parts = urlsplit(redacted)
+        raw_parts = urlsplit(endpoint)
+        display_pairs = []
+        for key, value in parse_qsl(raw_parts.query, keep_blank_values=True):
+            display_pairs.append((key, value if key.casefold() == "api-version" else "<redacted>"))
+        netloc = safe_parts.netloc.rsplit("@", 1)[-1]
+        return urlunsplit((safe_parts.scheme, netloc, safe_parts.path, urlencode(display_pairs), ""))
+    except ValueError:
+        return "<redacted>"
 
 
 def _read_auth_json_token(codex_home: Path) -> str | None:
@@ -479,7 +525,7 @@ def sync_provider_models(
         return {
             "ok": False,
             "provider": target_provider,
-            "endpoint": _wb.redact_url(endpoint) if endpoint else None,
+            "endpoint": _redact_models_endpoint(endpoint),
             "catalog_path": display_catalog_path,
             "catalog_filename": catalog_filename,
             "catalog_writable": catalog_writable,
@@ -495,11 +541,15 @@ def sync_provider_models(
         }
 
     try:
-        endpoint, hostname = _build_models_endpoint(provider_cfg.get("base_url"))
+        endpoint, hostname = _build_models_endpoint(
+            provider_cfg.get("base_url"), provider_cfg.get("query_params"),
+        )
+        endpoint_secrets = _endpoint_query_secrets(endpoint)
     except ValueError as exc:
         return error_payload(str(exc))
 
     headers, secrets = _resolve_provider_headers(chome, target_provider, provider_cfg, environment)
+    secrets = list(dict.fromkeys([*secrets, *endpoint_secrets]))
     payload, fetch_err = _fetch_remote_models_json(
         endpoint, hostname, headers, timeout=timeout_sec, secrets=secrets, opener_factory=opener_factory,
     )
@@ -617,7 +667,7 @@ def sync_provider_models(
     return {
         "ok": True,
         "provider": target_provider,
-        "endpoint": _wb.redact_url(endpoint),
+        "endpoint": _redact_models_endpoint(endpoint),
         "catalog_path": display_catalog_path,
         "catalog_filename": catalog_filename,
         "catalog_writable": catalog_writable,
@@ -915,6 +965,14 @@ def _apply_workbench_changes(
                 custom[slug] = {**_workbench_entry(backed[slug], provider=provider), "visibility": "list"}
                 unhidden_count += 1
         for slug in hide_slugs:
+            # Preserve custom-only overlays as reversible hidden entries.
+            if (slug in original_custom_slugs and slug not in remove_slugs
+                    and slug not in backed and slug in custom):
+                if custom[slug].get("visibility") != "hide":
+                    custom[slug]["visibility"] = "hide"
+                    hidden.add(slug)
+                excluded.pop(slug, None)
+                continue
             custom.pop(slug, None)
             if slug in original_custom_slugs or slug not in excluded:
                 hidden.add(slug)
@@ -1023,7 +1081,7 @@ def apply_catalog_sync(
         hidden.update(wb_hidden)
         return removed
 
-    remove_only = remove_slugs and not (add_items or unhide_slugs or hide_slugs or update_items)
+    remove_only = bool(remove_slugs) and not (add_items or unhide_slugs or hide_slugs or update_items)
     if target == "workbench_only" or remove_only:
         removed_custom_count = apply_workbench(None if target == "workbench_only" else set(), wb_cfg)
     else:

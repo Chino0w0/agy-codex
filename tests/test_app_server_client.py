@@ -181,6 +181,50 @@ class AppServerClientTests(unittest.TestCase):
         finally:
             AppServerClient.respond_server_request = original
 
+    def test_close_forced_kill_terminates_process_tree(self):
+        import queue
+        from unittest import mock
+        import codex_app_server_client as asc
+
+        class _Process:
+            def __init__(self):
+                self.stdin = mock.Mock()
+                self.stdout = mock.Mock()
+                self.stderr = mock.Mock()
+                self.wait_calls = 0
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                self.wait_calls += 1
+                if self.wait_calls == 1:
+                    raise subprocess.TimeoutExpired(["fake"], timeout)
+                return 0
+
+        class _Thread:
+            def is_alive(self):
+                return False
+
+            def join(self, timeout=None):
+                pass
+
+        client = AppServerClient.__new__(AppServerClient)
+        client._lock = threading.RLock()
+        client._closed = False
+        client._disconnected = False
+        client._pending = {}
+        client.on_disconnect = None
+        client.process = _Process()
+        client._reader = client._stderr_reader = client._notif_worker = _Thread()
+        client._notif_queue = queue.Queue()
+        with mock.patch.object(asc.codex_process, "terminate_process_tree") as terminate_tree:
+            client.close(timeout=0.01)
+        terminate_tree.assert_called_once_with(client.process, force=True)
+
     def test_transport_loss_wakes_pending_request(self):
         client = self.client()
         try:

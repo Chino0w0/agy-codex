@@ -137,9 +137,11 @@ const turnDetailCache = new Map<string, RunSnapshot>();
 const turnEventsLoading = new Set<string>();
 const detailInspectTurnIdByGroup = new Map<string, string>();
 const activeJumpAnchorByGroup = new Map<string, string>();
+const promptRailDismissCancelers = new WeakMap<HTMLElement, () => void>();
 let historyActiveDetailTab: "activity" | "prompt" | "diff" | "control" = "activity";
 let scrollSpyRafId: number | null = null;
 let jumpHighlightTimer: number | null = null;
+let jumpScrollSeq = 0;
 let pendingDestroyRunId: string | null = null;
 let destroyFromList = false;
 let lifecycleBusy = false;
@@ -1667,9 +1669,9 @@ function bindInteractions(scope: ParentNode = document): void {
     rail.dataset.railHoverBound = "1";
     let dismissTimer: number | null = null;
     const cancelDismiss = () => { if (dismissTimer !== null) { window.clearTimeout(dismissTimer); dismissTimer = null; } };
+    promptRailDismissCancelers.set(rail, cancelDismiss);
     rail.addEventListener("pointerenter", () => { cancelDismiss(); rail.classList.remove("is-dismissed"); rail.classList.add("is-open"); });
     rail.addEventListener("pointerleave", () => { cancelDismiss(); rail.classList.remove("is-dismissed"); dismissTimer = window.setTimeout(() => { dismissTimer = null; rail.classList.remove("is-open"); }, 200); });
-    rail.querySelectorAll<HTMLElement>("[data-jump-anchor]").forEach((button) => button.addEventListener("click", () => { cancelDismiss(); rail.classList.remove("is-open"); rail.classList.add("is-dismissed"); }));
   });
 
   qAll<HTMLElement>("[data-private-oauth-action]").forEach((button) => button.addEventListener("click", () => void handlePrivateOAuthAction(button.dataset.privateOauthAction || "")));
@@ -1771,27 +1773,59 @@ function bindInteractions(scope: ParentNode = document): void {
       const box = shell?.querySelector<HTMLElement>("#timeline-box") ?? document.getElementById("timeline-box");
       const target = box ? document.getElementById(anchorId) : null;
       if (!box || !target || !box.contains(target)) return;
+      const seq = ++jumpScrollSeq;
       monitorUserPinnedToBottom = false;
       const prefersReducedMotion =
         typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      target.scrollIntoView({ behavior: prefersReducedMotion ? "auto" : "smooth", block: "start" });
+      const boxRect = box.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      const scrollMarginTop = Number.parseFloat(window.getComputedStyle(target).scrollMarginTop || "0") || 0;
+      const nextTop = Math.max(0, box.scrollTop + (targetRect.top - boxRect.top) - scrollMarginTop);
+      const scrollResult = box.scrollTo({ top: nextTop, behavior: prefersReducedMotion ? "auto" : "smooth" }) as unknown;
       applyActiveJumpAnchorDom(shell, anchorId);
-      box.querySelectorAll<HTMLElement>(".is-jump-highlight").forEach((el) => el.classList.remove("is-jump-highlight"));
-      void target.offsetWidth;
-      target.classList.add("is-jump-highlight");
-      if (jumpHighlightTimer !== null) window.clearTimeout(jumpHighlightTimer);
-      jumpHighlightTimer = window.setTimeout(() => {
-        jumpHighlightTimer = null;
-        target.classList.remove("is-jump-highlight");
-      }, 1100);
-      window.setTimeout(() => {
+
+      const rail = btn.closest<HTMLElement>(".prompt-jump-rail");
+      if (rail) {
+        const dismissRail = () => {
+          promptRailDismissCancelers.get(rail)?.();
+          rail.classList.remove("is-open");
+          rail.classList.add("is-dismissed");
+        };
+        if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(dismissRail);
+        else window.setTimeout(dismissRail, 0);
+      }
+
+      let highlightApplied = false;
+      const applyHighlight = () => {
+        if (seq !== jumpScrollSeq || highlightApplied) return;
+        highlightApplied = true;
+        box.querySelectorAll<HTMLElement>(".is-jump-highlight").forEach((el) => el.classList.remove("is-jump-highlight"));
+        target.classList.add("is-jump-highlight");
+        if (jumpHighlightTimer !== null) window.clearTimeout(jumpHighlightTimer);
+        jumpHighlightTimer = window.setTimeout(() => {
+          jumpHighlightTimer = null;
+          target.classList.remove("is-jump-highlight");
+        }, 1100);
+      };
+      const saveScrollState = () => {
+        if (seq !== jumpScrollSeq) return;
         if (viewMode === "panel" && activeTab === "history") {
           historySavedScrollTop = box.scrollTop;
         } else {
           monitorSavedScrollTop = box.scrollTop;
         }
         updateJumpButtonVisibility(box);
-      }, prefersReducedMotion ? 0 : 280);
+      };
+      const settleJump = () => {
+        applyHighlight();
+        saveScrollState();
+      };
+      if (scrollResult instanceof Promise) {
+        void scrollResult.then(settleJump, settleJump);
+      } else {
+        queueMicrotask(applyHighlight);
+      }
+      window.setTimeout(settleJump, prefersReducedMotion ? 0 : 280);
     });
   });
 
@@ -3401,6 +3435,7 @@ function cleanupUiResources(): void {
     window.cancelAnimationFrame(scrollSpyRafId);
     scrollSpyRafId = null;
   }
+  jumpScrollSeq++;
   if (jumpHighlightTimer !== null) {
     window.clearTimeout(jumpHighlightTimer);
     jumpHighlightTimer = null;

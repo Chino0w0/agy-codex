@@ -79,6 +79,16 @@ from codex_app_server_client import (  # noqa: E402
 _BROKER_ERRORS = (AppServerError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException)
 
 
+class CapacityExhaustedError(RuntimeError):
+    def __init__(self, active_runs: int, max_concurrent_runs: int) -> None:
+        self.active_runs = int(active_runs)
+        self.max_concurrent_runs = int(max_concurrent_runs)
+        self.reason_code = "capacity_exhausted"
+        super().__init__(
+            f"Active runs ({self.active_runs}) reached max_concurrent_runs ({self.max_concurrent_runs})."
+        )
+
+
 import mcp_schemas as _mcp_schemas
 import run_state as _run_state
 from mcp_schemas import *  # noqa: F401,F403
@@ -661,13 +671,6 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 warnings.append(
                     "Write task prompt is short (< 80 chars) without context_files; consider providing reference files and acceptance_criteria to avoid guesswork."
                 )
-            max_conc = int((wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5))
-            cur_active = self.active_count()
-            if cur_active >= max_conc:
-                warnings.append(
-                    f"Active runs ({cur_active}) reached max_concurrent_runs ({max_conc}); consider rolling wait/cleanup."
-                )
-
             preset_label = None
             if eff.get("preset"):
                 p_obj = (wb_cfg.get("presets") or {}).get(eff["preset"])
@@ -866,9 +869,39 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 group["pending_launch"] = old_group
                 state_written = registered = False
                 try:
+                    broker_active = 0
+                    broker = self.broker if self.enable_broker else None
+                    if broker is not None:
+                        try:
+                            if hasattr(broker, "active_run_count"):
+                                broker_active = int(broker.active_run_count())
+                            elif hasattr(broker, "ping"):
+                                pong = broker.ping()
+                                broker_active = int((pong or {}).get("active_runs") or 0)
+                            else:
+                                broker_active = int(getattr(broker, "active_runs", 0) or 0)
+                        except (OSError, TypeError, ValueError, RuntimeError):
+                            broker_active = 0
                     with self._lock:
                         if self._shutting_down:
                             raise ValueError("The run manager is shutting down.")
+                        mapping = wb_cfg.get("mapping") or {}
+                        try:
+                            max_conc = max(1, min(20, int(mapping.get("max_concurrent_runs", 5))))
+                        except (TypeError, ValueError):
+                            max_conc = 5
+                        local_active = sum(
+                            1 for current in self._runs.values()
+                            if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
+                        )
+                        local_broker_active = sum(
+                            1 for current in self._runs.values()
+                            if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
+                            and current.backend == "broker"
+                        )
+                        cur_active = local_active + max(0, broker_active - local_broker_active)
+                        if cur_active >= max_conc:
+                            raise CapacityExhaustedError(cur_active, max_conc)
                         # 状态与启动契约完整落盘后，才允许组索引指向本轮。
                         self._persist_state(state, force=True)
                         state_written = True
@@ -881,13 +914,16 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                             self._runs.pop(run_id, None)
                             raise
                     state.launch_event.wait()
-                    if transition and state.launch_failed:
+                    if state.launch_failed and (transition or state.reason_code in ("pool_exhausted", "pool_capacity")):
                         raise RuntimeError(state.error or "Failed to launch Codex CLI.")
                 except (OSError, ValueError, RuntimeError) as exc:
                     try:
                         with state.lock:
                             if state.status == "running":
                                 state.status, state.error = "error", str(exc)
+                            state.reason_code = state.reason_code or (
+                                "capacity_exhausted" if "capacity_exhausted" in str(exc) else None
+                            )
                             state.launch_rolled_back = True
                             if state_written:
                                 self._persist_state(state, force=True)
@@ -1219,7 +1255,13 @@ class McpServer:
                     return self._tool_ok(summary)
             else:
                 reply_credentials: dict[str, str] = {}
-                state = self.manager.start_run({**arguments, "origin": "agent"}, reply_credentials=reply_credentials)
+                try:
+                    state = self.manager.start_run({**arguments, "origin": "agent"}, reply_credentials=reply_credentials)
+                except CapacityExhaustedError as exc:
+                    return self._tool_ok({
+                        "ok": False, "reason_code": exc.reason_code, "error": str(exc),
+                        "active_runs": exc.active_runs, "max_concurrent_runs": exc.max_concurrent_runs,
+                    }, text=f"Codex start rejected (capacity_exhausted): {exc}")
                 summary = {**self.manager._live_summary(state), **reply_credentials}
             self.manager.record_active_scope(
                 summary.get("parent_session_id") or arguments.get("conversation_id"),
@@ -1267,9 +1309,7 @@ class McpServer:
             payload = self.manager.get_status(
                 run_ids, after_control_seq=cursor, reply_token=token, model_visible=True,
             )
-            payload["runs"] = self.manager.redact_model_recovery(
-                payload["runs"], reply_token=token, strict_projection=True,
-            )
+            payload["runs"] = self.manager.redact_model_recovery(payload["runs"], reply_token=token)
             return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=False))
 
         if name == "stop_codex_task":
@@ -1403,7 +1443,13 @@ class McpServer:
                 conversation_id=conv_id or "user-direct",
                 conversation_title=conv_title or (conv_id if conv_id else "用户直连 Codex"),
             )
-            state = self.manager.start_run(user_args, bypass_enabled_check=True)
+            try:
+                state = self.manager.start_run(user_args, bypass_enabled_check=True)
+            except CapacityExhaustedError as exc:
+                return self._tool_ok({
+                    "ok": False, "reason_code": exc.reason_code, "error": str(exc),
+                    "active_runs": exc.active_runs, "max_concurrent_runs": exc.max_concurrent_runs,
+                }, text=f"Codex start rejected (capacity_exhausted): {exc}")
             wb_cfg = codex_catalog.load_workbench_config(ddir)
             snapshot = self._scan_runs_snapshot(scope_sid=conv_id)
             all_unclosed = snapshot["all_unclosed"]

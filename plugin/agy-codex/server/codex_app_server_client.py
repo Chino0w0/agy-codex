@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
+import codex_process
+
 _SECRET_WORDS = re.compile(r"(?:api[-_]?key|bearer|secret|password|authorization|cookie|credential|access[-_]?token|refresh[-_]?token|id[-_]?token|private[-_]?key|jwt)", re.I)
 _SECRET_VALUE_WORDS = re.compile(r"(?:^|[-_])(?:token|key|secret|password|credential|authorization|cookie)$", re.I)
 _SENSITIVE_QUERY_RE = re.compile(
@@ -805,8 +807,14 @@ class AppServerClient:
             try:
                 self.process.wait(timeout=max(0.0, timeout))
             except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=max(0.1, timeout))
+                codex_process.terminate_process_tree(self.process, force=True)
+                try:
+                    self.process.wait(timeout=max(0.1, timeout))
+                except subprocess.TimeoutExpired:
+                    # The process-tree helper is authoritative for descendants;
+                    # retain a final direct kill fallback for an uncooperative parent.
+                    self.process.kill()
+                    self.process.wait(timeout=max(0.1, timeout))
         self._mark_disconnected("closed")
         if self._reader.is_alive():
             self._reader.join(timeout=max(0.0, timeout))

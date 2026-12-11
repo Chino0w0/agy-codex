@@ -493,6 +493,7 @@ class RunState:
     launch_confirmed: bool = False
     launch_failed: bool = False
     launch_rolled_back: bool = False
+    reason_code: str | None = None
     requested: dict[str, Any] = field(default_factory=dict)
     effective: dict[str, Any] = field(default_factory=dict)
     observed: dict[str, Any] = field(default_factory=lambda: {"model": None, "effort": None})
@@ -548,6 +549,7 @@ class RunState:
     log_file: str = ""
     output_file: str = ""
     events: list[dict[str, Any]] = field(default_factory=list)
+    events_persistence_degraded: bool = False
     seq: int = 0
     last_agent_message: str = ""
     _last_state_write: float = field(default=0.0, repr=False)
@@ -739,7 +741,9 @@ class RunState:
             **({"live_diff_preview": _control_text(self.live_diff_preview, 8192)} if self.live_diff_preview else {}),
             **({"forked_from_run_id": self.forked_from_run_id} if self.forked_from_run_id else {}),
             "launch_confirmed": self.launch_confirmed,
+            "launch_failed": self.launch_failed,
             "launch_rolled_back": self.launch_rolled_back,
+            **({"reason_code": self.reason_code} if self.reason_code else {}),
             "origin": self.origin,
             "turn_origin": self.turn_origin or self.origin,
             "raw": self.raw,
@@ -775,6 +779,7 @@ class RunState:
             "error": self.error,
             "log_file": self.log_file,
             "output_file": self.output_file,
+            **({"events_persistence_degraded": True} if self.events_persistence_degraded else {}),
         }
         summary["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(
             {**summary, "add_dir": bool(self.add_dir), "search": bool(self.search)}

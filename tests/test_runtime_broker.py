@@ -1076,6 +1076,98 @@ for line in sys.stdin:
         self.assertIsInstance(done_json["result"], dict)
         self.assertEqual(done_json["result"]["summary"], "Checked files and left one note")
 
+    def test_group_lock_not_held_across_blocking_start_reconcile_and_interrupt_rpcs(self):
+        from unittest import mock
+
+        turn_start_entered = threading.Event()
+        turn_start_release = threading.Event()
+        thread_read_entered = threading.Event()
+        thread_read_release = threading.Event()
+        interrupt_entered = threading.Event()
+        interrupt_release = threading.Event()
+
+        class _BlockingRpcClient:
+            def __init__(self, *_args, **_kwargs):
+                self._closed = False
+                self._disconnected = False
+                self._broker_initialized = False
+                self.last_used = time.monotonic()
+                self.process = mock.Mock(poll=mock.Mock(return_value=None))
+
+            def initialize(self):
+                return {"capabilities": {}}
+
+            def thread_start(self, **_kwargs):
+                return {"thread": {"id": "019c0000-0000-7000-8000-000000000555", "turns": []}}
+
+            def turn_start(self, _thread_id, _inputs, **_kwargs):
+                turn_start_entered.set()
+                turn_start_release.wait(timeout=5.0)
+                return {"turn": {"id": "turn-lock-test", "status": "inProgress"}}
+
+            def thread_read(self, _thread_id, include_turns=False):
+                thread_read_entered.set()
+                thread_read_release.wait(timeout=5.0)
+                return {"thread": {"id": "019c0000-0000-7000-8000-000000000555", "turns": [
+                    {"id": "turn-lock-test", "status": "inProgress"},
+                ]}}
+
+            def turn_interrupt(self, _thread_id, _turn_id):
+                interrupt_entered.set()
+                interrupt_release.wait(timeout=5.0)
+                return {"ok": True}
+
+            def stderr_tail(self, _limit=16):
+                return []
+
+            def close(self):
+                self._closed = True
+
+        pool = AppServerPool(max_clients=3, client_factory=_BlockingRpcClient)
+        broker = self.broker(pool=pool)
+
+        start_result: dict[str, object] = {}
+
+        def run_start():
+            start_result["view"] = broker.start_managed_turn(
+                "grp-nonblock", run_id="run-nonblock", prompt="hello",
+                run_dir=self.root / "run-nonblock", **self.launch,
+            )
+
+        t_start = threading.Thread(target=run_start, daemon=True)
+        t_start.start()
+        self.assertTrue(turn_start_entered.wait(timeout=3.0))
+
+        # 1) While turn_start is blocked, get_run and group.lock acquisition must NOT block.
+        group = broker._group("grp-nonblock")
+        self.assertTrue(group.lock.acquire(timeout=0.5), "group.lock was held during blocking turn_start RPC")
+        group.lock.release()
+        mid_view = broker.get_run("run-nonblock")
+        self.assertEqual(mid_view["status"], "starting")
+
+        turn_start_release.set()
+        t_start.join(timeout=3.0)
+        self.assertEqual(start_result["view"]["status"], "running")
+
+        # 2) While reconcile_run's thread_read is blocked, group.lock must NOT be held.
+        t_reconcile = threading.Thread(target=lambda: broker.reconcile_run("run-nonblock"), daemon=True)
+        t_reconcile.start()
+        self.assertTrue(thread_read_entered.wait(timeout=3.0))
+        self.assertTrue(group.lock.acquire(timeout=0.5), "group.lock was held during blocking thread_read RPC")
+        group.lock.release()
+        thread_read_release.set()
+        t_reconcile.join(timeout=3.0)
+
+        # 3) While interrupt_turn's turn_interrupt is blocked, group.lock must NOT be held.
+        t_interrupt = threading.Thread(target=lambda: broker.interrupt_turn("run-nonblock"), daemon=True)
+        t_interrupt.start()
+        self.assertTrue(interrupt_entered.wait(timeout=3.0))
+        self.assertTrue(group.lock.acquire(timeout=0.5), "group.lock was held during blocking turn_interrupt RPC")
+        group.lock.release()
+        self.assertEqual(broker.get_run("run-nonblock")["status"], "interrupting")
+        interrupt_release.set()
+        t_interrupt.join(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

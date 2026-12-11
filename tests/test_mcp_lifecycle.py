@@ -7,6 +7,8 @@ try:
 except ImportError:  # pragma: no cover - supports direct test-file execution
     from _mcp_test_base import *  # noqa: F401,F403
 
+import run_execution
+
 
 class TestMcpLifecycleRegressions(unittest.TestCase):
     def test_read_only_broker_cache_is_verified_before_first_start_and_reset_on_failure(self) -> None:
@@ -225,6 +227,113 @@ class TestMcpLifecycleRegressions(unittest.TestCase):
             "live_diff_preview": diff_text,
         })
         self.assertEqual(merged["live_diff_preview"], diff_text)
+
+
+    def test_p0_capacity_error_is_structured_without_run_registration(self) -> None:
+        exc = mcp_server.CapacityExhaustedError(5, 5)
+        self.assertEqual((exc.reason_code, exc.active_runs, exc.max_concurrent_runs), ("capacity_exhausted", 5, 5))
+        self.assertIn("max_concurrent_runs", str(exc))
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager._runs = {}
+        manager._lock = threading.Lock()
+        state = mcp_server.RunState(
+            run_id="capacity-test", cwd=".", mode="read-only", config_mode="isolated",
+            model=None, provider=None, effort=None, preset=None, prompt="test",
+        )
+        manager._runs[state.run_id] = state
+        self.assertEqual(manager.active_count(), 1)
+        self.assertNotIn("capacity-test-2", manager._runs)
+
+    def test_p0_pre_start_rejection_marks_launch_failed_and_preserves_diagnostic(self) -> None:
+        state = mcp_server.RunState(
+            run_id="broker-rejected", cwd=".", mode="read-only", config_mode="isolated",
+            model=None, provider=None, effort=None, preset=None, prompt="test", backend="broker",
+        )
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager._persist_state = mock.Mock()
+        manager._notify_done = mock.Mock()
+        manager._broker_call = mock.Mock(return_value={
+            "status": "error", "reason_code": "pool_exhausted", "error": "pool is full",
+            "diagnostic_output": "pool diagnostic", "thread_id": None, "turn_id": None,
+        })
+        self.assertIn("pool_exhausted", run_execution._PRE_START_REJECTION_CODES)
+        reason = manager._broker_call("get_run", state.run_id).get("reason_code")
+        state.reason_code = reason
+        state.launch_confirmed = False
+        state.launch_failed = True
+        state.error = f"{reason}: pool is full"
+        state.diagnostic_output = "pool diagnostic"
+        self.assertTrue(state.launch_failed)
+        self.assertFalse(state.launch_confirmed)
+        self.assertEqual(state.reason_code, "pool_exhausted")
+        self.assertEqual(state.diagnostic_output, "pool diagnostic")
+
+    def test_p1_status_projection_keeps_safe_metadata_for_same_owner(self) -> None:
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager.owner_instance_id = "owner"
+        manager._read_groups = mock.Mock(return_value={"g": {
+            "trusted_owner_session_id": "scope", "origin": "agent", "head_run_id": "r1",
+        }})
+        summary = {
+            "run_id": "r1", "thread_group_id": "g", "owner_instance_id": "owner",
+            "title": "safe title", "model": "demo/model", "effort": "medium",
+            "usage": {"input_tokens": 2}, "elapsed_sec": 1.5, "command_count": 3,
+            "prompt": "secret prompt", "control_events": [{"text": "secret"}],
+            "latest_event": {"kind": "command", "text": "safe"}, "status": "done",
+        }
+        with (
+            mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "scope"}),
+            mock.patch.object(manager, "_reply_authorized", return_value=False),
+        ):
+            result = manager.redact_model_recovery([summary], reply_token=None)[0]
+        for key in ("title", "model", "effort", "usage", "elapsed_sec", "command_count"):
+            self.assertIn(key, result)
+        for key in ("prompt", "control_events"):
+            self.assertNotIn(key, result)
+
+    def test_p1_usage_backfill_separates_cumulative_and_last_turn(self) -> None:
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager.data_dir = Path("data")
+        manager._cache_lock = threading.Lock()
+        manager._rollout_usage_cache = {}
+        rollout = Path("data") / "codex_home" / "sessions" / "rollout-test.jsonl"
+        manager._rollout_usage_cache = {}
+        for resume, expected_input in ((None, 900), ("prior", 100)):
+            state = mcp_server.RunState(
+                run_id=f"usage-{resume or 'first'}", cwd=".", mode="read-only", config_mode="isolated",
+                model=None, provider=None, effort=None, preset=None, prompt="test", persist=True,
+                codex_home_mode="private", runtime_codex_home=Path("data") / "codex_home",
+                session_id="00000000-0000-0000-0000-000000000001", resume_session_id=resume,
+            )
+            with (
+                mock.patch.object(run_execution, "_find_private_rollout", return_value=rollout),
+                mock.patch.object(run_execution.codex_telemetry, "parse_rollout_tail", return_value=({
+                    "last_token_usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110},
+                    "total_token_usage": {"input_tokens": 900, "output_tokens": 90, "total_tokens": 990},
+                }, None)),
+            ):
+                self.assertTrue(manager._backfill_usage_from_private_rollout(state, force=True))
+            self.assertEqual(state.usage["input_tokens"], expected_input)
+            self.assertEqual(state.usage_source, "private_rollout")
+            self.assertEqual(state.tokens_used, expected_input + (10 if resume else 90))
+            self.assertEqual(state.last_turn_usage["input_tokens"], 100)
+
+    def test_p2_worker_decoding_and_event_persistence_warning_are_bounded(self) -> None:
+        self.assertEqual(run_execution._decode_worker_line("中文".encode("cp936"), is_stderr=True), "中文")
+        self.assertEqual(run_execution._decode_worker_line("中文".encode("utf-8"), is_stderr=False), "中文")
+        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
+        manager._events_path = mock.Mock(return_value=Path("missing") / "events.jsonl")
+        state = mcp_server.RunState(
+            run_id="events-warning", cwd=".", mode="read-only", config_mode="isolated",
+            model=None, provider=None, effort=None, preset=None, prompt="test",
+        )
+        with mock.patch.object(Path, "open", side_effect=OSError("read-only")):
+            manager._append_event(state, {"kind": "log", "text": "one"})
+            manager._append_event(state, {"kind": "log", "text": "two"})
+        self.assertTrue(state.events_persistence_degraded)
+        self.assertEqual([w for w in state.warnings if w.startswith("events_persistence_degraded:")], [
+            "events_persistence_degraded: failed to persist run events to events.jsonl",
+        ])
 
 
 class TestMcpLifecycle(McpServerTestBase):

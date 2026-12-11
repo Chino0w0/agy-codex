@@ -637,6 +637,70 @@ console.log("TRACE_RUNTIME_OK");
         self.assertIn('accent-color: var(--agy-accent-strong)', css)
         self.assertIn('.manager-fields input:user-invalid', css)
 
+    def test_v182_frontend_targeted_regression_contracts(self) -> None:
+        jump = self.main.split('qAll<HTMLElement>("[data-jump-anchor]")', 1)[1].split("  paintManualRefreshButton();", 1)[0]
+        rail = self.main.split('qAll<HTMLElement>(".prompt-jump-rail")', 1)[1].split('qAll<HTMLElement>("[data-private-oauth-action]")', 1)[0]
+        for marker in ("jumpScrollSeq", "box.scrollTo({ top", "scrollMarginTop", "requestAnimationFrame", "setTimeout"):
+            self.assertIn(marker, jump)
+        self.assertNotIn("scrollIntoView", jump)
+        self.assertNotIn("void target.offsetWidth", jump)
+        self.assertNotIn('classList.add("is-dismissed")', rail)
+        self.assertIn('if (target === "workbench_only")', self.settings)
+        self.assertIn('if (!ctx.workbenchData || modelManager.pendingSlugs.size > 0) return;', self.settings)
+        self.assertIn('state.pendingSlugs.size > 0', self.models)
+        self.assertIn('hiddenCatalogSlugs.has(model.slug)', self.models)
+        self.assertIn('const tablistObservers = new Map<HTMLElement, IntersectionObserver>();', (self.source / "popover.ts").read_text(encoding="utf-8"))
+        keep_draft = self.settings.split("function applyWorkbenchSnapshot", 1)[1].split("function currentManagerRows", 1)[0]
+        self.assertIn("const keepDraft = isWorkbenchDirty();", keep_draft)
+        self.assertIn("if (keepDraft && ctx.workbenchDraft)", keep_draft)
+
+    def test_popover_tablist_observers_are_instance_keyed_runtime(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable for popover behavioral test")
+        script = r"""
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+const ui = process.argv[1];
+const require = createRequire(path.join(ui, 'build.mjs'));
+const esbuild = require('esbuild');
+const built = await esbuild.build({ absWorkingDir: ui, entryPoints: ['popover.ts'], bundle: true, format: 'esm', write: false });
+const mod = await import('data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64'));
+const observers = [];
+globalThis.CSS = { supports: () => false };
+globalThis.IntersectionObserver = class {
+  disconnected = false;
+  constructor() { observers.push(this); }
+  observe() {}
+  disconnect() { this.disconnected = true; }
+};
+const tablist = () => ({
+  id: '',
+  firstElementChild: {},
+  lastElementChild: {},
+  classList: { remove() {}, toggle() {} },
+});
+const controller = mod.createPopoverController({});
+const first = tablist();
+const second = tablist();
+controller.attachTablistOverflowHints(first);
+controller.attachTablistOverflowHints(second);
+assert.equal(observers.length, 2);
+assert.equal(observers[0].disconnected, false);
+assert.equal(observers[1].disconnected, false);
+controller.disconnectAllTablistObservers();
+assert.equal(observers[0].disconnected, true);
+assert.equal(observers[1].disconnected, true);
+console.log('POPOVER_TABLIST_RUNTIME_OK');
+"""
+        proc = subprocess.run(
+            [node, "--input-type=module", "-e", script, str(self.source)],
+            cwd=self.source, capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("POPOVER_TABLIST_RUNTIME_OK", proc.stdout)
+
     def test_catalog_sync_preview_and_apply_runtime(self) -> None:
         node = shutil.which("node")
         if not node:
@@ -790,12 +854,40 @@ const p1 = ctrl.toggleModelEnabled('agy/stale', false);
 const p2 = ctrl.toggleModelEnabled('axon/new-remote', true);
 const p3 = ctrl.toggleModelEnabled('axon/was-hidden', true);
 await Promise.all([p1, p2, p3]);
-assert.deepEqual(calls.slice(1).map(([, a]) => ({ remove_custom: a.remove_custom, add: a.add?.map((x) => x.slug), unhide: a.unhide })), [
-  { remove_custom: ['agy/stale'], add: [], unhide: [] },
-  { remove_custom: undefined, add: ['axon/new-remote'], unhide: [] },
-  { remove_custom: undefined, add: [], unhide: ['axon/was-hidden'] },
+assert.deepEqual(calls.slice(1).map(([, a]) => ({ remove_custom: a.remove_custom, hide: a.hide, add: a.add?.map((x) => x.slug), unhide: a.unhide })), [
+  { remove_custom: ['agy/stale'], hide: ['agy/stale'], add: [], unhide: [] },
+  { remove_custom: undefined, hide: [], add: ['axon/new-remote'], unhide: [] },
+  { remove_custom: undefined, hide: [], add: [], unhide: ['axon/was-hidden'] },
 ]);
 assert.equal(ctx.workbenchDraft.presets.unsaved.label, 'keep-me');
+
+// Custom-only workbench toggles remain reversible, while catalog-backed custom rows send both operations.
+const savedWorkbench = ctx.workbenchData;
+const savedDraft = ctx.workbenchDraft;
+ctrl.setModelManagerTarget('workbench_only');
+ctx.workbenchData = baseData();
+ctx.workbenchDraft = config();
+await ctrl.toggleModelEnabled('agy/stale', false);
+assert.deepEqual(calls.at(-1)[1].hide, ['agy/stale']);
+assert.equal(calls.at(-1)[1].remove_custom, undefined);
+ctx.workbenchData = baseData();
+ctx.workbenchData.hidden_models.push(makeModel('agy/stale', { visibility: 'hide' }));
+ctx.workbenchDraft = config();
+await ctrl.toggleModelEnabled('agy/stale', false);
+assert.deepEqual(calls.at(-1)[1].hide, ['agy/stale']);
+assert.deepEqual(calls.at(-1)[1].remove_custom, ['agy/stale']);
+ctx.workbenchData = savedWorkbench;
+ctx.workbenchDraft = savedDraft;
+
+// Pending writes lock both sync-target radios and reject target mutation.
+ctrl.setModelManagerTarget('codex_catalog');
+const managerState = ctrl.getModelManager();
+managerState.pendingSlugs.add('agy/stale');
+const pendingHtml = api.renderModelManagerPanel(ctx.workbenchData, ctx.workbenchDraft, managerState, true);
+assert.equal((pendingHtml.match(/name="catalog-sync-target"[^>]*disabled/g) || []).length, 2);
+ctrl.setModelManagerTarget('workbench_only');
+assert.equal(managerState.target, 'codex_catalog');
+managerState.pendingSlugs.clear();
 
 // Inline parameter update on existing model sends lossless update
 ctrl.toggleManagerRowEdit('axon/default');
@@ -812,6 +904,14 @@ const bulkArgs = calls.at(-1)[1];
 assert.ok(!bulkArgs.hide.includes('axon/default'));
 assert.ok(bulkArgs.hide.includes('axon/new-remote'));
 assert.match(toasts.at(-1), /已保留默认模型/);
+
+ctx.workbenchData = baseData();
+ctx.workbenchDraft = config();
+ctrl.setModelManagerTarget('codex_catalog');
+await ctrl.toggleManagerGroup('agy', false);
+const customBulkArgs = calls.at(-1)[1];
+assert.deepEqual(customBulkArgs.remove_custom, ['agy/stale']);
+assert.deepEqual(customBulkArgs.hide, ['agy/stale']);
 
 // Manual add creates and enables immediately
 ctrl.setManagerManualDraft({ slug: 'manual/test-1', contextWindow: '272000', effort: 'full' });

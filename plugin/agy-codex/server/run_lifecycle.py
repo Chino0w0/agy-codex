@@ -2159,6 +2159,15 @@ class RunLifecycleMixin:
             return ("file", st.st_mtime_ns, st.st_size)
         return None
 
+    @staticmethod
+    def _optional_session_uuid(value: Any) -> str | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            return codex_run.normalize_session_uuid(value)
+        except ValueError:
+            return None
+
     def _with_recovery(self, summary, *, groups=None, retention_hours=None, use_cache: bool = True):
         retention_hours = self._retention_hours() if retention_hours is None else retention_hours
         if groups is None:
@@ -2175,6 +2184,14 @@ class RunLifecycleMixin:
                 or summary.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES):
             return _apply_recovery(summary, group, None, retention_hours=retention_hours)
         spec = self._read_launch_spec(summary["run_id"])
+        group_sid = self._optional_session_uuid(group.get("session_id")) if group else None
+        summary_sid = self._optional_session_uuid(summary.get("session_id"))
+        persist_effective = bool(summary.get("persist_effective") or summary.get("persist")
+                                 or (spec or {}).get("persist_effective") or (spec or {}).get("persist")
+                                 or (group or {}).get("persist_effective") or (group or {}).get("persist"))
+        if persist_effective and group_sid and not summary_sid:
+            summary["session_id"] = group_sid
+            summary["session_id_seen"] = True
         _apply_recovery(summary, group, spec, worktree_intact=True, policy_matches=True,
                         retention_hours=retention_hours)
         if summary["can_resume_next_turn"]:
@@ -2382,9 +2399,10 @@ class RunLifecycleMixin:
             summary.get("expires_at") is not None and time.time() > summary["expires_at"]
         ):
             return fail("expired", "The frozen launch contract has expired.")
-        if not summary.get("session_id_seen") or not summary.get("persist_effective") or group.get("session_id") not in (
-            None, codex_run.normalize_session_uuid(summary["session_id"]),
-        ):
+        summary_sid = self._optional_session_uuid(summary.get("session_id"))
+        group_sid = self._optional_session_uuid(group.get("session_id"))
+        effective_sid = summary_sid or (group_sid if summary.get("persist_effective") else None)
+        if not summary.get("persist_effective") or not effective_sid or (group_sid and group_sid != effective_sid):
             return fail("not_resumable", "The run has no resumable Codex session.")
         if not summary.get("can_resume_next_turn"):
             if not self._worktree_intact(spec, use_cache=False):
@@ -2397,7 +2415,7 @@ class RunLifecycleMixin:
         transition = self._transition_data(groups, group_id, group, run_id, request_id, payload_hash)
         turn_raw = True if not model_visible else bool(spec.get("raw", False))
         lenient_handoff = bool(not model_visible and not spec.get("raw", False))
-        transition.update(frozen=spec, session_id=codex_run.normalize_session_uuid(summary["session_id"]),
+        transition.update(frozen=spec, session_id=effective_sid,
                           backend=spec.get("backend", "exec"), turn_origin="agent" if model_visible else "user",
                           turn_raw=turn_raw, lenient_handoff=lenient_handoff)
         try:
@@ -2405,6 +2423,9 @@ class RunLifecycleMixin:
                                    transition=transition)
         except (ValueError, RuntimeError, OSError) as exc:
             error = str(exc)
+            capacity_error = getattr(_mcp(), "CapacityExhaustedError", None)
+            if (capacity_error is not None and isinstance(exc, capacity_error)) or "capacity_exhausted" in error or "pool_exhausted" in error:
+                return fail("capacity_exhausted", error)
             reason = ("unsupported_image_flag" if error.startswith("unsupported_image_flag:") else
                       "invalid_images" if error.startswith(("Image", "images")) else
                       "invalid_context_files" if error.startswith("Context file") else
@@ -2510,7 +2531,13 @@ class RunLifecycleMixin:
             try:
                 state = self.start_run(params, bypass_enabled_check=spec["origin"] == "user", transition=transition)
             except (ValueError, RuntimeError, OSError) as exc:
-                return fail("policy_changed" if str(exc).startswith("policy_changed:") else "launch_failed", str(exc))
+                error = str(exc)
+                capacity_error = getattr(_mcp(), "CapacityExhaustedError", None)
+                reason = "capacity_exhausted" if ((capacity_error is not None and isinstance(exc, capacity_error))
+                                                   or "capacity_exhausted" in error or "pool_exhausted" in error) else (
+                    "policy_changed" if error.startswith("policy_changed:") else "launch_failed"
+                )
+                return fail(reason, error)
             return {**self._live_summary(state), "ok": True, "reason_code": None}
 
     def get_clone_draft(self, run_id):

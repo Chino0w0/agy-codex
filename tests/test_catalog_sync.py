@@ -241,6 +241,20 @@ class CatalogSyncTests(unittest.TestCase):
             "unhidden", "missing_upstream", "warnings", "error",
         })
 
+    def test_models_endpoint_merges_query_params_and_redacts_query_values(self) -> None:
+        endpoint, hostname = codex_catalog_sync._build_models_endpoint(
+            "https://gateway.example/v1?api-version=2024-01-01&tenant=old",
+            {"tenant": "new", "api-key": "query-secret-9876", "limit": 3, "enabled": True},
+        )
+        self.assertEqual(hostname, "gateway.example")
+        self.assertIn("tenant=new", endpoint)
+        self.assertIn("api-key=query-secret-9876", endpoint)
+        self.assertIn("limit=3", endpoint)
+        display = codex_catalog_sync._redact_models_endpoint(endpoint)
+        self.assertIn("api-version=2024-01-01", display)
+        self.assertNotIn("query-secret-9876", display)
+        self.assertNotIn("new", display)
+
     def test_sync_blocks_redirects_invalid_urls_errors_and_caps_500_models(self) -> None:
         secret = "sk-redirect-secret-token-xyz"
         redirect_target_hit = {"hit": False}
@@ -687,12 +701,22 @@ class CatalogSyncTests(unittest.TestCase):
         wb = codex_catalog.load_workbench_config(self.data_dir)
         self.assertEqual(set(wb["excluded_models"]), {"axon/catalog", "axon/cache", "axon/config", "axon/edit"})
         custom = {m["slug"]: m for m in wb["custom_models"]}
-        self.assertEqual(set(custom), {"axon/edit", "axon/tune", "axon/upsert"})
+        self.assertEqual(set(custom), {"axon/custom-only", "axon/edit", "axon/tune", "axon/upsert"})
+        self.assertNotIn("axon/remove", custom)
+        self.assertEqual(custom["axon/custom-only"]["visibility"], "hide")
         self.assertEqual(custom["axon/edit"]["display_name"], "Edited")
         self.assertEqual(custom["axon/upsert"]["display_name"], "Upserted")
         self.assertEqual(custom["axon/tune"]["display_name"], "[Axon]axon/tune")
         self.assertEqual(custom["axon/tune"]["context_window"], 420000)
         self.assertEqual(custom["axon/tune"]["supported_reasoning_levels"], ["xhigh", "low"])
+
+        # A custom-only hide is reversible, while explicit remove_custom remains destructive.
+        unhide_custom = codex_catalog.apply_catalog_sync(
+            self.codex_home, self.data_dir, target="workbench_only", unhide=["axon/custom-only"],
+        )
+        custom_after_unhide = {m["slug"]: m for m in codex_catalog.load_workbench_config(self.data_dir)["custom_models"]}
+        self.assertEqual(unhide_custom["unhidden_count"], 1)
+        self.assertEqual(custom_after_unhide["axon/custom-only"]["visibility"], "list")
         for path, previous in protected.items():
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), previous)
 

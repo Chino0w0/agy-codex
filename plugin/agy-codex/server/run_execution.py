@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import locale
 import logging
 import math
 import ntpath
@@ -98,6 +99,25 @@ globals().update({name: getattr(_run_state, name) for name in dir(_run_state) if
 globals().update({name: getattr(_mcp_schemas, name) for name in dir(_mcp_schemas) if (name.startswith("_") and not name.startswith("__")) or name in {"TOOLS_DEF", "APP_URI", "PROGRESS_URI"}})
 
 _BROKER_ACTIVITY_KINDS = ("command", "file_change", "commentary", "steer", "question_answer")
+_PRE_START_REJECTION_CODES = frozenset({
+    "pool_exhausted", "pool_capacity", "spawn_failed", "private_home_required",
+    "invalid_launch", "broker_closing", "group_active", "run_id_conflict", "pool_key_conflict",
+})
+
+def _decode_worker_line(raw: bytes, *, is_stderr: bool) -> str:
+    if not is_stderr:
+        return raw.decode("utf-8", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        for encoding in (locale.getpreferredencoding(False), "mbcs"):
+            if encoding.lower() == "utf-8":
+                continue
+            try:
+                return raw.decode(encoding)
+            except (LookupError, UnicodeDecodeError):
+                continue
+        return raw.decode("utf-8", errors="replace")
 
 
 class RunExecutionMixin:
@@ -700,6 +720,7 @@ class RunExecutionMixin:
             raw_last_msg = view.get("last_agent_message")
             finished_at = view.get("finished_at")
             data.update(finished_at=finished_at, result=result, reverse_handoff=view.get("reverse_handoff"),
+                        reason_code=view.get("reason_code"),
                         exit_code=0 if status in ("done", "partial", "blocked") else None,
                         error=((codex_run.truncate_text(diag, 400) if diag else (view.get("reason_code") or "Codex turn failed."))
                                if status == "error"
@@ -853,7 +874,11 @@ class RunExecutionMixin:
             with ev_path.open("a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(event_payload, ensure_ascii=False) + "\n")
         except OSError:
-            pass
+            if not state.events_persistence_degraded:
+                state.events_persistence_degraded = True
+                warning = "events_persistence_degraded: failed to persist run events to events.jsonl"
+                if warning not in state.warnings:
+                    state.warnings.append(warning)
 
     def _notify_done(self, state: RunState) -> None:
         state.done_event.set()
@@ -916,16 +941,29 @@ class RunExecutionMixin:
                     **({"lenient_handoff": True} if state.lenient_handoff else {}),
                 )
             with state.lock:
-                state.launch_confirmed = bool(view.get("status") or view.get("reason_code") == "transport_lost")
-                state.launch_failed = not state.launch_confirmed
+                reason = view.get("reason_code")
+                pre_start_rejection = (
+                    view.get("status") == "error" and not view.get("turn_id")
+                    and (reason in _PRE_START_REJECTION_CODES or not view.get("thread_id"))
+                )
+                state.launch_confirmed = bool(view.get("status") or reason == "transport_lost") and not pre_start_rejection
+                state.launch_failed = pre_start_rejection or not state.launch_confirmed
                 if state.launch_failed:
-                    state.status, state.error = "error", "The runtime broker rejected the managed launch."
+                    detail = view.get("error") or view.get("diagnostic_output") or reason or (
+                        "The runtime broker rejected the managed launch."
+                    )
+                    detail = str(detail)
+                    state.reason_code = str(reason) if reason else None
+                    state.error = f"{reason}: {detail}" if reason and str(reason) not in detail else detail
+                    state.diagnostic_output = view.get("diagnostic_output") or state.diagnostic_output
+                    state.status = "error"
                     state.finished_at = time.time()
                 self._persist_state(state, force=True)
         except (OSError, ValueError, RuntimeError, TypeError):
             with state.lock:
                 state.launch_failed = not state.launch_confirmed
                 if state.launch_failed:
+                    state.reason_code = state.reason_code or "invalid_launch"
                     state.status, state.error = "error", "Could not prepare the managed launch."
                     state.finished_at = time.time()
             view = {}
@@ -946,6 +984,8 @@ class RunExecutionMixin:
                 restored = self._broker_merge(state.to_summary_dict(), view=view)
                 for field in ("status", "session_id", "result", "exit_code", "error", "finished_at", "reverse_handoff", "handoff_failure_reason", "diagnostic_output", "live_phase", "ephemeral_broker"):
                     setattr(state, field, restored.get(field))
+                if restored.get("reason_code"):
+                    state.reason_code = str(restored["reason_code"])
                 if isinstance(restored.get("last_agent_message"), str) and restored["last_agent_message"].strip():
                     state.last_agent_message = restored["last_agent_message"]
                 if restored.get("live_diff_preview"):
@@ -996,6 +1036,9 @@ class RunExecutionMixin:
                 if state.finished_at is not None:
                     state.duration_sec = round(max(0, state.finished_at - state.started_at), 2)
                 state.updated_at = time.time()
+                if (state.status in codex_recovery.TERMINAL_RUN_STATUSES
+                        and (not state.saw_usage or state.last_turn_usage is None)):
+                    self._backfill_usage_from_private_rollout(state, force=True)
                 try:
                     self._persist_state(state, force=True)
                 except (OSError, ValueError):
@@ -1053,7 +1096,7 @@ class RunExecutionMixin:
                             break
                         with state.lock:
                             state.last_activity_at = time.time()
-                        enqueue(stderr, raw_line)
+                        enqueue(stderr, _decode_worker_line(raw_line, is_stderr=stderr))
             except (OSError, ValueError):
                 pass
             finally:
@@ -1088,10 +1131,6 @@ class RunExecutionMixin:
                 "stdin": subprocess.PIPE if stdin_prompt is not None else subprocess.DEVNULL,
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.PIPE,
-                "text": True,
-                "encoding": "utf-8",
-                "errors": "replace",
-                "bufsize": 1,
                 "env": worker_env,
             }
             if os.name == "nt":
@@ -1121,8 +1160,20 @@ class RunExecutionMixin:
                 threading.Thread(target=drain, args=(pipe, stderr), daemon=True).start()
                 active_pipes.add(pipe)
             if stdin_prompt is not None:
-                threading.Thread(target=codex_run.write_prompt_to_stdin,
-                                 args=(proc, stdin_prompt), daemon=True).start()
+                def write_stdin_prompt() -> None:
+                    if proc is None or proc.stdin is None:
+                        return
+                    try:
+                        proc.stdin.write(stdin_prompt.encode("utf-8"))
+                        proc.stdin.flush()
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                threading.Thread(target=write_stdin_prompt, daemon=True).start()
                 active_pipes.add(proc.stdin)
 
             open_pipes = 2
@@ -1282,13 +1333,27 @@ class RunExecutionMixin:
             updated = True
         last = rdata.get("last_token_usage")
         if isinstance(last, dict) and any(
-            type(last.get(k)) is int and last.get(k) > 0 for k in ("input_tokens", "total_tokens")
+            type(last.get(k)) is int and last.get(k) > 0
+            for k in ("input_tokens", "output_tokens", "total_tokens")
         ):
             snap = _usage_snapshot(last)
             if type(total := last.get("total_tokens")) is int and total >= 0:
                 snap["total_tokens"] = total
             if snap != state.last_turn_usage:
                 state.last_turn_usage = snap
+                updated = True
+        if not state.saw_usage:
+            cumulative = rdata.get("total_token_usage")
+            chosen = last if state.resume_session_id else (cumulative or last)
+            if isinstance(chosen, dict) and any(
+                type(chosen.get(k)) is int and chosen.get(k) > 0
+                for k in ("input_tokens", "output_tokens", "total_tokens")
+            ):
+                usage = {k: int(chosen.get(k) or 0) for k in _USAGE_KEYS}
+                state.usage = usage
+                state.saw_usage = True
+                state.usage_source = "private_rollout"
+                state.tokens_used = (usage["input_tokens"] + usage["output_tokens"]) or int(chosen.get("total_tokens") or 0)
                 updated = True
         return updated
 
@@ -1312,10 +1377,12 @@ class RunExecutionMixin:
                 state.model = state.observed["model"]
             if not state.session_id and fallback.get("session_id"):
                 state.session_id = fallback["session_id"]
-            if state.last_turn_usage is None or not state._stdout_last_turn_usage:
+            if not state.saw_usage or state.last_turn_usage is None or not state._stdout_last_turn_usage:
                 self._backfill_usage_from_private_rollout(state, force=True)
             if state.saw_usage:
-                state.tokens_used = state.usage["input_tokens"] + state.usage["output_tokens"]
+                usage_total = state.usage["input_tokens"] + state.usage["output_tokens"]
+                if usage_total:
+                    state.tokens_used = usage_total
             elif state.tokens_used is None and not state.resume_session_id and fallback.get("tokens_used"):
                 state.tokens_used = fallback["tokens_used"]
 
