@@ -54,7 +54,6 @@ import codex_briefs  # noqa: E402
 import codex_catalog  # noqa: E402
 import codex_handoff  # noqa: E402
 from codex_briefs import (  # noqa: E402
-    _SIDECAR_CAPSULE_HINT,
     _fmt_ctx_window,
     _format_single_run_digest,
     _start_progress_note,
@@ -153,6 +152,10 @@ def load_progress_html() -> str:
     except FileNotFoundError:
         return "<!doctype html><html lang='zh-CN'><p>进度卡资源尚未安装。</p></html>"
 
+# 启动 IPC 的 110 秒预算外留出必要的本地准备时间。
+_LAUNCH_WAIT_SECONDS = 125.0
+
+
 class RunManager(RunExecutionMixin, RunLifecycleMixin):
     """Core run registry, storage facade, and asynchronous run launcher."""
 
@@ -209,7 +212,7 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
             self._resolved_runs_dir = self.runs_dir
 
     def _summary_recovery(self, data, *, broker_view=None, use_cache: bool = True, **kwargs):
-        self._broker_merge(data, view=broker_view)
+        self._broker_merge(data, view=broker_view, groups=kwargs.get("groups"))
         restore = {key: data[key] for key in ("can_steer_live", "next_action") if key in data}
         self._with_recovery(data, use_cache=use_cache, **kwargs)
         if data.get("backend") == "broker" and data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
@@ -264,35 +267,47 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         return self._run_file(run_id, "prompt.txt")
 
     def _persist_state(self, state: RunState, *, force: bool = False, preserve_cancelled: bool = True) -> None:
-        now_mono = time.monotonic()
-        if not force and (now_mono - state._last_state_write) < 0.25:
-            return
+        # 先冻结内存快照，再按 lifecycle -> state 写盘。晚到的旧快照不得覆盖新状态。
+        with state.lock:
+            if not force and time.monotonic() - state._last_state_write < 0.25:
+                return
+            state._snapshot_seq += 1
+            serial = state._snapshot_seq
+            payload = state.to_summary_dict()
+            payload["seq"] = state.seq
+        payload = self._redact_attachment_paths(payload, state.raw_image_paths)
         path = self._state_path(state.run_id)
+        proc_to_stop = None
         with self._locked_run_storage():
-            # A different manager can pin a live run or destroy it after cancellation.
+            if serial <= state._written_seq:
+                return
             if state._last_state_write:
                 existing = codex_catalog._read_json_object(path, reject_symlink=True)
                 if not existing:
-                    return
-                pins = _pin_fields(existing)
-                state.pinned, state.pinned_at = pins["pinned"], pins["pinned_at"]
-            payload = self._redact_attachment_paths(state.to_summary_dict(), state.raw_image_paths)
-            payload["seq"] = state.seq
+                    return  # 已被其他管理器销毁。
+                payload.update(_pin_fields(existing))
             flag = codex_run.write_run_snapshot(path, payload, preserve_cancelled=preserve_cancelled)
-        # 若另一管理器写入了 cancel.flag，持有本地 Popen 的所属管理器须立即同步取消状态并终止子进程。
-        if flag is not None:
-            proc_to_stop = state.process if state.status == "running" else None
-            state.status, state.error = payload["status"], payload["error"]
-            state.result, state.review_result = payload.get("result"), payload.get("review_result")
-            state.diagnostic_output = None
-            state.pid = None
-            state.in_flight_command = None
-            state.finished_at = state.updated_at = payload["finished_at"]
-            state.duration_sec = payload["duration_sec"]
-            if proc_to_stop is not None and proc_to_stop.poll() is None:
-                codex_run.terminate_process_tree(proc_to_stop)
-        state._last_state_write = time.monotonic()
+            with state.lock:
+                state._written_seq = serial
+                state._last_state_write = time.monotonic()
+                state.pinned, state.pinned_at = payload["pinned"], payload["pinned_at"]
+                if flag is not None:
+                    proc_to_stop = state.process if state.status == "running" else None
+                    state.status, state.error = payload["status"], payload["error"]
+                    state.result, state.review_result = payload.get("result"), payload.get("review_result")
+                    state.reason_code = payload.get("reason_code")
+                    state.cancel_actor, state.cancel_reason = payload.get("cancel_actor"), payload.get("cancel_reason")
+                    state.diagnostic_output = None
+                    state.pid = state.in_flight_command = None
+                    state.finished_at = state.updated_at = payload["finished_at"]
+                    state.duration_sec = payload["duration_sec"]
         self._invalidate_summary(state.run_id)
+        if flag is not None:
+            try:
+                if proc_to_stop is not None and proc_to_stop.poll() is None:
+                    codex_run.terminate_process_tree(proc_to_stop)
+            finally:
+                self._notify_done(state)
 
     def _invalidate_summary(self, run_id: str) -> None:
         with self._cache_lock:
@@ -355,19 +370,19 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         codex_run.apply_run_cancellation(data, flag)
         return True
 
-    def _live_summary(self, state: RunState, *, include_recovery: bool = True) -> dict[str, Any]:
-        return self._live_summary_with_broker(state, include_recovery=include_recovery)[0]
+    def _live_summary(self, state: RunState, *, include_recovery: bool = True, groups=None) -> dict[str, Any]:
+        return self._live_summary_with_broker(state, include_recovery=include_recovery, groups=groups)[0]
 
-    def _live_summary_with_broker(self, state: RunState, *, include_recovery: bool = True):
+    def _live_summary_with_broker(self, state: RunState, *, include_recovery: bool = True, groups=None):
         data = state.to_summary_dict()
         self._apply_cancellation(data, state.run_id)
         if persisted := self._load_persisted_state(state.run_id):
             data.update(_pin_fields(persisted))
-        broker_view = self._broker_summary_view(data)
+        broker_view = self._broker_summary_view(data, groups=groups)
         if include_recovery:
-            summary = self._summary_recovery(data, broker_view=broker_view, retention_hours=state.retention_hours)
+            summary = self._summary_recovery(data, broker_view=broker_view, retention_hours=state.retention_hours, groups=groups)
         else:
-            summary = self._broker_merge(data, view=broker_view)
+            summary = self._broker_merge(data, view=broker_view, groups=groups)
         return summary, broker_view
 
     def _retention_hours(self) -> int:
@@ -824,7 +839,7 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
             else:
                 contract.update(prompt=raw_prompt, add_dir=add_dir)
             spec = {
-                "contract": contract, "cwd": str(cwd), "worktree": worktree_info,
+                "thread_group_id": group_id, "contract": contract, "cwd": str(cwd), "worktree": worktree_info,
                 "mode": state.mode, "config_mode": state.config_mode, "search": search, "add_dir": add_dir,
                 "timeout_sec": timeout, "raw": base_raw, "origin": origin, "turn_origin": turn_origin, "turn_raw": raw, "requested": state.requested,
                 "effective": eff, "preset": state.preset, "role": role_str, "title": title_str,
@@ -838,7 +853,11 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 ),
             }
 
+            state_written = registered = False
+            old_group = None
+
             def register_and_launch(groups):
+                nonlocal state_written, registered, old_group
                 if fork_from and self._fork_source(
                     groups, fork_from, reply_token=params.get("reply_token"), cwd=cwd,
                     home_mode=home_mode, runtime_home=runtime_home,
@@ -867,81 +886,70 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 if transition:
                     group.update(closed=False, closed_at=None, closed_by=None)
                 group["pending_launch"] = old_group
-                state_written = registered = False
-                try:
-                    broker_active = 0
-                    broker = self.broker if self.enable_broker else None
-                    if broker is not None:
-                        try:
-                            if hasattr(broker, "active_run_count"):
-                                broker_active = int(broker.active_run_count())
-                            elif hasattr(broker, "ping"):
-                                pong = broker.ping()
-                                broker_active = int((pong or {}).get("active_runs") or 0)
-                            else:
-                                broker_active = int(getattr(broker, "active_runs", 0) or 0)
-                        except (OSError, TypeError, ValueError, RuntimeError):
-                            broker_active = 0
-                    with self._lock:
-                        if self._shutting_down:
-                            raise ValueError("The run manager is shutting down.")
-                        mapping = wb_cfg.get("mapping") or {}
-                        try:
-                            max_conc = max(1, min(20, int(mapping.get("max_concurrent_runs", 5))))
-                        except (TypeError, ValueError):
-                            max_conc = 5
-                        local_active = sum(
-                            1 for current in self._runs.values()
-                            if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
-                        )
-                        local_broker_active = sum(
-                            1 for current in self._runs.values()
-                            if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
-                            and current.backend == "broker"
-                        )
-                        cur_active = local_active + max(0, broker_active - local_broker_active)
-                        if cur_active >= max_conc:
-                            raise CapacityExhaustedError(cur_active, max_conc)
-                        # 状态与启动契约完整落盘后，才允许组索引指向本轮。
-                        self._persist_state(state, force=True)
-                        state_written = True
-                        self._write_groups(groups)
-                        registered = True
-                        self._runs[run_id] = state
-                        try:
-                            state.worker.start()
-                        except RuntimeError:
-                            self._runs.pop(run_id, None)
-                            raise
-                    state.launch_event.wait()
-                    if state.launch_failed and (transition or state.reason_code in ("pool_exhausted", "pool_capacity")):
-                        raise RuntimeError(state.error or "Failed to launch Codex CLI.")
-                except (OSError, ValueError, RuntimeError) as exc:
+                broker_active = 0
+                broker = self.broker if self.enable_broker else None
+                if broker is not None:
                     try:
-                        with state.lock:
-                            if state.status == "running":
-                                state.status, state.error = "error", str(exc)
-                            state.reason_code = state.reason_code or (
-                                "capacity_exhausted" if "capacity_exhausted" in str(exc) else None
-                            )
-                            state.launch_rolled_back = True
-                            if state_written:
-                                self._persist_state(state, force=True)
-                    finally:
-                        if old_group is None:
-                            groups.pop(group_id, None)
+                        if hasattr(broker, "active_run_count"):
+                            broker_active = int(broker.active_run_count())
+                        elif hasattr(broker, "ping"):
+                            pong = broker.ping()
+                            broker_active = int((pong or {}).get("active_runs") or 0)
                         else:
-                            groups[group_id] = old_group
-                        if registered:
-                            self._write_groups(groups)
-                    raise
-                else:
-                    # 如果确认后的索引提交失败，下一位持锁者可凭已落盘状态完成提交。
-                    group.pop("pending_launch")
+                            broker_active = int(getattr(broker, "active_runs", 0) or 0)
+                    except (OSError, TypeError, ValueError, RuntimeError):
+                        broker_active = 0
+                with self._lock:
+                    if self._shutting_down:
+                        raise ValueError("The run manager is shutting down.")
+                    mapping = wb_cfg.get("mapping") or {}
                     try:
-                        self._write_groups(groups)
-                    except OSError:
-                        pass
+                        max_conc = max(1, min(20, int(mapping.get("max_concurrent_runs", 5))))
+                    except (TypeError, ValueError):
+                        max_conc = 5
+                    local_active = sum(
+                        1 for current in self._runs.values()
+                        if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
+                    )
+                    local_broker_active = sum(
+                        1 for current in self._runs.values()
+                        if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
+                        and current.backend == "broker"
+                    )
+                    cur_active = local_active + max(0, broker_active - local_broker_active)
+                    if cur_active >= max_conc:
+                        raise CapacityExhaustedError(cur_active, max_conc)
+                # 组锁保护检查与登记，磁盘 I/O 不占用全局内存锁。
+                self._persist_state(state, force=True)
+                state_written = True
+                self._write_groups(groups)
+                registered = True
+                with self._lock:
+                    if self._shutting_down:
+                        raise ValueError("The run manager is shutting down.")
+                    self._runs[run_id] = state
+                    try:
+                        state.worker.start()
+                    except BaseException:
+                        self._runs.pop(run_id, None)
+                        raise
+
+            def settle_registration(*, rollback):
+                with self._locked_groups() as groups:
+                    head = groups.get(group_id)
+                    if not head or head.get("head_run_id") != run_id:
+                        return  # 并发请求已经推进到下一轮，绝不覆盖新 head。
+                    if rollback:
+                        if old_group is None:
+                            groups.pop(group_id)
+                        else:
+                            old_group.update(_pin_fields(head))
+                            groups[group_id] = old_group
+                    elif "pending_launch" in head:
+                        head.pop("pending_launch")
+                    else:
+                        return
+                    self._write_groups(groups)
 
             try:
                 if not run_dir_created:
@@ -951,22 +959,55 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 codex_catalog.atomic_write_text(self._run_file(run_id, "launch-spec.json"),
                                                 json.dumps(spec, ensure_ascii=False, indent=2) + "\n")
                 if transition:
-                    register_and_launch(transition["groups"])
+                    try:
+                        register_and_launch(transition["groups"])
+                    finally:
+                        transition["release_groups"]()
                 else:
                     with self._locked_groups() as groups:
                         register_and_launch(groups)
-            except (OSError, ValueError, RuntimeError) as exc:
-                if wants_worktree and state.worktree is not None and not state.launch_failed:
-                    if not codex_run.rollback_new_worktree(state.worktree):
-                        raise RuntimeError(f"{exc}. Could not roll back the new worktree: {state.worktree['path']}") from exc
-                if isinstance(exc, OSError):
+                if not state.launch_event.wait(_LAUNCH_WAIT_SECONDS):
+                    with state.lock:
+                        if not state.launch_confirmed:
+                            state.launch_failed = state.launch_rolled_back = True
+                            state.reason_code = "launch_timeout"
+                            raise RuntimeError("Timed out waiting for Codex launch confirmation.")
+                if state.launch_failed and (transition or state.reason_code in ("pool_exhausted", "pool_capacity")):
+                    raise RuntimeError(state.error or "Failed to launch Codex CLI.")
+            except BaseException as exc:
+                # 包含线程启动被 KeyboardInterrupt 打断的窗口；清理后原样抛出。
+                with state.lock:
+                    if state.status == "running":
+                        state.status, state.error = "error", str(exc)
+                        state.finished_at = time.time()
+                    state.launch_rolled_back = True
+                    if isinstance(exc, CapacityExhaustedError):
+                        state.reason_code = exc.reason_code
+                try:
+                    if state_written:
+                        self._persist_state(state, force=True)
+                finally:
+                    try:
+                        if registered:
+                            settle_registration(rollback=True)
+                    finally:
+                        self._notify_done(state)
+                        if (wants_worktree and state.worktree is not None and state.reason_code != "launch_timeout"
+                                and not codex_run.rollback_new_worktree(state.worktree)):
+                            raise RuntimeError(f"{exc}. Could not roll back the new worktree: {state.worktree['path']}") from exc
+                if isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
                     raise self._storage_write_error(str(exc)) from exc
                 raise
+            try:
+                settle_registration(rollback=False)
+            except OSError:
+                # 已确认的持久状态可由下一位持组锁者安全完成登记。
+                _LOG.warning("Deferred group confirmation for %s", run_id)
             if raw_reply_token is not None and reply_credentials is not None:
                 reply_credentials["reply_token"] = raw_reply_token
             return state
         finally:
-            if run_dir_created and (state is None or not state.launch_confirmed):
+            if run_dir_created and (state is None or (not state.launch_confirmed and state.reason_code != "launch_timeout")):
                 if batch is not None:
                     batch_dir = Path(batch["batch_dir"])
                     if batch_dir.is_dir() and not _data_path_is_link(batch_dir):
@@ -1183,6 +1224,11 @@ class McpServer:
                 )
                 return self._tool_ok(payload, text="Provider model diff preview ready.")
             self.manager._require_writable_storage()
+            if name == "force_stop_broker":
+                if arguments.keys() - {"confirm", "expected_owner_epoch"}:
+                    raise ValueError("Unexpected force_stop_broker argument.")
+                payload = self.manager.force_stop_broker(**arguments)
+                return self._tool_ok(payload, text=payload["message"])
             if name == "apply_catalog_sync":
                 if arguments.keys() - {"target", "provider", "add", "unhide", "hide", "update", "remove_custom"}:
                     raise ValueError("Unexpected apply_catalog_sync argument.")
@@ -1240,8 +1286,7 @@ class McpServer:
             if name == "get_progress_snapshot":
                 return self._tool_ok(payload)
             brief = f"Codex progress: {payload['running_count']} running, {payload['done_count']} done, {payload['attention_count']} need attention."
-            if payload["sidecar_ready"]:
-                brief += _SIDECAR_CAPSULE_HINT
+            brief += " Display only: MCP will not wake you automatically. Call wait_codex_task for pending runs."
             return self._tool_ok(payload, text=brief)
         if name == "start_codex_task":
             if "fork_from_run_id" in arguments and "session_id" in arguments:
@@ -1279,23 +1324,18 @@ class McpServer:
             raw_timeout = arguments.get("timeout")
             req_timeout = 120 if raw_timeout is None else int(raw_timeout)
             clamped = max(1, min(120, req_timeout))
-            token = arguments.get("reply_token")
             cursor = self.manager._control_cursors(arguments["after_control_seq"]) if "after_control_seq" in arguments else None
-            is_real_wait = getattr(self.manager.wait_runs, "__func__", None) is RunManager.wait_runs
-            wait_kwargs: dict[str, Any] = {"wait_mode": wait_mode, "timeout": clamped}
-            if cursor is not None or is_real_wait:
-                wait_kwargs.update(after_control_seq=cursor, reply_token=token, model_visible=True)
-            payload = self.manager.wait_runs(run_ids, **wait_kwargs)
-            if "runs" in payload:
-                payload["runs"] = self.manager.redact_model_recovery(payload["runs"], reply_token=token)
-            else:
-                payload, = self.manager.redact_model_recovery([payload], reply_token=token)
+            payload = self.manager.wait_runs(
+                run_ids, wait_mode=wait_mode, timeout=clamped, after_control_seq=cursor, model_visible=True,
+                reply_token=arguments.get("reply_token"), reply_tokens=arguments.get("reply_tokens"),
+            )
             if req_timeout > 120:
                 payload["wait_timeout_clamped_sec"] = 120
             return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=True))
 
         if name == "get_codex_task_status":
             token = arguments.get("reply_token")
+            tokens = arguments.get("reply_tokens")
             run_ids = self._collect_run_ids(arguments)
             if not run_ids:
                 groups = self.manager._read_groups()
@@ -1303,26 +1343,33 @@ class McpServer:
                 run_ids = [
                     r["run_id"] for r in all_runs
                     if r.get("status") == "running"
-                    and self.manager._reply_authorized(groups.get(r.get("thread_group_id")), token)
+                    and self.manager._status_access(r, groups, token, tokens) != "foreign"
                 ][:10]
             cursor = self.manager._control_cursors(arguments["after_control_seq"]) if "after_control_seq" in arguments else None
             payload = self.manager.get_status(
-                run_ids, after_control_seq=cursor, reply_token=token, model_visible=True,
+                run_ids, after_control_seq=cursor, reply_token=token, reply_tokens=tokens, model_visible=True,
             )
-            payload["runs"] = self.manager.redact_model_recovery(payload["runs"], reply_token=token)
             return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=False))
 
         if name == "stop_codex_task":
             run_id = str(arguments.get("run_id") or "").strip()
             if not run_id:
                 raise ValueError("'run_id' is required.")
-            current = self.manager._get_summary(run_id)
+            _, current = self.manager._cancel_target(run_id)
+            token = arguments.get("reply_token")
             if current.get("backend") == "broker":
                 _, group = self.manager._group_for_run(self.manager._read_groups(), run_id)
-                if not self.manager._reply_authorized(group, arguments.get("reply_token")):
+                if not self.manager._reply_authorized(group, token):
                     return self._tool_ok({"run_id": run_id, "ok": False, "reason_code": "session_scope_mismatch"})
-            self.manager.cancel_run(run_id)
-            res, = self.manager.redact_model_recovery([self.manager._get_summary(run_id)], reply_token=arguments.get("reply_token"))
+            reason = arguments.get("reason")
+            if isinstance(reason, str) and isinstance(token, str) and token.strip():
+                reason = reason.replace(token.strip(), "<redacted>")
+            stopped = self.manager.cancel_run(run_id, actor="agent", reason=reason)
+            res, = self.manager.redact_model_recovery([stopped], reply_token=token)
+            if res.get("cancel_unconfirmed"):
+                return self._tool_ok(res, text=res["error"])
+            if res.get("status") in ("running", "starting", "interrupting"):
+                return self._tool_ok(res, text=f"Codex task {run_id}: stop requested, status={res['status']}. Check again.")
             return self._tool_ok(res, text=format_stop_or_close_brief(res, action="stop"))
 
         if name == "close_codex_task":
@@ -1409,6 +1456,7 @@ class McpServer:
                 "default_cwd": self.manager.infer_default_cwd(parent_session_id=scope_sid, runs=all_disk),
                 "enabled": bool(wb_cfg.get("enabled", True)),
                 "intercept_native_subagents": bool(wb_cfg.get("intercept_native_subagents", True)),
+                "stop_guard": bool(wb_cfg.get("stop_guard", True)),
                 "exclude_orchestrator_models": bool(wb_cfg.get("exclude_orchestrator_models", True)),
                 "retention_hours": int((wb_cfg.get("mapping") or {}).get("retention_hours", 24)),
                 "closed_24h_count": closed_24h,
@@ -1778,7 +1826,7 @@ class McpServer:
             run_id = str(arguments.get("run_id") or "").strip()
             if not run_id:
                 raise ValueError("'run_id' is required.")
-            return self._tool_ok(self.manager.cancel_run(run_id))
+            return self._tool_ok(self.manager.cancel_run(run_id, actor="user", reason=arguments.get("reason")))
 
         raise ValueError(f"Unknown tool: {name}")
 
@@ -1796,6 +1844,7 @@ class McpServer:
             disc = {
                 "enabled": bool(wb_cfg.get("enabled", True)),
                 "intercept_native_subagents": bool(wb_cfg.get("intercept_native_subagents", True)),
+                "stop_guard": bool(wb_cfg.get("stop_guard", True)),
                 "exclude_orchestrator_models": bool(wb_cfg.get("exclude_orchestrator_models", True)),
                 "native_passthrough_subagents": list(mapping.get("native_passthrough_subagents") or []),
                 "models": [], "hidden_models": [], "providers": [], "mcp_servers": [], "presets": wb_cfg["presets"],

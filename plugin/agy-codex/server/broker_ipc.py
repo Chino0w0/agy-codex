@@ -7,7 +7,6 @@ from transport details and to preserve the historical runtime_broker facade.
 """
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import os
@@ -15,6 +14,7 @@ import re
 import socket
 import stat
 import struct
+import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -23,11 +23,14 @@ from pathlib import Path
 from typing import Any
 
 import codex_catalog
+import codex_process
 import codex_recovery
 from codex_app_server_client import AppServerClient, AppServerError
 from broker_storage import (
-    _IPC_SOCKET, _IPC_TRANSPORT, _METADATA, _TOKEN, _directory, _json, _read,
+    BrokerStopTarget, _BROKER_SCRIPT, _IPC_TRANSPORT, _METADATA, _TOKEN, _broker_endpoint,
+    _directory, _json, _read, broker_stop_target,
 )
+from cancel_reason import normalize_cancel_actor, sanitize_cancel_reason
 
 _MAX_IPC_BODY = 2 * 1024 * 1024
 _MAX_IPC_RESPONSE_BODY = 32 * 1024 * 1024
@@ -195,6 +198,65 @@ def _unix_socket_call(endpoint: str, payload: bytes, timeout: float) -> bytes:
         return _read_exact_socket(sock, size)
     finally:
         sock.close()
+
+
+def _stop_windows_broker(target: BrokerStopTarget) -> bool:
+    """绑定进程对象并向系统核对本目录、当前代次管道的服务端 PID，不走 taskkill /T。"""
+    c, w, _, kernel, _ = _win_ipc_api()
+    kernel.GetNamedPipeServerProcessId.argtypes = (w.HANDLE, c.POINTER(w.DWORD))
+    kernel.OpenProcess.argtypes = (w.DWORD, w.BOOL, w.DWORD)
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.TerminateProcess.argtypes = (w.HANDLE, w.UINT)
+    kernel.WaitForSingleObject.argtypes = (w.HANDLE, w.DWORD)
+    endpoint = _broker_endpoint(target.root, target.epoch)
+    pipe = kernel.CreateFileW(endpoint, 0xC0000000, 0, None, 3, 0, None)
+    if pipe == c.c_void_p(-1).value:
+        return False
+    try:
+        pid = w.DWORD()
+        if not kernel.GetNamedPipeServerProcessId(pipe, c.byref(pid)) or pid.value != target.pid:
+            return False
+        # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+        process = kernel.OpenProcess(0x00101001, False, target.pid)
+        if not process:
+            return False
+        try:
+            if (codex_process._windows_process_create_time(kernel, process) != target.created
+                    or broker_stop_target(target.root) != target):
+                return False
+            return bool(kernel.TerminateProcess(process, 1)) and kernel.WaitForSingleObject(process, 3000) == 0
+        finally:
+            kernel.CloseHandle(process)
+    finally:
+        kernel.CloseHandle(pipe)
+
+
+def stop_broker_process(target: BrokerStopTarget) -> bool:
+    """仅供 Sidecar 二次确认后调用。只等待指定 Broker，绝不声称后代也已退出。"""
+    try:
+        if os.name == "nt":
+            return _stop_windows_broker(target)
+        import select
+        import signal
+
+        if not (sys.platform.startswith("linux") and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+            return False  # 没有可绑定进程身份的句柄时禁止按裸 PID 发送信号。
+        fd = os.pidfd_open(target.pid)
+        try:
+            proc = Path(f"/proc/{target.pid}")
+            argv = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+            if (argv[1:] != [b"-B", os.fsencode(_BROKER_SCRIPT), b"--serve", os.fsencode(target.root)]
+                    or (proc / "exe").resolve(strict=True) != Path(sys.executable).resolve()
+                    or broker_stop_target(target.root) != target):
+                return False
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            return any(mask & select.POLLIN for _, mask in poller.poll(3000))
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, OverflowError, AttributeError):
+        return False
 
 
 class _WinNamedPipeServer:
@@ -366,12 +428,10 @@ class RuntimeBrokerServer:
         try:
             assert self.broker.owner._token is not None
             self._token_bytes = self.broker.owner._token.encode("ascii")
+            self.ipc_endpoint = _broker_endpoint(self.broker.data_dir, self.broker.owner.owner_epoch)
             if os.name == "nt":
-                digest = hashlib.sha256(str(self.broker.data_dir).encode("utf-8")).hexdigest()[:24]
-                self.ipc_endpoint = rf"\\.\pipe\agy-codex-broker-{digest}-{self.broker.owner.owner_epoch}"
                 self._server: Any = _WinNamedPipeServer(self.ipc_endpoint, self._dispatch_ipc_payload)
             else:
-                self.ipc_endpoint = str(self.broker.data_dir / _IPC_SOCKET)
                 self._server = _UnixSocketIPCServer(self.ipc_endpoint, self._dispatch_ipc_payload)
             self.broker._publish_ui = lambda flag: self.broker.owner.publish(
                 self.ipc_endpoint, ui_attached=flag, ipc_transport=_IPC_TRANSPORT,
@@ -552,7 +612,9 @@ class RuntimeBrokerClient:
     def start_managed_turn(self, group_id: str, **params: Any) -> dict[str, Any]:
         return self.call("start_managed_turn", group_id=group_id, **params)
 
-    def get_run(self, run_id: str) -> dict[str, Any]:
+    def get_run(self, run_id: str, *, timeout: float | None = None) -> dict[str, Any]:
+        if timeout is not None:
+            return self._call("get_run", {"run_id": run_id}, timeout)
         return self.call("get_run", run_id=run_id)
 
     def steer_turn(self, group_id: str, **params: Any) -> dict[str, Any]:
@@ -561,8 +623,9 @@ class RuntimeBrokerClient:
     def answer_pending_question(self, group_id: str, **params: Any) -> dict[str, Any]:
         return self.call("answer_pending_question", group_id=group_id, **params)
 
-    def interrupt_turn(self, run_id: str) -> dict[str, Any]:
-        return self.call("interrupt_turn", run_id=run_id)
+    def interrupt_turn(self, run_id: str, *, actor: str = "user", reason: str | None = None) -> dict[str, Any]:
+        return self.call("interrupt_turn", run_id=run_id, actor=normalize_cancel_actor(actor),
+                         reason=sanitize_cancel_reason(reason))
 
     def reconcile_run(self, run_id: str, **params: Any) -> dict[str, Any]:
         return self.call("reconcile_run", run_id=run_id, **params)

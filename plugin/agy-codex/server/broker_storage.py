@@ -8,20 +8,24 @@ from __future__ import annotations
 
 import copy
 import errno
+import hashlib
 import json
 import os
 import re
 import secrets
 import stat
+import sys
 import threading
 import time
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import codex_catalog
 import codex_handoff
+import codex_process
 from codex_app_server_client import redact_diagnostic_text
 
 _TOKEN = "runtime-broker.token"
@@ -31,6 +35,7 @@ _IPC_TRANSPORT = "named_pipe" if os.name == "nt" else "unix_socket"
 _FILE_FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+_BROKER_SCRIPT = PLUGIN_ROOT / "server" / "runtime_broker.py"
 _INSTALL_RECEIPT = codex_catalog.read_install_receipt(PLUGIN_ROOT)
 _raw_startup_commit = _INSTALL_RECEIPT.get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
@@ -42,6 +47,12 @@ EPOCH_FILE = "runtime-broker.epoch"
 BROKER_INFO_FILE = _METADATA
 TOKEN_FILE = _TOKEN
 IPC_SOCKET_FILE = _IPC_SOCKET
+
+def _broker_endpoint(root: Path, epoch: int) -> str:
+    if os.name == "nt":
+        digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:24]
+        return rf"\\.\pipe\agy-codex-broker-{digest}-{epoch}"
+    return str(root / _IPC_SOCKET)
 
 def _disk_install_identity() -> tuple[str | None, str | None]:
     version = None
@@ -207,7 +218,6 @@ def _atomic_write(path: Path, text: str, *, secret: bool = False) -> None:
 
 def is_broker_pid_alive(pid: int | None) -> bool:
     try:
-        import codex_process
         return codex_process.is_pid_alive(pid)
     except (ImportError, OSError, ValueError, TypeError):
         return False
@@ -277,6 +287,36 @@ def broker_metadata_status(data_dir: Path | str) -> tuple[str, dict[str, Any] | 
     cleanup_stale_broker_metadata(root)
     return "dead", raw
 
+
+@dataclass(frozen=True)
+class BrokerStopTarget:
+    root: Path
+    pid: int
+    created: int
+    epoch: int
+
+
+def broker_stop_target(data_dir: Path | str) -> BrokerStopTarget | None:
+    """只接受本安装、本数据目录、当前代次的独立 Broker，旧元数据不足以授权强停。"""
+    try:
+        root = _directory(Path(data_dir), private=True)
+        meta = json.loads(_read(root / _METADATA))
+        if not isinstance(meta, dict):
+            return None
+        pid, created, epoch = meta.get("pid"), meta.get("process_create_time"), meta.get("owner_epoch")
+        if (type(pid) is not int or not 1 < pid <= (0xFFFFFFFF if os.name == "nt" else 0x7FFFFFFF)
+                or pid == os.getpid() or type(created) is not int or created <= 0
+                or type(epoch) is not int or epoch < 1 or str(epoch) != _read(root / EPOCH_FILE).strip()
+                or meta.get("broker_script") != str(_BROKER_SCRIPT)
+                or meta.get("ipc_transport") != _IPC_TRANSPORT
+                or meta.get("ipc_endpoint") != _broker_endpoint(root, epoch)
+                or not codex_process.has_process_identity(pid, created)):
+            return None
+        return BrokerStopTarget(root, pid, created, epoch)
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+        return None
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
@@ -335,6 +375,10 @@ class BrokerSingletonLock:
             raise RuntimeError("cannot publish broker without a lock and listener")
         metadata = {"pid": os.getpid(), "owner_epoch": self.owner_epoch, "ipc_transport": ipc_transport,
                     "ipc_endpoint": ipc_endpoint, "started_at": self.started_at, "ui_attached": bool(ui_attached)}
+        # 仅独立启动的本插件 Broker 可被强停，嵌入式服务绝不授权终止其宿主。
+        if (sys.argv[1:] == ["--serve", str(self.data_dir)] and Path(sys.argv[0]).resolve() == _BROKER_SCRIPT):
+            metadata["broker_script"] = str(_BROKER_SCRIPT)
+            metadata["process_create_time"] = codex_process.get_process_create_time(metadata["pid"])
         _atomic_write(self.data_dir / _METADATA, _json(metadata))
         return metadata
 
@@ -536,4 +580,5 @@ __all__ = [
     "_verified_fd", "_read", "_windows_private_file", "_atomic_write", "_json", "_append_broker_log",
     "_format_exc_diagnostic", "BrokerSingletonLock", "GroupControlLedger",
     "is_broker_pid_alive", "cleanup_stale_broker_metadata", "broker_metadata_status",
+    "BrokerStopTarget", "broker_stop_target",
 ]

@@ -961,7 +961,8 @@ class TestMcpServerAndRunner(McpServerTestBase):
                 "jsonrpc": "2.0",
                 "id": 41,
                 "method": "tools/call",
-                "params": {"name": "wait_codex_task", "arguments": {"run_id": started["run_id"], "timeout": 10}},
+                "params": {"name": "wait_codex_task", "arguments": {"run_id": started["run_id"], "timeout": 10,
+                    "reply_token": started["reply_token"]}},
             }
         )["result"]["structuredContent"]
         self.assertEqual(waited["status"], "blocked")
@@ -986,7 +987,8 @@ class TestMcpServerAndRunner(McpServerTestBase):
                 "jsonrpc": "2.0",
                 "id": 51,
                 "method": "tools/call",
-                "params": {"name": "wait_codex_task", "arguments": {"run_id": started["run_id"], "timeout": 10}},
+                "params": {"name": "wait_codex_task", "arguments": {"run_id": started["run_id"], "timeout": 10,
+                    "reply_token": started["reply_token"]}},
             }
         )["result"]["structuredContent"]
         self.assertEqual(waited["status"], "done")
@@ -1150,7 +1152,7 @@ class TestMcpServerAndRunner(McpServerTestBase):
         recorded_timeouts: list[int] = []
         orig_wait = self.manager.wait_runs
 
-        def fake_wait_runs(run_ids, *, wait_mode="all", timeout=120):
+        def fake_wait_runs(run_ids, *, wait_mode="all", timeout=120, **kwargs):
             recorded_timeouts.append(timeout)
             return {
                 "run_id": run_ids[0],
@@ -1391,7 +1393,9 @@ class TestMcpServerAndRunner(McpServerTestBase):
         for ready in (False, True):
             with mock.patch.object(mcp_server.codex_catalog, "check_sidecar_ready", return_value={"ready": ready}) as check:
                 result = self._call_tool_raw(256, "show_codex_progress", {"run_ids": [run["run_id"]]})["result"]
-            self.assertEqual("sidecar://agy-codex/workbench/" in result["content"][0]["text"], ready)
+            self.assertNotIn("sidecar://agy-codex/workbench/", result["content"][0]["text"])
+            self.assertIn("wait_codex_task", result["content"][0]["text"])
+            self.assertEqual(result["structuredContent"]["sidecar_ready"], ready)
             check.assert_called_once_with(self.data_dir, pid_alive_fn=codex_run.is_pid_alive)
 
     def test_start_summary_has_sidecar_readiness_and_progress_first_note(self) -> None:
@@ -1406,7 +1410,8 @@ class TestMcpServerAndRunner(McpServerTestBase):
             self.assertIn(summary["note"], brief)
             self.assertEqual("sidecar://agy-codex/workbench/" in brief, ready)
             self.assertEqual("[Open Agy Codex](sidecar://agy-codex/workbench/)" in brief, ready)
-            self.assertEqual("dispatch progress update and your final user reply" in brief, ready)
+            self.assertNotIn("dispatch progress update", brief)
+            self.assertEqual("at the end of your final user reply only" in brief, ready)
             if "reply_token" in summary:
                 self.assertIn("never put in prompts, files, or user replies", brief)
             self.manager.wait_runs([summary["run_id"]], timeout=10)

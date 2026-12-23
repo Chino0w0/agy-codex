@@ -26,9 +26,14 @@ _PROGRESS_SCHEMA = {
     "properties": {"run_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                    "conversation_id": {"type": ["string", "null"]}},
 }
+_NO_AUTO_WAKE = "MCP does not automatically wake the parent agent. Without further tool calls you get no results."
 _REPLY_TOKEN_SCHEMA = {
     "type": "string",
-    "description": "Thread secret for unscoped access.",
+    "description": "Unscoped thread secret.",
+}
+_REPLY_TOKENS_SCHEMA = {
+    "type": "object", "additionalProperties": {"type": "string"},
+    "description": "run_id to thread secret; overrides reply_token per run.",
 }
 _REPLY_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["run_id", "prompt", "request_id"],
@@ -133,7 +138,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
     },
     {
         "name": "show_codex_progress", "title": "Show Codex Progress",
-        "description": "Show a lightweight live progress card for the supplied runs.",
+        "description": f"Display a progress card only, not a subscription. {_NO_AUTO_WAKE} Call wait_codex_task.",
         "inputSchema": _PROGRESS_SCHEMA,
         "_meta": {"ui": {"resourceUri": PROGRESS_URI}},
     },
@@ -165,16 +170,20 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                "query": {"type": "string", "description": "Optional substring filter on slug or display_name."},
-                "provider": {"type": "string", "description": "Optional provider id filter."},
-                "include_excluded": {"type": "boolean", "default": True, "description": "Include excluded_models entries."},
+                "query": {"type": "string", "description": "Substring of slug or display_name."},
+                "provider": {"type": "string"},
+                "include_excluded": {"type": "boolean", "default": True},
             },
         },
     },
     {
         "name": "start_codex_task",
         "title": "Start Codex Worker",
-        "description": "Start an isolated Codex task asynchronously. Supply references, acceptance criteria, and boundaries; open the panel separately.",
+        "description": (
+            "Start an isolated worker asynchronously. Supply references, acceptance criteria, and boundaries. "
+            f"{_NO_AUTO_WAKE} "
+            "Call wait_codex_task with run_id and reply_token."
+        ),
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -186,8 +195,8 @@ TOOLS_DEF: list[dict[str, Any]] = [
                                   "properties": {"kind": {"enum": ["uncommitted", "base", "commit"]},
                                                  "ref": {"type": "string"}, "sha": {"type": "string"}},
                                   "description": "Read-only Git review; no prompt, preset, add_dir or session_id."},
-                "prompt": {"type": "string", "description": "Self-contained bounded task contract for Codex."},
-                "cwd": {"type": "string", "description": "Absolute working directory path."},
+                "prompt": {"type": "string", "description": "Self-contained, bounded task contract."},
+                "cwd": {"type": "string", "description": "Absolute working directory."},
                 "context_files": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -204,12 +213,12 @@ TOOLS_DEF: list[dict[str, Any]] = [
                     "description": "Explicit scope boundaries.",
                 },
                 "mode": {"type": "string", "enum": ["write", "read-only"], "description": "Sandbox policy."},
-                "config_mode": {"type": "string", "enum": ["isolated", "profile", "inherit"], "description": "Config isolation mode."},
-                "model": {"type": "string", "description": "Optional Codex model slug override."},
-                "provider": {"type": "string", "description": "Optional model_provider override."},
+                "config_mode": {"type": "string", "enum": ["isolated", "profile", "inherit"]},
+                "model": {"type": "string", "description": "Model slug override."},
+                "provider": {"type": "string", "description": "Provider override."},
                 "effort": {"type": "string", "description": "Reasoning effort (none/minimal/low/medium/high/xhigh/max/ultra or catalog level)."},
                 "preset": {"type": "string", "description": "Built-in or custom role preset."},
-                "worktree": {"type": "string", "description": "Optional Git worktree name for isolated branch execution."},
+                "worktree": {"type": "string", "description": "Git worktree name for branch isolation."},
                 "persist": {"anyOf": [{"type": "boolean"}, {"const": "auto"}], "default": "auto",
                             "description": "Auto uses eligible private storage or a temporary session, never shared."},
                 "images": _IMAGES_SCHEMA,
@@ -223,9 +232,9 @@ TOOLS_DEF: list[dict[str, Any]] = [
                     "minimum": 0,
                     "description": "Wall-clock seconds; 0 is unlimited. Omitted uses workbench setting.",
                 },
-                "title": {"type": "string", "description": "Optional short task title for panel/history display."},
-                "role": {"type": "string", "description": "Worker role label."},
-                "conversation_id": {"type": "string", "description": "Optional parent Antigravity conversation ID for history grouping."},
+                "title": {"type": "string", "description": "Short panel/history title."},
+                "role": {"type": "string"},
+                "conversation_id": {"type": "string", "description": "Parent Antigravity conversation ID for grouping."},
                 "conversation_title": {"type": "string", "description": "Parent conversation title."},
             },
         },
@@ -233,22 +242,26 @@ TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "wait_codex_task",
         "title": "Wait for Codex Worker(s)",
-        "description": "Wait for all or any run, or a control change with a cursor. Timeout is not failure.",
+        "description": (
+            f"Wait for all/any or a control cursor change. {_NO_AUTO_WAKE} "
+            "Keep waiting only on unfinished IDs with their reply_tokens, even after timeout; do not re-spawn."
+        ),
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
                 "reply_token": _REPLY_TOKEN_SCHEMA,
+                "reply_tokens": _REPLY_TOKENS_SCHEMA,
                 "after_control_seq": _CURSOR_SCHEMA,
-                "run_id": {"type": "string", "description": "Single run_id to wait on."},
-                "run_ids": {"type": "array", "items": {"type": "string"}, "description": "Multiple run_ids for parallel rolling wait."},
+                "run_id": {"type": "string"},
+                "run_ids": {"type": "array", "items": {"type": "string"}},
                 "wait_mode": {"type": "string", "enum": ["all", "any"], "default": "all"},
                 "timeout": {
                     "type": "integer",
                     "default": 120,
                     "minimum": 1,
                     "maximum": 120,
-                    "description": "Wait seconds; on timeout keep tracking, do not re-spawn.",
+                    "description": "Seconds; timeout is not failure.",
                 },
             },
         },
@@ -262,6 +275,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "additionalProperties": False,
             "properties": {
                 "reply_token": _REPLY_TOKEN_SCHEMA,
+                "reply_tokens": _REPLY_TOKENS_SCHEMA,
                 "after_control_seq": _CURSOR_SCHEMA,
                 "run_id": {"type": "string"},
                 "run_ids": {"type": "array", "items": {"type": "string"}},
@@ -276,7 +290,10 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "type": "object",
             "additionalProperties": False,
             "required": ["run_id"],
-            "properties": {"run_id": {"type": "string"}, "reply_token": _REPLY_TOKEN_SCHEMA},
+            "properties": {
+                "run_id": {"type": "string"}, "reply_token": _REPLY_TOKEN_SCHEMA,
+                "reason": {"type": "string", "description": "Stop reason; omit secrets."},
+            },
         },
     },
     {
@@ -287,8 +304,8 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                "run_id": {"type": "string", "description": "Single finished run_id to close."},
-                "run_ids": {"type": "array", "items": {"type": "string"}, "description": "Multiple finished run_ids to close."},
+                "run_id": {"type": "string"},
+                "run_ids": {"type": "array", "items": {"type": "string"}},
                 "close_all_finished": {"type": "boolean", "default": False, "description": "Close all finished unclosed runs."},
                 "conversation_id": {"type": "string", "description": "Optional parent conversation ID to scope close_all_finished."},
             },
@@ -304,7 +321,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "properties": {
                 "reply_token": _REPLY_TOKEN_SCHEMA,
                 "tab": {"type": "string", "enum": ["subagents", "history", "stats", "models"], "default": "subagents"},
-                "run_id": {"type": "string", "description": "Optional run_id to focus initially."},
+                "run_id": {"type": "string"},
                 "conversation_id": {"type": "string", "description": "Scope Active Monitor to this conversation."},
             },
         },
@@ -585,6 +602,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "properties": {
                 "enabled": {"type": "boolean"},
                 "intercept_native_subagents": {"type": "boolean"},
+                "stop_guard": {"type": "boolean"},
                 "exclude_orchestrator_models": {"type": "boolean"},
                 "defaults": {"type": "object"},
                 "mapping": {"type": "object"},

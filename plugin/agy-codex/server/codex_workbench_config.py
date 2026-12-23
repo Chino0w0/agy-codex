@@ -52,7 +52,7 @@ _WORKBENCH_ENUMS = {
 
 _TIMEOUT_FIELDS = ("worker_timeout_sec", "idle_timeout_sec")
 
-_WORKBENCH_TOGGLES = ("enabled", "intercept_native_subagents", "exclude_orchestrator_models")
+_WORKBENCH_TOGGLES = ("enabled", "intercept_native_subagents", "exclude_orchestrator_models", "stop_guard")
 
 _MAPPING_TOGGLES = ("allow_nested_subagents", "auto_check_updates", "include_models_cache")
 
@@ -246,6 +246,7 @@ DEFAULT_PRESETS: dict[str, dict[str, Any]] = {
 
 DEFAULT_WORKBENCH_CONFIG: dict[str, Any] = {
     "enabled": True,
+    "stop_guard": True,
     "intercept_native_subagents": True,
     "exclude_orchestrator_models": True,
     "defaults": {

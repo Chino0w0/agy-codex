@@ -30,11 +30,13 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import broker_ipc
+import broker_storage
 import codex_briefs
 import codex_handoff
 import codex_oauth
@@ -45,6 +47,7 @@ import codex_updater
 import runtime_broker
 import codex_broker_telemetry
 import codex_scope
+from cancel_reason import cancel_message, cancel_reason_code, normalize_cancel_actor, sanitize_cancel_reason
 from codex_app_server_client import (
     AppServerClient, AppServerError, build_secret_free_app_server_config, write_private_app_server_config,
 )
@@ -122,6 +125,11 @@ def _filter_control_events(events, run_id, group_id, *, turn_index=1):
     return result
 
 
+class _LockedGroups(dict):
+    """仅持组锁的上下文可以把此索引写回，普通查询拿到的是只读快照。"""
+    locked = True
+
+
 class RunLifecycleMixin:
     """Single-responsibility methods mixed into ``mcp_server.RunManager``."""
 
@@ -138,7 +146,7 @@ class RunLifecycleMixin:
         if data.get("backend") == "broker":
             view = self._reconcile_offline_broker_run(data, groups=groups)
             if view is not None:
-                merged = self._broker_merge(dict(data), view=view)
+                merged = self._broker_merge(dict(data), view=view, groups=groups)
                 return self._load_persisted_state(rid) or merged
             return data
         with self._lock:
@@ -870,8 +878,14 @@ class RunLifecycleMixin:
         for group_id, group in list(groups.items()):
             if "pending_launch" not in group:
                 continue
-            previous = group.pop("pending_launch")
             state = self._load_persisted_state(group["head_run_id"])
+            if state and not state.get("launch_rolled_back") and not state.get("launch_confirmed"):
+                # 启动中的占位对其他进程可见，不能把活着的启动者当作崩溃。
+                with self._lock:
+                    local = self._runs.get(group["head_run_id"])
+                if (local is not None and not local.launch_rolled_back) or self._owner_process_may_be_alive(state):
+                    continue
+            previous = group.pop("pending_launch")
             if not state or state.get("launch_rolled_back") or not state.get("launch_confirmed"):
                 if previous is None:
                     groups.pop(group_id)
@@ -884,10 +898,13 @@ class RunLifecycleMixin:
     def _locked_groups(self):
         self._require_writable_storage()
         with codex_run.run_state_lock(self._groups_path, lock_name=".thread-groups.lock"):
-            groups = self._read_groups(recover=False)
+            groups = _LockedGroups(self._read_groups(recover=False))
             if self._recover_pending_groups(groups):
                 self._write_groups(groups)
-            yield groups
+            try:
+                yield groups
+            finally:
+                groups.locked = False
 
     def _write_groups(self, groups: dict[str, dict[str, Any]]) -> None:
         with self._cache_lock:
@@ -1045,7 +1062,7 @@ class RunLifecycleMixin:
         _, group = self._group_for_run(groups, run_id)
         if not self._reply_authorized(group, reply_token):
             raise ValueError("fork_scope_mismatch: Cannot verify ownership of the source run.")
-        source = self._get_summary(run_id)
+        source = self._get_summary(run_id, groups=groups)
         spec = self._read_launch_spec(run_id) or {}
         broker = spec.get("backend") == "broker"
         if (source.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES or source.get("expired")
@@ -1150,8 +1167,7 @@ class RunLifecycleMixin:
         with self._lock:
             state = self._runs.get(run_id)
         if state is not None:
-            with state.lock:
-                return self._live_summary(state)
+            return self._live_summary(state, groups=groups)
         persisted = self._load_persisted_state(run_id)
         if persisted is None:
             raise ValueError(f"Unknown run_id: {run_id}")
@@ -1274,10 +1290,9 @@ class RunLifecycleMixin:
                 "control_events": filtered_pages,
                 "has_more": view.get("has_more") is True, "cursor_expired": view.get("cursor_expired") is True}
 
-    def _scoped_cursors(self, summaries, cursors, reply_token, model_visible):
-        groups = self._read_groups() if model_visible and cursors else {}
-        return {r["run_id"]: cursors[r["run_id"]] for r in summaries if r["run_id"] in cursors
-                and (not model_visible or self._reply_authorized(groups.get(r.get("thread_group_id")), reply_token))}
+    @staticmethod
+    def _scoped_cursors(authorized_runs, cursors):
+        return {r["run_id"]: cursors[r["run_id"]] for r in authorized_runs if r["run_id"] in cursors}
 
     def _control_run(self, run_id, expected_turn_id, request_id, expected_control_seq, *, actor, reply_token, **payload):
         run_id = self._validate_run_id(run_id)
@@ -1341,7 +1356,7 @@ class RunLifecycleMixin:
         *,
         wait_mode: str = "all",
         timeout: int = 120, after_control_seq: dict[str, int] | None = None,
-        reply_token: str | None = None, model_visible: bool = False,
+        reply_token: str | None = None, reply_tokens: dict[str, str] | None = None, model_visible: bool = False,
     ) -> dict[str, Any]:
         """Wait for one or multiple runs (`all` or `any`), treating wait timeout as non-fatal."""
         if not run_ids:
@@ -1359,9 +1374,9 @@ class RunLifecycleMixin:
             authorized_broker = [
                 s for s in summaries
                 if s.get("backend") == "broker"
-                and (not model_visible or self._reply_authorized(groups.get(s.get("thread_group_id")), reply_token))
+                and (not model_visible or self._status_access(s, groups, reply_token, reply_tokens) == "authorized")
             ]
-            scoped = self._scoped_cursors(authorized_broker, cursors, reply_token, model_visible)
+            scoped = self._scoped_cursors(authorized_broker, cursors)
             if scoped and page.get("wake_reason") not in ("control_changed", "question_pending"):
                 page = self._control_page(authorized_broker, scoped)
             elif after_control_seq is None and page.get("wake_reason") != "question_pending":
@@ -1388,14 +1403,9 @@ class RunLifecycleMixin:
             else:
                 wait_slice = 0.5
 
-            active = [r for r in summaries if r["run_id"] in still_running_ids]
-            active_broker = [
-                r for r in active
-                if r.get("backend") == "broker"
-                and (not model_visible or self._reply_authorized(groups.get(r.get("thread_group_id")), reply_token))
-            ]
+            active_broker = [r for r in authorized_broker if r.get("status") not in terminal]
             if active_broker:
-                if len(active_broker) == len(active) and len(active) <= 128:
+                if len(active_broker) == len(still_running_ids) and len(active_broker) <= 128:
                     wait_slice = min(120, rem) if deadline is not None else 120
                 next_page = self._control_page(active_broker, scoped, timeout=wait_slice,
                                                wait_mode=wait_mode if after_control_seq is None else "any")
@@ -1414,9 +1424,15 @@ class RunLifecycleMixin:
                 if not in_mem_done:
                     self._any_done_cond.wait(timeout=wait_slice)
 
+        if model_visible:
+            summaries = self.redact_model_recovery(
+                summaries, groups=groups, reply_token=reply_token, reply_tokens=reply_tokens,
+            )
         if after_control_seq is not None:
+            # 长轮询返回后，上一轮取到的控制页也只能按本轮仍有权限的游标交付。
             control = {
-                "control_events": page.get("control_events", {}), "has_more": page.get("has_more", False),
+                "control_events": {rid: events for rid, events in page.get("control_events", {}).items() if rid in scoped},
+                "has_more": page.get("has_more", False),
                 "cursor_expired": page.get("cursor_expired", False),
                 "wake_reason": page.get("wake_reason") if page.get("wake_reason") in ("control_changed", "question_pending")
                 else ("timeout" if timed_out else "terminal"),
@@ -1455,34 +1471,37 @@ class RunLifecycleMixin:
             ),
         }
 
-    def get_status(self, run_ids: list[str], *, after_control_seq=None, reply_token=None, model_visible=False) -> dict[str, Any]:
+    def get_status(
+        self, run_ids: list[str], *, after_control_seq=None, reply_token: str | None = None,
+        reply_tokens: dict[str, str] | None = None, model_visible: bool = False,
+    ) -> dict[str, Any]:
         """Non-blocking status check for one or more runs."""
         groups = self._read_groups() if model_visible else {}
         items: list[dict[str, Any]] = []
         for rid in run_ids:
             if model_visible:
                 summary = self._get_summary(rid)
-                group = groups.get(summary.get("thread_group_id"))
-                if not self._reply_authorized(group, reply_token):
-                    items.append(self._unauthorized_model_projection(summary))
+                if self._status_access(summary, groups, reply_token, reply_tokens) == "foreign":
+                    # 跨会话只需要状态，不读取完整提示词和事件日志。
+                    items.append(summary)
                     continue
             ev_data = self.get_run_events(rid, since_seq=0)
             events = ev_data.get("events") or []
             latest_event = events[-1] if events else None
             ev_data.pop("events", None)
-            if model_visible:
-                # Never re-echo full prompt (which can embed staged reference excerpts) in status responses.
-                ev_data.pop("prompt", None)
             ev_data["latest_event"] = latest_event
             ev_data["event_count"] = len(events)
             items.append(ev_data)
 
+        if model_visible:
+            items = self.redact_model_recovery(items, groups=groups, reply_token=reply_token, reply_tokens=reply_tokens)
         wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
         max_conc = int((wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5))
         extra = {}
         if after_control_seq is not None:
-            scoped = self._scoped_cursors(items, self._control_cursors(after_control_seq), reply_token, model_visible)
-            page = self._control_page(items, scoped) if scoped else {}
+            authorized = [r for r in items if not model_visible or r.get("authorized") is True]
+            scoped = self._scoped_cursors(authorized, self._control_cursors(after_control_seq))
+            page = self._control_page(authorized, scoped) if scoped else {}
             reason = page.get("wake_reason")
             extra = {"control_events": page.get("control_events", {}), "has_more": page.get("has_more", False),
                      "cursor_expired": page.get("cursor_expired", False),
@@ -1544,10 +1563,10 @@ class RunLifecycleMixin:
         with self._lock:
             state = self._runs.get(run_id)
         if state is not None:
+            summary, broker_view = self._live_summary_with_broker(state)
+            self._attach_control_summary(summary)
             with state.lock:
-                summary, broker_view = self._live_summary_with_broker(state)
                 summary["prompt"] = state.prompt
-                self._attach_control_summary(summary)
                 latest_seq = state.seq
                 events = self._run_event_overlay(state.events, broker_view, started_at=state.started_at,
                                                  since_seq=since_seq, latest_seq=latest_seq)
@@ -1602,6 +1621,7 @@ class RunLifecycleMixin:
         _prune: bool = True,
         _disk_only: bool = False,
         _defer_recovery: bool = False,
+        _groups: dict | None = None,
         model_visible: bool = False,
         reply_token: str | None = None,
     ) -> list[dict[str, Any]]:
@@ -1624,8 +1644,8 @@ class RunLifecycleMixin:
                     continue
             with state.lock:
                 state.retention_hours = retention_hours
-                seen[state.run_id] = self._live_summary(state, include_recovery=False)
-                self._attach_control_summary(seen[state.run_id])
+            seen[state.run_id] = self._live_summary(state, include_recovery=False, groups=_groups)
+            self._attach_control_summary(seen[state.run_id])
 
         try:
             disk_entries = sorted(self.runs_dir.iterdir(), reverse=True)
@@ -1651,7 +1671,7 @@ class RunLifecycleMixin:
                     seen[child.name] = persisted
 
         items = [item for item in seen.values() if not item.get("launch_rolled_back")]
-        groups = self._read_groups()
+        groups = self._read_groups() if _groups is None else _groups
         self._apply_group_metadata(items, groups, retention_hours)
         if not include_closed:
             items = [r for r in items if not r.get("closed")]
@@ -1674,57 +1694,111 @@ class RunLifecycleMixin:
             self._apply_recovery_to_runs(items, groups=groups, retention_hours=retention_hours)
         return self.redact_model_recovery(items, reply_token=reply_token) if model_visible else items
 
-    def _write_cancel_flag(self, run_id: str, reason: str, cancelled_at: float) -> dict[str, Any]:
-        flag = {"reason": reason, "cancelled_at": cancelled_at}
+    def _write_cancel_flag(
+        self, run_id: str, reason: str, cancelled_at: float, *, actor: str = "user",
+        reason_code: str | None = None, cancel_reason: str | None = None,
+    ) -> dict[str, Any]:
+        flag = {"reason": reason, "cancelled_at": cancelled_at, "actor": actor,
+                "reason_code": reason_code or cancel_reason_code(actor), "cancel_reason": cancel_reason}
         codex_catalog.atomic_write_text(self._run_file(run_id, "cancel.flag"), json.dumps(flag, ensure_ascii=False) + "\n")
         return flag
 
-    def _cancel_offline_broker_run(
-        self, run_id: str, *, state: RunState | None = None, persisted: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Force-cancel a broker run locally when the broker is offline or no longer tracks it."""
-        snapshot = state.to_summary_dict() if state is not None else (
-            dict(persisted) if persisted is not None else self._load_persisted_state(run_id)
-        )
+    def _cancel_target(self, run_id: str) -> tuple[RunState | None, dict[str, Any]]:
+        """仅取本地快照。鉴权和取消前都不应隐式发起 get_run 或离线对账。"""
+        run_id = self._validate_run_id(run_id)
+        with self._lock:
+            state = self._runs.get(run_id)
+        snapshot = state.to_summary_dict() if state is not None else self._load_persisted_state(run_id)
         if snapshot is None:
             raise ValueError(f"Unknown run_id: {run_id}")
-        group_id = str(snapshot.get("thread_group_id") or run_id)
-        # If broker-control already recorded a terminal outcome, sync and preserve it instead of overwriting.
-        _, rec = self._read_broker_control_run(run_id, group_id)
-        if isinstance(rec, dict) and rec.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
-            synced = self._reconcile_offline_broker_run(snapshot)
-            if synced is not None:
-                return self._broker_merge(self._get_summary(run_id), view=synced)
-        if snapshot.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
-            return self._get_summary(run_id)
+        snapshot.pop("seq", None)
+        snapshot.pop("_pre_normalized_prompt", None)
+        return state, snapshot
 
-        now_ts = time.time()
-        message = "Cancelled by user."
-        session_id = (rec.get("thread_id") if isinstance(rec, dict) else None) or snapshot.get("session_id")
-        updates: dict[str, Any] = {
-            "status": "cancelled",
-            "ok": False,
-            "finished_at": now_ts,
-            "error": message,
-            "diagnostic_output": message,
-            "transport_state": "lost",
-        }
-        if session_id:
-            updates["session_id"] = session_id
-        ledger_updates = {
-            "status": "cancelled",
-            "finished_at": now_ts,
-            "reason_code": "cancelled_offline",
-            "diagnostic_output": message,
-        }
-        self._persist_broker_terminal_sync(
-            run_id,
-            group_id,
-            updates,
-            ledger_updates=ledger_updates,
-            ledger_event=("user", "interrupt", "accepted", "broker_offline"),
-            cancel_reason=message,
-        )
+    def force_stop_broker(self, *, confirm: bool = False, expected_owner_epoch: int | None = None) -> dict[str, Any]:
+        """预览只在当前 Sidecar 内有效，确认时一次性消费并重新核验目标，绝不接收 PID。"""
+        self._require_writable_storage()
+        if type(confirm) is not bool or (expected_owner_epoch is not None and type(expected_owner_epoch) is not int):
+            raise ValueError("Invalid force_stop_broker confirmation.")
+
+        def result(code: str, message: str, **extra: Any) -> dict[str, Any]:
+            stopped = code == "broker_stopped"
+            return {"ok": stopped, "reason_code": code, "message": message, "broker_stopped": stopped,
+                    "descendants_confirmed_stopped": False, **extra}
+
+        target = broker_storage.broker_stop_target(self.data_dir)
+        with self._broker_guard:
+            preview = getattr(self, "_broker_stop_preview", None)
+            self._broker_stop_preview = None
+            if target is None:
+                return result("broker_identity_unverified", "无法核实本插件 Broker 身份，未执行强停。")
+            if not confirm:
+                self._broker_stop_preview = (target, time.monotonic() + 60.0)
+                return result("confirmation_required", "强停将中断此 Broker 管理的所有会话，且不能保证其子进程退出。请再次确认。",
+                              expected_owner_epoch=target.epoch)
+            if (not preview or preview[0] != target or preview[1] <= time.monotonic()
+                    or expected_owner_epoch != target.epoch):
+                return result("broker_confirmation_stale", "确认已失效或 Broker 已更换，请重新核对后再操作。")
+        if not broker_ipc.stop_broker_process(target):
+            return result("broker_stop_unconfirmed", "无法确认 Broker 已退出，请刷新核对。")
+        with self._broker_guard:
+            if getattr(self.broker, "owner_epoch", None) == target.epoch and getattr(self.broker, "pid", None) == target.pid:
+                self.broker = None
+                self._broker_version_verified = False
+        return result("broker_stopped", "Broker 已终止，未确认其所有子进程已停止。请刷新核对任务状态。")
+
+    @staticmethod
+    def _unconfirmed_stop(snapshot: dict[str, Any], status: str | None = None) -> dict[str, Any]:
+        return {"run_id": snapshot["run_id"], "thread_group_id": snapshot.get("thread_group_id") or snapshot["run_id"],
+                "status": status or snapshot.get("status") or "running", "ok": False, "reason_code": "delivery_unknown",
+                "cancel_unconfirmed": True, "can_force_stop_broker": True,
+                "error": "停止未确认：未能核实 Broker 已停止此任务，请刷新核对或重试。"}
+
+    def _recheck_broker_stop(self, run_id: str) -> dict[str, Any]:
+        # 只读一次，不重放 interrupt。新连探针不走 attach_ui，避免继承普通 RPC 的长超时。
+        try:
+            client = self.broker
+            if client is None:
+                with runtime_broker.RuntimeBrokerClient(self.data_dir, connect_timeout=0.5) as probe:
+                    return probe.get_run(run_id, timeout=0.75)
+            if isinstance(client, runtime_broker.RuntimeBrokerClient):
+                return client.get_run(run_id, timeout=0.75)
+            return self._broker_call("get_run", run_id)
+        except _BROKER_ERRORS + (EOFError,):
+            return {}
+
+    def _cancel_offline_broker_run(
+        self, run_id: str, *, actor: str, reason: str | None, run_not_found: bool,
+    ) -> dict[str, Any]:
+        # 串行化不同管理器的离线写入。等待组锁期间可能已完成任务或更换 Broker。
+        with self._locked_groups() as groups:
+            state, snapshot = self._cancel_target(run_id)
+            disk = self._load_persisted_state(run_id) if state is not None else snapshot
+            if disk and disk.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
+                disk.pop("seq", None)
+                disk.pop("_pre_normalized_prompt", None)
+                return disk
+            if snapshot.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
+                return snapshot
+            group_id = str(snapshot.get("thread_group_id") or run_id)
+            _, rec = self._read_broker_control_run(run_id, group_id)
+            if rec and rec.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
+                synced = self._reconcile_offline_broker_run(snapshot, groups=groups)
+                if synced is not None:
+                    return self._summary_recovery(snapshot, broker_view=synced, groups=groups)
+            if not run_not_found and not self._is_broker_offline():
+                return self._unconfirmed_stop(snapshot)
+            code = cancel_reason_code(actor)
+            message = cancel_message(code, reason)
+            ledger_updates = {"status": "cancelled", "finished_at": time.time(), "reason_code": code,
+                              "cancel_actor": actor, "cancel_reason": reason, "diagnostic_output": message}
+            updates = {**ledger_updates, "ok": False, "error": message, "transport_state": "lost"}
+            if session_id := (rec or {}).get("thread_id") or snapshot.get("session_id"):
+                updates["session_id"] = session_id
+            self._persist_broker_terminal_sync(
+                run_id, group_id, updates, groups=groups, ledger_updates=ledger_updates,
+                ledger_event=(actor, "interrupt", "accepted", code), cancel_reason=message,
+            )
         summary = self._get_summary(run_id)
         try:
             self._append_ledger(summary)
@@ -1732,25 +1806,37 @@ class RunLifecycleMixin:
             pass
         return summary
 
-    def cancel_run(self, run_id: str) -> dict[str, Any]:
+    def cancel_run(self, run_id: str, *, actor: str = "user", reason: str | None = None) -> dict[str, Any]:
         self._require_writable_storage()
-        run_id = self._validate_run_id(run_id)
-        with self._lock:
-            state = self._runs.get(run_id)
-        persisted = self._load_persisted_state(run_id) if state is None else None
-        if (state is not None and state.backend == "broker") or (persisted or {}).get("backend") == "broker":
-            view = self._broker_call("interrupt_turn", run_id)
-            if view.get("reason_code") in ("transport_lost", "run_not_found") or (
-                view.get("status") is None and self._is_broker_offline()
-            ):
-                return self._cancel_offline_broker_run(run_id, state=state, persisted=persisted)
-            return self._broker_merge(self._get_summary(run_id), view=view)
+        state, snapshot = self._cancel_target(run_id)
+        actor = normalize_cancel_actor(actor)
+        if reason is not None:
+            reason = sanitize_cancel_reason(reason, secrets=_collect_runtime_secret_values(codex_run.get_codex_home(self.codex_home)))
+        if snapshot.get("backend") == "broker":
+            if snapshot.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
+                return self._get_summary(run_id)
+            try:
+                view = self._broker_call("interrupt_turn", run_id, actor=actor, reason=reason)
+            except EOFError:
+                view = {}
+            if view.get("status") is None:
+                missing = view.get("reason_code") == "run_not_found"
+                if missing or self._is_broker_offline():
+                    return self._cancel_offline_broker_run(run_id, actor=actor, reason=reason, run_not_found=missing)
+                view = self._recheck_broker_stop(run_id)
+                if view.get("status") is None and view.get("reason_code") == "run_not_found":
+                    return self._cancel_offline_broker_run(run_id, actor=actor, reason=reason, run_not_found=True)
+                if view.get("status") not in (*codex_recovery.TERMINAL_RUN_STATUSES, "interrupting"):
+                    return self._unconfirmed_stop(snapshot, view.get("status"))
+            rpc_timeout = view.get("reason_code") == "timeout" and view.get("cancel_actor") != "timeout"
+            if (view.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES
+                    and (rpc_timeout or view.get("reason_code") in ("transport_lost", "delivery_unknown"))):
+                return self._unconfirmed_stop(snapshot, view["status"])
+            return self._summary_recovery(snapshot, broker_view=view)
         if state is not None:
-            return self._cancel_live_run(state)
+            return self._cancel_live_run(state, actor=actor, reason=reason)
 
-        # 确认任务存在后才创建锁文件；拿锁后重读，避免取消已完成的任务。
-        if self._load_persisted_state(run_id) is None:
-            raise ValueError(f"Unknown run_id: {run_id}")
+        # 拿锁后重读，避免取消已完成的任务。
         path = self._state_path(run_id)
         with codex_run.run_state_lock(path):
             self._invalidate_summary(run_id)
@@ -1763,11 +1849,14 @@ class RunLifecycleMixin:
                 return persisted
 
             pid, create_time = persisted.get("pid"), persisted.get("process_create_time")
-            unverified_message = "无法核实原进程所有权，已标记取消且未向 PID 发送终止信号"
+            code = cancel_reason_code(actor)
+            message = cancel_message(code, reason)
+            unverified_message = f"{message} 无法核实原进程所有权，已标记取消且未向 PID 发送终止信号"
             verified = persisted.get("process_verified") is not False and codex_run.has_process_identity(pid, create_time)
-            message = "Cancelled by user." if verified else unverified_message
+            if not verified:
+                message = unverified_message
             now_ts = time.time()
-            flag = self._write_cancel_flag(run_id, message, now_ts)
+            flag = self._write_cancel_flag(run_id, message, now_ts, actor=actor, reason_code=code, cancel_reason=reason)
             codex_run.apply_run_cancellation(persisted, flag)
             max_event_seq = max(
                 (int(ev.get("seq", 0)) for ev in self._read_persisted_events(run_id)),
@@ -1798,7 +1887,8 @@ class RunLifecycleMixin:
                         with codex_run.run_state_lock(path):
                             self._invalidate_summary(run_id)
                             persisted = self._load_persisted_state(run_id) or persisted
-                            flag = self._write_cancel_flag(run_id, unverified_message, now_ts)
+                            flag = self._write_cancel_flag(run_id, unverified_message, now_ts, actor=actor,
+                                                           reason_code=code, cancel_reason=reason)
                             codex_run.apply_run_cancellation(persisted, flag)
                             codex_catalog.atomic_write_text(path, json.dumps(persisted, ensure_ascii=False, indent=2) + "\n")
                             self._invalidate_summary(run_id)
@@ -1807,44 +1897,61 @@ class RunLifecycleMixin:
         persisted.pop("seq", None)
         return persisted
 
-    def _cancel_live_run(self, state: RunState) -> dict[str, Any]:
+    def _cancel_live_run(
+        self, state: RunState, *, actor: str = "user", reason: str | None = None,
+    ) -> dict[str, Any]:
+        with state.lock:
+            active = state.status == "running"
+        if not active:
+            return self._live_summary(state)
+        path = self._state_path(state.run_id)
         proc = None
-        should_notify = False
+        worker = None
+        committed = False
         try:
-            with state.lock:
-                if state.status != "running":
-                    return self._live_summary(state)
-                path = self._state_path(state.run_id)
-                now = time.time()
-                cancel_reason = "Cancelled by user."
-                with codex_run.run_state_lock(path):
-                    existing_cancel = codex_run.read_run_cancellation(path)
-                    if existing_cancel is None:
-                        self._write_cancel_flag(state.run_id, cancel_reason, now)
-                    else:
-                        cancel_reason = str(existing_cancel.get("error") or cancel_reason)
-                        if isinstance(existing_cancel.get("finished_at"), (int, float)):
-                            now = float(existing_cancel["finished_at"])
-                # 即使另一管理器已写入 cancel.flag，持有本地 Popen 的所属管理器仍必须终止并回收进程。
-                proc = state.process
-                should_notify = True
-                state.status = "cancelled"
-                state.pid = None
-                state.in_flight_command = None
-                state.error = cancel_reason
-                state.finished_at = now
-                state.duration_sec = round(max(0.0, now - state.started_at), 2)
-                self._append_event(state, {"kind": "error", "message": state.error})
-                self._persist_state(state, force=True, preserve_cancelled=False)
-                summary = state.to_summary_dict()
+            # 先拿文件锁再短时复核内存。已存在的 flag 是第一次取消的权威归因。
+            with codex_run.run_state_lock(path):
+                flag = codex_run.read_run_cancellation(path)
+                if flag is None:
+                    disk = self._load_persisted_state(state.run_id)
+                    if disk and disk.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
+                        disk.pop("seq", None)
+                        disk.pop("_pre_normalized_prompt", None)
+                        return disk
+                with state.lock:
+                    active = state.status == "running"
+                if active:
+                    if flag is None:
+                        code = cancel_reason_code(actor)
+                        flag = self._write_cancel_flag(state.run_id, cancel_message(code, reason), time.time(),
+                                                       actor=actor, reason_code=code, cancel_reason=reason)
+                    cancelled = {"started_at": state.started_at}
+                    codex_run.apply_run_cancellation(cancelled, flag)
+                    with state.lock:
+                        proc, worker = state.process, state.worker
+                        state.status = "cancelled"
+                        state.pid = state.in_flight_command = None
+                        state.error = cancelled["error"]
+                        state.finished_at = cancelled["finished_at"]
+                        state.duration_sec = cancelled["duration_sec"]
+                        state.reason_code = cancelled.get("reason_code")
+                        state.cancel_actor = cancelled.get("cancel_actor")
+                        state.cancel_reason = cancelled.get("cancel_reason")
+                        committed = True
+            if not committed:
+                return self._live_summary(state)
+            self._append_event(state, {"kind": "error", "message": state.error})
+            self._persist_state(state, force=True, preserve_cancelled=False)
+            return state.to_summary_dict()
         finally:
-            if should_notify:
-                self._notify_done(state)
+            # 其他管理器即使已写 flag，也只有本地所有者能回收 Popen；全程不持锁。
+            if committed:
+                if not state.done_event.is_set():
+                    self._notify_done(state)
                 if proc is not None and proc.poll() is None:
                     codex_run.terminate_process_tree(proc)
-                if proc is not None and state.worker is not None:
-                    state.worker.join(timeout=4.0)
-        return summary  # Worker 的 finally 负责更新账本和回收进程句柄。
+                if proc is not None and worker is not None and worker is not threading.current_thread():
+                    worker.join(timeout=4.0)
 
     def shutdown(self) -> None:
         """Stop new launches and terminate and reap active workers within a shared deadline."""
@@ -1856,7 +1963,7 @@ class RunLifecycleMixin:
 
         def stop(state: RunState) -> None:
             try:
-                self._cancel_live_run(state)
+                self._cancel_live_run(state, actor="system")
             except (OSError, ValueError):
                 pass
 
@@ -1890,7 +1997,7 @@ class RunLifecycleMixin:
             if close_all_finished:
                 if candidate_runs is None:
                     candidate_runs = self.list_runs(
-                        status="all", limit=1000, include_closed=False, parent_session_id=scope_sid, _prune=False,
+                        status="all", limit=1000, include_closed=False, parent_session_id=scope_sid, _prune=False, _groups=groups,
                     )
                 requested = [
                     run["run_id"] for run in candidate_runs
@@ -1905,18 +2012,18 @@ class RunLifecycleMixin:
             for run_id in dict.fromkeys(requested):
                 group_id, group = self._group_for_run(groups, run_id)
                 if not group:
-                    summary = self._get_summary(run_id)
+                    summary = self._get_summary(run_id, groups=groups)
                     if scope_sid and self._run_parent_session_id(summary) != scope_sid:
                         continue
-                    (running if summary.get("status") == "running" else targets).append(run_id)
+                    (running if self._run_is_active(summary) else targets).append(run_id)
                     continue
                 if scope_sid and self._run_parent_session_id(group) != scope_sid:
                     continue
                 if group_id in visited:
                     continue
                 visited.add(group_id)
-                existing = [item for rid in group["turns"] if (item := self._summary_if_present(rid))]
-                active = [item["run_id"] for item in existing if item.get("status") == "running"]
+                existing = [item for rid in group["turns"] if (item := self._summary_if_present(rid, groups=groups))]
+                active = [item["run_id"] for item in existing if self._run_is_active(item)]
                 if active:
                     running.extend(active)
                     continue
@@ -1929,7 +2036,7 @@ class RunLifecycleMixin:
                 group.update(closed=True, closed_at=now, closed_by=closed_by)
             if closing:
                 self._write_groups(groups)
-            result = self._close_run_states(list(dict.fromkeys(targets)), closed_by, now) if targets else {
+            result = self._close_run_states(list(dict.fromkeys(targets)), closed_by, now, groups=groups) if targets else {
                 "closed_ids": [], "skipped_running_ids": [], "closed_by": closed_by, "closed_at": now if closing else None,
             }
             result["skipped_running_ids"] = list(dict.fromkeys(running + result["skipped_running_ids"]))
@@ -1943,7 +2050,7 @@ class RunLifecycleMixin:
         status = data.get("status")
         return status == "running" or (data.get("backend") == "broker" and status not in codex_recovery.TERMINAL_RUN_STATUSES)
 
-    def _close_run_states(self, targets: list[str], closed_by: str, now: float) -> dict[str, Any]:
+    def _close_run_states(self, targets: list[str], closed_by: str, now: float, *, groups=None) -> dict[str, Any]:
         retention_hours = self._retention_hours()
         skipped_running_ids: list[str] = []
         closed_ids: list[str] = []
@@ -1951,22 +2058,22 @@ class RunLifecycleMixin:
             with self._lock:
                 state = self._runs.get(rid)
             if state is not None:
+                if self._run_is_active(self._broker_merge(state.to_summary_dict(), groups=groups)):
+                    skipped_running_ids.append(rid)
+                    continue
                 with state.lock:
-                    if self._run_is_active(self._broker_merge(state.to_summary_dict())):
-                        skipped_running_ids.append(rid)
-                        continue
                     state.closed = True
                     state.closed_at = now
                     state.closed_by = closed_by
                     state.retention_hours = retention_hours
-                    self._persist_state(state, force=True, preserve_cancelled=False)
-                    summary = state.to_summary_dict()
+                self._persist_state(state, force=True, preserve_cancelled=False)
+                summary = state.to_summary_dict()
             else:
                 persisted = self._load_persisted_state(rid)
                 if persisted is None:
                     continue
                 persisted = self._normalize_persisted_state(persisted, rid)
-                if self._run_is_active(self._broker_merge(persisted)):
+                if self._run_is_active(self._broker_merge(persisted, groups=groups)):
                     skipped_running_ids.append(rid)
                     continue
                 persisted["closed"] = True
@@ -1995,7 +2102,7 @@ class RunLifecycleMixin:
             summary = self._reopen_run_unlocked(rid)
             if group and group.get("closed"):
                 for other in group["turns"]:
-                    if other != rid and self._summary_if_present(other):
+                    if other != rid and self._summary_if_present(other, groups=groups):
                         self._reopen_run_unlocked(other)
                 group.update(closed=False, closed_at=None, closed_by=None)
                 self._write_groups(groups)
@@ -2008,13 +2115,14 @@ class RunLifecycleMixin:
         with self._lock:
             state = self._runs.get(rid)
         if state is not None:
+            retention_hours = self._retention_hours()
             with state.lock:
                 state.closed = False
                 state.closed_at = None
                 state.closed_by = None
-                state.retention_hours = self._retention_hours()
-                self._persist_state(state, force=True, preserve_cancelled=False)
-                summary = state.to_summary_dict()
+                state.retention_hours = retention_hours
+            self._persist_state(state, force=True, preserve_cancelled=False)
+            summary = state.to_summary_dict()
             self._append_ledger(summary)
             return summary
 
@@ -2070,53 +2178,82 @@ class RunLifecycleMixin:
             return False
         return hmac.compare_digest(digest, expected)
 
-    @staticmethod
-    def _unauthorized_model_projection(summary: dict[str, Any]) -> dict[str, Any]:
-        """Minimal cross-session projection: never expose prompts, excerpts, outputs, paths, or control details."""
-        minimal: dict[str, Any] = {
-            "run_id": summary.get("run_id"),
-            "status": summary.get("status"),
-            "ok": summary.get("ok"),
-            "elapsed_sec": summary.get("elapsed_sec"),
-            "duration_sec": summary.get("duration_sec"),
-            "authorized": False,
-            "reason_code": "session_scope_mismatch",
-        }
-        minimal.pop("last_agent_message", None)
-        for wait_key in ("wait_timed_out", "still_running_ids", "note"):
-            if wait_key in summary:
-                minimal[wait_key] = summary[wait_key]
-        return _apply_recovery(minimal, authorized=False)
-
-    def _is_foreign_session(self, summary: dict[str, Any], group: dict[str, Any] | None) -> bool:
+    def _status_access(self, summary, groups, reply_token=None, reply_tokens=None) -> str:
+        """按 run_id 选凭据，只有可信宿主或该线程的令牌能授权读取正文。"""
+        rid = summary.get("run_id")
+        group = groups.get(summary.get("thread_group_id"))
+        if summary.get("origin") not in (None, "agent") or (group and group.get("origin") != "agent"):
+            return "foreign"
+        if group and "turns" in group and (not isinstance(group["turns"], list) or rid not in group["turns"]):
+            return "foreign"
+        if reply_tokens is not None:
+            if not isinstance(reply_tokens, dict):
+                raise ValueError("reply_tokens must map run identifiers to thread secrets.")
+            # 显式传错或传空只降级这一项；缺项才沿用单令牌契约。
+            reply_token = reply_tokens.get(rid, reply_token)
+        if self._reply_authorized(group, reply_token):
+            return "authorized"
         scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
         owner = codex_catalog._clean_optional_str((group or {}).get("trusted_owner_session_id"))
-        if scope or owner:
-            return not (scope and owner and scope == owner)
-        if group and group.get("origin") != "agent":
-            return True
-        run_owner = summary.get("owner_instance_id")
-        return run_owner != self.owner_instance_id
+        if scope or owner or not summary.get("owner_instance_id") or summary["owner_instance_id"] != self.owner_instance_id:
+            return "foreign"
+        return "local"
 
-    def redact_model_recovery(self, summaries, *, reply_token=None, strict_projection: bool = False):
-        groups = self._read_groups()
+    @staticmethod
+    def _unauthorized_model_projection(summary: dict[str, Any], *, local=False, extra_secrets=()) -> dict[str, Any]:
+        # 只从白名单构建响应，新增的摘要字段不能自动进入未授权的状态和简报。
+        status = summary.get("status")
+        minimal = {
+            "run_id": summary.get("run_id"),
+            "status": status if status in (*codex_recovery.TERMINAL_RUN_STATUSES, "starting", "running", "interrupting") else "unknown",
+            "ok": summary.get("ok") if isinstance(summary.get("ok"), bool) else None,
+            "authorized": False, "reason_code": "session_scope_mismatch",
+        }
+        for key in ("elapsed_sec", "duration_sec"):
+            value = summary.get(key)
+            minimal[key] = value if type(value) in (int, float) and value >= 0 else None
+        if local:
+            reason = summary.get("reason_code")
+            minimal["reason_code"] = reason if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_]{1,64}", reason) else None
+            for key in ("title", "model", "effort", "mode"):
+                value = _redact_credentials_text(summary.get(key), extra_secrets=extra_secrets)
+                minimal[key] = " ".join(_control_text(value, 140).split()) or None
+            for key in ("tokens_used", "completed_commands", "command_count", "event_count"):
+                value = summary.get(key)
+                if type(value) is int and value >= 0:
+                    minimal[key] = value
+            usage = summary.get("usage")
+            if isinstance(usage, dict):
+                minimal["usage"] = {
+                    key: usage[key] for key in (*_USAGE_KEYS, "total_tokens")
+                    if type(usage.get(key)) is int and usage[key] >= 0
+                }
+            minimal["has_pending_question"] = bool(summary.get("pending_question")) or summary.get("has_pending_question") is True
+            if summary.get("in_flight_command") or minimal.get("completed_commands"):
+                minimal["command_type"] = "command_execution"
+            latest = summary.get("latest_event")
+            event_kinds = (*_BROKER_ACTIVITY_KINDS, "session", "turn_done", "error", "log")
+            if isinstance(latest, dict) and latest.get("kind") in event_kinds:
+                minimal["latest_event"] = {"kind": latest["kind"]}
+        return _apply_recovery(minimal, authorized=False)
+
+    def redact_model_recovery(self, summaries, *, reply_token=None, reply_tokens=None, strict_projection=False, groups=None):
+        groups = self._read_groups() if groups is None else groups
+        extra_secrets = None
         result = []
         for summary in summaries:
-            group = groups.get(summary.get("thread_group_id"))
-            if not self._reply_authorized(group, reply_token):
-                if strict_projection or self._is_foreign_session(summary, group):
-                    summary = self._unauthorized_model_projection(summary)
-                else:
-                    summary = _apply_recovery(dict(summary), authorized=False)
-                    for key in ("prompt", "prompt_preview", "task_prompt", "context_files", "control_events", "steer_count",
-                                "last_agent_message", "active_turn_id", "control_seq",
-                                "pending_question", "live_diff_preview", "live_plan_preview"):
-                        summary.pop(key, None)
-                    if isinstance(summary.get("latest_event"), dict) and summary["latest_event"].get("kind") == "session":
-                        summary["latest_event"] = None
+            access = self._status_access(summary, groups, reply_token, reply_tokens)
+            if access == "authorized":
+                summary = dict(summary, authorized=True)
+                # 原始 prompt 可能含完整附件；线程凭据不能随状态回传。
+                for key in ("prompt", "reply_token", "reply_tokens", "reply_token_hash"):
+                    summary.pop(key, None)
             else:
-                summary = dict(summary)
-                summary.pop("prompt", None)
+                local = access == "local" and not strict_projection
+                if local and extra_secrets is None:
+                    home = codex_run.get_codex_home(getattr(self, "codex_home", None))
+                    extra_secrets = _collect_runtime_secret_values(home)
+                summary = self._unauthorized_model_projection(summary, local=local, extra_secrets=extra_secrets or ())
             result.append(summary)
         return result
 
@@ -2290,7 +2427,7 @@ class RunLifecycleMixin:
         except ValueError:
             return None
 
-    def _check_replay(self, run_id, group_id, group, request_id, payload_hash):
+    def _check_replay(self, run_id, group_id, group, request_id, payload_hash, *, groups=None):
         previous = group["request_ids"].get(request_id)
         if not previous:
             return None
@@ -2298,7 +2435,7 @@ class RunLifecycleMixin:
             return self._transition_error(run_id, group_id, "idempotency_conflict",
                                           "This request_id was already used with a different payload.")
         recorded = previous["run_id"]
-        summary = self._summary_if_present(recorded)
+        summary = self._summary_if_present(recorded, groups=groups)
         expired = summary and (summary.get("expired") or summary.get("status") == "expired")
         if summary and not summary.get("launch_rolled_back") and not expired:
             return {**summary, "ok": True, "reason_code": None, "thread_group_id": group_id, "replayed": True}
@@ -2362,7 +2499,7 @@ class RunLifecycleMixin:
         except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
             return False
 
-    def _reply_locked(self, groups, run_id, prompt, request_id, images, *, context_files=None,
+    def _reply_locked(self, registration, groups, run_id, prompt, request_id, images, *, context_files=None,
                       reply_token=None, model_visible=True):
         group_id, group = self._group_for_run(groups, run_id)
         summary = None
@@ -2384,7 +2521,7 @@ class RunLifecycleMixin:
             return fail("not_resumable", "The run has no plugin-owned thread group.")
         payload_hash = self._hash_payload(["reply", run_id, prompt, images or [], context_files or []]
                                           if context_files else ["reply", run_id, prompt, images or []])
-        if replay := self._check_replay(run_id, group_id, group, request_id, payload_hash):
+        if replay := self._check_replay(run_id, group_id, group, request_id, payload_hash, groups=groups):
             return replay
         summary = self._summary_if_present(run_id, groups=groups, use_cache=False)
         if group.get("closed"):
@@ -2415,7 +2552,7 @@ class RunLifecycleMixin:
         transition = self._transition_data(groups, group_id, group, run_id, request_id, payload_hash)
         turn_raw = True if not model_visible else bool(spec.get("raw", False))
         lenient_handoff = bool(not model_visible and not spec.get("raw", False))
-        transition.update(frozen=spec, session_id=effective_sid,
+        transition.update(release_groups=registration.close, frozen=spec, session_id=effective_sid,
                           backend=spec.get("backend", "exec"), turn_origin="agent" if model_visible else "user",
                           turn_raw=turn_raw, lenient_handoff=lenient_handoff)
         try:
@@ -2439,8 +2576,9 @@ class RunLifecycleMixin:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("'prompt' is required.")
         request_id = self._request_id(request_id)
-        with self._locked_groups() as groups:
-            res = self._reply_locked(groups, run_id, prompt.strip(), request_id, images, context_files=context_files,
+        with ExitStack() as registration:
+            groups = registration.enter_context(self._locked_groups())
+            res = self._reply_locked(registration, groups, run_id, prompt.strip(), request_id, images, context_files=context_files,
                                      reply_token=reply_token, model_visible=model_visible)
         self._maybe_prune_expired()
         return res
@@ -2449,10 +2587,11 @@ class RunLifecycleMixin:
         session_id = codex_run.normalize_session_uuid(session_id)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("'prompt' is required.")
-        with self._locked_groups() as groups:
+        with ExitStack() as registration:
+            groups = registration.enter_context(self._locked_groups())
             for group in groups.values():
                 if group.get("session_id") == session_id:
-                    res = self._reply_locked(groups, group["head_run_id"], prompt.strip(), uuid.uuid4().hex,
+                    res = self._reply_locked(registration, groups, group["head_run_id"], prompt.strip(), uuid.uuid4().hex,
                                              images, reply_token=reply_token)
                     break
             else:
@@ -2488,20 +2627,21 @@ class RunLifecycleMixin:
             raise ValueError("'allow_in_place' must be a boolean.")
         if worktree is not None and (not isinstance(worktree, str) or not worktree.strip()):
             raise ValueError("'worktree' must be a non-empty name.")
-        with self._locked_groups() as groups:
-            res = self._retry_locked(groups, run_id, request_id, worktree=worktree, allow_in_place=allow_in_place)
+        with ExitStack() as registration:
+            groups = registration.enter_context(self._locked_groups())
+            res = self._retry_locked(registration, groups, run_id, request_id, worktree=worktree, allow_in_place=allow_in_place)
         self._maybe_prune_expired()
         return res
 
-    def _retry_locked(self, groups, run_id, request_id, *, worktree=None, allow_in_place=False):
+    def _retry_locked(self, registration, groups, run_id, request_id, *, worktree=None, allow_in_place=False):
             group_id, group = self._group_for_run(groups, run_id)
             fail = lambda reason, error: self._transition_error(run_id, group_id, reason, error)
             if not group:
                 return fail("expired", "The frozen launch contract has expired or is unavailable.")
             payload_hash = self._hash_payload(["retry", run_id, worktree, allow_in_place])
-            if replay := self._check_replay(run_id, group_id, group, request_id, payload_hash):
+            if replay := self._check_replay(run_id, group_id, group, request_id, payload_hash, groups=groups):
                 return replay
-            head = self._summary_if_present(group["head_run_id"])
+            head = self._summary_if_present(group["head_run_id"], groups=groups)
             if head and head.get("status") == "running":
                 return fail("running", "Wait for the current turn to finish before retrying.")
             spec = self._read_launch_spec(run_id)
@@ -2513,7 +2653,7 @@ class RunLifecycleMixin:
             if not cwd.is_dir() or cwd.resolve() != cwd or _data_path_is_link(cwd):
                 return fail("worktree_missing", "The original working directory no longer exists or has changed.")
             transition = self._transition_data(groups, group_id, group, run_id, request_id, payload_hash)
-            transition.update(retry_of_run_id=run_id, policy=spec)
+            transition.update(release_groups=registration.close, retry_of_run_id=run_id, policy=spec)
             params = self._frozen_params(spec)
             params.update({k: v for k, v in spec["effective"].items() if k in ("model", "provider", "effort", "preset")})
             params["persist"] = spec.get("persist_requested", spec["persist"])
@@ -2587,8 +2727,8 @@ class RunLifecycleMixin:
             if group:
                 group.update(pins)
                 self._write_groups(groups)
-            found_runs = [item for turn_id in targets if (item := self._summary_if_present(turn_id))]
-            group_summary = self.group_summaries(found_runs)[0] if found_runs else None
+            found_runs = [item for turn_id in targets if (item := self._summary_if_present(turn_id, groups=groups))]
+            group_summary = self.group_summaries(found_runs, groups=groups)[0] if found_runs else None
             return {"ok": True, "run_id": rid, "thread_group_id": group_id, **pins, "group": group_summary}
 
     def destroy_run(self, run_id: str) -> dict[str, Any]:
@@ -2609,7 +2749,7 @@ class RunLifecycleMixin:
                 data = self._reconcile_dead_persisted_run(turn_id, groups=groups)
                 if not data:
                     raise ValueError(f"Cannot verify run state: {turn_id!r}")
-                if self._run_is_active(self._broker_merge(data)):
+                if self._run_is_active(self._broker_merge(data, groups=groups)):
                     raise ValueError("Cannot destroy a running task; stop it first.")
                 summaries[turn_id] = data
             if not summaries:
@@ -2648,7 +2788,7 @@ class RunLifecycleMixin:
                         run[key] = group[key]
             if (run.get("backend") == "broker"
                     and run.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES):
-                self._broker_merge(run)
+                self._broker_merge(run, groups=groups)
             run.update(_expiry_fields(
                 run.get("status", ""), run.get("pinned") is True,
                 run.get("closed_at") or run.get("finished_at") or run.get("started_at"),
@@ -2668,10 +2808,11 @@ class RunLifecycleMixin:
     def _apply_group_closure(self, runs, retention_hours):
         self._apply_recovery_to_runs(runs, retention_hours=retention_hours)
 
-    def group_summaries(self, runs, *, model_visible=False, reply_token=None, cached_titles=None):
+    def group_summaries(self, runs, *, model_visible=False, reply_token=None, cached_titles=None, groups=None):
         runs = list(runs)
         titles = self._apply_cached_session_titles(runs, cached_titles)
-        groups = self._read_groups()
+        if groups is None:
+            groups = self._read_groups()
         by_id = {run["run_id"]: run for run in runs}
         members = {}
         for run in runs:

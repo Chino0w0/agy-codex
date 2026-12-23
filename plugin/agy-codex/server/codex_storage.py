@@ -300,13 +300,15 @@ def _read_private_receipt_json(path: Path) -> dict[str, Any]:
     return value
 
 def _private_home_is_protected(data_dir: Path, home_id: str) -> bool:
-    if home_id != "default":
-        return False
     try:
         data_receipt = _read_private_receipt_json(data_dir / DATA_RECEIPT_FILENAME)
     except FileNotFoundError:
         return False
-    return data_receipt.get("protected_private_codex_home") is True
+    # 与卸载器保持一致：默认目录保留原布尔标记，命名目录按完整 ID 匹配。
+    named = data_receipt.get("protected_private_home_ids", [])
+    if not isinstance(named, list) or not all(isinstance(name, str) for name in named):
+        raise ValueError("Invalid private home protection record in Agy Codex data receipt.")
+    return home_id in named or (home_id == "default" and data_receipt.get("protected_private_codex_home") is True)
 
 def _read_private_home_receipt(home: Path, home_id: str) -> dict[str, Any]:
     """Read a receipt in a verified directory; keep failure details for cleanup callers."""
@@ -448,7 +450,7 @@ def check_sidecar_ready(
         **result,
         "ready": True,
         "instance_id": _clean_optional_str(heartbeat.get("instance_id")),
-        "link": "[打开 Agy Codex](sidecar://agy-codex/workbench/)",
+        "link": "[Open Agy Codex](sidecar://agy-codex/workbench/)",
     }
 
 def _valid_data_receipt(data: dict[str, Any]) -> bool:

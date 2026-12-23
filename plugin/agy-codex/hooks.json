@@ -20,6 +20,13 @@
         ]
       }
     ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 server/routing_hook.py Stop",
+        "timeout": 5
+      }
+    ],
     "PreInvocation": [
       {
         "type": "command",

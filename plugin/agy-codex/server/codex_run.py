@@ -2,6 +2,7 @@
 """Wrapper CLI & shared Codex execution helpers for Agy Codex."""
 from __future__ import annotations
 import argparse
+import errno
 import hashlib
 import ctypes
 import json
@@ -39,6 +40,8 @@ DEFAULT_SCHEMA = (
 DEFAULT_LOG_ROOT = Path(tempfile.gettempdir()) / "agy-codex-runs"
 DEFAULT_WORKTREE_ROOT = Path(tempfile.gettempdir()) / "agy-codex-worktrees"
 _LOG = logging.getLogger(__name__)
+_RUN_STATE_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
+_RUN_STATE_LOCKS_GUARD = threading.Lock()
 SHELL_WRAPPER_RE = re.compile(
     r'^(?:'
     r'"?[^"\r\n]*?(?:bash|zsh)(?:\.exe)?"?\s+-(?:l?c)'
@@ -735,31 +738,69 @@ def classify_terminal_result(
     return "error", "Structured handoff output missing required fields or invalid schema"
 
 @contextmanager
-def run_state_lock(state_path: Path, *, lock_name: str = ".state.lock") -> Iterator[None]:
-    # 所有状态写入与取消登记共用同一把锁，避免检查哨兵后、原子替换前的竞态。
+def run_state_lock(state_path: Path, *, lock_name: str = ".state.lock", timeout: float = 30.0) -> Iterator[None]:
+    # 本地互斥和文件锁共用一个期限，等待者也持有引用，避免拆出两把同名锁。
     lock_path = state_path.with_name(lock_name)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_key = os.path.normcase(os.path.abspath(lock_path))
+    deadline = time.monotonic() + max(0.0, timeout)
+    with _RUN_STATE_LOCKS_GUARD:
+        process_lock, refs = _RUN_STATE_LOCKS.get(lock_key) or (threading.Lock(), 0)
+        _RUN_STATE_LOCKS[lock_key] = (process_lock, refs + 1)
+    acquired = False
     try:
-        info = lock_path.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        acquired = process_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        if not acquired:
+            raise TimeoutError(errno.ETIMEDOUT, f"Timed out waiting for local lock {lock_name}")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            info = lock_path.lstat()
+        except FileNotFoundError:
+            info = None
+        if info is not None and (not stat.S_ISREG(info.st_mode)
+                                 or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise ValueError("Lock path must be a regular file, not a link or reparse point.")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(lock_path, flags, 0o600)
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or (info is not None and not os.path.samestat(info, opened)):
+                raise ValueError("Lock file changed during open.")
+            delay = 0.005
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(errno.ETIMEDOUT, f"Timed out waiting for file lock {lock_name}") from exc
+                    time.sleep(min(remaining, delay))
+                    delay = min(0.05, delay * 2)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        if acquired:
+            process_lock.release()
+        with _RUN_STATE_LOCKS_GUARD:
+            _, refs = _RUN_STATE_LOCKS[lock_key]
+            if refs == 1:
+                del _RUN_STATE_LOCKS[lock_key]
+            else:
+                _RUN_STATE_LOCKS[lock_key] = (process_lock, refs - 1)
 
 def read_run_cancellation(state_path: Path) -> dict[str, Any] | None:
     flag_path = state_path.with_name("cancel.flag")
@@ -772,6 +813,9 @@ def apply_run_cancellation(payload: dict[str, Any], flag: dict[str, Any]) -> Non
     if type(finished_at) not in (int, float):
         finished_at = time.time()
     reason = flag.get("reason")
+    for source, target in (("actor", "cancel_actor"), ("cancel_reason", "cancel_reason"), ("reason_code", "reason_code")):
+        if flag.get(source):
+            payload[target] = flag[source]
     payload.update(status="cancelled", ok=False, pid=None, remaining_timeout_sec=None, in_flight_command=None,
                    health="healthy", health_reason=None, idle_sec=None, finished_at=finished_at, updated_at=finished_at,
                    error=reason if isinstance(reason, str) and reason else "Cancelled by user.")

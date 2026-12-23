@@ -7,9 +7,11 @@ native Git review (`verdict`, `findings`), and recovery must appear concisely he
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import codex_catalog
+import codex_recovery
 import codex_run
 
 __all__ = [
@@ -25,7 +27,7 @@ __all__ = [
 
 _SIDECAR_CAPSULE_HINT = (
     "\nSidecar ready: put [Open Agy Codex](sidecar://agy-codex/workbench/) "
-    "on its own line at the end of both your dispatch progress update and your final user reply."
+    "on its own line once at the end of your final user reply only."
 )
 
 
@@ -41,6 +43,7 @@ def _start_progress_note(run_id: str, sidecar_ready: bool = False) -> str:
     note = (
         f'Next: call show_codex_progress(run_ids=["{run_id}"]) once (batch run IDs if applicable), '
         f'then wait_codex_task(run_id="{run_id}", timeout=120). '
+        "The card only shows progress. MCP will not wake you automatically; keep waiting for unfinished runs. "
         f'For the full workbench, call open_codex_panel(tab="subagents", run_id="{run_id}").'
     )
     return note + (_SIDECAR_CAPSULE_HINT if sidecar_ready else "")
@@ -394,6 +397,44 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
     return out
 
 
+def _wait_ids(payload: dict[str, Any], runs: list[Any]) -> tuple[list[str], list[str]]:
+    """已完成的 ID 再次用于 wait_mode=any 会立即返回；续等列表必须去重并排除终态。"""
+    def ids(key: str) -> dict[str, None]:
+        values = payload.get(key)
+        return dict.fromkeys(rid for rid in values if isinstance(rid, str) and rid) if isinstance(values, list) else {}
+
+    finished, running = ids("finished_ids"), ids("still_running_ids")
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        rid = run.get("run_id")
+        if not isinstance(rid, str) or not rid:
+            continue
+        if run.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
+            finished[rid] = None
+        elif (run.get("status") in ("starting", "running", "interrupting")
+              or run.get("pending_question") or run.get("has_pending_question")):
+            running[rid] = None
+    return list(finished), [rid for rid in running if rid not in finished]
+
+
+def _question_answer_hint(run: dict[str, Any]) -> str:
+    # 仅使用已授权摘要里的定位字段，缺失时提示先查看状态，不猜测游标或提问编号。
+    question = run.get("pending_question")
+    question = question if isinstance(question, dict) else {}
+    seq = run.get("control_seq")
+
+    def field(value: Any) -> str:
+        return json.dumps(value) if isinstance(value, str) and value else "..."
+
+    return (
+        f'steer_codex_task(run_id={field(run.get("run_id"))}, '
+        f'expected_turn_id={field(question.get("turn_id") or run.get("active_turn_id"))}, '
+        f'expected_control_seq={seq if type(seq) is int and seq >= 0 else "..."}, request_id=..., '
+        f'answer={{"question_id": {field(question.get("question_id"))}, "answer_text": ...}})'
+    )
+
+
 def format_wait_or_status_brief(payload: dict[str, Any], *, is_wait: bool = False) -> str:
     """Format a compact human/LLM digest for wait_codex_task and get_codex_task_status."""
     if "runs" in payload and isinstance(payload["runs"], list):
@@ -412,8 +453,10 @@ def format_wait_or_status_brief(payload: dict[str, Any], *, is_wait: bool = Fals
         lines.append(f"Codex Wait Result (mode={mode}, wait_timed_out={str(wait_timed_out).lower()}{wake_part})")
         if payload.get("wait_timeout_clamped_sec"):
             lines.append("Note: wait timeout clamped to 120s to avoid MCP transport timeout.")
+        finished_ids, running_ids = _wait_ids(payload, runs)
+        if mode == "any" or running_ids:
+            lines.append(f"finished_ids={json.dumps(finished_ids)} | still_running_ids={json.dumps(running_ids)}")
         if wait_timed_out:
-            running_ids = [str(x) for x in (payload.get("still_running_ids") or [])]
             lines.append(
                 "WAIT TIMED OUT (NOT A TASK FAILURE): still running "
                 f"[{', '.join(running_ids)}]. Call wait_codex_task again (timeout<=120) instead of re-spawning."
@@ -428,15 +471,28 @@ def format_wait_or_status_brief(payload: dict[str, Any], *, is_wait: bool = Fals
         if isinstance(r, dict):
             lines.extend(_format_single_run_digest(r))
     lines.extend(_format_control_events_lines(payload))
-    if wake_reason == "question_pending" or any(isinstance(r, dict) and r.get("pending_question") for r in runs):
-        lines.append("A worker question is pending; use the steer answer branch.")
-    elif any(
+    control_events = payload.get("control_events")
+    questions = [r for r in runs if isinstance(r, dict) and (r.get("pending_question") or r.get("has_pending_question"))]
+    if wake_reason == "question_pending" or questions:
+        lines.append(
+            "A worker question is pending. Check missing details via authorized get_codex_task_status. "
+            "Answer business questions before waiting again; never grant permission on behalf of the user."
+        )
+        lines.extend(_question_answer_hint(run) for run in questions or [{}])
+    elif isinstance(control_events, dict) and any(
         isinstance(e, dict) and e.get("actor") == "user" and e.get("kind") == "steer" and e.get("disposition") == "accepted"
-        for events in (payload.get("control_events") or {}).values()
+        for events in control_events.values()
         if isinstance(events, list)
         for e in events
     ):
         lines.append("A human supplemented the active turn.")
+    if is_wait and running_ids:
+        next_mode = "any" if mode == "any" else "all"
+        lines.append(
+            f'Next: call wait_codex_task(run_ids={json.dumps(running_ids)}, wait_mode="{next_mode}", '
+            "timeout=120, after_control_seq=...). Carry forward the last processed sequence per run; "
+            "do not re-add finished IDs. MCP will not wake you automatically."
+        )
     return "\n".join(lines)
 
 

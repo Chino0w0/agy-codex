@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Antigravity lifecycle routing hook for Agy Codex (`SessionStart` / `PreToolUse`).
+"""Antigravity lifecycle routing hook for Agy Codex (`SessionStart`, `PreInvocation`, `PreToolUse`, `Stop`).
 
-Reads workbench configuration (`enabled`, `intercept_native_subagents`,
+Reads workbench configuration (`enabled`, `stop_guard`, `intercept_native_subagents`,
 `exclude_orchestrator_models`, `native_passthrough_subagents`) and checks fast local
 Codex CLI readiness (zero subprocess calls) so general subagent delegations
 default to `agy-codex` MCP when enabled and fail open to native Antigravity
@@ -10,11 +10,13 @@ subagents when disabled, overridden by the user, or not yet configured.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -213,7 +215,7 @@ def handle_session_start(
         }
 
     sidecar_ready = bool(codex_catalog.check_sidecar_ready(data_dir, pid_alive_fn=codex_run.is_pid_alive).get("ready"))
-    sidecar_hint = (" sidecar_ready=true（每次准备派发 start_codex_task 时，同轮进度说明末尾附独立一行 [Open Agy Codex](sidecar://agy-codex/workbench/)）。" if sidecar_ready else "")
+    sidecar_hint = (" sidecar_ready=true（派发后仅在最终答复末尾独立一行附一次 [Open Agy Codex](sidecar://agy-codex/workbench/)）。" if sidecar_ready else "")
     intercept = bool(wb_cfg.get("intercept_native_subagents", True))
     if not intercept:
         return {
@@ -352,6 +354,174 @@ def handle_pre_tool_use(
     }
 
 
+_STOP_INTENT = re.compile(
+    r"停|先别|取消|暂缓|中止|/compact\b|\b(?:stop|pause|cancel|abort|halt)\b", re.IGNORECASE | re.ASCII,
+)
+_TRANSCRIPT_TAIL = 256 * 1024
+_START_RECEIPT = re.compile(r"^Started Codex task: ([A-Za-z0-9][A-Za-z0-9._-]{0,127})(?=\s|$)")
+
+
+def _transcript_starts(path: Path, conversation_id: str) -> set[str]:
+    """只认宿主 JSONL 工具返回中的启动回执，不搜索用户输入、模型回复或工具参数。"""
+    if not path.is_absolute():
+        return set()
+    expected = codex_catalog.verify_non_link_regular_file(path)
+    with path.open("rb") as stream:
+        actual = os.fstat(stream.fileno())
+        if not os.path.samestat(expected, actual):
+            return set()
+        start = max(0, actual.st_size - _TRANSCRIPT_TAIL)
+        stream.seek(start)
+        tail = stream.read(_TRANSCRIPT_TAIL)
+    if start:
+        # 开头可能正好截在一条 JSON 或多字节字符中间，保守丢弃这个残片。
+        tail = tail.partition(b"\n")[2]
+    starts: set[str] = set()
+    for line in tail.splitlines():
+        if not line.strip():
+            continue
+        step = json.loads(line, parse_constant=codex_catalog._reject_json_constant)
+        if not isinstance(step, dict):
+            raise ValueError("Invalid transcript step")
+        if any(step.get(key, conversation_id) != conversation_id for key in ("conversationId", "conversation_id")):
+            continue
+        role = str(step.get("role") or "").lower()
+        kind = str(step.get("type") or step.get("step_type") or step.get("stepType") or "").upper()
+        kind = kind.removeprefix("CORTEX_STEP_TYPE_")
+        if role not in ("", "tool") or not (
+            kind in ("TOOL_RESULT", "TOOL_RESPONSE", "TOOL_OUTPUT", "MCP_TOOL", "MCP_TOOL_RESULT", "MCP_TOOL_RESPONSE")
+            or (role == "tool" and kind in ("", "MESSAGE", "TOOL"))
+        ):
+            continue
+        name = step.get("tool_name") or step.get("toolName") or step.get("name")
+        if name and not re.search(r"(?:^|[_.:/-])(?:start|reply)_codex_task$", str(name)):
+            continue
+        body = step.get("content") or step.get("result") or step.get("output") or step.get("text")
+        if isinstance(body, dict):
+            body = body.get("content") or body.get("text")
+        for block in body if isinstance(body, list) else [body]:
+            text = block.get("text") if isinstance(block, dict) else block
+            if isinstance(text, str) and (match := _START_RECEIPT.match(text.lstrip())):
+                starts.add(match[1])
+                break
+    return starts
+
+
+def _stop_json(path: Path) -> dict[str, Any]:
+    # 不能把损坏的归属或限次记录当作空字典，否则可能误拦，或再次要求继续。
+    raw = codex_catalog.read_regular_file_bytes(path)
+    value = json.loads(raw, parse_constant=codex_catalog._reject_json_constant)
+    if not isinstance(value, dict):
+        raise ValueError("Invalid Stop guard data")
+    return value
+
+
+def _stop_run_ids(payload: dict[str, Any], data_dir: Path, deadline: float) -> list[str]:
+    from codex_recovery import TERMINAL_RUN_STATUSES
+    from codex_retention import verified_run_directory
+
+    conversation = payload["conversationId"]
+    groups = _stop_json(data_dir / "thread-groups.json")
+
+    # 只从可信归属或本次宿主回执选择 head，绝不用全局 scope 或未筛选的运行列表。
+    def eligible(group: dict[str, Any]) -> bool:
+        return (not group.get("closed") and group.get("origin") != "user"
+                and group.get("status") not in TERMINAL_RUN_STATUSES)
+
+    candidates = [
+        (gid, group) for gid, group in groups.items()
+        if group.get("trusted_owner_session_id") == conversation and eligible(group)
+    ]
+    transcript = payload.get("transcriptPath")
+    if (not candidates and not os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+            and isinstance(transcript, str) and transcript.strip()
+            and any(g.get("trusted_owner_session_id") in (None, "") and eligible(g) for g in groups.values())):
+        started = _transcript_starts(Path(transcript), conversation)
+        candidates = [
+            (gid, group) for gid, group in groups.items()
+            if group.get("trusted_owner_session_id") in (None, "") and group.get("head_run_id") in started
+            and eligible(group)
+        ]
+    active = set()
+    for group_id, group in candidates:
+        if time.monotonic() >= deadline:
+            return []
+        run_id = group.get("head_run_id")
+        if not isinstance(run_id, str) or ("turns" in group and run_id not in group["turns"]):
+            return []
+        directory = verified_run_directory(data_dir / "runs", run_id)
+        if directory is None:
+            return []
+        state = _stop_json(directory / "state.json")
+        if (state.get("run_id") != run_id or state.get("thread_group_id", group_id) != group_id
+                or state.get("trusted_owner_session_id") not in (None, "", conversation)
+                or state.get("origin") == "user" or state.get("turn_origin") == "user" or state.get("closed")
+                or state.get("launch_rolled_back") or (directory / "cancel.flag").exists()):
+            continue
+        status = state.get("status")
+        question = state.get("pending_question")
+        if status in ("starting", "running", "interrupting") or (
+            status not in TERMINAL_RUN_STATUSES and isinstance(question, dict) and question.get("question_id")
+        ):
+            active.add(run_id)
+    return sorted(active)
+
+
+def _claim_stop_notice(data_dir: Path, key: str) -> bool:
+    path = data_dir / "stop-guard.json"
+    with codex_run.run_state_lock(path, lock_name=".stop-guard.lock", timeout=0.25):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            seen = []
+        else:
+            seen = _stop_json(path).get("seen")
+            if not isinstance(seen, list) or any(not isinstance(k, str) or not re.fullmatch(r"[0-9a-f]{64}", k) for k in seen):
+                return False
+        if key in seen:
+            return False
+        seen.append(key)
+        codex_catalog.atomic_write_text(path, json.dumps({"seen": seen}) + "\n")
+        return True
+
+
+def handle_stop(payload: dict[str, Any], data_dir: Path) -> dict[str, Any]:
+    """Request one more tool call only when this conversation has unfinished work."""
+    try:
+        conversation = payload.get("conversationId")
+        user = payload.get("lastUserInput")
+        if (payload.get("hookEventName", "Stop") != "Stop" or payload.get("terminationReason") != "NO_TOOL_CALL"
+                or payload.get("fullyIdle") is not True or payload.get("continuationActive") is not False
+                or not isinstance(conversation, str) or not conversation.strip()
+                or not isinstance(user, str) or not user.strip() or _STOP_INTENT.search(user)):
+            return {}
+        deadline = time.monotonic() + 3.0
+        codex_catalog._check_private_directory_chain(data_dir)
+        if codex_catalog._is_link_or_reparse_point(data_dir / codex_catalog._WORKBENCH_CONFIG_FILENAME):
+            return {}
+        config = codex_catalog.load_workbench_config(data_dir)
+        if config.get("_config_error") or not config.get("enabled") or config.get("stop_guard") is not True:
+            return {}
+        runs = _stop_run_ids(payload, data_dir, deadline)
+        if not runs or time.monotonic() >= deadline:
+            return {}
+        # 不持久化用户输入，executionNum、时间戳及进度变化也不能重复获得续跑机会。
+        key = hashlib.sha256(json.dumps([conversation, user, runs]).encode("utf-8")).hexdigest()
+        if not _claim_stop_notice(data_dir, key):
+            return {}
+        return {
+            "decision": "continue",
+            "reason": (
+                "本会话仍有未完成的 Codex 任务。MCP 不会自动唤醒，请调用 "
+                f'wait_codex_task(run_ids={json.dumps(runs)}, wait_mode="any", timeout=120)，'
+                "续传已处理的 after_control_seq，处理待答问题并仅续等未完成项，不要重复派发。"
+            ),
+        }
+    except Exception:
+        # Stop 是宿主同步钩子，读取、锁争用或写入有任何异常都应允许正常结束。
+        return {}
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     cli_event = args[0] if args else ""
@@ -359,14 +529,15 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
             try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
+                strict_stdin = stream is sys.stdin and cli_event == "Stop"
+                stream.reconfigure(encoding="utf-8", errors="strict" if strict_stdin else "replace")
             except Exception:
                 pass
 
     event_name = cli_event
     try:
         raw_stdin = sys.stdin.read()
-        payload = json.loads(raw_stdin) if raw_stdin and raw_stdin.strip() else {}
+        payload = json.loads(raw_stdin, parse_constant=codex_catalog._reject_json_constant) if raw_stdin.strip() else {}
         if not isinstance(payload, dict):
             payload = {}
         if not event_name:
@@ -379,7 +550,9 @@ def main(argv: list[str] | None = None) -> int:
         codex_home = codex_catalog.get_codex_home(env_home or receipt.get("codexHome") or Path.home() / ".codex")
         data_dir = resolve_hook_data_dir(receipt)
 
-        if event_name == "PreInvocation":
+        if event_name == "Stop":
+            result = handle_stop(payload, data_dir)
+        elif event_name == "PreInvocation":
             result = handle_pre_invocation(payload, data_dir)
         elif event_name == "PreToolUse":
             result = handle_pre_tool_use(payload, codex_home, data_dir)

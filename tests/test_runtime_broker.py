@@ -94,6 +94,8 @@ thread_id = str(uuid.uuid4())
 turn_id = None
 status = None
 count = 0
+held = {}
+hold = sys.argv[2] if len(sys.argv) > 2 else None
 
 def emit(**message):
     sys.stdout.write(json.dumps({"jsonrpc":"2.0", **message}) + "\n")
@@ -128,10 +130,15 @@ for line in sys.stdin:
         if (params.get("threadId"), params.get("turnId")) != (thread_id, turn_id):
             emit(id=rpc, error={"code":-32001, "message":"not this turn"})
             continue
+    elif method == "test/hold":
+        hold = params["method"]
+    elif method == "test/release":
+        pending_rpc, pending_result = held.pop(params["method"])
+        emit(id=pending_rpc, result=pending_result)
     elif method == "test/complete":
         status = params.get("status", "completed")
         items = [{"type": "agentMessage", "text": params["final"]}] if "final" in params else []
-        note("turn/completed", turn={"id": turn_id, "status": status, "items": items})
+        note("turn/completed", turn={"id": turn_id, "status": status, "items": items, "error": params.get("error")})
     elif method == "test/question":
         emit(id=params.get("rpc", "server-rpc-1"), method="item/tool/requestUserInput", params={
             "threadId":thread_id, "turnId":turn_id, "itemId":"item-1",
@@ -144,6 +151,10 @@ for line in sys.stdin:
         note("item/started", turnId=turn_id, item={"id":"cmd-1", "type":"commandExecution", "command":["sh", "-c", "echo AWS_SECRET_ACCESS_KEY=secret-value"], "status":"in_progress"})
         note("item/completed", turnId=turn_id, item={"id":"cmd-1", "type":"commandExecution", "command":"echo AWS_SECRET_ACCESS_KEY=secret-value", "status":"completed", "exitCode":0, "aggregatedOutput":"AWS_SECRET_ACCESS_KEY=secret-value"})
     elif method is None:
+        continue
+    if hold == method:
+        held[method] = (rpc, result)
+        hold = None
         continue
     emit(id=rpc, result=result)
 '''
@@ -641,6 +652,230 @@ broker.steer_turn("group1", run_id="run1", expected_turn_id=run["turn_id"], prom
         self.assertEqual(broker.reconcile_run("run2")["status"], "running")
         self.assertIsNone(self.peer(broker, second).process.poll())
         self.assertEqual(len(wire(self.root, "turn/interrupt")), 1)
+
+    def test_reconcile_inflight_keeps_live_steer_and_interrupt_on_the_wire(self):
+        broker = self.broker()
+        run = self.start(broker)
+        peer = self.peer(broker, run)
+        peer.request("test/hold", {"method": "thread/read"})
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+            pending = workers.submit(broker.reconcile_run, "run1")
+            try:
+                eventually(lambda: wire(self.root, "thread/read"))
+                self.assertFalse(pending.done())
+                self.assertEqual(broker.get_run("run1")["transport"], "attached")
+                self.assertTrue(broker._run("run1").reconciling)
+                self.assertEqual(broker.reconcile_run("run1")["transport"], "attached")
+                self.assertEqual(len(wire(self.root, "thread/read")), 1)
+                self.assertEqual(self.steer(broker, run)["disposition"], "accepted")
+                stopped = broker.interrupt_turn("run1", actor="agent", reason="superseded")
+                self.assertEqual((stopped["status"], stopped["transport"]), ("interrupting", "attached"))
+                self.assertEqual([msg["params"] for msg in wire(self.root, "turn/interrupt")], [
+                    {"threadId": run["thread_id"], "turnId": run["turn_id"]},
+                ])
+            finally:
+                peer.request("test/release", {"method": "thread/read"})
+            reconciled = pending.result(timeout=3)
+        self.assertFalse(broker._run("run1").reconciling)
+        self.assertEqual((reconciled["status"], reconciled["transport"]), ("interrupting", "attached"))
+        self.assertEqual(reconciled["reason_code"], "agent_stopped")
+        peer.request("test/complete", {"status": "interrupted"})
+        done = broker.wait_for_events(["run1"], timeout=3)["runs"][0]
+        self.assertEqual((done["status"], done["reason_code"]), ("cancelled", "agent_stopped"))
+
+    def test_completion_before_interrupt_ack_keeps_actor_and_audit(self):
+        broker = self.broker()
+        run = self.start(broker)
+        peer = self.peer(broker, run)
+        peer.request("test/hold", {"method": "turn/interrupt"})
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+            pending = workers.submit(broker.interrupt_turn, "run1", actor="agent", reason="enough evidence")
+            try:
+                eventually(lambda: wire(self.root, "turn/interrupt"))
+                peer.request("test/complete", {"status": "interrupted"})
+                done = broker.wait_for_events(["run1"], timeout=3)["runs"][0]
+                self.assertEqual((done["status"], done["reason_code"]), ("cancelled", "agent_stopped"))
+            finally:
+                peer.request("test/release", {"method": "turn/interrupt"})
+            self.assertEqual(pending.result(timeout=3)["status"], "cancelled")
+        events = broker.wait_for_events(["run1"], timeout=0, after_control_seq=0)["control_events"]["run1"]
+        self.assertEqual([(e["actor"], e["disposition"], e["reason_code"]) for e in events],
+                         [("agent", "accepted", "agent_stopped")])
+
+    def test_interrupt_attribution_in_ipc_ledger_state_and_timeout_timer(self):
+        server = self.server()
+        with RuntimeBrokerClient(self.data) as client:
+            cases = (
+                ("user", "user_cancelled", "Cancelled by user."),
+                ("agent", "agent_stopped", "Stopped by parent agent. superseded"),
+                ("timeout", "timeout", "Timed out."),
+                ("system", "remote_interrupted", "Interrupted remotely."),
+            )
+            for actor, code, message in cases:
+                with self.subTest(actor=actor):
+                    run_id, group_id = "run-" + actor, "group-" + actor
+                    path = self.data / "runs" / run_id / "state.json"
+                    path.parent.mkdir(parents=True)
+                    path.write_text(json.dumps({"backend": "broker", "status": "running", "run_id": run_id}),
+                                    encoding="utf-8", newline="\n")
+                    run = client.start_managed_turn(group_id, run_id=run_id, prompt="initial", **self.launch,
+                                                    timeout_sec=1 if actor == "timeout" else 0)
+                    self.assertEqual(run["status"], "running")
+                    if actor == "timeout":
+                        eventually(lambda: any(e["params"]["threadId"] == run["thread_id"]
+                                               for e in wire(self.root, "turn/interrupt")))
+                        stopped = client.get_run(run_id)
+                    else:
+                        stopped = client.interrupt_turn(run_id, actor=actor,
+                                                        reason="superseded" if actor == "agent" else None)
+                    self.assertEqual((stopped["status"], stopped["reason_code"]), ("interrupting", code))
+                    self.peer(server.broker, run).request("test/complete", {"status": "interrupted"})
+                    terminal = client.wait_for_events([run_id], timeout=3)["runs"][0]
+                    journal = json.loads((self.data / "broker-control" / f"{group_id}.json").read_text(encoding="utf-8"))
+                    events = [e for e in journal["events"] if e["kind"] == "interrupt"]
+                    self.assertEqual([(e["actor"], e["reason_code"], e["disposition"]) for e in events],
+                                     [(actor, code, "accepted")])
+                    if actor == "agent":
+                        self.assertIn("superseded", events[0]["prompt_preview"])
+                    for view in (terminal, client.get_run(run_id), journal["runs"][run_id],
+                                 json.loads(path.read_text(encoding="utf-8"))):
+                        self.assertEqual((view["status"], view["reason_code"], view["cancel_actor"], view["error"]),
+                                         ("cancelled", code, actor, message))
+                        self.assertIsNone(view.get("handoff_failure_reason"))
+
+    def test_remote_and_local_interrupt_preserve_redacted_upstream_errors(self):
+        secret = "fixture-only-configured-value"
+        self.env["TEST_API_KEY"] = secret
+        broker = self.broker()
+        for status in ("interrupted", "cancelled"):
+            with self.subTest(status=status):
+                run = self.start(broker, group="group-" + status, run="run-" + status)
+                run_id = run["run_id"]
+                raw_error = f"quota ended: {secret} reply_token=fixture-only-upstream"
+                if status == "interrupted":
+                    broker.interrupt_turn(run_id, actor="agent", reason=f"replace {secret} Bearer fixture-only-reason")
+                    error, actor, code = {"message": raw_error}, "agent", "agent_stopped"
+                else:
+                    error, actor, code = raw_error, "system", "remote_interrupted"
+                self.peer(broker, run).request("test/complete", {"status": status, "error": error})
+                done = broker.wait_for_events([run_id], timeout=3)["runs"][0]
+                self.assertEqual((done["status"], done["cancel_actor"], done["reason_code"]), ("cancelled", actor, code))
+                self.assertIn("quota ended", done["diagnostic_output"])
+                self.assertNotIn("Cancelled by user.", done["error"])
+                journal = (self.data / "broker-control" / (run["group_id"] + ".json")).read_text(encoding="utf-8")
+                log = (self.data / "runs" / run_id / "codex.log").read_text(encoding="utf-8")
+                for output in (json.dumps(done), journal, log):
+                    self.assertIn("quota ended", output)
+                    for marker in (secret, "fixture-only-upstream", "fixture-only-reason"):
+                        self.assertNotIn(marker, output)
+
+    def test_first_interrupt_during_startup_keeps_its_actor_with_or_without_a_turn(self):
+        broker = self.broker()
+        for method in ("thread/start", "turn/start"):
+            with self.subTest(method=method), concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+                group_id, run_id = method.split("/")[0] + "-group", method.split("/")[0] + "-run"
+                pending = workers.submit(broker.start_managed_turn, group_id, run_id=run_id, prompt="initial",
+                                         cmd=[*self.cmd, method], cwd=self.cwd, env=self.env)
+                eventually(lambda: wire(self.root, method))
+                peer = broker._run(run_id).client
+                try:
+                    requested = broker.interrupt_turn(run_id, actor="agent", reason="found another solution")
+                    self.assertEqual((requested["status"], requested["reason_code"]), ("starting", "agent_stopped"))
+                    self.assertEqual(broker.interrupt_turn(run_id, actor="user")["cancel_actor"], "agent")
+                finally:
+                    peer.request("test/release", {"method": method})
+                stopped = pending.result(timeout=3)
+                if method == "thread/start":
+                    self.assertFalse(wire(self.root, "turn/start"))
+                    self.assertFalse(wire(self.root, "turn/interrupt"))
+                else:
+                    self.assertEqual(stopped["status"], "interrupting")
+                    self.assertEqual(len(wire(self.root, "turn/interrupt")), 1)
+                    peer.request("test/complete", {"status": "cancelled"})
+                    stopped = broker.wait_for_events([run_id], timeout=3)["runs"][0]
+                self.assertEqual((stopped["status"], stopped["reason_code"], stopped["cancel_actor"]),
+                                 ("cancelled", "agent_stopped", "agent"))
+                self.assertIn("found another solution", stopped["error"])
+                events = broker.wait_for_events([run_id], timeout=0, after_control_seq=0)["control_events"][run_id]
+                self.assertEqual([(e["actor"], e["reason_code"]) for e in events], [("agent", "agent_stopped")])
+
+    def test_late_start_ack_does_not_undo_interrupt_delivered_by_reconcile(self):
+        broker = self.broker()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+            pending = workers.submit(broker.start_managed_turn, "group1", run_id="run1", prompt="initial",
+                                     cmd=[*self.cmd, "turn/start"], cwd=self.cwd, env=self.env)
+            eventually(lambda: wire(self.root, "turn/start"))
+            peer = broker._run("run1").client
+            try:
+                broker.interrupt_turn("run1", actor="agent", reason="not needed")
+                stopped = broker.reconcile_run("run1")
+                self.assertEqual((stopped["status"], stopped["reason_code"]), ("interrupting", "agent_stopped"))
+            finally:
+                peer.request("test/release", {"method": "turn/start"})
+            self.assertEqual(pending.result(timeout=3)["status"], "interrupting")
+        self.assertEqual(len(wire(self.root, "turn/interrupt")), 1)
+        peer.request("test/complete", {"status": "cancelled"})
+        self.assertEqual(broker.wait_for_events(["run1"], timeout=3)["runs"][0]["reason_code"], "agent_stopped")
+
+    def test_interrupt_ack_from_detached_client_is_not_accepted(self):
+        broker = self.broker()
+        run = self.start(broker)
+        peer = self.peer(broker, run)
+        peer.request("test/hold", {"method": "turn/interrupt"})
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+            pending = workers.submit(broker.interrupt_turn, "run1", actor="user")
+            try:
+                eventually(lambda: wire(self.root, "turn/interrupt"))
+                broker._on_disconnect(broker._group("group1"), {"client": peer})
+            finally:
+                peer.request("test/release", {"method": "turn/interrupt"})
+            view = pending.result(timeout=3)
+        self.assertEqual((view["status"], view["transport"], view["reason_code"]),
+                         ("interrupting", "lost", "delivery_unknown"))
+        events = broker.wait_for_events(["run1"], timeout=0, after_control_seq=0)["control_events"]["run1"]
+        self.assertEqual([(e["turn_id"], e["disposition"], e["reason_code"]) for e in events],
+                         [(run["turn_id"], "unknown", "delivery_unknown")])
+
+    def test_read_timeout_does_not_detach_live_client_or_block_later_reconcile(self):
+        broker = self.broker()
+        run = self.start(broker)
+        peer = self.peer(broker, run)
+        with mock.patch.object(peer, "thread_read", side_effect=AppServerError("busy", reason_code="timeout")):
+            self.assertEqual(broker.reconcile_run("run1")["transport"], "attached")
+        self.assertFalse(broker._run("run1").reconciling)
+        self.assertEqual(broker.reconcile_run("run1")["transport"], "attached")
+        self.assertEqual(len(wire(self.root, "thread/read")), 1)
+        self.assertEqual(broker.interrupt_turn("run1")["status"], "interrupting")
+        self.assertEqual(len(wire(self.root, "turn/interrupt")), 1)
+
+    def test_disconnected_stop_records_transport_loss_with_real_actor(self):
+        broker = self.broker()
+        run = self.start(broker)
+        peer = self.peer(broker, run)
+        peer.close()
+        stopped = broker.interrupt_turn("run1", actor="agent", reason="retry separately")
+        self.assertEqual((stopped["status"], stopped["transport"], stopped["reason_code"], stopped["cancel_actor"]),
+                         ("cancelled", "lost", "transport_lost", "agent"))
+        self.assertNotIn("Cancelled by user.", stopped["error"])
+        self.assertFalse(wire(self.root, "turn/interrupt"))
+        events = broker.wait_for_events(["run1"], timeout=0, after_control_seq=0)["control_events"]["run1"]
+        self.assertEqual([(e["actor"], e["reason_code"], e["prompt_preview"]) for e in events],
+                         [("agent", "transport_lost", "retry separately")])
+
+    def test_rejected_interrupt_does_not_claim_subsequent_remote_cancellation(self):
+        broker = self.broker()
+        run = self.start(broker)
+        peer = self.peer(broker, run)
+        with mock.patch.object(peer, "turn_interrupt", side_effect=AppServerError("refused", reason_code="rpc_error")):
+            rejected = broker.interrupt_turn("run1", actor="agent", reason="not delivered")
+        self.assertEqual((rejected["status"], rejected["reason_code"]), ("running", "rpc_error"))
+        self.assertIsNone(broker.get_run("run1")["cancel_actor"])
+        peer.request("test/complete", {"status": "interrupted"})
+        done = broker.wait_for_events(["run1"], timeout=3)["runs"][0]
+        self.assertEqual((done["error"], done["reason_code"]), ("Interrupted remotely.", "remote_interrupted"))
+        events = broker.wait_for_events(["run1"], timeout=0, after_control_seq=0)["control_events"]["run1"]
+        self.assertEqual([(e["actor"], e["disposition"], e["reason_code"]) for e in events],
+                         [("agent", "rejected", "rpc_error"), ("system", "accepted", "remote_interrupted")])
 
     def test_multimodal_uses_immutable_batches_and_diff_replacement(self):
         broker = self.broker()

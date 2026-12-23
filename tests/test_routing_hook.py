@@ -248,6 +248,9 @@ class TestRoutingHook(unittest.TestCase):
             "codex-second-opinion",
             "reply_token",
             "绝不写入 prompt、文件或用户回复",
+            "仅在最终答复末尾附一次",
+            "MCP 不会自动唤醒",
+            "wait_codex_task",
         ):
             self.assertIn(token, agents_md)
         self.assertNotIn("[SINGLE-PASS PRECHECK]", agents_md)
@@ -276,7 +279,11 @@ class TestRoutingHook(unittest.TestCase):
             "Treat it as a secret: do not put it in prompts, files, or user-facing replies.",
             "批量清理时附带 `conversation_id`",
             "[Open Agy Codex](sidecar://agy-codex/workbench/)",
-            "本次派发进度消息及最终回复的末尾独立一行",
+            "仅在最终答复末尾独立一行附一次",
+            "MCP 不会自动唤醒主 Agent",
+            "收尾前必须调用 `wait_codex_task`",
+            "勿回塞已完成的 `run_id`",
+            "after_control_seq",
             "show_codex_progress(run_ids=[...], conversation_id=...)",
             "timeout=120",
             "Windows 沙箱任务禁止要求 Codex 启动无头",
@@ -293,8 +300,17 @@ class TestRoutingHook(unittest.TestCase):
         )
         for skill_name in ("codex-dispatch", "codex-parallel-worktree", "codex-second-opinion"):
             skill_text = (PLUGIN_ROOT / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
+            self.assertNotIn("本次派发进度消息", skill_text)
+            self.assertEqual(skill_text.count("[Open Agy Codex](sidecar://agy-codex/workbench/)"), 1)
             for invariant in required_skill_invariants:
                 self.assertIn(invariant, skill_text, msg=f"{skill_name} missing {invariant}")
+
+    def test_ready_sidecar_hint_is_for_the_final_reply_only(self) -> None:
+        with mock.patch.object(codex_catalog, "check_sidecar_ready", return_value={"ready": True}):
+            message = self._session_message()
+        self.assertIn("仅在最终答复末尾", message)
+        self.assertNotIn("同轮进度", message)
+        self.assertEqual(message.count("[Open Agy Codex](sidecar://agy-codex/workbench/)"), 1)
 
     def test_unselected_provider_auth_fails_open(self) -> None:
         (self.codex_home / "auth.json").unlink()

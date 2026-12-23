@@ -87,14 +87,15 @@ def _plugin_root() -> Path:
 
 _BROKER_ERRORS = (AppServerError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException)
 
-_SIDECAR_PRIVATE_TOOLS = frozenset({"steer_run", "start_private_oauth_login", "get_private_oauth_status",
+_SIDECAR_PRIVATE_TOOLS = frozenset({"force_stop_broker", "steer_run", "start_private_oauth_login", "get_private_oauth_status",
                                     "cancel_private_oauth_login", "logout_private_oauth",
                                     "sync_provider_models", "apply_catalog_sync"})
 
 _CONTROL_KINDS = {"steer", "interrupt", "question_pending", "question_answer", "question_expired", "question_disconnected"}
 
 _CONTROL_REASONS = {"delivery_unknown", "question_expired", "question_disconnected", "timeout", "transport_lost",
-                    "rpc_error", "app_server_error", "turn_already_completed"}
+                    "rpc_error", "app_server_error", "turn_already_completed",
+                    "user_cancelled", "agent_stopped", "remote_interrupted", "broker_offline"}
 
 _SECRET_HINT = re.compile(
     r"(?is)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
@@ -128,7 +129,7 @@ def _collect_runtime_secret_values(codex_home: Path | None = None) -> tuple[str,
             env_keys.add(key)
     if codex_home is not None:
         try:
-            cfg = codex_catalog.load_toml_file(codex_home / "config.toml")
+            cfg, _ = codex_catalog.load_toml_file(codex_home / "config.toml")
             providers = cfg.get("model_providers") if isinstance(cfg, dict) else None
             if isinstance(providers, dict):
                 for p_cfg in providers.values():
@@ -162,7 +163,7 @@ def _control_text(value: Any, limit: int = 512) -> str:
 
 def _control_event(value: Any) -> dict[str, Any] | None:
     if (not isinstance(value, dict) or type(value.get("seq")) is not int or value["seq"] < 0
-            or value.get("kind") not in tuple(_CONTROL_KINDS) or value.get("actor") not in ("broker", "agent", "user")
+            or value.get("kind") not in tuple(_CONTROL_KINDS) or value.get("actor") not in ("broker", "agent", "user", "system", "timeout")
             or value.get("disposition") not in ("accepted", "rejected", "unknown")):
         return None
     kind, reason = value["kind"], value.get("reason_code")
@@ -494,6 +495,8 @@ class RunState:
     launch_failed: bool = False
     launch_rolled_back: bool = False
     reason_code: str | None = None
+    cancel_actor: str | None = None
+    cancel_reason: str | None = None
     requested: dict[str, Any] = field(default_factory=dict)
     effective: dict[str, Any] = field(default_factory=dict)
     observed: dict[str, Any] = field(default_factory=lambda: {"model": None, "effort": None})
@@ -553,6 +556,8 @@ class RunState:
     seq: int = 0
     last_agent_message: str = ""
     _last_state_write: float = field(default=0.0, repr=False)
+    _snapshot_seq: int = field(default=0, repr=False)
+    _written_seq: int = field(default=0, repr=False)
     process: subprocess.Popen[str] | None = field(default=None, repr=False)
     done_event: threading.Event = field(default_factory=threading.Event, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -744,6 +749,8 @@ class RunState:
             "launch_failed": self.launch_failed,
             "launch_rolled_back": self.launch_rolled_back,
             **({"reason_code": self.reason_code} if self.reason_code else {}),
+            **({"cancel_actor": self.cancel_actor} if self.cancel_actor else {}),
+            **({"cancel_reason": self.cancel_reason} if self.cancel_reason else {}),
             "origin": self.origin,
             "turn_origin": self.turn_origin or self.origin,
             "raw": self.raw,

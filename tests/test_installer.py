@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,7 @@ class TestInstaller(unittest.TestCase):
         self.env = {
             **os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home),
             "CODEX_HOME": str(self.codex_home), "AGY_CODEX_DATA_DIR": str(self.data_dir),
+            "ANTIGRAVITY_PLUGINS_DIR": str(self.plugins_dir),
             "PLUGIN_DATA": str(self.data_dir), "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
         }
 
@@ -415,8 +417,13 @@ class TestInstaller(unittest.TestCase):
         (cache / "codex_run.cpython-311.pyc").touch()
         self._assert_ok(self._uninstall())
         self.assertEqual(list((self.installed / "server").iterdir()), [unknown])
-        self.assertEqual(list(self.installed.iterdir()), [unknown.parent])
+        receipt = self.installed / installer.INSTALL_RECEIPT_FILENAME
+        self.assertEqual(set(self.installed.iterdir()), {unknown.parent, receipt})
+        self.assertEqual(self._receipt()["commitSha"], commit)
         self.assertFalse(self.data_dir.exists())
+        unknown.unlink()
+        self._assert_ok(self._uninstall())
+        self.assertFalse(self.installed.exists())
 
     def test_uninstall_rejects_traversal_in_receipt_before_deleting_any_file(self) -> None:
         self._assert_ok(self._install())
@@ -604,9 +611,241 @@ class TestInstaller(unittest.TestCase):
         self.assertTrue(unrelated.is_file())
         self.assertEqual(self._receipt(), install_receipt)
 
+    def test_uninstall_removes_runtime_artifacts_and_allows_reinstall(self) -> None:
+        self._assert_ok(self._install())
+        for name in (
+            "runtime-broker.token", "runtime-broker.json", "runtime-broker.epoch", "runtime-broker.lock",
+            "active-scope.json", "scope-title-cache.json", ".scope.lock", "model-probes.json", ".model-probes.lock",
+            ".run-lifecycle.lock", ".catalog-sync-0123456789ab.lock", ".catalog-sync-fedcba987654.lock",
+            "cli-install-state.json", ".cli-install.lock", ".stop-guard.lock", "stop-guard.json",
+        ):
+            (self.data_dir / name).touch()
+        endpoint = self.data_dir / "runtime-broker.sock"
+        if os.name == "nt":
+            endpoint.touch()
+        else:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.bind(str(endpoint))
+            self.assertTrue(endpoint.is_socket())
+        control = self.data_dir / "broker-control"
+        control.mkdir()
+        (control / "group.json").write_bytes(b"{}\n")
+        for home_id in ("default", "oauth-private", "relay-1"):
+            private, _ = codex_catalog.ensure_private_codex_home_with_receipt(
+                self.data_dir, self.codex_home, home_id=home_id,
+            )
+            (private / "auth.json").write_bytes(b"{}\n")
+            (private / "sessions").mkdir()
+            (private / "sessions" / "rollout-test.jsonl").write_bytes(b"{}\n")
+        personal = self.codex_home / "auth.json"
+        personal.write_bytes(b"synthetic personal data")
+        self._assert_ok(self._uninstall())
+        self.assertFalse(self.installed.exists())
+        self.assertFalse(self.data_dir.exists())
+        self.assertEqual(personal.read_bytes(), b"synthetic personal data")
+        self._assert_ok(self._install())
+        self.assertTrue(codex_catalog.is_valid_data_receipt(self.data_dir))
+        self.assertEqual(self._receipt()["dataDir"], str(self.data_dir))
+
+    def test_uninstall_uses_receipt_before_default_with_unset_or_blank_env(self) -> None:
+        fallback = self.home / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+        codex_catalog.ensure_data_receipt(fallback)
+        sentinel = fallback / "workbench-config.json"
+        sentinel.touch()
+        for blank in (False, True):
+            with self.subTest(blank=blank):
+                plugins = self.home / ".gemini" / "config" / "plugins" if blank else self.plugins_dir
+                self._assert_ok(self._install("--plugins-dir", str(plugins)))
+                if blank:
+                    for key in ("ANTIGRAVITY_PLUGINS_DIR", "AGY_CODEX_DATA_DIR", "CODEX_HOME"):
+                        self.env[key] = " \t "
+                else:
+                    self.env.pop("AGY_CODEX_DATA_DIR")
+                self._assert_ok(self._run("uninstall.py"))
+                self.assertFalse((plugins / "agy-codex").exists())
+                self.assertFalse(self.data_dir.exists())
+                self.assertTrue(sentinel.is_file())
+        # 安装收据也缺失时才清理默认数据目录。
+        self._assert_ok(self._run("uninstall.py"))
+        self.assertFalse(fallback.exists())
+
+    def test_uninstall_trims_paths_and_respects_cli_then_env_over_receipt(self) -> None:
+        override = self.root / "environment data"
+        codex_catalog.ensure_data_receipt(override)
+        self._assert_ok(self._install())
+        self.env.update(ANTIGRAVITY_PLUGINS_DIR=f"  {self.plugins_dir} ", AGY_CODEX_DATA_DIR=f" {override} ",
+                        CODEX_HOME=f"  {override / 'personal'} ")
+        self._assert_refused(self._run("uninstall.py"), "Refusing to remove")
+        self.assertTrue(self.installed.is_dir())
+        self.env["CODEX_HOME"] = str(self.codex_home)
+        self._assert_ok(self._run("uninstall.py"))
+        self.assertFalse(self.installed.exists())
+        self.assertFalse(override.exists())
+        self.assertTrue(codex_catalog.is_valid_data_receipt(self.data_dir))
+        codex_catalog.ensure_data_receipt(override)
+        self._assert_ok(self._uninstall())
+        self.assertFalse(self.data_dir.exists())
+        self.assertTrue(codex_catalog.is_valid_data_receipt(override))
+
+    def test_uninstall_records_personal_home_before_removing_install_receipt(self) -> None:
+        self._assert_ok(self._install())
+        private = codex_catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
+        personal = private / "personal"
+        self._assert_ok(self._install("--codex-home", str(personal)))
+        config = personal / "config.toml"
+        config.write_bytes(b"# personal\n")
+        self.env.pop("AGY_CODEX_DATA_DIR")
+        self._assert_ok(self._run("uninstall.py"))
+        self.assertFalse(self.installed.exists())
+        receipt = self.data_dir / installer.DATA_RECEIPT_FILENAME
+        self.assertIs(json.loads(receipt.read_bytes())["protected_private_codex_home"], True)
+        self.env.pop("CODEX_HOME")
+        self._assert_ok(self._uninstall())
+        self.assertEqual(config.read_bytes(), b"# personal\n")
+        self.assertTrue(receipt.is_file())
+
+    def test_uninstall_data_override_still_protects_the_installed_personal_home(self) -> None:
+        self._assert_ok(self._install())
+        private = codex_catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
+        self._assert_ok(self._install("--codex-home", str(private)))
+        sentinel = private / "config.toml"
+        sentinel.write_bytes(b"# personal\n")
+        guard = self.data_dir / "stop-guard.json"
+        guard.touch()
+        override = self.root / "override"
+        codex_catalog.ensure_data_receipt(override)
+        self._assert_ok(self._uninstall("--data-dir", str(override)))
+        self.assertFalse(override.exists())
+        self.assertFalse(self.installed.exists())
+        self.assertTrue(guard.is_file())
+        self._assert_ok(self._uninstall())
+        self.assertFalse(guard.exists())
+        self.assertEqual(sentinel.read_bytes(), b"# personal\n")
+
+    def test_uninstall_skips_linked_ownership_marker_and_runtime_entries(self) -> None:
+        self._assert_ok(self._install())
+        outside, _ = codex_catalog.ensure_private_codex_home_with_receipt(
+            self.root / "outside", self.codex_home, home_id="oauth-private",
+        )
+        marker = outside / uninstaller.PRIVATE_CODEX_HOME_MARKER
+        private = self.data_dir / "private_homes" / outside.name
+        private.mkdir(parents=True)
+        sentinel = private / "notes.txt"
+        sentinel.touch()
+        links = (private / marker.name, self.data_dir / "runtime-broker.token",
+                 self.data_dir / ".catalog-sync-0123456789ab.lock")
+        for link in links:
+            self._make_symlink(link, marker)
+        self._make_symlink(self.data_dir / "broker-control", outside, directory=True)
+        self._assert_ok(self._uninstall())
+        self.assertTrue(marker.is_file())
+        self.assertTrue(sentinel.is_file())
+        self.assertTrue(all(link.is_symlink() for link in links))
+        self.assertTrue((self.data_dir / "broker-control").is_symlink())
+        self.assertTrue(codex_catalog.is_valid_data_receipt(self.data_dir))
+
+    def test_uninstall_filters_named_homes_and_preserves_unowned_entries_across_retries(self) -> None:
+        self._assert_ok(self._install())
+        managed, _ = codex_catalog.ensure_private_codex_home_with_receipt(
+            self.data_dir, self.codex_home, home_id="oauth-private",
+        )
+        personal, _ = codex_catalog.ensure_private_codex_home_with_receipt(
+            self.data_dir, self.codex_home, home_id="personal",
+        )
+        self._assert_ok(self._install("--codex-home", str(personal)))
+        marker = managed / uninstaller.PRIVATE_CODEX_HOME_MARKER
+        container = managed.parent
+        invalid = {**json.loads(marker.read_bytes()), "home_id": "invalid-json", "extra": float("nan")}
+        unowned = {"unmarked": None, "bad": b"{}", "copy": marker.read_bytes(),
+                   "invalid-json": json.dumps(invalid).encode("utf-8")}
+        for name, content in unowned.items():
+            directory = container / name
+            directory.mkdir()
+            if content is not None:
+                (directory / marker.name).write_bytes(content)
+            (directory / "notes.txt").touch()
+        (container / "notes.txt").touch()
+        (personal / "auth.json").write_bytes(b"synthetic personal data")
+        lookalikes = (".catalog-sync-user.lock", ".catalog-sync-0123456789ab.lock.bak")
+        for name in lookalikes:
+            (self.data_dir / name).touch()
+        for _ in range(2):
+            self._assert_ok(self._uninstall())
+            self.assertFalse(self.installed.exists())
+            self.assertFalse(managed.exists())
+            self.assertEqual((personal / "auth.json").read_bytes(), b"synthetic personal data")
+            self.assertTrue((container / "notes.txt").is_file())
+            for name in unowned:
+                self.assertTrue((container / name / "notes.txt").is_file())
+            self.assertTrue(all((self.data_dir / name).is_file() for name in lookalikes))
+            self.assertTrue(codex_catalog.is_valid_data_receipt(self.data_dir))
+
+    def test_reinstall_excludes_only_the_named_home_protected_by_uninstall(self) -> None:
+        self._assert_ok(self._install())
+        homes = {}
+        for home_id in ("default", "relay", "relay-personal"):
+            homes[home_id], _ = codex_catalog.ensure_private_codex_home_with_receipt(
+                self.data_dir, self.codex_home, home_id=home_id,
+            )
+        self._assert_ok(self._install("--codex-home", str(homes["relay-personal"])))
+        self._assert_ok(self._uninstall("--keep-data"))
+        self._assert_ok(self._install())
+        receipt = json.loads((self.data_dir / installer.DATA_RECEIPT_FILENAME).read_bytes())
+        self.assertEqual(receipt["protected_private_home_ids"], ["relay-personal"])
+        with self.assertRaisesRegex(ValueError, "previously identified as personal"):
+            codex_catalog.ensure_private_codex_home_with_receipt(
+                self.data_dir, self.codex_home, home_id="relay-personal",
+            )
+        visible = {row["home_id"] for row in codex_catalog.list_private_home_receipts(self.data_dir)}
+        self.assertEqual(visible, {"default", "relay"})
+        self.assertEqual(codex_catalog.ensure_private_codex_home_with_receipt(
+            self.data_dir, self.codex_home, home_id="relay",
+        ), (homes["relay"], "relay"))
+
+    def test_invalid_named_home_protection_record_does_not_authorize_reuse(self) -> None:
+        codex_catalog.ensure_private_codex_home_with_receipt(self.data_dir, self.codex_home, home_id="relay")
+        path = self.data_dir / installer.DATA_RECEIPT_FILENAME
+        receipt = json.loads(path.read_bytes())
+        for invalid in ("relay", [None], {"relay": True}):
+            with self.subTest(invalid=invalid):
+                receipt["protected_private_home_ids"] = invalid
+                path.write_text(json.dumps(receipt), encoding="utf-8", newline="\n")
+                with self.assertRaisesRegex(ValueError, "Invalid private home protection record"):
+                    codex_catalog.ensure_private_codex_home_with_receipt(
+                        self.data_dir, self.codex_home, home_id="relay",
+                    )
+                self.assertEqual(codex_catalog.list_private_home_receipts(self.data_dir), [])
+
+    def test_uninstall_skips_linked_private_container_and_named_home(self) -> None:
+        target, _ = codex_catalog.ensure_private_codex_home_with_receipt(
+            self.root / "outside", self.codex_home, home_id="relay-1",
+        )
+        sentinel = target / "notes.txt"
+        sentinel.touch()
+        for link_container in (True, False):
+            with self.subTest(link_container=link_container):
+                self.data_dir = self.root / ("linked-parent" if link_container else "linked-home")
+                self._assert_ok(self._install())
+                container = self.data_dir / "private_homes"
+                if not link_container:
+                    container.mkdir()
+                link = container if link_container else container / target.name
+                destination = target.parent if link_container else target
+                if os.name == "nt":
+                    proc = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(destination)],
+                                          capture_output=True, timeout=30)
+                    if proc.returncode:
+                        self.skipTest(f"Junction creation unavailable: {proc.stderr!r}")
+                else:
+                    self._make_symlink(link, destination, directory=True)
+                self._assert_ok(self._uninstall())
+                self.assertTrue(os.path.lexists(link))
+                self.assertTrue(sentinel.is_file())
+                self.assertTrue(codex_catalog.is_valid_data_receipt(self.data_dir))
+
     def test_uninstall_removes_sidecar_data_but_not_user_codex_home(self) -> None:
         self._assert_ok(self._install("--ui-layout", "sidecar-capsule"))
-        names = ("sidecar-ready.json", "thread-groups.json", ".thread-groups.lock")
+        names = ("sidecar-ready.json", "thread-groups.json", ".thread-groups.lock", ".stop-guard.lock", "stop-guard.json")
         for name in names:
             (self.data_dir / name).touch()
         home = codex_catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
@@ -699,8 +938,10 @@ class TestInstaller(unittest.TestCase):
         uncommitted.unlink()
         worktree.rmdir()
         self._assert_ok(self._uninstall())
-        self.assertFalse(marker.exists())
-        self.assertEqual(list(self.data_dir.iterdir()), [unrelated])
+        self.assertEqual(set(self.data_dir.iterdir()), {unrelated, marker})
+        self.assertTrue(codex_catalog.is_valid_data_receipt(self.data_dir))
+        self._assert_ok(self._install())
+        self.assertTrue(unrelated.is_file())
 
     def test_uninstall_removes_empty_worktrees_directory(self) -> None:
         self._assert_ok(self._install())

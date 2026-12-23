@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
+import secrets
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -18,6 +21,7 @@ SERVER_DIR = ROOT / "plugin" / "agy-codex" / "server"
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+import broker_ipc  # noqa: E402
 import broker_storage  # noqa: E402
 import codex_broker_telemetry  # noqa: E402
 import mcp_server  # noqa: E402
@@ -72,6 +76,267 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
         mgr = mcp_server.RunManager(self.data, self.codex_home, enable_broker=False)
         self.addCleanup(mgr.shutdown)
         return mgr
+
+    def _seed_broker_run(self, rid: str) -> tuple[Path, Path, str]:
+        state = self.data / "runs" / rid / "state.json"
+        journal = self.data / "broker-control" / f"{rid}.json"
+        _write_json(state, {"run_id": rid, "thread_group_id": rid, "backend": "broker", "status": "running",
+                            "started_at": time.time() - 120, "cwd": str(self.root), "turn_index": 1})
+        _write_json(journal, {"group_id": rid, "head_run_id": rid, "control_seq": 0, "events": [], "receipts": {},
+                              "runs": {rid: {"run_id": rid, "group_id": rid, "status": "running", "turn_id": "turn-1"}}})
+        token = secrets.token_urlsafe(24)
+        _write_json(self.data / "thread-groups.json", {rid: {
+            "thread_group_id": rid, "head_run_id": rid, "turns": [rid], "status": "running", "origin": "agent",
+            "trusted_owner_session_id": os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
+            "reply_token_hash": hashlib.sha256(token.encode()).hexdigest(),
+        }})
+        return state, journal, token
+
+    def test_ipc_timeout_rechecks_once_without_replaying_stop_or_mutating_run(self) -> None:
+        mgr = self._new_manager()
+        server = mcp_server.McpServer(mgr)
+        rid = "ambiguous-stop"
+        with runtime_broker.RuntimeBrokerServer(self.data) as host:
+            state, journal, token = self._seed_broker_run(rid)
+            files = (state, journal, self.data / "thread-groups.json")
+            before = [path.read_bytes() for path in files]
+            calls = []
+            send = broker_ipc.RuntimeBrokerClient._call
+
+            def traced(client, method, params, timeout):
+                calls.append((method, timeout))
+                return send(client, method, params, timeout)
+
+            with (mock.patch.object(broker_ipc.RuntimeBrokerClient, "_call", traced),
+                  mock.patch.object(host.broker, "interrupt_turn", side_effect=TimeoutError) as interrupt,
+                  mock.patch.object(host.broker, "get_run", side_effect=TimeoutError) as read):
+                response = server.handle_request({"id": 1, "method": "tools/call", "params": {
+                    "name": "stop_codex_task", "arguments": {"run_id": rid, "reply_token": token, "reason": "暂停核对"},
+                }})["result"]
+            interrupt.assert_called_once_with(run_id=rid, actor="agent", reason="暂停核对")
+            read.assert_called_once_with(run_id=rid)
+            self.assertEqual([m for m, _ in calls if m != "ping"], ["interrupt_turn", "get_run"])
+            self.assertLessEqual(calls[-1][1], 1.0)
+            result = response["structuredContent"]
+            self.assertEqual((result["ok"], result["status"], result["reason_code"]), (False, "running", "delivery_unknown"))
+            self.assertTrue(result["cancel_unconfirmed"] and result["can_force_stop_broker"])
+            self.assertIn("停止未确认", response["content"][0]["text"])
+            self.assertFalse(state.with_name("cancel.flag").exists())
+            self.assertEqual([path.read_bytes() for path in files], before)
+
+    def test_broker_stop_accepts_explicit_status_and_distinguishes_recheck_outcomes(self) -> None:
+        mgr = self._new_manager()
+        rid = "stop-recheck"
+        state, journal, _ = self._seed_broker_run(rid)
+        broker = mgr.broker = mock.Mock()
+        for reply, recheck, status, unconfirmed in (
+            ({"status": "cancelled", "reason_code": "transport_lost"}, None, "cancelled", False),
+            ({"status": "interrupting", "reason_code": "timeout", "cancel_actor": "timeout"}, None, "interrupting", False),
+            ({"status": "interrupting", "reason_code": "timeout", "cancel_actor": "agent"}, None, "interrupting", True),
+            ({"reason_code": "transport_lost"}, {"status": "running"}, "running", True),
+            ({"reason_code": "transport_lost"}, {"status": "done"}, "done", False),
+            ({"reason_code": "transport_lost"}, {"status": "cancelled"}, "cancelled", False),
+        ):
+            with self.subTest(reply=reply, recheck=recheck):
+                broker.reset_mock()
+                broker.interrupt_turn.return_value = reply
+                broker.get_run.return_value = recheck
+                result = mgr.cancel_run(rid)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(bool(result.get("cancel_unconfirmed")), unconfirmed)
+                broker.interrupt_turn.assert_called_once_with(rid, actor="user", reason=None)
+                self.assertEqual(broker.get_run.call_count, int(recheck is not None))
+                self.assertFalse(state.with_name("cancel.flag").exists())
+                self.assertEqual(json.loads(journal.read_text(encoding="utf-8"))["events"], [])
+        broker.interrupt_turn.return_value = {"reason_code": "run_not_found"}
+        result = mgr.cancel_run(rid, actor="system")
+        self.assertEqual((result["status"], result["reason_code"]), ("cancelled", "remote_interrupted"))
+        self.assertTrue(state.with_name("cancel.flag").is_file())
+
+    def test_live_ipc_preserves_agent_and_user_attribution_without_offline_flag(self) -> None:
+        mgr = self._new_manager()
+        server = mcp_server.McpServer(mgr)
+        with runtime_broker.RuntimeBrokerServer(self.data) as host:
+            for actor, tool, expected_status, expected_code in (
+                ("agent", "stop_codex_task", "interrupting", "agent_stopped"),
+                ("user", "cancel_run", "cancelled", "transport_lost"),
+            ):
+                with self.subTest(actor=actor):
+                    rid = f"ipc-stop-{actor}"
+                    state, journal, token = self._seed_broker_run(rid)
+                    group = host.broker._group(rid)
+                    record, = group.runs()
+                    run = runtime_broker._Run(record, run_dir=state.parent)
+                    if actor == "agent":
+                        run.transport, run.client = "attached", _StubAppClient()
+                    host.broker._runs[rid] = run
+                    args = {"run_id": rid, "reason": "结束检查"}
+                    if actor == "agent":
+                        args.update(reply_token=token, reason=f"结束检查 {token}")
+                    result = server._call_tool(tool, args)["structuredContent"]
+                    self.assertEqual((result["status"], result["cancel_actor"], result["reason_code"]),
+                                     (expected_status, actor, expected_code))
+                    self.assertFalse(state.with_name("cancel.flag").exists())
+                    ledger = json.loads(journal.read_text(encoding="utf-8"))
+                    event, = ledger["events"]
+                    self.assertEqual((event["actor"], event["reason_code"]), (actor, expected_code))
+                    self.assertIn("结束检查", ledger["runs"][rid]["cancel_reason"])
+                    self.assertFalse(any(token in path.read_text(encoding="utf-8") for path in (state, journal)))
+
+    def test_offline_cancellation_commits_actor_reason_and_message_to_all_surfaces(self) -> None:
+        mgr = self._new_manager()
+        for actor, code, message in (("agent", "agent_stopped", "Stopped by parent agent."),
+                                     ("user", "user_cancelled", "Cancelled by user."),
+                                     ("timeout", "timeout", "Timed out."),
+                                     ("system", "remote_interrupted", "Interrupted remotely.")):
+            with self.subTest(actor=actor):
+                rid = f"offline-{actor}"
+                state, journal, _ = self._seed_broker_run(rid)
+                result = mgr.cancel_run(rid, actor=actor, reason="结束检查")
+                disk = json.loads(state.read_text(encoding="utf-8"))
+                ledger = json.loads(journal.read_text(encoding="utf-8"))
+                flag = json.loads(state.with_name("cancel.flag").read_text(encoding="utf-8"))
+                for item in (disk, ledger["runs"][rid], result):
+                    self.assertEqual((item["cancel_actor"], item["reason_code"], item["cancel_reason"]), (actor, code, "结束检查"))
+                self.assertEqual((flag["actor"], flag["reason_code"], flag["cancel_reason"]), (actor, code, "结束检查"))
+                self.assertEqual((ledger["events"][0]["actor"], ledger["events"][0]["reason_code"]), (actor, code))
+                self.assertEqual(result["error"], f"{message} 结束检查")
+                self.assertEqual(disk["error"], flag["reason"])
+
+    def test_owned_exec_cancel_preserves_first_flag_and_never_writes_or_stops_under_state_lock(self) -> None:
+        mgr = self._new_manager()
+        rid = "owned-stop"
+        state = mcp_server.RunState(run_id=rid, cwd=str(self.root), mode="read-only", config_mode="isolated",
+                                    model=None, provider=None, effort=None, preset=None, prompt="check")
+        mgr._persist_state(state, force=True)
+        state.process = mock.Mock(poll=mock.Mock(return_value=None))
+        mgr._runs[rid] = state
+        self.addCleanup(mgr._runs.pop, rid, None)
+        mgr._write_cancel_flag(rid, "Stopped by parent agent. First.", state.started_at + 1,
+                               actor="agent", reason_code="agent_stopped", cancel_reason="First.")
+        file_depth = 0
+        real_lock = mcp_server.codex_run.run_state_lock
+        write = mcp_server.codex_catalog.atomic_write_text
+
+        @contextmanager
+        def checked_lock(*args, **kwargs):
+            nonlocal file_depth
+            self.assertFalse(state.lock._is_owned())
+            with real_lock(*args, **kwargs):
+                file_depth += 1
+                try:
+                    yield
+                finally:
+                    file_depth -= 1
+
+        def checked_write(*args, **kwargs):
+            self.assertFalse(state.lock._is_owned())
+            return write(*args, **kwargs)
+
+        def checked_stop(proc):
+            self.assertIs(proc, state.process)
+            self.assertFalse(state.lock._is_owned())
+            self.assertEqual(file_depth, 0)
+
+        with (mock.patch.object(mcp_server.codex_run, "run_state_lock", checked_lock),
+              mock.patch.object(mcp_server.codex_catalog, "atomic_write_text", checked_write),
+              mock.patch.object(mcp_server.codex_run, "terminate_process_tree", side_effect=checked_stop) as stop):
+            result = mgr.cancel_run(rid, actor="user")
+            stop.assert_called_once_with(state.process)
+        self.assertEqual((result["cancel_actor"], result["reason_code"], result["cancel_reason"]),
+                         ("agent", "agent_stopped", "First."))
+        self.assertEqual(result["finished_at"], state.started_at + 1)
+        self.assertTrue(state.done_event.is_set())
+
+    def test_force_stop_requires_authenticated_sidecar_fresh_confirmation_and_verified_owner(self) -> None:
+        token = secrets.token_urlsafe(24)
+        server = sidecar_server.SidecarHTTPServer(0, token, self.data)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        tool = "force_stop_broker"
+        self.assertNotIn(tool, {item["name"] for item in mcp_server.TOOLS_DEF})
+        self.assertIn("error", server.mcp_server.handle_request({"id": 1, "method": "tools/call", "params": {"name": tool}}))
+
+        def post(args, *, auth=True):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            try:
+                headers = {"Content-Type": "application/json"}
+                if auth:
+                    headers["x-sidecar-token"] = token
+                conn.request("POST", "/api/tool", json.dumps({"name": tool, "arguments": args}), headers)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200 if auth else 401)
+                return json.loads(resp.read())["structuredContent"] if auth else None
+            finally:
+                conn.close()
+
+        path = self.data / broker_storage.BROKER_INFO_FILE
+        target = broker_storage.BrokerStopTarget(self.data, 999991, 123456, 17)
+        metadata = {"pid": target.pid, "process_create_time": target.created, "owner_epoch": target.epoch,
+                    "broker_script": str(SERVER_DIR / "runtime_broker.py"), "ipc_transport": broker_storage._IPC_TRANSPORT,
+                    "ipc_endpoint": broker_storage._broker_endpoint(self.data, target.epoch)}
+        (self.data / broker_storage.EPOCH_FILE).write_text(str(target.epoch), encoding="utf-8", newline="\n")
+        confirm = {"confirm": True, "expected_owner_epoch": target.epoch}
+        with (mock.patch.object(broker_storage.codex_process, "has_process_identity", return_value=True) as verify,
+              mock.patch.object(broker_ipc, "stop_broker_process", side_effect=[False, True]) as stop):
+            post(confirm, auth=False)
+            verify.assert_not_called()
+            for invalid in ({"pid": os.getpid()}, {"broker_script": "other.py"}, {"owner_epoch": 18},
+                            {"ipc_endpoint": "foreign"}, {"process_create_time": None}):
+                _write_json(path, {**metadata, **invalid})
+                self.assertEqual(post({})["reason_code"], "broker_identity_unverified")
+            _write_json(path, metadata)
+            verify.return_value = False
+            self.assertEqual(post({})["reason_code"], "broker_identity_unverified")
+            verify.return_value = True
+            self.assertIn("error", post({**confirm, "pid": target.pid}))
+            self.assertIn("error", post({**confirm, "confirm": 1}))
+            self.assertEqual(post(confirm)["reason_code"], "broker_confirmation_stale")
+            self.assertEqual(post({})["expected_owner_epoch"], target.epoch)
+            _write_json(path, {**metadata, "process_create_time": target.created + 1})
+            self.assertEqual(post(confirm)["reason_code"], "broker_confirmation_stale")
+            stop.assert_not_called()
+            _write_json(path, metadata)
+            self.assertEqual(post({})["reason_code"], "confirmation_required")
+            self.assertEqual(post(confirm)["reason_code"], "broker_stop_unconfirmed")
+            self.assertEqual(post(confirm)["reason_code"], "broker_confirmation_stale")
+            self.assertFalse(post({})["broker_stopped"])
+            result = post(confirm)
+            self.assertTrue(result["ok"] and result["broker_stopped"])
+            self.assertFalse(result["descendants_confirmed_stopped"])
+            self.assertEqual(stop.call_args_list, [mock.call(target), mock.call(target)])
+
+    def test_windows_force_stop_binds_pipe_owner_and_waits_for_same_process_handle(self) -> None:
+        import ctypes as c
+        from ctypes import wintypes as w
+
+        target = broker_storage.BrokerStopTarget(self.data, 999991, 123456, 17)
+        kernel = mock.Mock()
+        kernel.CreateFileW.return_value = 111
+        kernel.OpenProcess.return_value = 222
+        kernel.WaitForSingleObject.side_effect = [258, 0]
+
+        def pipe_owner(pipe, pid):
+            self.assertEqual(pipe, 111)
+            c.cast(pid, c.POINTER(w.DWORD))[0] = target.pid
+            return True
+
+        with (mock.patch.object(broker_ipc, "_win_ipc_api", return_value=(c, w, None, kernel, None)),
+              mock.patch.object(broker_ipc.codex_process, "_windows_process_create_time", return_value=target.created) as created,
+              mock.patch.object(broker_ipc, "broker_stop_target", return_value=target)):
+            self.assertFalse(broker_ipc._stop_windows_broker(target))  # 未匹配管道所有者。
+            kernel.OpenProcess.assert_not_called()
+            kernel.GetNamedPipeServerProcessId.side_effect = pipe_owner
+            created.return_value = target.created + 1
+            self.assertFalse(broker_ipc._stop_windows_broker(target))
+            kernel.TerminateProcess.assert_not_called()
+            created.return_value = target.created
+            self.assertFalse(broker_ipc._stop_windows_broker(target))  # 等待超时不可报告成功。
+            self.assertTrue(broker_ipc._stop_windows_broker(target))
+            self.assertEqual(kernel.TerminateProcess.call_args_list, [mock.call(222, 1)] * 2)
+            self.assertEqual(kernel.WaitForSingleObject.call_args_list, [mock.call(222, 3000)] * 2)
 
     def test_dead_broker_metadata_is_cleaned_without_touching_epoch_or_live_broker(self) -> None:
         meta_path = self.data / "runtime-broker.json"

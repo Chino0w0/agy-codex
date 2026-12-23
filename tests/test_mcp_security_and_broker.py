@@ -191,7 +191,7 @@ class TestMcpSecurityAndBroker(McpServerTestBase):
         waited = self._call_tool_raw(
             161,
             "wait_codex_task",
-            {"run_id": started["run_id"], "timeout": 10},
+            {"run_id": started["run_id"], "timeout": 10, "reply_token": started["reply_token"]},
         )["result"]["structuredContent"]
 
         self.assertEqual(waited["status"], "error")

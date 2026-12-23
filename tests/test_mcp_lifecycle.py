@@ -12,6 +12,63 @@ import tempfile
 
 
 class TestMcpLifecycleRegressions(unittest.TestCase):
+    def test_run_state_lock_is_safe_for_concurrent_threads(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        state_path = Path(temp.name) / "state.json"
+        barrier = threading.Barrier(12)
+        overlap = peak = 0
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            nonlocal overlap, peak
+            try:
+                barrier.wait(timeout=5)
+                with codex_run.run_state_lock(state_path):
+                    overlap += 1
+                    peak = max(peak, overlap)
+                    time.sleep(0.005)
+                    overlap -= 1
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(peak, 1)
+        self.assertNotIn(os.path.normcase(str(state_path.with_name(".state.lock"))), codex_run._RUN_STATE_LOCKS)
+
+    def test_lock_deadline_reclaims_local_and_cross_process_waiters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "state.json"
+            key = os.path.normcase(str(path.with_name(".state.lock")))
+            with self.assertRaisesRegex(RuntimeError, "body error"):
+                with codex_run.run_state_lock(path):
+                    with self.assertRaises(TimeoutError):
+                        with codex_run.run_state_lock(path, timeout=0.05):
+                            self.fail("same-thread reentry")
+                    child = """
+import sys
+from pathlib import Path
+import codex_run
+try:
+    with codex_run.run_state_lock(Path(sys.argv[1]), timeout=0.1):
+        raise AssertionError('unexpected cross-process entry')
+except TimeoutError:
+    assert not codex_run._RUN_STATE_LOCKS
+"""
+                    subprocess.run([sys.executable, "-B", "-c", child, str(path)], check=True,
+                                   cwd=Path(codex_run.__file__).parent, timeout=8)
+                    raise RuntimeError("body error")
+            self.assertNotIn(key, codex_run._RUN_STATE_LOCKS)
+            with codex_run.run_state_lock(path, timeout=0.3):
+                pass
+            self.assertNotIn(key, codex_run._RUN_STATE_LOCKS)
+
     def test_read_only_broker_cache_is_verified_before_first_start_and_reset_on_failure(self) -> None:
         manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
         manager.broker = manager.storage_error = None
@@ -245,35 +302,11 @@ class TestMcpLifecycleRegressions(unittest.TestCase):
         self.assertEqual(manager.active_count(), 1)
         self.assertNotIn("capacity-test-2", manager._runs)
 
-    def test_p0_pre_start_rejection_marks_launch_failed_and_preserves_diagnostic(self) -> None:
-        state = mcp_server.RunState(
-            run_id="broker-rejected", cwd=".", mode="read-only", config_mode="isolated",
-            model=None, provider=None, effort=None, preset=None, prompt="test", backend="broker",
-        )
-        manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
-        manager._persist_state = mock.Mock()
-        manager._notify_done = mock.Mock()
-        manager._broker_call = mock.Mock(return_value={
-            "status": "error", "reason_code": "pool_exhausted", "error": "pool is full",
-            "diagnostic_output": "pool diagnostic", "thread_id": None, "turn_id": None,
-        })
-        self.assertIn("pool_exhausted", run_execution._PRE_START_REJECTION_CODES)
-        reason = manager._broker_call("get_run", state.run_id).get("reason_code")
-        state.reason_code = reason
-        state.launch_confirmed = False
-        state.launch_failed = True
-        state.error = f"{reason}: pool is full"
-        state.diagnostic_output = "pool diagnostic"
-        self.assertTrue(state.launch_failed)
-        self.assertFalse(state.launch_confirmed)
-        self.assertEqual(state.reason_code, "pool_exhausted")
-        self.assertEqual(state.diagnostic_output, "pool diagnostic")
-
     def test_p1_status_projection_keeps_safe_metadata_for_same_owner(self) -> None:
         manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
         manager.owner_instance_id = "owner"
         manager._read_groups = mock.Mock(return_value={"g": {
-            "trusted_owner_session_id": "scope", "origin": "agent", "head_run_id": "r1",
+            "trusted_owner_session_id": None, "origin": "agent", "head_run_id": "r1", "turns": ["r1"],
         }})
         summary = {
             "run_id": "r1", "thread_group_id": "g", "owner_instance_id": "owner",
@@ -282,10 +315,8 @@ class TestMcpLifecycleRegressions(unittest.TestCase):
             "prompt": "secret prompt", "control_events": [{"text": "secret"}],
             "latest_event": {"kind": "command", "text": "safe"}, "status": "done",
         }
-        with (
-            mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "scope"}),
-            mock.patch.object(manager, "_reply_authorized", return_value=False),
-        ):
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": ""}):
+            self.assertFalse(manager._reply_authorized(manager._read_groups()["g"]))
             result = manager.redact_model_recovery([summary], reply_token=None)[0]
         for key in ("title", "model", "effort", "usage", "elapsed_sec", "command_count"):
             self.assertIn(key, result)
@@ -340,6 +371,136 @@ class TestMcpLifecycleRegressions(unittest.TestCase):
 
 
 class TestMcpLifecycle(McpServerTestBase):
+    def test_p0_pre_start_rejection_marks_launch_failed_and_preserves_diagnostic(self):
+        from concurrent.futures import ThreadPoolExecutor
+        broker = self.manager.broker = mock.Mock(active_run_count=mock.Mock(return_value=0))
+        broker.start_managed_turn.return_value = {
+            "status": "error", "reason_code": "pool_exhausted", "error": "pool is full",
+            "diagnostic_output": "pool diagnostic", "thread_id": None, "turn_id": None,
+        }
+        params = {"cwd": str(self.workdir), "mode": "read-only", "prompt": "inspect"}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(self.manager.start_run, params) for _ in range(3)]
+            for future in futures:
+                with self.assertRaisesRegex(RuntimeError, "pool_exhausted"):
+                    future.result(timeout=8)
+        self.assertEqual(broker.start_managed_turn.call_count, 3)
+        self.assertFalse(self.manager._read_groups())
+        self.assertEqual(self.manager.active_count(), 0)
+        for state in self.manager._runs.values():
+            state.worker.join(timeout=2)
+            self.assertFalse(state.worker.is_alive())
+            self.assertTrue(state.launch_failed and state.launch_rolled_back and state.done_event.is_set())
+            self.assertFalse(state.launch_confirmed)
+            self.assertEqual(state.reason_code, "pool_exhausted")
+            self.assertEqual(state.diagnostic_output, "pool diagnostic")
+            self.assertTrue(self.manager._load_persisted_state(state.run_id)["launch_rolled_back"])
+
+    def test_cancel_flag_persist_notifies_after_unlock(self):
+        state = self._test_state()
+        self.manager._persist_state(state, force=True)
+        state.process = mock.Mock(poll=mock.Mock(return_value=None))
+        self.manager._write_cancel_flag(state.run_id, "stop", time.time())
+        def terminate(proc):
+            self.assertFalse(state.lock._is_owned())
+            with codex_run.run_state_lock(self.manager._groups_path, lock_name=".run-lifecycle.lock", timeout=0.1):
+                pass
+        with mock.patch.object(codex_run, "terminate_process_tree", side_effect=terminate) as stop:
+            self.manager._persist_state(state, force=True)
+        stop.assert_called_once_with(state.process)
+        self.assertTrue(state.done_event.is_set())
+        self.assertEqual(state.status, "cancelled")
+
+    def test_pending_launch_releases_groups_and_times_out(self):
+        from concurrent.futures import ThreadPoolExecutor
+        entered, release = threading.Event(), threading.Event()
+        broker = self.manager.broker = mock.Mock(active_run_count=mock.Mock(return_value=0))
+        broker.get_run.return_value = {"reason_code": "run_not_found"}
+        def launch(*args, **kwargs):
+            entered.set()
+            release.wait(8)
+            return {"status": "error", "reason_code": "pool_exhausted"}
+        broker.start_managed_turn.side_effect = launch
+        with mock.patch.object(mcp_server, "_LAUNCH_WAIT_SECONDS", 1.5), ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                start = pool.submit(self.manager.start_run, {"cwd": str(self.workdir), "mode": "read-only", "prompt": "slow"})
+                self.assertTrue(entered.wait(6))
+                rid, = self.manager._read_groups()
+                self.assertEqual(pool.submit(self.manager.list_runs).result(timeout=1)[0]["run_id"], rid)
+                reply = pool.submit(self.manager.reply_run, rid, "next", "r1", model_visible=False).result(timeout=1)
+                self.assertEqual(reply["reason_code"], "running")
+                self.assertFalse(start.done())
+                with self.assertRaisesRegex(RuntimeError, "Timed out"):
+                    start.result(timeout=4)
+                self.assertNotIn(rid, self.manager._read_groups())
+                self.assertEqual(self.manager._load_persisted_state(rid)["reason_code"], "launch_timeout")
+            finally:
+                release.set()
+                for state in tuple(self.manager._runs.values()):
+                    state.worker.join(timeout=2)
+
+    def test_offline_group_operations_never_reenter_file_lock(self):
+        self.manager.enable_broker = False
+        original = codex_run.run_state_lock
+        def guarded(path, **kwargs):
+            return original(path, **{**kwargs, "timeout": 0.15})
+        with mock.patch.object(codex_run, "run_state_lock", side_effect=guarded), self.assertNoLogs("mcp_server", level="WARNING"):
+            for op in ("reopen", "pin", "close", "destroy"):
+                rid = f"offline-{op}"
+                turns = [rid, rid + "-last"]
+                for turn in turns:
+                    self._write_lifecycle_state(turn, status="running", backend="broker", started_at=time.time()-600,
+                                                thread_group_id=rid, mode="read-only", cwd=str(self.workdir))
+                with self.manager._locked_groups() as groups:
+                    groups[rid] = {"head_run_id": turns[-1], "turns": turns, "closed": op == "reopen", "status": "running"}
+                    self.manager._write_groups(groups)
+                if op == "reopen":
+                    self.manager.reopen_run(rid)
+                elif op == "pin":
+                    self.manager.pin_run(rid)
+                elif op == "close":
+                    self.manager.close_runs([rid], closed_by="user")
+                else:
+                    self.manager.destroy_run(rid)
+                    self.assertNotIn(rid, self.manager._read_groups())
+                    continue
+                self.assertEqual(self.manager._read_groups()[rid]["status"], "error")
+
+    def test_oauth_reconcile_never_writes_relay_and_reuses_pool_policy(self):
+        home_id = run_execution.codex_oauth.OAUTH_PRIVATE_HOME_ID
+        home, _ = mcp_server.codex_catalog.ensure_private_codex_home_with_receipt(
+            self.data_dir, self.codex_home, home_id=home_id)
+        (home / "auth.json").write_text("{}", encoding="utf-8", newline=chr(10))
+        spec = {"home_id": home_id, "backend": "broker", "mode": "read-only", "cwd": str(self.workdir),
+                "thread_group_id": "thread-1", "effective": {"provider": "openai"}}
+        relay = {"base_url": "https://relay.invalid"}
+        layer = {"model_providers": {"openai": relay}, "provider_config": relay, **relay}
+        resolved = {"effective": spec["effective"], "base_cfg": layer, "worker_cfg": layer, **layer,
+                    "preset_instructions": "Read the project notes first."}
+        with (
+            mock.patch.object(self.manager, "_read_launch_spec", return_value=spec),
+            mock.patch.object(mcp_server.codex_catalog, "resolve_effective_run_config", return_value=resolved),
+            mock.patch.object(run_execution.codex_oauth, "get_private_oauth_status", return_value={"ready": True}),
+            mock.patch.object(codex_run, "probe_cli_capabilities", return_value={"version": "v-test"}),
+            mock.patch.object(self.manager, "_broker_call", return_value={"status": "running"}) as rpc,
+        ):
+            self.manager._reconcile_broker_run("run-next")
+        self.assertEqual(rpc.call_args.kwargs["pool_key"][-1], "thread-1")
+        generated = (home / "config.toml").read_text(encoding="utf-8")
+        self.assertNotIn("relay.invalid", generated)
+        self.assertNotIn("model_providers", generated)
+        self.assertIn("Read the project notes first.", generated)
+        self.assertIn("model_providers", layer)
+
+    def test_custom_provider_environment_is_redacted(self):
+        value = os.urandom(16).hex()
+        (self.codex_home / "config.toml").write_text(
+            '[model_providers.local]' + chr(10) + 'env_key = "OPAQUE_SETTING"', encoding="utf-8", newline=chr(10))
+        with mock.patch.dict(os.environ, {"OPAQUE_SETTING": value}):
+            values = mcp_server._collect_runtime_secret_values(self.codex_home)
+            self.assertTrue(value in values)
+            self.assertEqual(mcp_server._redact_credentials_text(value, extra_secrets=values), "[redacted]")
+
     def test_list_runs_tool_uses_one_disk_scan(self) -> None:
         with mock.patch.object(self.manager, "list_runs", wraps=self.manager.list_runs) as listed:
             payload = self._call_tool_raw(1, "list_runs", {})["result"]["structuredContent"]
@@ -857,7 +1018,7 @@ class TestMcpLifecycle(McpServerTestBase):
             {"prompt": "partial check", "cwd": str(self.workdir)},
         )["result"]["structuredContent"]
         waited = self._call_tool_raw(
-            131, "wait_codex_task", {"run_id": started["run_id"], "timeout": 10}
+            131, "wait_codex_task", {"run_id": started["run_id"], "timeout": 10, "reply_token": started["reply_token"]}
         )["result"]["structuredContent"]
         self.assertEqual(waited["status"], "partial")
         self.assertFalse(waited["ok"])

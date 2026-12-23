@@ -35,6 +35,7 @@ import codex_handoff
 import codex_recovery
 import codex_run
 import codex_telemetry
+from cancel_reason import cancel_message, cancel_reason_code, normalize_cancel_actor, sanitize_cancel_reason
 from codex_app_server_client import (
     AppServerClient,
     AppServerError,
@@ -173,6 +174,7 @@ class _Run:
     timeout_sec: int = 0
     prior_turn_ids: frozenset[str] = field(default_factory=frozenset)
     completing: bool = False
+    reconciling: bool = False
     cancel_requested: bool = False
     last_activity_at: float = field(default_factory=time.time)
     completed_commands: int = 0
@@ -321,7 +323,7 @@ class RuntimeBroker:
                         else (record.get("reason_code") or "Codex turn failed.")
                     )
                 elif status == "cancelled":
-                    err_text = raw.get("error") or "Cancelled by user."
+                    err_text = record.get("error") or cancel_message(record.get("reason_code"), record.get("cancel_reason"))
                 else:
                     err_text = None
                 raw.update(
@@ -337,7 +339,10 @@ class RuntimeBroker:
                     diagnostic_output=diag or raw.get("diagnostic_output"),
                     exit_code=exit_code,
                     error=err_text,
+                    reason_code=record.get("reason_code"),
                 )
+                if status == "cancelled":
+                    raw.update(cancel_actor=record.get("cancel_actor"), cancel_reason=record.get("cancel_reason"))
                 if status == "done":
                     raw["live_phase"] = "completed"
                 if record.get("thread_id") and not raw.get("session_id"):
@@ -363,6 +368,21 @@ class RuntimeBroker:
 
     def _save_run(self, group: GroupControlLedger, run: _Run, *, head: bool = False, **changes: Any) -> None:
         next_record = {**run.record, **changes}
+        if changes.get("status") == "cancelled":
+            actor = next_record.get("cancel_actor") or "system"
+            code = changes.get("reason_code") or cancel_reason_code(actor)
+            detail = next_record.get("cancel_reason")
+            # 启动前终止、断连收敛和远端主动中断没有本地 RPC 回执，需要在这里记审计。
+            if run.cancel_requested or not next_record.get("cancel_actor") or code == "transport_lost":
+                group.append_event(actor, "interrupt", "accepted", code, run_id=next_record["run_id"],
+                                   turn_id=next_record.get("turn_id"), prompt_preview=(detail or "")[:240])
+                run.cancel_requested = False
+            next_record.update(cancel_actor=actor, reason_code=code, error=cancel_message(code, detail))
+        elif changes.get("status") in _TERMINAL and next_record.get("cancel_actor"):
+            # 若自然完成先于中断，应保留事件审计，但不能给成功结果挂上取消归因。
+            next_record.pop("cancel_actor", None)
+            next_record.pop("cancel_reason", None)
+            run.cancel_requested = False
         group.save_run(next_record, head=head)
         run.record = next_record
         if next_record.get("status") in _TERMINAL:
@@ -387,7 +407,7 @@ class RuntimeBroker:
         )
         fields = ("run_id", "group_id", "thread_id", "turn_id", "status", "started_at", "finished_at", "reason_code")
         fields += ("result", "reverse_handoff", "handoff_failure_reason", "last_agent_message",
-                   "diagnostic_output", "batch_seq", "staged_bytes")
+                   "diagnostic_output", "batch_seq", "staged_bytes", "error", "cancel_actor", "cancel_reason")
         return {**{key: copy.deepcopy(record.get(key)) for key in fields}, "transport": run.transport,
                 "control_seq": group.control_seq, "recovery": recovery, "pending_questions": self._pending(run),
                 "last_activity_at": run.last_activity_at,
@@ -521,17 +541,17 @@ class RuntimeBroker:
                         if old_key != key and self._key_owners.get(old_key) == group_id:
                             self._key_owners.pop(old_key, None)
 
-        def cancel_before_thread() -> bool:
-            with group.lock:
-                if run.cancel_requested and run.record["status"] not in _TERMINAL:
-                    run.transport = "lost"
-                    self._save_run(group, run, status="cancelled", reason_code="cancelled", finished_at=time.time())
-                    self._release(run)
-                    run.client = None
-                    return True
-                return run.record["status"] in _TERMINAL
+        def cancel_before_turn() -> bool:
+            if run.cancel_requested and run.record["status"] not in _TERMINAL:
+                run.transport = "lost"
+                self._save_run(group, run, status="cancelled", finished_at=time.time())
+                self._release(run)
+                run.client = None
+                return True
+            return run.record["status"] in _TERMINAL
 
         sent_start = False
+        pending_interrupt = None
         pending_complete: dict[str, Any] | None = None
         if self._pool_owned:
             self.pool.max_clients = max(self.pool.max_clients, _configured_max_clients(self.data_dir))
@@ -541,8 +561,8 @@ class RuntimeBroker:
             if not getattr(client, "_broker_initialized", False):
                 client.initialize()
                 client._broker_initialized = True
-            if cancel_before_thread():
-                with group.lock:
+            with group.lock:
+                if cancel_before_turn():
                     return self._view(group, run)
             if fork_from_thread_id:
                 if thread_params.get("sandbox") != "read-only":
@@ -587,32 +607,25 @@ class RuntimeBroker:
                         prior_ids.add(hist["id"])
                 run.prior_turn_ids = frozenset(prior_ids)
                 self._save_run(group, run, thread_id=actual_thread)
-                if run.cancel_requested:
-                    run.transport = "attached"
+                if cancel_before_turn():
+                    return self._view(group, run)
             sent_start = True
             reply = client.turn_start(actual_thread, inputs, **turn_params)
             turn = reply.get("turn", {})
             actual_turn = turn.get("id")
             if not isinstance(actual_turn, str) or not actual_turn:
                 raise AppServerError("turn identity unavailable", reason_code="delivery_unknown")
-            interrupt_after_start = False
             with group.lock:
-                if run.record["status"] in _TERMINAL:
+                # 对账可能已找回轮次并发出中断，迟到的启动响应不得把它改回 running。
+                if run.record["status"] != "starting" or run.completing:
                     return self._view(group, run)
                 run.transport = "attached"
                 self._save_run(group, run, turn_id=actual_turn, status="running")
-                interrupt_after_start = run.cancel_requested
                 if turn.get("status") in _END_REMOTE:
                     run.completing = True
                     pending_complete = self._prepare_complete(group, run, turn)
-                elif not interrupt_after_start:
-                    self._arm_timeout(run)
-            if interrupt_after_start and pending_complete is None:
-                # The starting interrupt intent is honored immediately after delivery.
-                self.interrupt_turn(run_id)
-                with group.lock:
-                    if run.record["status"] in _TERMINAL:
-                        return self._view(group, run)
+                else:
+                    pending_interrupt = self._after_turn_start(run)
 
         except (AppServerError, OSError, ValueError, TypeError) as exc:
             reason = self._app_reason(exc)
@@ -639,6 +652,8 @@ class RuntimeBroker:
                 with suppress(AppServerError, OSError):
                     recovered = self._read_latest_turn(run, client=probe_client)
             with group.lock:
+                if run.record["status"] != "starting" or run.completing:
+                    return self._view(group, run)
                 if sent and reason in ("delivery_unknown", "transport_lost", "timeout"):
                     if recovered and recovered.get("status") in _END_REMOTE:
                         if isinstance(recovered.get("id"), str) and recovered["id"]:
@@ -649,7 +664,7 @@ class RuntimeBroker:
                     elif recovered and recovered.get("status") in _ACTIVE_REMOTE and isinstance(recovered.get("id"), str):
                         run.transport = "attached"
                         self._save_run(group, run, turn_id=recovered["id"], status="running")
-                        self._arm_timeout(run)
+                        pending_interrupt = self._after_turn_start(run)
                     else:
                         run.transport = "lost"
                         self._save_run(group, run, reason_code="delivery_unknown", diagnostic_output=diag)
@@ -662,10 +677,12 @@ class RuntimeBroker:
                             run.timeout_timer.start()
                 else:
                     status = "cancelled" if run.cancel_requested else "error"
-                    self._save_run(group, run, status=status, reason_code=("cancelled" if run.cancel_requested else reason),
+                    self._save_run(group, run, status=status, reason_code=(None if run.cancel_requested else reason),
                                    diagnostic_output=diag, finished_at=time.time())
                     self._release(run)
                     run.client = None
+        if pending_interrupt is not None:
+            return self.interrupt_turn(run_id, **pending_interrupt)
         if pending_complete is None:
             with group.lock:
                 return self._view(group, run)
@@ -676,6 +693,13 @@ class RuntimeBroker:
             self._finish_complete(group, run, pending_complete, reverse)
             return self._view(group, run)
 
+    def _after_turn_start(self, run: _Run) -> dict[str, Any] | None:
+        # 启动响应和对账找回的轮次走同一条路径：只在锁内取意图，锁外再发中断。
+        if run.cancel_requested:
+            return {"actor": run.record["cancel_actor"], "reason": run.record.get("cancel_reason")}
+        self._arm_timeout(run)
+        return None
+
     def _arm_timeout(self, run: _Run) -> None:
         if run.timeout_timer is not None:
             run.timeout_timer.cancel()
@@ -685,7 +709,8 @@ class RuntimeBroker:
         started = float(run.record.get("started_at") or time.time())
         remaining = max(0.05, float(run.timeout_sec) - max(0.0, time.time() - started))
         capped = min(remaining, float(int(threading.TIMEOUT_MAX)))
-        run.timeout_timer = threading.Timer(capped, self.interrupt_turn, args=(run.record["run_id"],))
+        run.timeout_timer = threading.Timer(capped, self.interrupt_turn, args=(run.record["run_id"],),
+                                            kwargs={"actor": "timeout"})
         run.timeout_timer.daemon = True
         run.timeout_timer.start()
 
@@ -695,6 +720,7 @@ class RuntimeBroker:
             return
         group = self._group(run.record["group_id"])
         pending_complete: dict[str, Any] | None = None
+        pending_interrupt = None
         with group.lock:
             if self._closing or run.completing or run.record["status"] in _TERMINAL or run.record.get("turn_id") is not None:
                 return
@@ -710,25 +736,28 @@ class RuntimeBroker:
             elif turn and turn.get("status") in _ACTIVE_REMOTE and isinstance(turn.get("id"), str):
                 run.transport = "attached"
                 self._save_run(group, run, turn_id=turn["id"], status="running", reason_code=None)
-                self._arm_timeout(run)
+                pending_interrupt = self._after_turn_start(run)
             else:
                 if run.client is not None:
                     with suppress(Exception):
                         run.client.close()
                 self._finalize_lost_run(group, run, reason_code="delivery_unknown")
-        if pending_complete is not None:
+        if pending_interrupt is not None:
+            self.interrupt_turn(run_id, **pending_interrupt)
+        elif pending_complete is not None:
             reverse = self._collect_reverse(pending_complete)
             with group.lock:
                 self._finish_complete(group, run, pending_complete, reverse)
 
     def _finalize_lost_run(self, group: GroupControlLedger, run: _Run, *, reason_code: str = "transport_lost",
-                           status: str = "error") -> None:
+                           cancel_actor: str | None = None, cancel_reason: str | None = None) -> None:
         run.in_flight_command = None
         run.last_activity_at = time.time()
         run.transport = "lost"
         self._close_questions(group, run, "question_disconnected", respond=False)
         if run.record["status"] not in _TERMINAL:
-            self._save_run(group, run, status=status, reason_code=reason_code, finished_at=time.time())
+            self._save_run(group, run, status="cancelled" if cancel_actor else "error", reason_code=reason_code,
+                           cancel_actor=cancel_actor, cancel_reason=cancel_reason, finished_at=time.time())
         self._release(run)
 
     @staticmethod
@@ -793,13 +822,16 @@ class RuntimeBroker:
         turn_err = turn.get("error")
         turn_err_msg = ""
         if isinstance(turn_err, dict):
-            turn_err_msg = str(turn_err.get("message") or turn_err.get("error") or "")
+            turn_err_msg = str(turn_err.get("message") or turn_err.get("error") or turn_err or "")
         elif isinstance(turn_err, str):
             turn_err_msg = turn_err
         diag_output = None
-        if status == "error":
+        if status == "cancelled":
+            reason = cancel_reason_code(run.record.get("cancel_actor") or "system")
+            diag_output = sanitize_cancel_reason(turn_err_msg, secrets=run.env_secrets)
+        elif status == "error":
             if turn_err_msg:
-                diag_output = redact_diagnostic_text(turn_err_msg, limit=600)
+                diag_output = redact_diagnostic_text(turn_err_msg, run.env_secrets, limit=600)
             elif reason:
                 preview = redact_diagnostic_text(last, limit=400) if last else ""
                 diag_output = f"{reason}: {preview}" if preview else reason
@@ -840,13 +872,14 @@ class RuntimeBroker:
             log_lines.append(f"[broker] diagnostic: {prepared['diagnostic_output']}")
         for line in prepared.get("stderr_lines") or ():
             log_lines.append(f"[app-server stderr] {line}")
-        _append_broker_log(run.run_dir, log_lines)
+        _append_broker_log(run.run_dir, log_lines, secrets=run.env_secrets)
         self._save_run(group, run, status=prepared["status"], reason_code=prepared["reason"],
                        finished_at=time.time(), result=prepared["final"],
                        completed_commands=max(run.completed_commands, int(run.record.get("completed_commands") or 0)),
                        diagnostic_output=prepared.get("diagnostic_output") or run.record.get("diagnostic_output"),
                        last_agent_message=prepared["last_agent_message"],
-                       handoff_failure_reason=prepared["reason"], reverse_handoff=reverse)
+                       handoff_failure_reason=prepared["reason"] if prepared["status"] != "cancelled" else None,
+                       reverse_handoff=reverse)
         self._release(run)
 
     def _complete(self, group: GroupControlLedger, run: _Run, turn: dict[str, Any]) -> None:
@@ -1303,20 +1336,23 @@ class RuntimeBroker:
             return {"run_id": run_id, "reason_code": "run_not_found"}
         group = self._group(run.record["group_id"])
         with group.lock:
-            if run.record["status"] in _TERMINAL or run.completing:
+            if run.record["status"] in _TERMINAL or run.completing or run.reconciling:
                 return self._view(group, run)
-            run.transport = "reconciling"
             if run.client is not None and not self.pool._client_alive(run.client):
                 self._release(run)
                 run.client = None
-            reader_client = run.client
+                run.transport = "lost"
+            original_client = reader_client = run.client
             thread_id = run.record.get("thread_id")
             turn_id = run.record.get("turn_id")
             cwd = run.cwd
             prior_turn_ids = run.prior_turn_ids
             record_snapshot = copy.deepcopy(run.record)
+            # 对账是一次独立的读操作，不是连接状态；锁外 RPC 不能阻塞或误拒控制请求。
+            run.reconciling = True
 
         temp_client: AppServerClient | None = None
+        reader_secrets: tuple[str, ...] = ()
         turn: dict[str, Any] | None = None
         verified_read = False
         try:
@@ -1329,6 +1365,7 @@ class RuntimeBroker:
                     if home != expected:
                         raise ValueError("not the managed private home")
                     codex_catalog._read_private_home_receipt(home, home_id)
+                reader_secrets = _env_secret_values(launch_env)
                 temp_client = self.pool.client_factory(cmd, cwd=cwd, env=launch_env)
                 temp_client.initialize()
                 reader_client = temp_client
@@ -1341,22 +1378,30 @@ class RuntimeBroker:
                     turn, verified_read = self._read_latest_turn_with_status(snapshot, client=reader_client)
         except (AppServerError, OSError, KeyError, ValueError):
             turn, verified_read = None, False
+        except BaseException:
+            with group.lock:
+                run.reconciling = False
+            raise
         finally:
             if temp_client is not None:
                 with suppress(Exception):
                     temp_client.close()
 
         pending_complete: dict[str, Any] | None = None
+        pending_interrupt = None
         with group.lock:
-            # A notification, interrupt, or another reconciliation may have won while the read RPC ran.
-            if run.record["status"] in _TERMINAL or run.completing:
+            run.reconciling = False
+            # 锁外读到的旧连接或旧轮次不能覆盖新状态，也不能撤销已发出的停止请求。
+            if (run.completing or run.record["status"] != record_snapshot["status"]
+                    or run.client is not original_client or run.record.get("turn_id") != turn_id
+                    or run.record.get("thread_id") != thread_id or self._run(run_id) is not run):
                 return self._view(group, run)
             if turn and turn.get("status") in _ACTIVE_REMOTE:
                 if run.client is not None and self.pool._client_alive(run.client):
                     run.transport = "attached"
                     if run.record.get("turn_id") is None and isinstance(turn.get("id"), str):
                         self._save_run(group, run, turn_id=turn["id"], status="running")
-                        self._arm_timeout(run)
+                        pending_interrupt = self._after_turn_start(run)
                 else:
                     if run.client is not None:
                         self._release(run)
@@ -1366,24 +1411,32 @@ class RuntimeBroker:
                 if run.record.get("turn_id") is None and isinstance(turn.get("id"), str):
                     self._save_run(group, run, turn_id=turn["id"])
                 run.transport = "attached" if run.client is not None else "lost"
+                if reader_secrets:
+                    run.env_secrets = tuple(dict.fromkeys((*run.env_secrets, *reader_secrets)))
                 run.completing = True
                 pending_complete = self._prepare_complete(group, run, turn)
             else:
                 if run.client is None and cmd is not None and verified_read:
-                    self._finalize_lost_run(group, run, reason_code="transport_lost", status="error")
+                    self._finalize_lost_run(group, run)
+                elif run.client is not None and self.pool._client_alive(run.client):
+                    # thread/read 超时或尚未返回本轮，并不能证明仍可响应的控制通道已断开。
+                    return self._view(group, run)
                 else:
                     run.transport = "lost"
                     self._close_questions(group, run, "question_disconnected")
                     if run.client is not None:
                         self._release(run)
                         run.client = None
-            if pending_complete is None:
+            if pending_complete is None and pending_interrupt is None:
                 self._notify()
                 view = self._view(group, run)
                 if run.transport == "lost" and not view["reason_code"]:
                     view["reason_code"] = "transport_lost"
                 return view
 
+        if pending_interrupt is not None:
+            return self.interrupt_turn(run_id, **pending_interrupt)
+        assert pending_complete is not None
         reverse = self._collect_reverse(pending_complete)
         with group.lock:
             if run.record["status"] in _TERMINAL:
@@ -1391,62 +1444,66 @@ class RuntimeBroker:
             self._finish_complete(group, run, pending_complete, reverse)
             return self._view(group, run)
 
-    def interrupt_turn(self, run_id: str) -> dict[str, Any]:
+    def interrupt_turn(self, run_id: str, *, actor: str = "user", reason: str | None = None) -> dict[str, Any]:
+        actor = normalize_cancel_actor(actor)
         run = self._run(run_id)
         if run is None:
             return {"run_id": run_id, "reason_code": "run_not_found"}
+        detail = sanitize_cancel_reason(reason, secrets=run.env_secrets)
         group = self._group(run.record["group_id"])
         with group.lock:
-            if run.record["status"] in _TERMINAL:
+            if run.record["status"] in _TERMINAL or run.completing:
                 return self._view(group, run)
+            if run.cancel_requested:
+                # 同一启动窗口只认首次停止请求，不让后来的请求改写发起人。
+                actor, detail = run.record["cancel_actor"], run.record.get("cancel_reason")
+            code = cancel_reason_code(actor)
             if run.record["status"] == "starting":
-                # Startup RPCs run without group.lock; leave an intent for the starter
-                # to honor after it receives a thread/turn identity.
-                run.cancel_requested = True
-                if run.client is None:
-                    run.transport = "lost"
-                self._notify()
-                return self._view(group, run)
-            if run.client is None or run.transport != "attached":
-                self._finalize_lost_run(group, run, reason_code="transport_lost", status="cancelled")
-                group.append_event("broker", "interrupt", "accepted", "transport_lost",
-                                   run_id=run.record.get("run_id"), turn_id=run.record.get("turn_id"),
-                                   prompt_preview=_sanitize_control_preview("transport_lost", secrets=run.env_secrets))
-                self._notify()
-                return self._view(group, run)
-            if run.record["status"] != "running":
+                if not run.cancel_requested:
+                    self._save_run(group, run, cancel_actor=actor, cancel_reason=detail, reason_code=code)
+                    run.cancel_requested = True
                 return self._view(group, run)
             client = run.client
             thread_id = run.record.get("thread_id")
             turn_id = run.record.get("turn_id")
-            self._save_run(group, run, status="interrupting")
+            if run.transport == "lost" or client is None or not self.pool._client_alive(client):
+                self._finalize_lost_run(group, run, cancel_actor=actor, cancel_reason=detail)
+                return self._view(group, run)
+            if run.record["status"] != "running":
+                return self._view(group, run)
+            run.cancel_requested = False
+            # 先持久化归因，turn/completed 可能先于 turn/interrupt 的响应到达。
+            self._save_run(group, run, status="interrupting", cancel_actor=actor, cancel_reason=detail, reason_code=code)
 
         try:
             client.turn_interrupt(thread_id, turn_id)
         except (AppServerError, OSError) as exc:
-            reason = self._app_reason(exc)
-            disposition = "unknown" if reason in ("transport_lost", "timeout") else "rejected"
-            with group.lock:
-                if run.record["status"] in _TERMINAL:
-                    return self._view(group, run)
-                if run.record["status"] == "interrupting" and disposition == "rejected":
-                    self._save_run(group, run, status="running")
-                run.last_activity_at = time.time()
-                group.append_event("broker", "interrupt", disposition, reason,
-                                   run_id=run.record.get("run_id"), turn_id=run.record.get("turn_id"),
-                                   prompt_preview=_sanitize_control_preview(reason or "", secrets=run.env_secrets))
-                self._notify()
-                return {**self._view(group, run), "reason_code": reason}
+            outcome = self._app_reason(exc)
+            disposition = "unknown" if outcome in ("transport_lost", "timeout", "delivery_unknown") else "rejected"
+        else:
+            disposition, outcome = "accepted", code
 
         with group.lock:
-            if run.record["status"] in _TERMINAL:
-                return self._view(group, run)
-            self._close_questions(group, run, "question_expired", respond=True)
-            run.last_activity_at = time.time()
-            group.append_event("broker", "interrupt", "accepted",
-                               run_id=run.record.get("run_id"), turn_id=run.record.get("turn_id"))
+            if self._run(run_id) is not run:
+                return {"run_id": run_id, "reason_code": "run_not_found"}
+            same_target = (run.client is client and run.record.get("turn_id") == turn_id
+                           and run.record.get("thread_id") == thread_id)
+            if not same_target:
+                # 只审计原目标的未知结果，不关闭替换连接的问题或回滚新轮次。
+                disposition, outcome = "unknown", "delivery_unknown"
+            group.append_event(actor, "interrupt", disposition, outcome,
+                               run_id=run_id, turn_id=turn_id, prompt_preview=(detail or "")[:240])
+            if same_target and run.record["status"] == "interrupting" and not run.completing:
+                if disposition == "accepted":
+                    self._close_questions(group, run, "question_expired", respond=True)
+                elif disposition == "rejected":
+                    self._save_run(group, run, status="running", reason_code=None, cancel_actor=None, cancel_reason=None)
+                run.last_activity_at = time.time()
             self._notify()
-            return self._view(group, run)
+            view = self._view(group, run)
+            if disposition != "accepted" and run.record["status"] not in _TERMINAL:
+                view["reason_code"] = outcome
+            return view
 
     def forget_group(self, group_id: str) -> dict[str, Any]:
         gid = _identifier(group_id)
