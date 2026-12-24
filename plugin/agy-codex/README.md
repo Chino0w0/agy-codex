@@ -19,7 +19,7 @@
 
 ## 修改插件时的硬性检查点
 
-发布 `v1.8.4` 时，README、CHANGELOG、文档、`plugin.json`、服务端版本与 UI 版本必须保持一致，并通过 `node plugin/agy-codex/ui-src/build.mjs --check`。
+发布 `v1.8.5` 时，README、CHANGELOG、文档、`plugin.json`、服务端版本与 UI 版本必须保持一致，并通过 `node plugin/agy-codex/ui-src/build.mjs --check`。
 
 1. **版本同步**：升级版本时必须同步 `plugin.json`、`server/codex_version.py`（MCP、Sidecar、Broker、app-server 与 OAuth 共用）、`ui-src/package.json`、`ui-src/version.ts`，并重跑 `npm run build`，同时运行 `node plugin/agy-codex/ui-src/build.mjs --check`。
 2. **禁止 `U+00B7`（Unicode 中点字符）**：前端源码、构建产物与工作台文案统一避免 Unicode 中点字符，以兼容 Windows 控制台与渲染契约。

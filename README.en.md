@@ -4,12 +4,12 @@
 
 # Agy Codex
 
-**Bidirectional Real-Time Collaboration Between Antigravity (Neon) and Local Codex CLI (v1.8.4)**
+**Bidirectional Real-Time Collaboration Between Antigravity (Neon) and Local Codex CLI (v1.8.5)**
 
 [简体中文](README.md) | [English](README.en.md) | [Changelog](CHANGELOG.md) | [Architecture Guide](docs/ARCHITECTURE.md) | [Agent Install Guide](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
-[![Release](https://img.shields.io/badge/Release-v1.8.4-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.4)
+[![Release](https://img.shields.io/badge/Release-v1.8.5-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.5)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
@@ -51,12 +51,12 @@ flowchart LR
 
 ---
 
-## v1.8.4 Release Highlights (Includes v1.8.3 Hardening)
+## v1.8.5 Release Highlights (Includes v1.8.4 Hardening)
 
-- **Active Parent Orchestration & Live Progress Pulse (v1.8.4)**: Dispatch and wait-timeout briefs prompt the parent to trace callers, verify contracts, and prepare tests instead of immediately blocking for 120s. Authorized `get_codex_task_status` and `wait_codex_task` calls project bounded, redacted single-line `latest_commentary`, last 3 `recent_steps`, `recent_errors`, and lock-free 5s-throttled `live_touched_files` (up to 10 relative paths for isolated write worktrees), with strict zero exposure to unauthorized/cross-session callers.
-- **Early Intervention (`needs_guidance`) & Cursor Anti-Hot-Loop (v1.8.4)**: `wait_codex_task` wakes early with `wake_reason="needs_guidance"` and monotonic `guidance_seq` upon `loop_warning`, 180s `stalled`, or 3 consecutive nonzero shell command exits. Pass `after_guidance_seq` per run when resuming waits to eliminate repeat-wake hot loops while keeping `question_pending` and `control_changed` top priority.
-- **Unstarted Host MCP Recovery Copy (v1.8.4)**: Unified recovery messaging across the Sidecar banner, `routing_hook.py` fail-open path, and bilingual diagnostics docs for `MCP_SERVER_STATUS_DISABLED_BY_ADMIN` and all seven known host MCP failure statuses.
-- **Per-Model Concurrency Caps, IME/UI Protection & Engine Hardening (v1.8.3)**: Optional per-model concurrency caps under Models & Config (e.g., global 5 with cap 1 on expensive models, returning `model_capacity_exhausted` while preserving threads and drafts); IME composition, draft, and popover preservation across background polls; two-step stop confirmation with `delivery_unknown` force-stop guidance; session-scoped `Stop` guard; idle Broker hot handoff, cancel attribution, private OAuth re-login, and catalog/junction isolation.
+- **Zero-Freeze Scope Switching & Auto-Enter Single Running Thread (v1.8.5)**: Decoupled the overview session selector into `[data-slot="scope"]` and exempted native `<select>` from the 1500ms press lock so list updates happen immediately even while focused; explicit single-session switches auto-enter detail when exactly one running thread group exists, with disabled cached-card guards and retry banners during switches.
+- **Unified Per-Model Concurrency Limits Inside Model Manager (v1.8.5)**: Merged per-model concurrency caps directly into `#model-manager-panel` on Sidecar (retaining non-Sidecar fallback) with global/overflow summary, `已设限` filter pill, compact full-width sub-rows, orphan limit cleanup group, and `Save & Done` / `Collapse Only` controls with first-conflict auto-focus.
+- **Narrow-Pane Trace, Non-Blocking Toast & Interaction Polish (v1.8.5)**: Fixed vertical `.exit-badge` wrapping (clean collapsed `exit_code === 0`, compact single-line failure pill), removed sticky `.trace-alerts` overlap, made `.toast-bar` click-through and dynamically offset above `.trace-footer` / `.dirty-save-bar`, fixed `+ Image` toggle, background IME-safe settings refreshes, range-bound stats loading, filter-relaxing history jumps, `.file-link` ellipsis, `progress.html` transitional dot tints, and synchronous `beforetoggle` popover pre-positioning.
+- **Active Parent Orchestration, Live Progress Pulse & `needs_guidance` Wake (v1.8.4)**: Authorized running tasks expose redacted live progress pulses and 5s-throttled worktree file lists, wake `wait_codex_task` early via `guidance_seq` / `after_guidance_seq` on loops, stalls, or repeated command failures, and unify recovery guidance across all seven host MCP failure statuses.
 
 ## Feature Overview
 

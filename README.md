@@ -4,12 +4,12 @@
 
 # Agy Codex
 
-**Antigravity（Neon）× 本机 Codex CLI 双向实时协同开发插件（v1.8.4）**
+**Antigravity（Neon）× 本机 Codex CLI 双向实时协同开发插件（v1.8.5）**
 
 [简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [架构与目录导航](docs/ARCHITECTURE.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
-[![Release](https://img.shields.io/badge/Release-v1.8.4-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.4)
+[![Release](https://img.shields.io/badge/Release-v1.8.5-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.5)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
@@ -51,12 +51,12 @@ flowchart LR
 
 ---
 
-## v1.8.4 正式发布亮点（含 v1.8.3 核心升级）
+## v1.8.5 正式发布亮点（含 v1.8.4 核心升级）
 
-- **主 Agent 主动协同与微型实时进展脉搏（v1.8.4）**：派发后主 Agent 先核查上下游调用链、共享契约与回归用例而非立刻干等 120s；已授权运行中任务通过 `get_codex_task_status` / `wait_codex_task` 输出脱敏单行最新计划（`latest_commentary`）、最近三步（`recent_steps`）、报错与隔离写工作树改动清单（`live_touched_files`，最多 10 个路径、全锁外 5 秒节流采样），跨会话/未授权严格零暴露。
-- **`needs_guidance` 异常早唤醒与游标防热循环（v1.8.4）**：运行中任务首次触发 `loop_warning`、180 秒无输出 `stalled` 或连续 3 次非零 shell 命令退出时，`wait_codex_task` 立刻早唤醒返回 `wake_reason="needs_guidance"` 与 `guidance_seq`，支持盘中 `steer_codex_task` 秒纠偏并用 `after_guidance_seq` 续等不自旋。
-- **宿主 MCP 未拉起恢复引导与全状态回归（v1.8.4）**：工作台横幅、路由钩子与双语自检指南统一覆盖 `MCP_SERVER_STATUS_DISABLED_BY_ADMIN` 及全部 7 种未连接状态，未就绪时毫秒级回退原生子代理并清晰指引重启 Antigravity 恢复。
-- **按模型并发上限、输入法/交互保护与引擎全面加固（v1.8.3）**：支持「模型与配置 -> 按模型设置并发上限」（如全局 5、高价模型限 1，满槽原子拒绝 `model_capacity_exhausted` 并保留原线程与草稿）；后台刷新零打断中文 IME 组字、悬停浮层与滚动位置；二段停止确认与 `delivery_unknown` 强停保护；`Stop` 会话级防漏等提醒；Broker 空闲版本热交接、超时归因（`agent` / `user` / `timeout` / `system`）、私有 OAuth 过期重登与目录同步/Junction 隔离加固。
+- **丝滑零冻结会话切换与单运行线程直达详情（v1.8.5）**：总览会话栏拆入独立 `scope` 槽位，原生 `<select>` 豁免 1.5s 按压锁，焦点停留时不阻塞列表刷新；显式切换到仅含单一运行中线程组的目标对话时自动直达详情，切换期锁定旧缓存卡片并支持失败重试。
+- **管理模型内一体化单模型并发上限（v1.8.5）**：Sidecar 移除独立折叠抽屉，将单模型并发上限直接整合进「管理模型」面板，提供「已设限」筛选胶囊、顶部全局/超限统计、每行紧凑并发下拉框、底部「仅保留限额记录」孤立项清理以及「保存配置并完成 / 仅收起」闭环。
+- **窄栏动态流、非阻塞 Toast 与 10+ 交互细节加固（v1.8.5）**：修复长命令退出码竖排挤压（折叠成功态降噪、失败态单行红牌）、移除 `最近报错` 悬浮遮挡、`.toast-bar` 透明点击穿透且动态避让底栏与保存栏；修复 `+ 图片` 展开、设置异步回包防打断 IME、统计跨周期防串台、历史定向跳转自动放宽筛选、长路径单行省略、进度卡过渡态色点与 Popover 首帧同步定位。
+- **主 Agent 主动协同脉搏与 `needs_guidance` 早唤醒（v1.8.4）**：已授权运行中任务实时输出脱敏单行进展脉搏与 5 秒节流改动清单；触发 `loop_warning` / 180s `stalled` / 连续 3 次非零退出时 `wait_codex_task` 立刻早唤醒，配合 `after_guidance_seq` 盘中秒纠偏；统一覆盖 7 种宿主 MCP 未拉起恢复引导。
 
 ## 核心功能全景
 

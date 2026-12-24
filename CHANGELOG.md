@@ -2,6 +2,19 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.8.5
+
+- **Instant Scope Switching & Zero-Freeze Overview (`ui-src/main.ts`, `ui-src/views/monitor.ts`, `ui-src/controllers/run_actions.ts`)**:
+  - Split `renderOverviewSessionBar` into the independent `[data-slot="scope"]` slot so focused `#overview-scope-select` never blocks `[data-slot="body"]` list updates; exempted native `<select>` elements from the 1500ms `pointerdown` press lock and released any residual lock on `change`.
+  - Added a one-shot explicit scope-switch intent across `[data-scope-select]`, `[data-resume-auto-follow]`, and `[data-toggle-scope]` that automatically enters detail view when a single-session switch resolves with a single running thread group (while preserving the cross-session `clearMonitorForScopeSwitch()` safety window, disabling cached cards and batch-close buttons during `scopeSwitching`, and surfacing explicit retry banners on scope refresh failure).
+- **Per-Model Concurrency Limits Merged into Model Manager (`ui-src/views/models.ts`, `ui-src/views/model_manager.ts`, `ui-src/controllers/settings.ts`, `ui-src/controllers/model_manager.ts`, `ui-src/styles.css`)**:
+  - Removed the separate `#cfg-model-limits` drawer on Sidecar (retaining the non-Sidecar fallback), added `全局并发上限 N | 已单独限额 M` (with overflow badge) and a `已设限` filter pill inside `#model-manager-panel`, rendered compact full-width `并发上限` sub-rows under each `.manager-row`, displayed active cap badges + quick link in outer catalog rows, and grouped unmatched saved limits under a bottom `仅保留限额记录` section.
+  - Wired `[data-model-limit]` changes inside `#model-manager-panel` into `workbenchDraft` without touching `apply_catalog_sync` or triggering `add` on remote models, switched primary header actions to `保存配置并完成` / `仅收起` when dirty, and auto-revealed/focused the first overflowing limit on validation failure.
+- **Trace, Toast, Popover, Stats & History UI/UX Hardening (`ui-src/views/trace.ts`, `ui-src/views/stats.ts`, `ui-src/views/history.ts`, `ui-src/popover.ts`, `ui-src/progress.html`, `ui-src/styles.css`)**:
+  - Fixed narrow-pane vertical wrapping of `.exit-badge`, hid verbose green badges on collapsed `exit_code === 0` commands (retaining `[实测退出码 0]` when expanded and compact single-line red `实测退出码 N` on failures), removed `position: sticky` from `.trace-alerts`, and added single-line `.file-link-name` ellipsis.
+  - Trimmed redundant scope-switch success toasts, made `.toast-bar` non-blocking (`pointer-events: none`, action button `auto` with focus/hover pause) and dynamically offset above `.trace-footer` / `.dirty-save-bar`.
+  - Narrowed `patchMonitorTraceSlots` footer focus protection so `+ 图片` / attachment updates and turn-end transitions apply immediately without interrupting IME; moved settings/model-manager async refreshes to `renderBackground()` and coalesced batch probe re-renders; pruned disconnected `composingInputs`; bound `loadStats` to request sequence/range; auto-relaxed conflicting filters (or showed explicit missing notice) on explicit `focusRunId` history navigation; improved control-preview overflow toggles (`展开预览`), renamed remote inline-add submit to `添加并启用`, added `.starting` / `.interrupting` tints in `progress.html`, and pre-positioned native popovers synchronously in `beforetoggle` to eliminate frame-0 `(0, 0)` click drift.
+
 ## v1.8.4
 
 - **Active Parent Orchestration & Live Progress Pulse (`codex_pulse.py`, `codex_live_progress.py`, `codex_briefs.py`, `codex_broker_telemetry.py`, `run_execution.py`, `run_lifecycle.py`, `runtime_broker.py`)**:
