@@ -126,26 +126,30 @@ class TestRoutingHook(unittest.TestCase):
                 self.assertEqual(scope.read_active_scope_meta(self.data_dir)["seq"], seq)
 
     def test_host_mcp_disabled_fails_open(self) -> None:
-        disabled = {
-            "ready": True,
-            "host_mcp_status": {
-                "server_name": "agy-codex_codex",
-                "status": "MCP_SERVER_STATUS_DISABLED_BY_ADMIN",
-                "ready": False,
-                "checked_at": time.time(),
-            },
-        }
-        with mock.patch.object(routing_hook.codex_catalog, "check_sidecar_ready", return_value=disabled):
-            decision = routing_hook.handle_pre_tool_use(
-                self._subagent_payload("implementer"), self.codex_home, self.data_dir,
+        for code in ("DISABLED_BY_ADMIN", "DISABLED", "ERROR", "FAILED", "BLOCKED", "DISCONNECTED", "NOT_REGISTERED"):
+            status = f"MCP_SERVER_STATUS_{code}"
+            sidecar = {"ready": True, "host_mcp_status": {
+                "server_name": "agy-codex_codex", "status": status, "ready": False, "checked_at": time.time(),
+            }}
+            expected = (
+                "agy-codex MCP 未拉起或已被禁用（MCP_SERVER_STATUS_DISABLED_BY_ADMIN），当前无法派发 Codex，"
+                "本轮先回退原生子代理；若用户未主动禁用，多为启动时未完成加载，可提示用户重启 Antigravity 恢复"
+                if code == "DISABLED_BY_ADMIN" else
+                f"agy-codex MCP 当前未连接（{status}），当前无法派发 Codex，本轮先回退原生子代理；"
+                "可提示用户刷新 MCP 或重启 Antigravity 恢复"
             )
-            self.assertEqual(decision, {"decision": "allow"})
-            notice = routing_hook.handle_session_start({}, self.codex_home, self.data_dir)
-        message = notice["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("MCP_SERVER_STATUS_DISABLED_BY_ADMIN", message)
-        self.assertIn("本轮先回退原生子代理", message)
-        self.assertIn("重启 Antigravity 恢复", message)
-        self.assertIn("自动放行 Antigravity 原生子代理", message)
+            with self.subTest(status=status), mock.patch.object(
+                routing_hook.codex_catalog, "check_sidecar_ready", return_value=sidecar,
+            ):
+                self.assertEqual(routing_hook._inspect_codex_readiness(self.codex_home, self.data_dir, None),
+                                 (None, expected))
+                decision = routing_hook.handle_pre_tool_use(
+                    self._subagent_payload("implementer"), self.codex_home, self.data_dir,
+                )
+                self.assertEqual(decision, {"decision": "allow"})
+                message = self._session_message()
+                self.assertIn(expected, message)
+                self.assertIn("自动放行 Antigravity 原生子代理", message)
 
     def test_only_known_fresh_host_failures_affect_routing_and_messages(self) -> None:
         base = {"server_name": "agy-codex_codex", "ready": False, "checked_at": time.time(),

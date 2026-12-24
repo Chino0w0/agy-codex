@@ -274,12 +274,16 @@ for (const patch of [{server_name:'wrong'}, {checked_at:sample.checked_at-31}, {
 }
 assert.deepEqual(Object.keys(ui.readHostStatus(sample)).sort(),['checked_at','ready','server_name','status']);
 show(null);
-show({...sample,checked_at:sample.checked_at-29});
-assert.match(banner.innerHTML,/agy-codex MCP 未成功拉起或当前已被禁用/);
-assert.match(banner.innerHTML,/若未主动禁用该 MCP，请重启 Antigravity 重新加载/);
-show({...sample,checked_at:sample.checked_at-29,status:'MCP_SERVER_STATUS_ERROR'});
-assert.match(banner.innerHTML,/agy-codex MCP 当前未连接/);
-assert.doesNotMatch(banner.innerHTML,/private-marker/);
+for (const code of ['DISABLED_BY_ADMIN','DISABLED','ERROR','FAILED','BLOCKED','DISCONNECTED','NOT_REGISTERED']) {
+  const status = `MCP_SERVER_STATUS_${code}`;
+  show({...sample,checked_at:sample.checked_at-29,status});
+  const expected = code === 'DISABLED_BY_ADMIN'
+    ? `agy-codex MCP 未成功拉起或当前已被禁用（${status}），自动派发暂不可用。若未主动禁用该 MCP，请重启 Antigravity 重新加载；当前仍可在工作台查看历史与直连对话。`
+    : `agy-codex MCP 当前未连接（${status}），自动派发暂不可用；请刷新 MCP 或重启 Antigravity，当前仍可在工作台查看历史与直连对话。`;
+  assert.equal(banner.hidden,false);
+  assert.equal(banner.innerHTML,`<span class="version-mismatch-copy">${expected}</span>`);
+  assert.doesNotMatch(banner.innerHTML,/private-marker/);
+}
 await clock.advance(1001);
 assert.equal(banner.hidden,true);
 """)

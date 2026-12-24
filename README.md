@@ -164,6 +164,9 @@ python install.py --ui-layout mcp-only
 ```
 
 ### 环境自检
+
+如果工作台提示 `MCP_SERVER_STATUS_DISABLED_BY_ADMIN` 且你没有主动禁用该 MCP，多半是启动时 MCP 未完成加载，重启 Antigravity 即可恢复。
+
 ```bash
 python ~/.gemini/config/plugins/agy-codex/server/codex_run.py doctor
 ```
@@ -187,8 +190,6 @@ sh ./uninstall.sh
 
 - **提示 `model_capacity_exhausted` 怎么办？**
   `list_codex_models` 会显示已设上限的模型及当前占用。启动中、运行中和正在停止的任务都会占用槽位。达到上限时请求不会排队，请等待提示中的任务结束或改用其他模型。已有线程可在释放槽位后继续。
-- **工作台提示 `MCP_SERVER_STATUS_DISABLED_BY_ADMIN` 怎么办？**
-  若未主动禁用该 MCP，多为启动时 MCP 未完成加载，重启 Antigravity 即可恢复。
 - **刚装完还没配置 Codex CLI，会影响 Antigravity 原本的使用吗？**
   不会。插件会自动检测本机 Codex CLI 与凭据状态，未就绪时自动回退原生子代理，不会卡死对话。
 - **用官方 ChatGPT 账号登录，没有本地自定义模型目录能用吗？**

@@ -163,6 +163,9 @@ python install.py --ui-layout mcp-only
 ```
 
 ### Environment Health Check
+
+If the workbench shows `MCP_SERVER_STATUS_DISABLED_BY_ADMIN` and you did not disable MCP, the server likely failed to load at startup; restart Antigravity to reload it.
+
 ```bash
 python ~/.gemini/config/plugins/agy-codex/server/codex_run.py doctor
 ```
@@ -186,8 +189,6 @@ Uninstalling removes only files tracked in the plugin manifest and never touches
 
 - **How do I handle `model_capacity_exhausted`?**
   Check the current count and cap in `list_codex_models`. Starting, running and interrupting tasks occupy slots. Requests are not queued. Wait for one of the listed runs to finish or select another model. You can resume the original thread once a slot is free.
-- **Why does the workbench report `MCP_SERVER_STATUS_DISABLED_BY_ADMIN`?**
-  If you did not disable this MCP server, it likely did not finish loading at startup. Restart Antigravity to reload it.
 - **Will installing Agy Codex before setting up Codex CLI break Antigravity?**
   No. The plugin checks local Codex CLI and credential readiness automatically and falls back cleanly to native subagents whenever Codex is unavailable.
 - **Can I use it with a standard ChatGPT login and no custom model catalog?**

@@ -6,6 +6,7 @@ All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
 - After dispatch, the parent can check callers and prepare tests while Codex works. Authorized status and wait results summarize the latest plan, the last three steps and recent errors. Isolated write tasks also report up to ten changed paths.
 - `wait_codex_task` returns `needs_guidance` when a task starts looping, stalls or reaches three consecutive failed commands. Check the evidence, steer the active turn if supported, then pass the last handled `guidance_seq` per run in `after_guidance_seq` when resuming the wait.
+- The diagnostics guide explains when to restart Antigravity after `MCP_SERVER_STATUS_DISABLED_BY_ADMIN`. Regression tests cover both the workbench banner and the routing hook's fallback to native subagents.
 
 ## v1.8.3
 

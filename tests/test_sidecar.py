@@ -988,12 +988,15 @@ assert.equal(ctrl.getModelManager().manual.slug, '');
         self.assertNotIn(chr(0xB7), self.app)
 
     def test_host_mcp_diagnostic_banner_contract_is_in_source(self) -> None:
-        main_ts = (self.plugin / "ui-src" / "main.ts").read_text(encoding="utf-8")
-        self.assertIn("host_mcp_status", main_ts)
-        self.assertIn("MCP_SERVER_STATUS_DISABLED_BY_ADMIN", main_ts)
-        self.assertIn("agy-codex MCP 未成功拉起或当前已被禁用", main_ts)
-        self.assertIn("若未主动禁用该 MCP，请重启 Antigravity 重新加载", main_ts)
-        self.assertIn("自动派发暂不可用；请刷新 MCP 或重启 Antigravity", main_ts)
+        for target, text in (("main.ts", self.main), ("app.html", self.app)):
+            with self.subTest(target=target):
+                self.assertIn("host_mcp_status", text)
+                self.assertIn("MCP_SERVER_STATUS_DISABLED_BY_ADMIN", text)
+                self.assertIn("agy-codex MCP 未成功拉起或当前已被禁用", text)
+                self.assertIn("若未主动禁用该 MCP，请重启 Antigravity 重新加载", text)
+                self.assertIn("agy-codex MCP 当前未连接", text)
+                self.assertIn("自动派发暂不可用；请刷新 MCP 或重启 Antigravity", text)
+                self.assertIn("当前仍可在工作台查看历史与直连对话。", text)
 
     def test_no_unicode_middle_dot_in_workbench(self) -> None:
         source = self.plugin / "ui-src"
