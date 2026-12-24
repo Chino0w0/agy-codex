@@ -2,6 +2,15 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## v1.8.3
+
+- Dispatch now distinguishes the host thread owner from the conversation shown in the workbench. The progress card is display-only. A session-scoped Stop hook can remind the parent to wait for unfinished tasks.
+- Fixed launch and cancellation races, bounded blocked pipe operations, added idle timeouts for managed turns and fixed per-turn usage accounting for resumed and forked threads. An unconfirmed stop no longer appears as a completed cancellation.
+- Reduced polling and disk writes, improved reconnection and idle Broker upgrades, and added a diagnostic banner when Antigravity has not started the plugin MCP server.
+- Preserved IME composition, drafts, open menus and scroll position across refreshes. Stop confirmation stays bound to the selected task. Native Git reviews keep their text and diagnostics when no structured verdict is available.
+- Isolated provider, OAuth and host credentials, tightened catalog synchronization and session visibility, and protected private storage against directory junctions. Reinstalling preserves validated directory and layout settings.
+- **Upgrading from v1.8.2:** once all tasks have finished, stop the old resident Broker once, then refresh MCP or restart Antigravity. Later idle upgrades can hand off automatically.
+
 ## v1.8.2
 
 - **Active Provider Gateway Sync & 1-Click Magpie-Style Model Manager (`codex_catalog_sync.py`, `codex_storage.py`, `sidecar_server.py`, `ui-src/views/model_manager.ts`, `ui-src/controllers/model_manager.ts`)**:

@@ -380,7 +380,7 @@ class BrokerTests(unittest.TestCase):
                             "cancel_actor": "agent", "reason_code": "agent_stopped"}, head=True)
         other = GroupControlLedger(self.data, "other")
         other.save_run({"group_id": "other", "run_id": "pending", "status": "starting",
-                        "thread_id": "orphan-thread", "turn_id": None}, head=True)
+                        "thread_id": "orphan-thread", "turn_id": None, "started_at": time.time() - 45}, head=True)
         for idx, bad in enumerate((b"{", b"[]", b"{}", bytes([255]), b'{"x":NaN}')):
             (ledger.path.parent / f"bad{idx}.json").write_bytes(bad)
         partial = GroupControlLedger(self.data, "damaged")
@@ -393,7 +393,10 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(client.get_run("orphan")["reason_code"], "delivery_unknown")
             self.assertEqual(client.get_run("orphan")["status"], "error")
             self.assertEqual(client.get_run("cancelled")["reason_code"], "agent_stopped")
-            self.assertEqual(client.ping()["active_runs"], 1)
+            ping = client.ping()
+            self.assertEqual((ping["active_runs"], ping["starting"], ping["lost"], ping["interrupting"],
+                              ping["lease_count"]), (1, 1, 1, 0, 0))
+            self.assertGreaterEqual(ping["oldest_active_age_sec"], 45)
             self.assertEqual(client.interrupt_turn("pending")["status"], "cancelled")
             self.assertTrue(client.shutdown_if_idle()["shutdown"])
         server.join()
@@ -1103,6 +1106,7 @@ broker.steer_turn("group1", run_id="run1", expected_turn_id=run["turn_id"], prom
         events = broker.wait_for_events(["run1"], timeout=0, after_control_seq=0)["control_events"]["run1"]
         self.assertEqual([(e["actor"], e["disposition"], e["reason_code"]) for e in events],
                          [("agent", "accepted", "agent_stopped")])
+        self.assertIsNone(broker._run("run1").client)
 
     def test_interrupt_attribution_in_ipc_ledger_state_and_timeout_timer(self):
         server = self.server()
@@ -1416,6 +1420,53 @@ broker.steer_turn("group1", run_id="run1", expected_turn_id=run["turn_id"], prom
         self.assertTrue(all(path.read_bytes().startswith(b"\x89PNG") for path in paths))
         self.peer(broker, run).request("test/diffs", {})
         eventually(lambda: broker.get_run("run1")["telemetry"].get("turn/diff/updated") == {"diff": "replacement"})
+
+    def test_diff_cache_bounds_and_terminal_cleanup_preserve_pool_for_next_turn(self):
+        broker = self.broker()
+        run = self.start(broker)
+        peer = self.peer(broker, run)
+        method = "turn/diff/updated"
+        for i in range(32):
+            peer._dispatch_notification(method, {"threadId": run["thread_id"], "turnId": f"old{i}", "diff": "old"})
+        secret = "sk-proj-SYNTHETIC1234567890ABCDE"
+        raw = "+" + "x" * 8183 + " " + secret + "\n" + "y" * 100_000
+        key = (run["thread_id"], run["turn_id"])
+        peer._dispatch_notification(method, {"threadId": key[0], "turnId": key[1], "diff": raw})
+        eventually(lambda: method in broker.get_run("run1")["telemetry"])
+        preview = broker.get_run("run1")["telemetry"][method]["diff"]
+        self.assertTrue(preview.startswith("+xxx"))
+        self.assertLessEqual(len(preview.encode("utf-8")), 8192)
+        self.assertNotIn("sk-pro", preview)
+        self.assertEqual(list(peer.turn_diff_snapshots), [key])
+        self.assertLessEqual(len(peer.notification_snapshots[method]["diff"]), 8192 + 2048)
+        peer.request("test/complete", {"final": "finished"})
+        self.assertEqual(broker.wait_for_events(["run1"], timeout=3)["runs"][0]["status"], "done")
+        self.assertIsNone(broker._run("run1").client)
+        self.assertNotIn(key, peer.turn_diff_snapshots)
+        self.assertNotIn(method, peer.notification_snapshots)
+        self.assertEqual(broker.get_run("run1")["telemetry"][method]["diff"], preview)
+        next_run = self.start(broker, run="run2")
+        self.assertIs(self.peer(broker, next_run), peer)
+        self.assertNotIn(method, broker.get_run("run2")["telemetry"])
+
+    def test_ping_counts_live_leases_and_excludes_finished_runs_without_waiting_on_group_or_pool(self):
+        server = self.server()
+        broker = server.broker
+        run = self.start(broker)
+        peer = self.peer(broker, run)
+        with RuntimeBrokerClient(self.data) as client:
+            with broker._group("group1").lock, broker.pool._lock:
+                ping = client.ping()
+            self.assertEqual((ping["active_runs"], ping["starting"], ping["lost"], ping["interrupting"],
+                              ping["lease_count"]), (1, 0, 0, 0, 1))
+            self.assertGreaterEqual(ping["oldest_active_age_sec"], 0)
+            client.interrupt_turn("run1")
+            self.assertEqual(client.ping()["interrupting"], 1)
+            peer.request("test/complete", {"status": "interrupted"})
+            self.assertEqual(broker.wait_for_events(["run1"], timeout=3)["runs"][0]["status"], "cancelled")
+            idle = client.ping()
+            for key in ("active_runs", "starting", "lost", "interrupting", "lease_count", "oldest_active_age_sec"):
+                self.assertEqual(idle[key], 0, key)
 
     def test_cursor_expiry_and_path_traversal(self):
         ledger = GroupControlLedger(self.data, "bounds", event_limit=3)

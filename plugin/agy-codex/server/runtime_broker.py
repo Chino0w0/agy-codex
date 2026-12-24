@@ -35,6 +35,7 @@ import codex_handoff
 import codex_recovery
 import codex_run
 from codex_process import child_process_env
+from codex_version import SERVER_VERSION
 import codex_telemetry
 from cancel_reason import cancel_message, cancel_reason_code, normalize_cancel_actor, sanitize_cancel_reason
 from codex_app_server_client import (
@@ -91,7 +92,6 @@ _ACTIVITY_NOTIFICATIONS = frozenset({
     "item/agentMessage/delta", "item/plan/delta", "item/commandExecution/outputDelta", "item/fileChange/outputDelta",
     "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
 })
-SERVER_VERSION = "1.8.2"
 
 # A reply token is token_urlsafe(24); its value may be pasted without a field name.
 _CONTROL_OPAQUE_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,}")
@@ -346,6 +346,27 @@ class RuntimeBroker:
                 for run in self._runs.values()
             )
 
+    def slot_counts(self) -> dict[str, int]:
+        # 仅做轻量观测，不在表锁中获取组锁或触发对账。断连和启动/中断计数可重叠。
+        now = time.time()
+        active = starting = lost = interrupting = oldest = 0
+        with self._table_lock:
+            for run in self._runs.values():
+                record = run.record
+                status = record.get("status")
+                if status in _TERMINAL and not run.completing:
+                    continue
+                active += 1
+                starting += status == "starting"
+                interrupting += status == "interrupting"
+                # 启动 RPC 在途时还未绑定 transport，并非失联。
+                lost += run.transport == "lost" and not run.starter_active
+                started = record.get("started_at")
+                if type(started) in (int, float) and 0 < started <= now:
+                    oldest = max(oldest, int(now - started))
+        return {"active_runs": active, "starting": starting, "lost": lost, "interrupting": interrupting,
+                "oldest_active_age_sec": oldest, "lease_count": self.pool.lease_count()}
+
     def has_pending_control_intent(self) -> bool:
         with self._table_lock:
             groups = list(self._groups.values())
@@ -464,6 +485,16 @@ class RuntimeBroker:
             self._sync_terminal_state_file(run)
             # 终态日志和持久化已完成，长寿命 Broker 不再需要保留明文。
             run.env_secrets = ()
+            run.telemetry.pop("_agent_message", None)
+            key = (next_record.get("thread_id"), next_record.get("turn_id"))
+            getattr(run.client, "turn_diff_snapshots", {}).pop(key, None)
+            snapshots = getattr(run.client, "notification_snapshots", {})
+            diff = snapshots.get("turn/diff/updated")
+            if diff and (diff.get("threadId"), diff.get("turnId")) == key:
+                snapshots.pop("turn/diff/updated", None)
+            # 中断 RPC 可能晚于终态返回；保留身份直到核对其回执，不能误报 delivery_unknown。
+            if not run.interrupt_in_flight:
+                run.client = None
         self._notify()
 
     def _release(self, run: _Run) -> None:
@@ -1116,7 +1147,10 @@ class RuntimeBroker:
                     run.saw_reasoning = True
                 if method == "turn/diff/updated":
                     latest = getattr(run.client, "turn_diff_snapshots", {}).get((thread_id, turn_id), params.get("diff", ""))
-                    run.telemetry[method] = {"diff": latest}
+                    limit = AppServerClient.DIFF_PREVIEW_BYTES
+                    safe = codex_handoff._redact_patch_text(str(latest)[:limit + 2048])
+                    safe = codex_run.redact_credentials_text(safe, extra_secrets=run.env_secrets)
+                    run.telemetry[method] = {"diff": safe.encode("utf-8", "replace")[:limit].decode("utf-8", "ignore")}
                 elif method == "thread/status/changed":
                     run.telemetry[method] = {"status": params.get("status")}
                 elif method == "turn/plan/updated":
@@ -1728,6 +1762,8 @@ class RuntimeBroker:
         except BaseException:
             with group.lock:
                 run.interrupt_in_flight = False
+                if run.record["status"] in _TERMINAL:
+                    run.client = None
             raise
         else:
             disposition, outcome = "accepted", code
@@ -1735,10 +1771,12 @@ class RuntimeBroker:
         expired = []
         with group.lock:
             run.interrupt_in_flight = False
-            if self._closing or self._run(run_id) is not run:
-                return {"run_id": run_id, "reason_code": "run_not_found"}
             same_target = (run.client is client and run.record.get("turn_id") == turn_id
                            and run.record.get("thread_id") == thread_id)
+            if run.record["status"] in _TERMINAL:
+                run.client = None
+            if self._closing or self._run(run_id) is not run:
+                return {"run_id": run_id, "reason_code": "run_not_found"}
             if not same_target:
                 # 只审计原目标的未知结果，不关闭替换连接的问题或回滚新轮次。
                 disposition, outcome = "unknown", "delivery_unknown"

@@ -98,7 +98,7 @@ export interface NativeReviewResult {
   kind: "review";
   target?: Record<string, unknown>;
   verdict: "findings" | "no_findings" | "inconclusive";
-  findings?: Array<{ message: string; path?: string; line?: number }>;
+  findings?: Array<{ message: string; title?: string; severity?: string; path?: string; line?: number | null }>;
   summary?: string;
   target_changed?: boolean;
 }
@@ -140,6 +140,18 @@ interface RunMetrics {
   context_usage_pct?: number | null;
   total_tokens?: number | null;
   total_duration_sec?: number | null;
+}
+
+// 线程摘要取自最新一轮，复用同一份续接与存储契约。
+interface RunContinuity {
+  session_id_seen?: boolean;
+  can_steer_live?: boolean;
+  can_resume_next_turn?: boolean;
+  next_action?: "wait" | "steer" | "reply" | "reconcile" | "none";
+  persist_requested?: boolean | "auto" | null;
+  persist_effective?: boolean;
+  codex_home_mode?: "private" | "shared" | "temporary";
+  persist_fallback_reason?: string | null;
 }
 
 export interface ControlEvent {
@@ -188,7 +200,7 @@ export interface PlanStepPreview {
   status?: string | null;
 }
 
-export interface RunSnapshot extends RunLifecycle, RunMetrics {
+export interface RunSnapshot extends RunLifecycle, RunMetrics, RunContinuity {
   run_id: string;
   source?: "mcp" | "cli";
   backend?: "broker" | "exec" | null;
@@ -198,9 +210,9 @@ export interface RunSnapshot extends RunLifecycle, RunMetrics {
   origin?: "agent" | "user";
   turn_origin?: "agent" | "user";
   raw?: boolean;
-  status: "running" | "done" | "partial" | "error" | "cancelled" | "blocked";
+  status: "running" | "done" | "partial" | "error" | "cancelled" | "blocked" | "unknown";
   active_turn_id?: string | null;
-  control_seq?: number;
+  control_seq?: number | null;
   control_events?: ControlEvent[];
   steer_count?: number;
   task_prompt?: string | null;
@@ -225,14 +237,14 @@ export interface RunSnapshot extends RunLifecycle, RunMetrics {
   warnings?: string[];
   prompt?: string | null;
   prompt_preview?: string;
-  started_at?: number;
+  started_at?: number | null;
   updated_at?: number;
   finished_at?: number | null;
-  elapsed_sec?: number;
+  elapsed_sec?: number | null;
   duration_sec?: number | null;
   timeout_sec?: number;
   remaining_timeout_sec?: number | null;
-  completed_commands?: number;
+  completed_commands?: number | null;
   health?: "healthy" | "stalled" | "loop_warning" | "error";
   health_reason?: string | null;
   last_activity_at?: number | null;
@@ -241,21 +253,13 @@ export interface RunSnapshot extends RunLifecycle, RunMetrics {
   recent_errors?: string[];
   session_id?: string | null;
   resumable?: boolean;
-  session_id_seen?: boolean;
-  can_steer_live?: boolean;
-  can_resume_next_turn?: boolean;
-  next_action?: "wait" | "steer" | "reply" | "reconcile" | "none";
-  persist_requested?: boolean | "auto" | null;
-  persist_effective?: boolean;
   images?: RunImageMeta[];
   thread_group_id?: string;
   parent_run_id?: string | null;
-  turn_index?: number;
+  turn_index?: number | null;
   retry_of_run_id?: string | null;
   cloned_from_run_id?: string | null;
   scope_unknown?: boolean;
-  persist_fallback_reason?: string | null;
-  codex_home_mode?: "private" | "shared" | "temporary";
   tokens_used?: number | null;
   usage?: UsageInfo | null;
   worktree?: WorktreeInfo | null;
@@ -282,7 +286,7 @@ export interface RunSnapshot extends RunLifecycle, RunMetrics {
   expired?: boolean;
 }
 
-export interface ThreadGroupSummary extends RunLifecycle, RunMetrics {
+export interface ThreadGroupSummary extends RunLifecycle, RunMetrics, RunContinuity {
   thread_group_id: string;
   head_run_id: string;
   turn_count: number;
@@ -317,7 +321,8 @@ export type SteerRunReceipt = {
 } & (
   | { ok: true; disposition: "accepted"; run_id: string; turn_id: string; request_id: string; control_seq: number; actor: "user"; reason_code: null }
   | { ok: false; disposition: "rejected" | "unknown"; run_id?: string; turn_id?: string; request_id?: string;
-      reason_code: "turn_already_completed" | "stale_head" | "control_conflict" | "delivery_unknown" | "steer_unavailable" | "sidecar_required";
+      reason_code: "turn_already_completed" | "stale_head" | "control_conflict" | "delivery_unknown" | "steer_unavailable" | "sidecar_required"
+        | "closed" | "user_thread_forbidden" | "session_scope_mismatch" | "disabled" | "invalid_handoff" | "rpc_error";
       control_seq?: number; error?: string }
 );
 
@@ -643,6 +648,7 @@ export interface WorkbenchConfig {
   custom_models: Array<{
     slug: string;
     display_name: string;
+    visibility?: "list" | "hide";
     provider?: string | null;
     default_reasoning_level?: string | null;
     supported_reasoning_levels: string[];

@@ -190,7 +190,7 @@ export function renderModelManagerPanel(data: WorkbenchPayload, draft: Workbench
     </fieldset>
     <input type="search" id="manager-search-input" aria-label="搜索管理模型" placeholder="搜索 slug、名称或归属" value="${escapeHtml(state.query)}">
     <div class="manager-filter-pills" role="group" aria-label="筛选模型">${pills.map(([key, label, count]) =>
-      `<button type="button" class="btn btn-sm" data-manager-filter="${escapeHtml(key)}" aria-pressed="${state.filter === key}">${escapeHtml(label)} <span>${count}</span></button>`).join("")}</div>
+      `<button type="button" class="btn btn-sm" data-manager-filter="${escapeHtml(key)}" aria-pressed="${state.filter === key}"${key.startsWith("prefix:") ? ` title="${escapeHtml(label)}"` : ""}>${escapeHtml(label)} <span>${count}</span></button>`).join("")}</div>
     <details class="manager-add-box" id="manager-add-box">
       <summary>+ 手动添加自定义模型</summary>
       <div class="manager-fields manager-add-fields">

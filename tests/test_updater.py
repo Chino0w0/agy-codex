@@ -48,7 +48,8 @@ class TestUpdater(unittest.TestCase):
         self.write_json(self.plugin / "plugin.json", self.metadata)
         self.receipt = self.plugin / ".agy-codex-install.json"
         self.write_json(self.receipt, {"product": "agy-codex"})
-        env = mock.patch.dict(os.environ, {"AGY_CODEX_UPDATE_REPO": ""})
+        env = mock.patch.dict(os.environ, {"AGY_CODEX_UPDATE_REPO": "", "HOME": str(self.root),
+                                           "USERPROFILE": str(self.root), "CODEX_HOME": "", "AGY_CODEX_DATA_DIR": ""})
         env.start()
         self.addCleanup(env.stop)
 
@@ -74,6 +75,29 @@ class TestUpdater(unittest.TestCase):
         self.assertEqual(updater.parse_github_repo({"repository": "https://github.com.example/a/b"}), updater.DEFAULT_REPO)
         with mock.patch.dict(os.environ, {"AGY_CODEX_UPDATE_REPO": "OtherOwner/alt"}):
             self.assertEqual(updater.parse_github_repo(self.metadata), "OtherOwner/alt")
+
+    def test_atomic_json_retries_sharing_violation_and_rejects_nonfinite_numbers(self) -> None:
+        path = self.data / "nested" / "update-state.json"
+        replace = os.replace
+        attempts = 0
+
+        def replace_after_lock(source, target):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise PermissionError("simulated sharing violation")
+            replace(source, target)
+
+        with mock.patch.object(os, "replace", side_effect=replace_after_lock):
+            updater._write_json(path, {"message": "已更新"})
+        self.assertEqual(attempts, 2)
+        original = path.read_bytes()
+        self.assertEqual(original, '{\n  "message": "已更新"\n}\n'.encode())
+        for value in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                updater._write_json(path, {"value": value})
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_release_cache_force_and_dismiss(self) -> None:
         release = {"tag_name": "v1.6.0", "html_url": f"https://github.com/{self.repo}/releases/tag/v1.6.0",
@@ -450,6 +474,8 @@ class TestUpdater(unittest.TestCase):
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name in (
                 "install.py", "profiles/worker.config.toml", "plugin/agy-codex/mcp_config.json",
+                "plugin/agy-codex/hooks.json", "plugin/agy-codex/sidecars/workbench/sidecar.json",
+                "plugin/agy-codex/server/sidecar_server.py",
                 "plugin/agy-codex/server/codex_storage.py",
                 "plugin/agy-codex/server/codex_workbench_config.py",
                 "plugin/agy-codex/server/codex_catalog.py",
@@ -491,7 +517,66 @@ class TestUpdater(unittest.TestCase):
         self.assertFalse(result["check"]["update_available"])
         self.assertTrue((codex_home / "worker.config.toml").is_file())
         self.assertFalse((self.data / "update.lock").exists())
-        self.assertEqual(list((self.data / "update-jobs").iterdir()), [])
+        self.assertEqual(list(self.plugin.parent.glob(".agy-codex-update-*")), [])
+        self.assertFalse((self.data / "update-jobs").exists())
+
+    def test_cleanup_error_after_real_install_preserves_completed_and_unbound_defaults(self) -> None:
+        version = "1.6.0"
+        fetch = self.fetcher({self.commit_url: (200, {"sha": self.commit}),
+                              self.manifest_url: (200, {"version": version}),
+                              self.main_zip_url: (200, self.make_archive(version))})
+        cleanup = tempfile.TemporaryDirectory.cleanup
+
+        def fail_after_cleanup(directory):
+            cleanup(directory)
+            raise PermissionError("simulated cleanup failure")
+
+        ambient = self.root / "ambient"
+        with (mock.patch.object(tempfile.TemporaryDirectory, "cleanup", fail_after_cleanup),
+              mock.patch.dict(os.environ, {"CODEX_HOME": str(ambient), "AGY_CODEX_DATA_DIR": str(self.data)}),
+              self.assertLogs(updater.__name__, level="WARNING")):
+            result = updater.start_plugin_update(self.plugin, self.data, channel="main", codex_home=ambient,
+                                                 fetcher=fetch, sync=True)
+        for status in (result, json.loads((self.data / "update-state.json").read_bytes())):
+            self.assertEqual(status["status"], "completed", status.get("error"))
+            self.assertTrue(status["restart_required"])
+        self.assertFalse((self.data / "update.lock").exists())
+        receipt = json.loads(self.receipt.read_bytes())
+        self.assertNotIn("codexHome", receipt)
+        self.assertNotIn("dataDir", receipt)
+        server = json.loads((self.plugin / "mcp_config.json").read_bytes())["mcpServers"]["codex"]
+        self.assertNotIn("env", server)
+        self.assertIn("${PLUGIN_DATA}", server["args"])
+
+    def test_online_upgrade_preserves_existing_home_data_and_layout_over_runtime_defaults(self) -> None:
+        home = self.root / "pinned home"
+        self.write_json(self.receipt, {"product": "agy-codex", "version": "1.8.2", "uiLayout": "sidecar-capsule",
+                                      "codexHome": str(home), "dataDir": str(self.data)})
+        version = "1.8.3"
+        fetch = self.fetcher({self.commit_url: (200, {"sha": self.commit}),
+                              self.manifest_url: (200, {"version": version}),
+                              self.main_zip_url: (200, self.make_archive(version))})
+        result = updater.start_plugin_update(self.plugin, self.data, channel="main", codex_home=self.root / ".codex",
+                                             fetcher=fetch, sync=True)
+        self.assertEqual(result["status"], "completed", result["error"])
+        receipt = json.loads(self.receipt.read_bytes())
+        self.assertEqual((receipt["uiLayout"], receipt["codexHome"], receipt["dataDir"]),
+                         ("sidecar-capsule", str(home), str(self.data)))
+        self.assertFalse((self.root / ".codex").exists())
+        sidecar = json.loads((self.plugin / "sidecars/workbench/sidecar.json").read_bytes())
+        self.assertEqual(sidecar["env"], {"CODEX_HOME": str(home), "AGY_CODEX_DATA_DIR": str(self.data)})
+
+    def test_update_rejects_overlaps_before_claiming_or_downloading(self) -> None:
+        home = self.root / "home"
+        fetch = mock.Mock()
+        for data in (self.root, self.plugin.parent, self.plugin.parent / "nested", home, home / "data"):
+            with self.subTest(data=data):
+                result = updater.start_plugin_update(self.plugin, data, codex_home=home, fetcher=fetch, sync=True)
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("重叠", result["error"])
+                self.assertFalse((data / ".agy-codex-data.json").exists())
+                self.assertFalse((data / "update.lock").exists())
+        fetch.assert_not_called()
 
     def test_installer_child_has_no_host_or_api_credentials(self) -> None:
         source = self.root / "installer"

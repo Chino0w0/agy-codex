@@ -4,12 +4,12 @@
 
 # Agy Codex
 
-**Bidirectional Real-Time Collaboration Between Antigravity (Neon) and Local Codex CLI (v1.8.2)**
+**Bidirectional Real-Time Collaboration Between Antigravity (Neon) and Local Codex CLI (v1.8.3)**
 
 [简体中文](README.md) | [English](README.en.md) | [Changelog](CHANGELOG.md) | [Architecture Guide](docs/ARCHITECTURE.md) | [Agent Install Guide](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
-[![Release](https://img.shields.io/badge/Release-v1.8.2-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.2)
+[![Release](https://img.shields.io/badge/Release-v1.8.3-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.3)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
@@ -51,7 +51,10 @@ flowchart LR
 
 ---
 
-## v1.8.2 Model Management and Stability
+## v1.8.3 Workbench and dispatch updates
+
+- **Tracking tasks**: The progress card displays status. The parent can continue independent work, then waits for and verifies each result before its final reply. Stop confirmation is tied to the selected task. A timeout leaves the stop unconfirmed.
+- **Reconnection and input**: Background refreshes preserve IME composition, drafts and open menus. The workbench retries dropped connections and explains how to recover when the host fails to start MCP.
 
 - **Active Provider sync and Magpie-style one-click model management**: sync visible models from the active Provider `/models` endpoint with OpenAI, Magpie, and LiteLLM compatibility; merge `model_catalog_json` losslessly with cross-process locking, three rotating `.agy-sync.bak` backups, atomic writes, symlink rejection, and no changes to `config.toml` or `auth.json`.
 - **Unified model manager**: show enabled models by default with prefix filter pills, native toggles, one-click hide/remove, serialized optimistic writes, deterministic sorting, inline parameter editing, and a `workbench_only` fallback.
@@ -61,16 +64,14 @@ flowchart LR
 
 ### 1. Purpose-Built A2A Routing & Structured Task Handoff
 - **Out-of-the-box lifecycle hooks**: `SessionStart`, `PreToolUse`, and `PreInvocation` automatically delegate general engineering subtasks to Codex while failing open to native Antigravity subagents when Codex CLI is unconfigured or for native-only tools (`browser`, `image-generator`).
-- **Instant T+0 `[Open Agy Codex]` capsule**: Emits the workbench shortcut right on every dispatch turn rather than waiting for completion.
+- **Workbench shortcut**: When the Sidecar is ready, the parent includes `[Open Agy Codex]` once at the end of its final reply. You can also open the workbench from Plugins while tasks are running.
 - **Single-pass precheck & multi-gateway tolerance**: Workers read anchor files before editing, halt on ambiguous business conflicts with a structured decision card, and gracefully normalize outputs from non-OpenAI gateways (such as DeepSeek) — displaying calm amber `未附 JSON` status with the full reply rather than noisy red crash banners when a turn exits cleanly without a JSON block.
 
 ### 2. Live Mid-Flight Steer & Self-Healing Runtime Broker
 - **Decoupled live transport and persistence**: Managed `RuntimeBroker` over OS-ACL local IPC (Windows owner-only DACL Named Pipe / POSIX `0o600` Unix socket) powers live steering, token telemetry, and full step streams even for ephemeral (`persist=false`) read-only runs.
 - **Idempotent steering & pending-question bridge**: Enforces `expected_turn_id`, `expected_control_seq`, and `request_id` idempotency, preserves drafts with a 1-click "send as next turn" option on late rejections, and bridges `requestUserInput` questions directly into chat briefs and the workbench.
-- **Offline self-healing & one-click Sidecar hot reload (v1.8.1)**:
-  - **Zero infinite-timer zombies**: Terminal Broker transitions write back atomically to `runs/<id>/state.json`; dead Broker PIDs are detected and cleaned safely under OS locks; read paths immediately sync already-terminal `broker-control` ledgers or settle >15s dead runs to resumable terminal status.
-  - **Always-working Stop button**: `cancel_run` falls back cleanly to local cancellation (`cancel.flag`, `broker-control`, `state.json`, `thread-groups.json`) whenever the Broker is offline.
-  - **One-click workbench hot reload**: Distinguishes Sidecar outdatedness from MCP refreshes and offers an authenticated `restart_sidecar` hot-reload button with deterministic port-bound sessions so upgrades take effect in 1-2 seconds without restarting Antigravity.
+- **Reconnection and stop confirmation**: The workbench checks Broker ownership, task records and upstream responses before reporting a task as stopped. Refresh the task if the stop is unconfirmed. Forcing the Broker to stop affects all conversations and may leave child processes running.
+- **Workbench reload**: After upgrading, use the banner to reload the Sidecar. The workbench verifies that a new instance is ready. Refresh MCP separately.
 
 ### 3. Continuous Thread Chat Workbench (New in v1.8.1)
 - **Continuous multi-turn conversation stream**: Renders all turns (Turn 1 -> Turn N) chronologically inside the Activity tab (replacing the fragmented `Turn 1 | Turn 2` tab strip); older completed turns collapse into compact summaries with lazy per-run event caching while Prompt, Diff, and Control tabs retain turn switching.
@@ -142,12 +143,15 @@ sh ./install.sh
 ```
 
 Restart Antigravity once after initial installation. From then on, just talk to Antigravity normally and click the **Open Agy Codex** capsule in chat to open the live workbench.
+On Antigravity v2.39 and later, the plugin global entry is under the collapsible **Plugins** group in the left sidebar, and is also available from **Overview -> Plugins** or the chat capsule. On v2.42 and later, a newly installed plugin with local hooks may show a **Needs review** badge; open the plugin details and confirm enablement.
 
 <details>
 <summary><strong>Upgrade, One-Click Hot Reload, Diagnostics, MCP-Only Layout & Safe Uninstall</strong></summary>
 
 ### Upgrade & One-Click Hot Reload
-- **In-workbench update**: Open **Models & Config** in the workbench and click **Check for Updates / Sync**, then click the top banner's **Reload Workbench** button to hot-swap the Sidecar in 1-2 seconds (refreshing MCP servers alone does not restart the Sidecar pane).
+When upgrading from v1.8.2, wait for all Codex tasks to finish, stop the old resident `runtime_broker.py` once, then refresh MCP or restart Antigravity. Future upgrades can hand off automatically when the Broker is idle.
+
+- **In-workbench update**: Open **Models & Config** in the workbench and click **Check for Updates / Sync**, then click the top banner's **Reload Workbench** button to hot-swap the Sidecar (refreshing MCP servers alone does not restart the Sidecar pane).
 - **CLI upgrade**: Run `git pull --ff-only`, then re-run `install.ps1` or `install.sh` (your settings and history are preserved).
 
 ### MCP-Only Layout (without the Sidecar capsule)
@@ -177,6 +181,8 @@ Uninstalling removes only files tracked in the plugin manifest and never touches
 
 ## FAQ
 
+- **Why does the workbench report `MCP_SERVER_STATUS_DISABLED_BY_ADMIN`?**
+  If you did not disable this MCP server, it likely did not finish loading at startup. Restart Antigravity to reload it.
 - **Will installing Agy Codex before setting up Codex CLI break Antigravity?**
   No. The plugin checks local Codex CLI and credential readiness automatically and falls back cleanly to native subagents whenever Codex is unavailable.
 - **Can I use it with a standard ChatGPT login and no custom model catalog?**

@@ -26,7 +26,7 @@ description: >-
   6. 可机检验收标准（`acceptance_criteria` 与必跑验证命令；Windows 沙箱任务禁止要求 Codex 启动无头 `msedge.exe`/`chrome.exe` 做截图或渲染验证，真机渲染验收交由父级 `browser` 子代理完成）
 - 按模块或测试文件划分互不交叉的写入范围；**同一组文件绝不分配给两个并发写任务**，写任务执行期间主 Agent 严禁同时修改同一组文件。
 - 先检查 `SessionStart` 或工作台已给出的 `max_concurrent_runs`（默认 5）与当前活跃任务数，保持活跃槽位不超过上限。
-- **合规默认模型优先沿用、Orchestrator 排除与身份如实汇报**：遵循 `exclude_orchestrator_models=true`，绝不选择 Orchestrator 编排类模型或已排除模型。模型优先级依次为「用户当轮指定 -> `preset.model` -> 工作台 `defaults.model` -> `~/.codex/config.toml` 合规默认模型」；只要四层之一已解析出合规模型即可直接并发派发，若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。有本地候选但未绑定合规默认模型时，再调用 `list_codex_models` 确认模型与档位分配。汇报模型时必须如实区分 `requested` / `effective` / `observed` 身份，缺失即报未知，禁止猜值。
+- **合规默认模型优先沿用、Orchestrator 排除与身份如实汇报**：遵循 `exclude_orchestrator_models=true`，绝不选择 Orchestrator 编排类模型或已排除模型。模型优先级依次为「用户当轮指定 -> `preset.model` -> 工作台 `defaults.model` -> `~/.codex/worker.config.toml` -> `~/.codex/config.toml` 合规默认模型」；只要其中一层已解析出合规模型即可直接并发派发，若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。有本地候选但未绑定合规默认模型时，再调用 `list_codex_models` 确认模型与档位分配。汇报模型时必须如实区分 `requested` / `effective` / `observed` 身份，缺失即报未知，禁止猜值。
 
 ### 2. 并发派发（强制写任务启用 `worktree`）
 - **写任务**：为每个分支传唯一的 `worktree` 名称（例如 `worktree="auth-fix"`、`worktree="cli-flags"`），每个子 Agent 会在独立 Git worktree（分支 `codex/<name>`）中工作，主工作区保持干净。
@@ -36,15 +36,15 @@ description: >-
 
 ### 3. 发车不干等与滚动验收（Rolling Verification）
 不要派完就原地干等，更不要死等所有分支全部跑完才开始看结果：
-1. 发出并发批次并调用一次 `show_codex_progress` 后，主 Agent 应先推进自身不冲突的只读分析、文档校验或无交集准备，再调用 `wait_codex_task(run_ids=[id1, id2, ...], wait_mode="any", timeout=120, after_control_seq=...)`（单次等待封顶 120s，若返回 `wait_timed_out=true` 则继续轮询等待而非重复派发）：
-   - 进度卡仅展示状态，MCP 不会自动唤醒主 Agent。收尾前必须调用 `wait_codex_task` 收取结果。即使 `wait_timed_out=false`，也要继续等待 `still_running_ids`，按任务续传已处理的 `after_control_seq`，勿回塞已完成的 `run_id`。
+1. 发出并发批次并调用一次 `show_codex_progress` 后，主 Agent 应先推进自身不冲突的只读分析、文档校验或无交集准备，再调用 `wait_codex_task(run_ids=[id1, id2, ...], wait_mode="any", reply_tokens=..., timeout=120, after_control_seq=...)`（单次等待封顶 120s，若返回 `wait_timed_out=true` 则继续轮询等待而非重复派发）：
+   - 进度卡仅展示状态，MCP 不会自动唤醒主 Agent。派发后可推进不冲突的独立工作，收尾前必须调用 `wait_codex_task` 收取结果，最终答复前必须逐项等到终态并验收。即使 `wait_timed_out=false`，也要继续等待 `still_running_ids`，按任务续传已处理的 `after_control_seq`，勿回塞已完成的 `run_id`。
    - 等待期间，任一分支先完成、用户在侧边栏插话（`wake_reason="control_changed"`）或子代理盘中举手提问（`wake_reason="question_pending"`）都会让本次等待提前返回；
-   - 若分支 A 先完成且其新发现影响仍在跑的分支 B（`can_steer_live=true`），可直接用 `steer_codex_task` 同步新线索/截图给 B，无需等 B 跑完返工；若 B 举手提问业务歧义，用 `steer_codex_task(run_id, expected_turn_id, request_id, expected_control_seq, answer={question_id, answer_text})` 应答（绝不代人审批权限）；
-   - 或用 `get_codex_task_status(run_ids=[...])` 随时非阻塞查看全部槽位进展。
+   - 若分支 A 先完成且其新发现影响仍在跑的分支 B（`can_steer_live=true`），可直接用 `steer_codex_task` 同步新线索/截图给 B，无需等 B 跑完返工；若 B 举手提问业务歧义，用 `steer_codex_task(run_id, expected_turn_id, request_id, expected_control_seq, answer={question_id, answer_text}, reply_token=...)` 应答（绝不代人审批权限）；
+   - 或用 `get_codex_task_status(run_ids=[...], reply_tokens=...)` 随时非阻塞查看全部槽位进展。
 2. 对已完成的 `codex/<name>` 分支立即做增量审查（优先结合反向交接的 `artifact_ref` 与真实观测变更，再核对 `git diff HEAD...codex/<name>`）：
    - `partial` 表示未完成，不直接合入。若 `blocked` / `partial` 回传编号裁决单，或 `error` / `cancelled` 返回 `can_resume_next_turn=true`（`next_action="reply"`），主 Agent 先核对已有改动，一次裁决全部编号，用 `reply_codex_task(run_id, prompt, request_id, reply_token=..., images?)` 在原线程续接，不销毁重起。同一问题没有新证据或无进展则主 Agent 接管，禁止盲目 R3；
    - 若有新需求或可利用空出槽位，在契约明确的前提下派发下一批待办任务，保持流水线满载。
-3. **`wait_timed_out=true` 不等于失败**：若返回 `health="stalled"` 或 `"loop_warning"`，结合 `health_reason` / `recent_errors` 决定继续用 `get_codex_task_status` / `wait_codex_task` 跟踪或调用 `stop_codex_task`；禁止重复派发同任务，更换执行者前务必先停止原任务。
+3. **`wait_timed_out=true` 不等于失败**：若返回 `health="stalled"` 或 `"loop_warning"`，结合 `health_reason` / `recent_errors` 决定继续用 `get_codex_task_status` / `wait_codex_task` 跟踪或调用 `stop_codex_task(run_id=..., reply_token=...)`；禁止重复派发同任务，更换执行者前务必先停止原任务。
 
 ### 4. 合并集成、关闭归档与清理
 1. 按依赖顺序合并或 cherry-pick 各个通过审查的 `codex/<name>` 分支到主工作区。
@@ -53,4 +53,9 @@ description: >-
 
 `read-only` 与 `write` 模式默认均使用插件数据目录下的私有 `CODEX_HOME` 走隔离 Broker 并自动持久化（支持盘中实时插话、实时 Token/上下文占用与原线程续聊），不复制或链接个人 `auth.json`；认证不支持时回退临时通道。
 
-Use the per-thread `reply_token` from the initial `start_codex_task` for every reply. The same token applies to `start_codex_task(session_id=...)` and is required when host conversation isolation is unavailable. Treat it as a secret: do not put it in prompts, files, or user-facing replies.
+## 线程凭据
+
+宿主无法确认会话归属时，请使用首次 `start_codex_task` 返回的线程凭据。Treat it as a secret: do not put it in prompts, files, or user-facing replies.
+
+- 在 `reply_codex_task`、`start_codex_task(session_id=...)`、`start_codex_task(fork_from_run_id=..., reply_token=...)`、`steer_codex_task` 和 `stop_codex_task` 中传入原线程的 `reply_token`。分叉成功后请使用新线程返回的凭据。
+- `wait_codex_task` 和 `get_codex_task_status` 单条查询可传 `reply_token`，批量查询用 `reply_tokens` 按 `run_id` 分别提供凭据。缺少授权时只能看到受限状态，无法验收任务正文。

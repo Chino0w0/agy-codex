@@ -246,7 +246,7 @@ export function createPopoverController(ctx: PopoverContext) {
       prev.disconnect();
       tablistObservers.delete(tablist);
     }
-    if (typeof CSS !== "undefined" && CSS.supports && CSS.supports("animation-timeline", "scroll()")) {
+    if (typeof CSS !== "undefined" && CSS.supports && CSS.supports("animation-timeline", "scroll(self inline)")) {
       return;
     }
     const first = tablist.firstElementChild;

@@ -30,6 +30,51 @@ import codex_catalog  # noqa: E402
 import codex_updater  # noqa: E402
 
 
+@unittest.skipUnless(os.name == "nt", "Windows PATH and PowerShell wrappers only")
+class TestPowerShellWrappers(unittest.TestCase):
+    def test_path_order_and_py_launcher_fallback(self) -> None:
+        shells = [path for name in ("powershell.exe", "pwsh.exe") if (path := shutil.which(name))]
+        self.assertTrue(shells, "A Windows PowerShell host is required")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            for wrapper in ("install", "uninstall"):
+                shutil.copy2(REPO_ROOT / f"{wrapper}.ps1", root)
+                (root / f"{wrapper}.py").write_text(
+                    'import sys\nassert sys.argv[1:] == ["--plugins-dir", "with spaces"]\n'
+                    f'print("{wrapper}")\nsys.exit(27)\n', encoding="utf-8", newline="\n",
+                )
+            for command in ("python", "py"):
+                dirs = [root / f"{command} candidate {i}" for i in range(3)]
+                for i, directory in enumerate(dirs):
+                    directory.mkdir()
+                    # 第一项模拟不可用别名；第二、三项都可用，必须停在第二项。
+                    probe = 'if not "%~1"=="-3.12" exit /b 1\nshift\n' if command == "py" else ""
+                    (directory / f"{command}.cmd").write_text(
+                        f'@echo off\n>>"%PROBE_LOG%" echo {i}:%~nx1\n'
+                        + ('exit /b 1\n' if not i else probe + 'if "%~1"=="-c" (echo True&exit /b 0)\n'
+                           '"%SHIM_PYTHON%" "%~1" "%~2" "%~3"\n'), encoding="utf-8", newline="\n",
+                    )
+                for shell in shells:
+                    for wrapper in ("install", "uninstall"):
+                        with self.subTest(command=command, shell=shell, wrapper=wrapper):
+                            log = root / "probes.txt"
+                            log.write_bytes(b"")
+                            env = {**os.environ, "PATH": os.pathsep.join(map(str, dirs)), "PROBE_LOG": str(log),
+                                   "SHIM_PYTHON": sys.executable, "HOME": temp, "USERPROFILE": temp,
+                                   "APPDATA": temp, "LOCALAPPDATA": temp, "POWERSHELL_TELEMETRY_OPTOUT": "1",
+                                   "POWERSHELL_UPDATECHECK": "Off", "PSModuleAnalysisCachePath": str(root / "cache")}
+                            proc = subprocess.run(
+                                [shell, "-NoProfile", "-NonInteractive", "-File", str(root / f"{wrapper}.ps1"),
+                                 "--plugins-dir", "with spaces"], cwd=root, env=env, capture_output=True, timeout=15,
+                            )
+                            self.assertEqual(proc.returncode, 27, proc.stderr)
+                            self.assertEqual(proc.stdout.strip(), wrapper.encode())
+                            expected = (["0:-c", "1:-c", f"1:{wrapper}.py"] if command == "python" else
+                                        ["0:-3", "0:-3.14", "0:-3.13", "0:-3.12", "0:-3.11",
+                                         "1:-3", "1:-3.14", "1:-3.13", "1:-3.12", "1:-3.12"])
+                            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), expected)
+
+
 class TestInstaller(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -144,6 +189,14 @@ class TestInstaller(unittest.TestCase):
     def _receipt(self) -> dict:
         return json.loads((self.installed / installer.INSTALL_RECEIPT_FILENAME).read_text(encoding="utf-8"))
 
+    def _legacy_personal_home(self, home: Path) -> None:
+        # 只重现旧安装留给卸载器的输入。新安装器必须在写入前拒绝这种重叠布局。
+        home.mkdir(parents=True, exist_ok=True)
+        receipt = self._receipt()
+        receipt.update(version="1.8.2", codexHome=str(home),
+                       profileMeta={"path": str(home / "worker.config.toml"), "managed": False})
+        installer._write_json(self.installed / installer.INSTALL_RECEIPT_FILENAME, receipt)
+
     def test_python_version_rejected_before_argument_handling(self) -> None:
         for module in (installer, uninstaller):
             with (self.subTest(module=module.__name__), mock.patch.object(module.sys, "version_info", (3, 10)),
@@ -230,8 +283,16 @@ class TestInstaller(unittest.TestCase):
         self.assertTrue(Path(config["command"]).is_absolute())
         self.assertEqual(config["command"], str(py))
         self.assertEqual(config["args"], [str(script), "--data-dir", str(data.resolve())])
-        args = json.loads((self.installed / "mcp_config.json").read_bytes())["mcpServers"]["codex"]["args"]
+        server = json.loads((self.installed / "mcp_config.json").read_bytes())["mcpServers"]["codex"]
+        args = server["args"]
         self.assertEqual(args[args.index("--data-dir") + 1], str(data.resolve()))
+        bindings = {"AGY_CODEX_DATA_DIR": str(data.resolve())}
+        if "codexHome" in receipt:
+            bindings["CODEX_HOME"] = receipt["codexHome"]
+        hooks = json.loads((self.installed / "hooks.json").read_bytes())["agy-codex-router"]
+        for node in (server, config, hooks["SessionStart"][0], hooks["PreToolUse"][0]["hooks"][0],
+                     hooks["PreInvocation"][0], hooks["Stop"][0]):
+            self.assertEqual(node["env"], bindings)
         self.assertEqual(
             [item["sha256"] for item in receipt["files"] if item["path"] == relative],
             [hashlib.sha256(payload).hexdigest()],
@@ -246,6 +307,9 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse((self.installed / "sidecars").exists())
         self.assertEqual(self._receipt()["uiLayout"], "mcp-only")
         self._assert_ok(self._install())
+        self.assertFalse((self.installed / "sidecars").exists())
+        self.assertEqual(self._receipt()["uiLayout"], "mcp-only")
+        self._assert_ok(self._install("--ui-layout", "sidecar-capsule"))
         config = self._assert_sidecar(Path(sys.executable), self.data_dir)
         venv_root = self.root / "Capsule Python"
         venv.create(venv_root, with_pip=False)
@@ -275,6 +339,60 @@ class TestInstaller(unittest.TestCase):
         ))
         self._assert_sidecar(Path(sys.executable), self.data_dir)
         self.assertTrue(codex_catalog.is_valid_data_receipt(self.data_dir))
+
+    def test_manual_upgrade_prefers_cli_then_receipt_including_legacy_environment_home(self) -> None:
+        home = self.root / "custom home"
+        self.env["CODEX_HOME"] = str(home)
+        self._assert_ok(self._run("install.py", "--skip-doctor", "--ui-layout", "mcp-only"))
+        receipt = self._receipt()
+        self.assertEqual(receipt.pop("codexHome"), str(home))
+        self.assertEqual(receipt["dataDir"], str(self.data_dir))
+        receipt["version"] = "1.8.2"
+        installer._write_json(self.installed / installer.INSTALL_RECEIPT_FILENAME, receipt)
+        unrelated = self.root / "ambient"
+        self.env.update(CODEX_HOME=str(unrelated / "home"), AGY_CODEX_DATA_DIR=str(unrelated / "data"),
+                        PLUGIN_DATA=str(unrelated / "other"))
+        for _ in range(2):
+            self._assert_ok(self._run("install.py", "--skip-doctor"))
+            receipt = self._receipt()
+            self.assertEqual(receipt["uiLayout"], "mcp-only")
+            self.assertEqual(receipt["codexHome"], str(home))
+            self.assertEqual(receipt["dataDir"], str(self.data_dir))
+            self.assertFalse(unrelated.exists())
+        self.data_dir = self.root / "explicit override"
+        self._assert_ok(self._install("--ui-layout", "sidecar-capsule"))
+        self.assertEqual(self._receipt()["codexHome"], str(self.codex_home))
+        self._assert_sidecar(Path(sys.executable), self.data_dir)
+
+    def test_legacy_updater_can_upgrade_without_binding_default_home_or_bypassing_overlap_guard(self) -> None:
+        self.env.pop("CODEX_HOME")
+        self.env.pop("AGY_CODEX_DATA_DIR")
+        self.data_dir = self.home / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+        self._assert_ok(self._run("install.py", "--skip-doctor"))
+        receipt = self._receipt()
+        receipt["version"] = "1.8.2"
+        self.assertNotIn("codexHome", receipt)
+        self.assertEqual(receipt["profileMeta"]["path"], str(self.codex_home / "worker.config.toml"))
+        self.assertEqual(receipt["dataDir"], str(self.data_dir))
+        installer._write_json(self.installed / installer.INSTALL_RECEIPT_FILENAME, receipt)
+        unrelated = self.root / "ambient"
+        self.env.update(CODEX_HOME=str(unrelated / "home"), AGY_CODEX_DATA_DIR=str(unrelated / "data"))
+        self._assert_ok(self._run("install.py", "--skip-doctor"))
+        self.assertNotIn("codexHome", self._receipt())
+        self.assertEqual(self._receipt()["profileMeta"], receipt["profileMeta"])
+        self._assert_sidecar(Path(sys.executable), self.data_dir)
+        self.assertFalse(unrelated.exists())
+        installer._write_json(self.installed / installer.INSTALL_RECEIPT_FILENAME, receipt)
+        job_id = "a" * 32
+        nested = self.data_dir / "update-jobs" / f"{job_id}-fixture" / "source" / "fixture"
+        shutil.copytree(self.repo, nested)
+        self.repo = nested
+        self._assert_refused(self._install(), "overlapping data directory")
+        installer._write_json(self.data_dir / "update.lock", {"pid": os.getpid(), "job_id": job_id})
+        self._assert_ok(self._install("--ui-layout", "sidecar-capsule"))
+        self.assertNotIn("codexHome", self._receipt())
+        self._assert_sidecar(Path(sys.executable), self.data_dir)
+        self.assertEqual(list(self.plugins_dir.glob(".agy-codex-*")), [])
 
     def test_commit_sha_receipt_prefers_explicit_value(self) -> None:
         receipt = self.installed / ".agy-codex-install.json"
@@ -350,7 +468,9 @@ class TestInstaller(unittest.TestCase):
         receipt = self.installed / installer.INSTALL_RECEIPT_FILENAME
         sentinel = self.installed / "user.txt"
         sentinel.touch()
-        for invalid in ('{}', '[]', '{"product": "other"}', 'not JSON'):
+        for invalid in ('{}', '[]', '{"product": "other"}', 'not JSON',
+                        '{"product":"other","name":"agy-codex"}', '{"product":"agy-codex","dataDir":"relative"}',
+                        '{"product":"agy-codex","codexHome":null}', '{"product":"agy-codex","uiLayout":[]}'):
             with self.subTest(invalid=invalid):
                 receipt.write_text(invalid, encoding="utf-8")
                 self._assert_refused(self._install(), "not marked as Agy Codex")
@@ -474,10 +594,35 @@ class TestInstaller(unittest.TestCase):
         old_receipt = (self.installed / ".agy-codex-install.json").read_bytes()
         old_hooks = (self.installed / "hooks.json").read_bytes()
         (self.source_plugin / "hooks.json").write_text("not JSON", encoding="utf-8")
-        self._assert_refused(self._install(), "Installation failed")
+        fresh = self.root / "new data"
+        self._assert_refused(self._install("--data-dir", str(fresh)), "Installation failed")
+        self.assertFalse(fresh.exists())
         self.assertEqual((self.installed / "hooks.json").read_bytes(), old_hooks)
         self.assertEqual((self.installed / ".agy-codex-install.json").read_bytes(), old_receipt)
         self.assertEqual(list(self.plugins_dir.glob(".agy-codex-*")), [])
+
+    def test_install_rejects_all_data_overlaps_before_staging_or_claiming(self) -> None:
+        plugins = self.root / "new plugins"
+        profile = self.root / "profile" / "worker.config.toml"
+        home = self.root / "codex"
+        for protected in (self.source_plugin, plugins, plugins / "agy-codex", profile.parent, home):
+            for data in (protected, protected / "child", protected.parent):
+                with self.subTest(data=data), self.assertRaisesRegex(ValueError, "overlapping data directory"):
+                    installer.install_plugin(self.repo, plugins, target_profile=profile, data_dir=data, codex_home=home)
+                self.assertFalse(plugins.exists())
+                self.assertFalse(profile.parent.exists())
+                self.assertFalse((data / installer.DATA_RECEIPT_FILENAME).exists())
+        self._assert_ok(self._install())
+        nested = self.installed / "data"
+        codex_catalog.ensure_data_receipt(nested)
+        sentinel = nested / "runs"
+        sentinel.mkdir()
+        self._assert_refused(self._install("--data-dir", str(nested)), "overlapping data directory")
+        self.assertTrue(sentinel.is_dir())
+        receipt = {**self._receipt(), "dataDir": str(nested)}
+        installer._write_json(self.installed / installer.INSTALL_RECEIPT_FILENAME, receipt)
+        self._assert_refused(self._install(), "containing its data directory")
+        self.assertTrue(sentinel.is_dir())
 
     def test_failed_switch_restores_old_install(self) -> None:
         self._assert_ok(self._install())
@@ -691,7 +836,7 @@ class TestInstaller(unittest.TestCase):
         self._assert_ok(self._install())
         private = codex_catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
         personal = private / "personal"
-        self._assert_ok(self._install("--codex-home", str(personal)))
+        self._legacy_personal_home(personal)
         config = personal / "config.toml"
         config.write_bytes(b"# personal\n")
         self.env.pop("AGY_CODEX_DATA_DIR")
@@ -707,7 +852,7 @@ class TestInstaller(unittest.TestCase):
     def test_uninstall_data_override_still_protects_the_installed_personal_home(self) -> None:
         self._assert_ok(self._install())
         private = codex_catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
-        self._assert_ok(self._install("--codex-home", str(private)))
+        self._legacy_personal_home(private)
         sentinel = private / "config.toml"
         sentinel.write_bytes(b"# personal\n")
         guard = self.data_dir / "stop-guard.json"
@@ -752,7 +897,7 @@ class TestInstaller(unittest.TestCase):
         personal, _ = codex_catalog.ensure_private_codex_home_with_receipt(
             self.data_dir, self.codex_home, home_id="personal",
         )
-        self._assert_ok(self._install("--codex-home", str(personal)))
+        self._legacy_personal_home(personal)
         marker = managed / uninstaller.PRIVATE_CODEX_HOME_MARKER
         container = managed.parent
         invalid = {**json.loads(marker.read_bytes()), "home_id": "invalid-json", "extra": float("nan")}
@@ -787,7 +932,7 @@ class TestInstaller(unittest.TestCase):
             homes[home_id], _ = codex_catalog.ensure_private_codex_home_with_receipt(
                 self.data_dir, self.codex_home, home_id=home_id,
             )
-        self._assert_ok(self._install("--codex-home", str(homes["relay-personal"])))
+        self._legacy_personal_home(homes["relay-personal"])
         self._assert_ok(self._uninstall("--keep-data"))
         self._assert_ok(self._install())
         receipt = json.loads((self.data_dir / installer.DATA_RECEIPT_FILENAME).read_bytes())
@@ -876,7 +1021,8 @@ class TestInstaller(unittest.TestCase):
 
     def test_uninstall_preserves_explicit_user_codex_home_under_plugin_data(self) -> None:
         personal = self.data_dir / "codex_home"
-        self._assert_ok(self._install("--codex-home", str(personal)))
+        self._assert_ok(self._install())
+        self._legacy_personal_home(personal)
         user_config = personal / "config.toml"
         user_config.write_bytes(b"user config must remain")
         self._assert_ok(self._uninstall())
@@ -887,7 +1033,7 @@ class TestInstaller(unittest.TestCase):
         self._assert_ok(self._install())
         private = codex_catalog.ensure_private_codex_home(self.data_dir, self.codex_home)
         personal = private / "nested-personal-home"
-        self._assert_ok(self._install("--codex-home", str(personal)))
+        self._legacy_personal_home(personal)
         (personal / "auth.json").write_bytes(b"personal credential")
         self._assert_ok(self._uninstall("--keep-data"))
         self.env.pop("CODEX_HOME")
@@ -1044,9 +1190,8 @@ class TestInstaller(unittest.TestCase):
     def test_keep_data_uninstall_protects_receipt_data_dir_personal_home_even_when_env_omitted(self) -> None:
         custom_data = self.root / "custom_data"
         personal_inside = custom_data / "codex_home"
-        # First install cleanly creates the valid data receipt in custom_data while pointing codexHome inside it
-        self._assert_ok(self._install("--codex-home", str(personal_inside), "--data-dir", str(custom_data)))
-        personal_inside.mkdir(parents=True, exist_ok=True)
+        self._assert_ok(self._install("--data-dir", str(custom_data)))
+        self._legacy_personal_home(personal_inside)
         (personal_inside / "auth.json").write_text('{"tokens":{"access_token":"keep"}}', encoding="utf-8")
         # Simulate a previously plugin-created private marker inside a directory later used as personal CODEX_HOME
         (personal_inside / ".agy-codex-private-home.json").write_text(

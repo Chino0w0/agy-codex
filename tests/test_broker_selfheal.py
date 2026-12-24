@@ -203,6 +203,33 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
                 self.assertEqual(result["error"], f"{message} 结束检查")
                 self.assertEqual(disk["error"], flag["reason"])
 
+    def test_invalid_flags_never_cancel_snapshot_or_live_exec_and_shutdown_is_system(self) -> None:
+        mgr = self._new_manager()
+        rid = "exec-shutdown"
+        state = mcp_server.RunState(run_id=rid, cwd=str(self.root), mode="read-only", config_mode="isolated",
+                                    model=None, provider=None, effort=None, preset=None, prompt="check")
+        mgr._runs[rid] = state
+        mgr._persist_state(state, force=True)
+        path = mgr._state_path(rid)
+        flag = path.with_name("cancel.flag")
+        for raw in (b"", b"{", b"{}", b"[]", b'{"actor":"user"}', b'{"reason":"  ","cancelled_at":true}',
+                    b'{"reason":42,"cancelled_at":-1}', b'{"cancelled_at":1e999}'):
+            with self.subTest(raw=raw):
+                flag.write_bytes(raw)
+                self.assertIsNone(mcp_server.codex_run.read_run_cancellation(path))
+                self.assertFalse(mgr._apply_cancellation({}, rid))
+                mgr._persist_state(state, force=True)
+                self.assertEqual(state.status, "running")
+                self.assertFalse(state.done_event.is_set())
+        mgr.shutdown()
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        committed = json.loads(flag.read_text(encoding="utf-8"))
+        self.assertEqual((state.status, saved["status"], saved["cancel_actor"]), ("cancelled", "cancelled", "system"))
+        self.assertEqual((state.error, state.finished_at), (committed["reason"], committed["cancelled_at"]))
+        self.assertEqual((saved["error"], saved["finished_at"]), (state.error, state.finished_at))
+        self.assertIn("shutting down", state.error)
+        self.assertNotIn("by user", state.error)
+
     def test_owned_exec_cancel_preserves_first_flag_and_never_writes_or_stops_under_state_lock(self) -> None:
         mgr = self._new_manager()
         rid = "owned-stop"
@@ -246,6 +273,7 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
         self.assertEqual((result["cancel_actor"], result["reason_code"], result["cancel_reason"]),
                          ("agent", "agent_stopped", "First."))
         self.assertEqual(result["finished_at"], state.started_at + 1)
+        self.assertEqual(result["error"], "Stopped by parent agent. First.")
         self.assertTrue(state.done_event.is_set())
 
     def test_force_stop_requires_authenticated_sidecar_fresh_confirmation_and_verified_owner(self) -> None:

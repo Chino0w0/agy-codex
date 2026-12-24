@@ -7,18 +7,20 @@
 
 ---
 
-## 分层模块清单（30 个模块）
+## 分层模块清单
 
 ### 1. 宿主路由与会话作用域层
 | 模块 | 职责 |
 | :--- | :--- |
-| `routing_hook.py` | Antigravity 生命周期钩子入口（`SessionStart` / `PreToolUse` / `PreInvocation`）：检测 CLI 就绪、输出 `sidecar_ready` 提示、按规则拦截通用原生子代理并同步活跃会话 |
+| `routing_hook.py` | Antigravity 生命周期钩子入口（`SessionStart` / `PreToolUse` / `PreInvocation` / `Stop`）：检测 CLI 就绪、输出 `sidecar_ready` 提示、按规则拦截通用原生子代理并同步活跃会话 |
 | `codex_scope.py` | 原子维护 `active-scope.json` 与 `scope-title-cache.json`（含进程内+跨进程 `.scope.lock` 锁），通过严格回环校验、无代理直连本机 `ConversationService` 解析 Antigravity 真实会话标题 |
 
 ### 2. MCP 协议与任务编排层（原 `mcp_server.py` 拆分）
 | 模块 | 职责 |
 | :--- | :--- |
 | `mcp_server.py` | **MCP Stdio 入口与总门面**：`McpServer`（JSON-RPC 分发）、`RunManager`（组合执行与生命周期 Mixin + `start_run` 编排）、`serve_stdio` / `main()`，并向后兼容重导出下层符号 |
+| `codex_version.py` | MCP、Sidecar、Broker、app-server 和私有 OAuth 共用的启动版本 |
+| `run_errors.py`、`cancel_reason.py` | 统一容量拒绝、取消来源和停止原因，供脚本与模块入口复用 |
 | `mcp_schemas.py` | 全部 MCP 工具 JSON Schema 定义（**严格保持模型可见工具 = 10 个**，其余均为 `visibility: ["app"]` 管理/UI 工具） |
 | `run_state.py` | `RunState` 数据类、运行时环境变量/正则凭据脱敏、控制事件与待决提问清洗、健康度/上下文窗口/Prompt 拆分辅助 |
 | `run_execution.py` | `RunExecutionMixin`：Broker 通道桥接（`_execute_broker` / `_broker_merge` / `_reconcile_broker_run` / `_reconcile_offline_broker_run` 离线僵尸对账与回写，含 `ephemeral_broker` fail-closed 保护）与传统 `codex exec` 子进程执行器、3s 节流 rollout 回填与 JSONL 事件流解析 |

@@ -59,6 +59,23 @@ class TestUiSettings(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
+    def test_custom_visibility_dirty_and_escaped_prefix_title(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,state} = setup();
+const custom = row('a/custom');
+ctx.workbenchData.workbench_config.custom_models = [custom];
+ctx.workbenchDraft.custom_models = [{...custom,visibility:'list'}];
+assert.equal(ctrl.isWorkbenchDirty(),false);
+ctx.workbenchDraft.custom_models[0].visibility = 'hide';
+assert.equal(ctrl.isWorkbenchDirty(),true);
+ctx.workbenchData.workbench_config.custom_models[0].visibility = 'hide';
+assert.equal(ctrl.isWorkbenchDirty(),false);
+state.open = true;
+ctx.workbenchData.models.push(row('vendor"<&/model'));
+const panel = api.renderModelManagerPanel(ctx.workbenchData,ctx.workbenchDraft,state,true);
+assert.match(panel, /<button[^>]*data-manager-filter="prefix:vendor&quot;&lt;&amp;"[^>]*title="vendor&quot;&lt;&amp;"/);
+""")
+
     def test_filtered_bulk_operations_and_pending_default_protection(self) -> None:
         self.run_js(r"""
 const {ctx,ctrl,state,calls} = setup();

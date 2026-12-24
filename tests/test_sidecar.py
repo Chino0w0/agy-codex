@@ -1061,6 +1061,24 @@ class TestSidecar(unittest.TestCase):
         self.assertEqual(projected["steer_count"], 2)
         self.assertNotIn("prompt_preview", projected["control_events"][0])
 
+    def test_snapshot_projects_native_review_and_missing_run_metrics(self) -> None:
+        import sidecar_server
+
+        projected = sidecar_server._project({"review_result": {
+            "verdict": "findings", "findings": [
+                {"message": "no location", "title": "title", "severity": "P1", "line": 0},
+                {"message": "has location", "path": "a.py", "line": 3},
+            ],
+        }}, "turn-one")
+        self.assertEqual(projected["status"], "unknown")
+        for field in ("turn_index", "completed_commands", "control_seq", "started_at", "elapsed_sec"):
+            self.assertIsNone(projected[field], field)
+        review = projected["review_result"]
+        self.assertEqual(review["kind"], "review")
+        first, second = review["findings"]
+        self.assertEqual((first["title"], first["severity"], first["line"]), ("title", "P1", None))
+        self.assertEqual((second["path"], second["line"]), ("a.py", 3))
+
     def test_iter_runs_filters_group_control_events_by_turn(self) -> None:
         import importlib.util
 
@@ -1128,6 +1146,8 @@ class TestSidecar(unittest.TestCase):
         return server_dir / SERVER.name
 
     def test_workbench_asset_and_running_version_snapshot_after_disk_update(self) -> None:
+        from codex_version import SERVER_VERSION
+
         installed_server = self._copy_sidecar_server()
         plugin = installed_server.parent.parent
         receipt = plugin / ".agy-codex-install.json"
@@ -1135,10 +1155,15 @@ class TestSidecar(unittest.TestCase):
         asset.parent.mkdir()
         asset.write_text("<!doctype html><html><head><title>Fixture</title></head><body>FULL WORKBENCH</body></html>", encoding="utf-8")
         write_json(receipt, {"product": "agy-codex", "commitSha": "a" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.8.2"})
+        # 旧进程仍在服务，升级只替换磁盘文件，不能让快照误报已重启。
+        previous = "1.8.2"
+        version_module = installed_server.with_name("codex_version.py")
+        version_module.write_text(f'SERVER_VERSION = "{previous}"\n', encoding="utf-8", newline="\n")
+        write_json(plugin / "plugin.json", {"version": previous})
         self._launch(server=installed_server)
         write_json(receipt, {"product": "agy-codex", "commitSha": "b" * 40})
-        write_json(plugin / "plugin.json", {"version": "1.9.0"})
+        shutil.copyfile(SERVER.with_name("codex_version.py"), version_module)
+        write_json(plugin / "plugin.json", {"version": SERVER_VERSION})
         status, _, html = self._request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b'<meta name="agy-codex-surface" content="sidecar">\n</head>', html)
@@ -1146,8 +1171,9 @@ class TestSidecar(unittest.TestCase):
         status, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
         self.assertEqual(status, 200)
         payload = json.loads(body)
-        self.assertEqual((payload["server_version"], payload["server_commit"]), ("1.8.2", "a" * 40))
-        self.assertEqual((payload["disk_version"], payload["disk_commit"]), ("1.9.0", "b" * 40))
+        self.assertEqual((payload["server_version"], payload["server_commit"]), (previous, "a" * 40))
+        self.assertEqual((payload["disk_version"], payload["disk_commit"]), (SERVER_VERSION, "b" * 40))
+        self.assertNotEqual(payload["server_version"], payload["disk_version"])
 
     def test_sidecar_alone_syncs_native_titles_for_snapshots_tools_and_mcp_starts(self) -> None:
         if str(SERVER.parent) not in sys.path:
@@ -1462,7 +1488,10 @@ class TestSidecar(unittest.TestCase):
         code, panel = tool("open_codex_panel")
         self.assertEqual(code, 200)
         self.assertIs(panel["structuredContent"]["enabled"], False)
-        self.assertEqual(panel["structuredContent"]["server_version"], "1.8.2")
+        self.assertEqual(panel["structuredContent"]["server_version"], "1.8.3")
+        code, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["server_version"], panel["structuredContent"]["server_version"])
         out, err = self._stop(proc)
         self.assertEqual(proc.returncode, 0, err)
         self.assertNotIn(sid, out + err)

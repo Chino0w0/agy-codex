@@ -51,8 +51,9 @@ def _start_progress_note(run_id: str, sidecar_ready: bool = False) -> str:
     run_id = _brief(run_id)
     note = (
         f'Next: call show_codex_progress(run_ids=["{run_id}"]) once (batch run IDs if applicable), '
-        f'then wait_codex_task(run_id="{run_id}", timeout=120). '
-        "The card only shows progress. MCP will not wake you automatically; keep waiting for unfinished runs. "
+        "then continue independent work if available. The card only shows progress. MCP will not wake you automatically. "
+        f'Before your final reply, call wait_codex_task(run_id="{run_id}", timeout=120), '
+        "keep waiting for unfinished runs and verify every result. "
         f'For the full workbench, call open_codex_panel(tab="subagents", run_id="{run_id}").'
     )
     return note + (_SIDECAR_CAPSULE_HINT if sidecar_ready else "")

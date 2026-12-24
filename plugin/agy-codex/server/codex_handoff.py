@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import ntpath
 import os
@@ -622,6 +623,7 @@ def _untracked_patch(name: str, lines: list[str], *, ends_with_newline: bool) ->
 
 _MANIFEST_BYTE_LIMIT = 512 * 1024
 _OBSERVED_FILES_LIMIT = 200
+_GIT_OPTIONS = ("-c", "core.fsmonitor=false")
 # 残缺的密钥最多吞到当前文件结尾，绝不跨越下一个 diff 头寻找 END。
 _PATCH_PEM_RE = re.compile(
     r"^([ +-]?[ \t]*[\"']?)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
@@ -660,13 +662,89 @@ def _is_sensitive_relpath(rel_path: str) -> bool:
     return _sensitive(Path(rel_path))
 
 
+class _UnsupportedDiffPathspec(ValueError):
+    pass
+
+
 def _git_limited(cwd: Path, *args: str, max_bytes: int, stdin_bytes: bytes | None = None) -> tuple[bytes, bool]:
     rc, data, truncated = codex_run.run_git_limited(
-        cwd, ["-c", "core.fsmonitor=false", *args], max_bytes=max_bytes, stdin_bytes=stdin_bytes,
+        cwd, [*_GIT_OPTIONS, *args], max_bytes=max_bytes, stdin_bytes=stdin_bytes,
     )
+    if rc == 129 and "--pathspec-from-file=-" in args:
+        raise _UnsupportedDiffPathspec
     if rc != 0:
         raise ValueError("Git handoff collection could not validate the worktree or baseline.")
     return data, truncated
+
+
+def _diff_argv_batches(root: Path, diff: tuple[str, ...], base_oid: str, names: list[str]) -> Iterator[list[str]]:
+    # git diff 尚未普遍支持从标准输入读路径。按两个命令中较长的前缀、转义及 UTF-16 终止符计费。
+    argv, _ = codex_run._git_invocation(root, [*_GIT_OPTIONS, *diff, "--numstat", "-z", base_oid, "--"])
+    budget = 32767 - 1 - len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2
+    batch: list[str] = []
+    used = 0
+    for name in names:
+        cost = 1 + len(subprocess.list2cmdline([name]).encode("utf-16-le")) // 2
+        if cost > budget:
+            raise ValueError("Git path exceeds the command line limit.")
+        if used + cost > budget:
+            yield [base_oid, "--", *batch]
+            batch, used = [], 0
+        batch.append(name)
+        used += cost
+    if batch:
+        yield [base_oid, "--", *batch]
+
+
+def _selected_patch_sections(raw: bytes, selected: set[bytes]) -> Iterator[bytes]:
+    # 文件变目录时，Git 的字面 pathspec 仍递归匹配后代。禁用 rename 并固定前缀后，
+    # 两侧路径必须相同；在补丁本身再核对一次，避免统计和读取之间工作树发生变化。
+    for section in re.split(rb"(?m)(?=^diff --git )", raw):
+        header = re.match(rb'diff --git (?:a/(.*) b/\1|"a/(.*)" "b/\2")\n', section)
+        if header is None:
+            continue
+        try:
+            name = header[1] if header[1] is not None else codecs.escape_decode(header[2])[0]
+        except ValueError:
+            continue
+        if name in selected:
+            yield section
+
+
+def _tracked_diff(root: Path, diff: tuple[str, ...], base_oid: str, names: list[str], *, via_stdin: bool):
+    diff = (*diff, "--src-prefix=a/", "--dst-prefix=b/")
+    if via_stdin:
+        stdin = b"\0".join(name.encode("utf-8") for name in names) + b"\0"
+        batches = (["--pathspec-from-file=-", "--pathspec-file-nul", base_oid],)
+    else:
+        stdin = None
+        batches = _diff_argv_batches(root, diff, base_oid, names)
+    added = deleted = 0
+    patch = bytearray()
+    patch_trunc = stat_trunc = False
+    for tail in batches:
+        selected = {name.encode("utf-8") for name in (names if via_stdin else tail[2:])}
+        stat_raw, truncated = _git_limited(
+            root, *diff, "--numstat", "-z", *tail, stdin_bytes=stdin,
+            max_bytes=_MANIFEST_BYTE_LIMIT + 64 * len(names),
+        )
+        stat_trunc |= truncated
+        for record in stat_raw.split(b"\0")[:-1]:
+            fields = record.split(b"\t", 2)
+            if len(fields) == 3 and fields[2] in selected and fields[0].isdigit() and fields[1].isdigit():
+                added += int(fields[0])
+                deleted += int(fields[1])
+        remaining = _PATCH_LIMIT - len(patch)
+        if patch_trunc or not remaining:
+            patch_trunc = True
+            continue
+        # 每批始于新文件。先超读、脱敏再裁剪，预算用尽后仍需统计后续批次。
+        raw, truncated = _git_limited(root, *diff, "--patch", *tail, stdin_bytes=stdin, max_bytes=remaining + 2048)
+        raw = b"".join(_selected_patch_sections(raw, selected))
+        safe = _redact_patch_text(raw.decode("utf-8", errors="ignore")).encode("utf-8")
+        patch.extend(safe[:remaining])
+        patch_trunc = truncated or len(safe) > remaining
+    return added, deleted, patch, patch_trunc, stat_trunc
 
 
 def collect_reverse_handoff(
@@ -694,7 +772,8 @@ def collect_reverse_handoff(
             return result  # Do not attribute edits from the main/shared checkout.
         if _git(root, "cat-file", "-t", base_oid).strip() != "commit":
             return result
-        diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--ignore-submodules=none")
+        diff = ("--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+                "--ignore-submodules=none")
         tracked_raw, tracked_trunc = _git_limited(root, *diff, "--name-only", "-z", base_oid, "--", max_bytes=_MANIFEST_BYTE_LIMIT)
         untracked_raw, untracked_trunc = _git_limited(
             root, "ls-files", "--others", "--exclude-standard", "-z", "--", max_bytes=_MANIFEST_BYTE_LIMIT,
@@ -711,35 +790,11 @@ def collect_reverse_handoff(
         patch_bytes = bytearray()
         patch_trunc = stat_trunc = False
         if safe_tracked:
-            chunk_size = 64
-            # Prefix every entry with :(literal) so Git never interprets wildcards or pathspec magic
-            # that could accidentally pull excluded sensitive files into the diff.
-            literal_tracked = [f":(literal){name}" for name in safe_tracked]
-            for offset in range(0, len(literal_tracked), chunk_size):
-                chunk = literal_tracked[offset:offset + chunk_size]
-                # NUL records keep tabs/newlines in filenames out of the numeric fields.
-                stat_raw, stat_part_trunc = _git_limited(
-                    root, *diff, "--numstat", "-z", base_oid, "--", *chunk,
-                    max_bytes=_MANIFEST_BYTE_LIMIT + 64 * chunk_size,
-                )
-                stat_trunc |= stat_part_trunc
-                for record in stat_raw.split(b"\0")[:-1]:
-                    fields = record.split(b"\t", 2)
-                    if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
-                        added_lines += int(fields[0])
-                        deleted_lines += int(fields[1])
-                if not patch_trunc:
-                    rem = _PATCH_LIMIT - len(patch_bytes)
-                    if rem <= 0:
-                        patch_trunc = True
-                    else:
-                        # 每块始于新的文件，超读以识别跨预算边界的令牌，再按字节裁剪。
-                        part_raw, part_trunc = _git_limited(
-                            root, *diff, "--patch", base_oid, "--", *chunk, max_bytes=rem + 2048,
-                        )
-                        safe = _redact_patch_text(part_raw.decode("utf-8", errors="ignore")).encode("utf-8")
-                        patch_bytes.extend(safe[:rem])
-                        patch_trunc = part_trunc or len(safe) > rem
+            try:
+                tracked = _tracked_diff(root, diff, base_oid, safe_tracked, via_stdin=True)
+            except _UnsupportedDiffPathspec:
+                tracked = _tracked_diff(root, diff, base_oid, safe_tracked, via_stdin=False)
+            added_lines, deleted_lines, patch_bytes, patch_trunc, stat_trunc = tracked
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return result
     overflow = patch_trunc or stat_trunc or tracked_trunc or untracked_trunc
@@ -767,13 +822,13 @@ def collect_reverse_handoff(
         else:
             overflow = True
     all_observed = sorted(set(safe_tracked + safe_untracked))
-    if len(all_observed) > _OBSERVED_FILES_LIMIT:
+    file_count = len(all_observed)
+    if file_count > _OBSERVED_FILES_LIMIT:
         all_observed = all_observed[:_OBSERVED_FILES_LIMIT]
         overflow = True
     artifact_ref = "artifacts/diff.patch"
     artifact = _local_path(run_dir / artifact_ref, "Reverse handoff patch")
     codex_catalog.atomic_write_text(artifact, patch_bytes.decode("utf-8", errors="ignore"))
-    file_count = len(all_observed)
     stats = f"{file_count} 个文件 (+{added_lines} / -{deleted_lines})" if file_count else ""
     result.update(source="observed_git", artifact_ref=artifact_ref, stats=stats,
                   added_lines=added_lines, deleted_lines=deleted_lines, file_count=file_count,

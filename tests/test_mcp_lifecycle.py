@@ -149,6 +149,7 @@ except TimeoutError:
             {"disposition": "rejected", "reason_code": "control_conflict", "control_events": events}
         ))
         conflict = manager.steer_run("second", "t2", "request1", 0, prompt="keep going", actor="user")
+        self.assertIn("刷新", conflict["error"])
         page = manager._control_page([{"run_id": "second", "thread_group_id": "first", "backend": "broker",
                                        "turn_index": 2}], {"second": 0})
         self.assertEqual(conflict["control_events"], page["control_events"]["second"])
@@ -353,7 +354,8 @@ except TimeoutError:
             self.assertEqual(state.last_turn_usage["input_tokens"], 100)
 
     def test_p2_worker_decoding_and_event_persistence_warning_are_bounded(self) -> None:
-        self.assertEqual(run_execution._decode_worker_line("中文".encode("cp936"), is_stderr=True), "中文")
+        with mock.patch.object(run_execution.locale, "getpreferredencoding", return_value="cp936"):
+            self.assertEqual(run_execution._decode_worker_line("中文".encode("cp936"), is_stderr=True), "中文")
         self.assertEqual(run_execution._decode_worker_line("中文".encode("utf-8"), is_stderr=False), "中文")
         manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
         with tempfile.TemporaryDirectory() as tmp:
@@ -373,6 +375,45 @@ except TimeoutError:
 
 
 class TestMcpLifecycle(McpServerTestBase):
+    def test_diff_preview_uses_full_metadata_and_redacts_paths_before_display(self):
+        rid = "diff-metadata"
+        run = self.manager.runs_dir / rid
+        (run / "artifacts").mkdir(parents=True)
+        patch = b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"
+        (run / "artifacts" / "diff.patch").write_bytes(patch)
+        secret = "synthetic-runtime-value-999"
+        handoff = {"source": "observed_git", "file_count": 257, "added_lines": 521, "deleted_lines": 33,
+                   "observed_files": [f"{secret}.txt", *[f"file-{i}" for i in range(199)]], "truncated": True}
+        (run / "state.json").write_text(json.dumps({"reverse_handoff": handoff}), encoding="utf-8", newline="\n")
+        with mock.patch.dict(os.environ, {"TEST_API_KEY": secret}):
+            preview = self.manager.get_run_diff_preview(rid, max_bytes=8)
+        self.assertEqual(preview["stat_counts"], {"files": 257, "additions": 521, "deletions": 33})
+        self.assertEqual(preview["observed_files"][0], "[redacted].txt")
+        self.assertEqual(len(preview["observed_files"]), 128)
+        self.assertNotIn(secret, json.dumps(preview))
+        self.assertTrue(preview["truncated"])
+        self.assertEqual(preview["diff"].encode(), patch[:8])
+
+    def test_diff_preview_fallback_counts_quoted_and_deleted_files_before_slice(self):
+        rid = "diff-fallback"
+        run = self.manager.runs_dir / rid
+        (run / "artifacts").mkdir(parents=True)
+        (run / "state.json").write_bytes(b'{"reverse_handoff":{"file_count":true}}')
+        patch = (
+            'diff --git a/space name b/space name\n--- a/space name\t\n+++ b/space name\t\n'
+            '@@ -1 +1 @@\n--- removed\n+++ added\n'
+            'diff --git "a/\\344\\270\\255 \\"quote\\"" "b/\\344\\270\\255 \\"quote\\""\n'
+            '--- /dev/null\n+++ "b/\\344\\270\\255 \\"quote\\""\n@@ -0,0 +1 @@\n+' + 'x' * 4096 + '\n'
+            'diff --git a/old file b/old file\n--- a/old file\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n'
+            'diff --git "a/\\346\\226\\207" "b/\\346\\226\\207"\n'
+            '--- "a/\\346\\226\\207"\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n'
+        )
+        (run / "artifacts" / "diff.patch").write_text(patch, encoding="utf-8", newline="\n")
+        preview = self.manager.get_run_diff_preview(rid, max_bytes=16)
+        self.assertEqual(preview["diff"], patch[:16])
+        self.assertEqual(preview["stat_counts"], {"files": 4, "additions": 2, "deletions": 3})
+        self.assertEqual(preview["observed_files"], ["space name", '中 "quote"', "old file", "文"])
+
     def test_p0_pre_start_rejection_marks_launch_failed_and_preserves_diagnostic(self):
         from concurrent.futures import ThreadPoolExecutor
         broker = self.manager.broker = mock.Mock(active_run_count=mock.Mock(return_value=0))

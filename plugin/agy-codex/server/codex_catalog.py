@@ -61,7 +61,7 @@ from codex_workbench_config import (
     NESTED_SUBAGENT_INSTRUCTIONS, _LEGACY_HANDOFF_END, _SENSITIVE_MAP_KEYS, _PROXY_ENV_KEYS,
     _KEY_PATH_RE, _URL_RE, _SENSITIVE_QUERY_KEY_RE, NON_SECRET_KEYS, SENSITIVE_KEY_PATTERN,
     ADVERSARIAL_REVIEW_INSTRUCTIONS,
-    DEFAULT_PRESETS, DEFAULT_WORKBENCH_CONFIG, build_worker_developer_instructions, load_toml_file,
+    DEFAULT_PRESETS, DEFAULT_WORKBENCH_CONFIG, build_worker_developer_instructions, raw_output_instructions, load_toml_file,
     to_toml_key, to_toml_literal, _key_path_parts, _is_sensitive_path, is_sensitive_key,
     _is_sensitive_query_key, validate_secret_free_url, redact_url, _fingerprint_base_url,
     _probe_base_url_digest, _redact_config_value, redact_value_for_key, _clean_optional_str,

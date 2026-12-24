@@ -710,7 +710,20 @@ def build_codex_command(
             worker_cfg, allow_nested=allow_nested, extra_instructions=extra_instructions,
         )
         cmd.extend(["-c", f"developer_instructions={codex_catalog.to_toml_literal(dev_inst)}"])
-    raw_overrides = [cmd[index + 1] for index, arg in enumerate(cmd[:-1]) if arg == "-c"]
+    # 同线程可在结构化交接和用户自然语言续聊之间切换。冻结原始策略后再切换本轮格式。
+    raw_overrides = []
+    for index, arg in enumerate(cmd[:-1]):
+        if arg != "-c":
+            continue
+        override = cmd[index + 1]
+        raw_overrides.append(override)
+        if raw and override.startswith("developer_instructions="):
+            instructions = codex_catalog.raw_output_instructions(json.loads(override.partition("=")[2]))
+            cmd[index + 1] = "developer_instructions=" + codex_catalog.to_toml_literal(instructions)
+            if "developer_instructions" in meta["redacted_overrides"]:
+                meta["redacted_overrides"]["developer_instructions"] = codex_catalog.redact_value_for_key(
+                    "developer_instructions", instructions,
+                )
     if effective_config_mode == "isolated" and iso_meta.get("forwarded_env_digest"):
         raw_overrides.append("forwarded-env:" + iso_meta["forwarded_env_digest"])
     meta["raw_overrides_digest"] = hashlib.sha256(
@@ -851,7 +864,14 @@ def read_run_cancellation(state_path: Path) -> dict[str, Any] | None:
     flag_path = state_path.with_name("cancel.flag")
     if flag_path.is_symlink() or not flag_path.is_file():
         return None
-    return codex_catalog._read_json_object(flag_path, reject_symlink=True)
+    flag = codex_catalog._read_json_object(flag_path, reject_symlink=True)
+    # 空文件、损坏 JSON 和单独的归因字段都不是取消证据。不要把非法时间传给快照计算。
+    reason, timestamp = flag.get("reason"), flag.get("cancelled_at")
+    if not isinstance(reason, str) or not reason.strip():
+        flag.pop("reason", None)
+    if type(timestamp) not in (int, float) or not 0 < timestamp <= sys.float_info.max:
+        flag.pop("cancelled_at", None)
+    return flag if "reason" in flag or "cancelled_at" in flag else None
 
 def apply_run_cancellation(payload: dict[str, Any], flag: dict[str, Any]) -> None:
     finished_at = flag.get("cancelled_at")

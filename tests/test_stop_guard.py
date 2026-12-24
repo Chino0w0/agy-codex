@@ -237,7 +237,10 @@ class StopGuardTests(unittest.TestCase):
         script = installed / "server" / "routing_hook.py"
         args = [sys.executable, str(script), "Stop"]
         expected = f'"{sys.executable}" "{script}" Stop' if os.name == "nt" else shlex.join(args)
-        self.assertEqual(hooks["Stop"], [{"type": "command", "command": expected, "timeout": 5}])
+        self.assertEqual(hooks["Stop"], [{
+            "type": "command", "command": expected, "timeout": 5,
+            "env": {"CODEX_HOME": str((self.home / ".codex").resolve()), "AGY_CODEX_DATA_DIR": str(self.data.resolve())},
+        }])
         self._run_state()
         command = expected if os.name == "nt" else shlex.split(expected)
         self.assertEqual(self._cli(command=command)["decision"], "continue")

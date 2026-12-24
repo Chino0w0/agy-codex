@@ -1,7 +1,8 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-codex",
   "displayName": "Agy Codex",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "description": "Bidirectional Antigravity <-> Codex CLI subagent workbench: automatic lifecycle routing, live mid-flight steer & pending-question bridge, continuous multi-turn chat stream with floating prompt jump rail, parallel Git worktrees, Broker offline self-heal, one-click Sidecar hot reload, and zero personal Codex history pollution.",
   "logo": "assets/logo.svg",
   "author": {
@@ -14,5 +15,14 @@
     "List available Codex models and presets, then delegate implementing this module to Codex",
     "Dispatch parallel Codex workers with git worktree isolation and rollingly review their diffs",
     "Open the Agy Codex workbench to inspect subagent progress, token telemetry, and model mapping"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "openai",
+    "subagents",
+    "worktree",
+    "mcp-apps",
+    "workbench"
   ]
 }

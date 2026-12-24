@@ -227,6 +227,7 @@ function overviewStatusPhrase(run: RunSnapshot): string {
   if (run.pending_question) return "等待回答";
   if (run.health === "error" || run.status === "error") return "出错";
   if (run.status === "blocked" || run.status === "partial") return "待裁决";
+  if (run.status === "unknown") return "状态未知";
   if (run.in_flight_command) {
     const command = run.in_flight_command.trim();
     return `执行: ${command.slice(0, 26)}${command.length > 26 ? "…" : ""}`;

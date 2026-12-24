@@ -23,6 +23,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import codex_process
 import codex_storage as _storage
+from codex_version import SERVER_VERSION
 from codex_workbench_config import _provider_credential
 
 _SECRET_WORDS = re.compile(r"(?:api[-_]?key|bearer|secret|password|authorization|cookie|credential|access[-_]?token|refresh[-_]?token|id[-_]?token|private[-_]?key|jwt)", re.I)
@@ -606,7 +607,7 @@ class AppServerClient:
             message["params"] = params
         self._send(message)
 
-    def initialize(self, client_name: str = "agy-codex", client_version: str = "1.8.2", *, timeout: float = 30.0) -> dict[str, Any]:
+    def initialize(self, client_name: str = "agy-codex", client_version: str = SERVER_VERSION, *, timeout: float = 30.0) -> dict[str, Any]:
         result = self.request(
             "initialize",
             {"clientInfo": {"name": client_name, "version": client_version}, "capabilities": {"experimentalApi": False}},
@@ -693,15 +694,18 @@ class AppServerClient:
             message["result"] = result if result is not None else {}
         self._send(message)
 
+    DIFF_PREVIEW_BYTES = 8192
+
     def _dispatch_notification(self, method: str, params: dict[str, Any]) -> None:
         actual_method = method
         if method == "error" and params.get("willRetry") is True:
             actual_method = "error.willRetry"
         if method == "turn/diff/updated":
             key = (str(params.get("threadId", "")), str(params.get("turnId", "")))
-            self.turn_diff_snapshots[key] = str(params.get("diff", ""))
-            params = dict(params)
-            params["diff"] = self.turn_diff_snapshots[key]
+            # 每个连接仅有一个活跃轮次。队列和快照只保留预览及脱敏所需的超读窗口。
+            preview = str(params.get("diff", ""))[:self.DIFF_PREVIEW_BYTES + 2048]
+            self.turn_diff_snapshots = {key: preview}
+            params = {**params, "diff": preview}
         self.notification_snapshots[actual_method] = dict(params)
         with self._lock:
             if self.on_notification and not self._disconnected:
@@ -934,6 +938,10 @@ class AppServerPool:
         return True
 
     acquire = get_or_create
+
+    def lease_count(self) -> int:
+        # 仅用于 ping 观测。复制计数快照，不等待可能正在创建或关闭进程的池锁。
+        return sum(self._leases.copy().values())
 
     def acquire_lease(self, key: Sequence[Any]) -> None:
         normalized = self._key(key)

@@ -55,7 +55,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--data-dir",
         default=None,
-        help="Override the plugin data directory for doctor and record it in the install receipt.",
+        help="Bind MCP, Sidecar, hooks and doctor to this plugin data directory.",
     )
     parser.add_argument(
         "--skip-doctor",
@@ -63,8 +63,8 @@ def parse_args() -> argparse.Namespace:
         help="Skip running `codex_run.py doctor` after installation.",
     )
     parser.add_argument(
-        "--ui-layout", choices=UI_LAYOUTS, default="sidecar-capsule",
-        help="Install the native Sidecar workbench (default), or select mcp-only (legacy alias: mcp-default).",
+        "--ui-layout", choices=UI_LAYOUTS,
+        help="Keep the installed layout, or choose sidecar-capsule (fresh default) or mcp-only (alias: mcp-default).",
     )
     parser.add_argument("--python", metavar="PATH", help="Bind the plugin to this Python 3.11+ interpreter.")
     parser.add_argument(
@@ -138,21 +138,35 @@ def _is_link_or_reparse_point(path: Path) -> bool:
     )
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
 def _read_object(path: Path) -> dict[str, Any]:
     if _is_link_or_reparse_point(path) or not path.is_file():
         return {}
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        value = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=_reject_json_constant)
+    except (OSError, ValueError, RecursionError):
         return {}
     return value if isinstance(value, dict) else {}
 
 
 def _read_install_receipt(target: Path) -> dict[str, Any]:
+    if _is_link_or_reparse_point(target):
+        return {}
     receipt = _read_object(target / INSTALL_RECEIPT_FILENAME)
-    if receipt.get("product") == "agy-codex" or receipt.get("name") == "agy-codex":
-        return receipt
-    return {}
+    # 与运行时的收据校验一致；安装器不导入旧安装目录中的代码。
+    if receipt.get("product", receipt.get("name")) != "agy-codex":
+        return {}
+    if "uiLayout" in receipt and receipt["uiLayout"] not in UI_LAYOUTS:
+        return {}
+    for key in ("codexHome", "dataDir"):
+        if key in receipt:
+            path = receipt[key]
+            if not isinstance(path, str) or "\0" in path or not Path(path).is_absolute() or ".." in Path(path).parts:
+                return {}
+    return receipt
 
 
 def _validate_plugin_target(target: Path, source: Path) -> None:
@@ -178,16 +192,17 @@ def _hook_prefix(py_cmd: str, script: Path) -> str:
     return shlex.join((py_cmd, str(script))) + " "
 
 
-def _rewrite_hook_commands(node: Any, old_prefix: str, new_prefix: str) -> Any:
+def _rewrite_hook_commands(node: Any, old_prefix: str, new_prefix: str, env: dict[str, str] | None = None) -> Any:
     if isinstance(node, dict):
-        return {
-            key: new_prefix + value[len(old_prefix):]
-            if key == "command" and isinstance(value, str) and value.startswith(old_prefix)
-            else _rewrite_hook_commands(value, old_prefix, new_prefix)
-            for key, value in node.items()
-        }
+        command = node.get("command")
+        if isinstance(command, str) and command.startswith(old_prefix):
+            result = {**node, "command": new_prefix + command[len(old_prefix):]}
+            if env:
+                result["env"] = {**node.get("env", {}), **env}
+            return result
+        return {key: _rewrite_hook_commands(value, old_prefix, new_prefix, env) for key, value in node.items()}
     if isinstance(node, list):
-        return [_rewrite_hook_commands(item, old_prefix, new_prefix) for item in node]
+        return [_rewrite_hook_commands(item, old_prefix, new_prefix, env) for item in node]
     return node
 
 
@@ -228,11 +243,15 @@ def _build_plugin(
     mcp_cfg = json.loads((src_plugin / "mcp_config.json").read_text(encoding="utf-8"))
     codex_server = mcp_cfg["mcpServers"]["codex"]
     codex_server["command"] = py_cmd
+    bindings = {}
     if data_dir is not None:
         # Both transports must point at the same run and configuration store.
         codex_server["args"] = [str(data_dir) if arg == "${PLUGIN_DATA}" else arg for arg in codex_server["args"]]
+        bindings["AGY_CODEX_DATA_DIR"] = str(data_dir)
     if codex_home is not None:
-        codex_server.setdefault("env", {})["CODEX_HOME"] = str(codex_home)
+        bindings["CODEX_HOME"] = str(codex_home)
+    if bindings:
+        codex_server.setdefault("env", {}).update(bindings)
     _write_json(stage / "mcp_config.json", mcp_cfg)
 
     receipt_files = [
@@ -245,7 +264,7 @@ def _build_plugin(
         hooks_cfg = json.loads(src_hooks.read_text(encoding="utf-8"))
         script = target_plugin / "server" / "routing_hook.py"
         _write_json(stage / "hooks.json", _rewrite_hook_commands(
-            hooks_cfg, "python3 server/routing_hook.py ", _hook_prefix(py_cmd, script),
+            hooks_cfg, "python3 server/routing_hook.py ", _hook_prefix(py_cmd, script), bindings,
         ))
         receipt_files.append({"path": "hooks.json", "sha256": sha256_file(stage / "hooks.json")})
 
@@ -267,6 +286,7 @@ def _build_plugin(
         sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
         sidecar["command"] = py_cmd
         sidecar["args"] = [str(target_plugin / sidecar_script), "--data-dir", str(data_dir)]
+        sidecar.setdefault("env", {}).update(bindings)
         _write_json(sidecar_path, sidecar)
         next(item for item in receipt_files if item["path"] == SIDECAR_CONFIG)["sha256"] = sha256_file(sidecar_path)
         make_executable(stage / sidecar_script)
@@ -465,6 +485,15 @@ def _commit_profile_and_receipt(
             _unlink_temp_file(saved_profile)
 
 
+def _validate_data_dir(data_dir: Path, *protected: Path) -> Path:
+    resolved = data_dir.resolve()
+    for directory in protected:
+        other = directory.resolve()
+        if resolved.is_relative_to(other) or other.is_relative_to(resolved):
+            raise ValueError(f"Refusing to install with overlapping data directory: {resolved} and {other}")
+    return resolved
+
+
 def install_plugin(
     repo_root: Path, plugins_dir: Path, *, commit_sha: str | None = None, py_cmd: str | None = None,
     target_profile: Path | None = None, force: bool = False, codex_home: Path | None = None,
@@ -476,6 +505,21 @@ def install_plugin(
     plugins_dir = plugins_dir.resolve()
     target_plugin = plugins_dir / "agy-codex"
     _validate_plugin_target(target_plugin, src_plugin)
+    installed = _read_install_receipt(target_plugin)
+    profile_path = target_profile or (codex_home or _codex_home()) / "worker.config.toml"
+    if ui_layout == "sidecar-capsule" and data_dir is None:
+        data_dir = _default_data_dir()
+    resolved_data = None
+    if data_dir is not None:
+        # 先检查规范路径，但保留原始路径交给存储层检查链接和重解析点。
+        protected = [src_plugin, target_plugin, plugins_dir, profile_path.parent]
+        if codex_home is not None:
+            protected.append(codex_home)
+        resolved_data = _validate_data_dir(data_dir, *protected)
+    # 即使本次改绑了路径，也不能随旧插件备份一起删除旧版内嵌的数据。
+    if ("dataDir" in installed and Path(installed["dataDir"]).resolve().is_relative_to(target_plugin)
+            and os.path.lexists(installed["dataDir"])):
+        raise ValueError("Refusing to replace a plugin containing its data directory; move the data out first.")
 
     if not (src_plugin / "plugin.json").is_file():
         raise FileNotFoundError(f"Missing plugin.json at {src_plugin}")
@@ -487,17 +531,10 @@ def install_plugin(
             "Run `npm install && npm run build` inside plugin/agy-codex/ui-src first."
         )
 
-    if ui_layout == "sidecar-capsule" and data_dir is None:
-        data_dir = _default_data_dir()
-    if data_dir is not None:
-        _ensure_data_receipt(data_dir, src_plugin)
-        data_dir = data_dir.resolve()
-
     plugins_dir.mkdir(parents=True, exist_ok=True)
     stage_prefix = ".agy-codex-stage-"
     stage = Path(tempfile.mkdtemp(prefix=f"{stage_prefix}{os.getpid()}-", dir=plugins_dir))
     backup = stage.with_name(".agy-codex-backup-" + stage.name.removeprefix(stage_prefix))
-    profile_path = target_profile or _codex_home() / "worker.config.toml"
     profile_meta: dict[str, Any] = {"path": str(profile_path), "managed": False}
     staged_profile = None
     original_profile_hash = None
@@ -505,19 +542,21 @@ def install_plugin(
         if target_profile is not None:
             staged_profile, original_profile_hash = _stage_profile(
                 repo_root / "profiles" / "worker.config.toml", target_profile,
-                _read_install_receipt(target_plugin).get("profileMeta"), force=force,
+                installed.get("profileMeta"), force=force,
             )
             if staged_profile is not None:
                 profile_meta.update(managed=True, sha256=sha256_file(staged_profile))
         source_commit = commit_sha if commit_sha is not None else _detect_git_commit(repo_root)
         receipt = _build_plugin(
             repo_root, src_plugin, stage, target_plugin, py_cmd=os.path.abspath(py_cmd or sys.executable),
-            profile_meta=profile_meta, codex_home=codex_home, data_dir=data_dir, commit_sha=source_commit,
+            profile_meta=profile_meta, codex_home=codex_home, data_dir=resolved_data, commit_sha=source_commit,
             ui_layout=ui_layout,
         )
         _validate_plugin_target(target_plugin, src_plugin)
         if staged_profile is not None:
             _check_profile_unchanged(profile_path, original_profile_hash, force=force)
+        if data_dir is not None:
+            _ensure_data_receipt(data_dir, src_plugin)
 
         def commit() -> None:
             _commit_profile_and_receipt(
@@ -585,7 +624,8 @@ def _stage_profile(source: Path, target: Path, old_meta: Any, *, force: bool) ->
 
     original_hash = None
     if exists and not force:
-        if not isinstance(old_meta, dict) or old_meta.get("managed") is not True:
+        if (not isinstance(old_meta, dict) or old_meta.get("managed") is not True
+                or old_meta.get("path") != str(target)):
             return None, None
         original_hash = sha256_file(target)
         if original_hash != old_meta.get("sha256"):
@@ -610,11 +650,55 @@ def _check_profile_unchanged(target: Path, original_hash: str | None, *, force: 
 
 
 def _codex_home(explicit_path: str | None = None) -> Path:
-    return Path(explicit_path or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
+    return Path(explicit_path or os.environ.get("CODEX_HOME", "").strip() or Path.home() / ".codex").expanduser().resolve()
 
 
 def _default_data_dir() -> Path:
     return Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
+
+
+def _installed_home(receipt: dict[str, Any]) -> str | None:
+    if "codexHome" in receipt:
+        return receipt["codexHome"]
+    # v1.8.2 只把环境指定的 CODEX_HOME 记在 worker 配置路径中。默认目录不是绑定。
+    meta = receipt.get("profileMeta")
+    if not isinstance(meta, dict) or not isinstance(meta.get("managed"), bool):
+        return None
+    raw = meta.get("path")
+    if not isinstance(raw, str) or "\0" in raw:
+        return None
+    profile = Path(raw)
+    if (profile.is_absolute() and ".." not in profile.parts and profile.name == "worker.config.toml"
+            and profile.parent != (Path.home() / ".codex").resolve() and profile.is_file()):
+        return str(profile.parent)
+    return None
+
+
+def _legacy_update_job(repo_root: Path, data_dir: Path) -> bool:
+    # 旧更新器在 data_dir 内解包，且一律把运行时路径当作显式参数传回。
+    jobs = data_dir / "update-jobs"
+    if not repo_root.is_relative_to(jobs):
+        return False
+    parts = repo_root.relative_to(jobs).parts
+    if len(parts) < 2 or parts[1] != "source":
+        return False
+    lock = _read_object(data_dir / "update.lock")
+    job_id = lock.get("job_id")
+    return (lock.get("pid") == os.getppid() and isinstance(job_id, str)
+            and bool(re.fullmatch(r"[0-9a-f]{32}", job_id)) and parts[0].startswith(job_id + "-"))
+
+
+@contextmanager
+def _install_source(repo_root: Path, plugins_dir: Path, legacy_job: bool) -> Iterator[Path]:
+    if not legacy_job:
+        yield repo_root
+        return
+    # 从仍在运行的旧更新器升级时先隔离源码，不给 install_plugin 的重叠检查开例外。
+    with tempfile.TemporaryDirectory(prefix=".agy-codex-upgrade-", dir=plugins_dir, ignore_cleanup_errors=True) as tmp:
+        source = Path(tmp)
+        for name in ("plugin/agy-codex", "profiles"):
+            shutil.copytree(repo_root / name, source / name, symlinks=True)
+        yield source
 
 
 def _ensure_data_receipt(path: Path, src_plugin: Path) -> None:
@@ -697,7 +781,7 @@ def main() -> int:
 
     plugins_dir = Path(
         args.plugins_dir
-        or os.environ.get("ANTIGRAVITY_PLUGINS_DIR")
+        or os.environ.get("ANTIGRAVITY_PLUGINS_DIR", "").strip()
         or (Path.home() / ".gemini" / "config" / "plugins")
     ).expanduser().resolve()
     py_cmd = _select_python(args.python)
@@ -707,24 +791,36 @@ def main() -> int:
         _safe_print(f"Rebound Agy Codex to {py_cmd}")
         return 0
 
-    codex_home = _codex_home(args.codex_home)
-    raw_data_dir = args.data_dir
-    if raw_data_dir is None:
-        env_data_dir = os.environ.get("AGY_CODEX_DATA_DIR", "")
-        raw_data_dir = env_data_dir if env_data_dir.strip() else None
-    data_dir = Path(raw_data_dir).expanduser().absolute() if raw_data_dir is not None else None
-    if args.ui_layout == "sidecar-capsule" and data_dir is None:
+    installed = _read_install_receipt(target_plugin)
+    ui_layout = args.ui_layout or installed.get("uiLayout", "mcp-default" if installed else "sidecar-capsule")
+    legacy_job = bool(installed and args.skip_doctor and args.data_dir and args.codex_home
+                      and _legacy_update_job(repo_root, Path(args.data_dir)))
+    # 环境变量仅在首次安装时选址。升级保留原绑定（包括未绑定的默认路径），显式命令行可改绑。
+    raw_home = (None if legacy_job else args.codex_home) or _installed_home(installed)
+    raw_data_dir = (None if legacy_job else args.data_dir) or installed.get("dataDir")
+    default_home = (Path.home() / ".codex").resolve()
+    codex_home = default_home if installed and not raw_home else _codex_home(raw_home)
+    if not raw_data_dir and not installed:
+        raw_data_dir = os.environ.get("AGY_CODEX_DATA_DIR", "").strip()
+    data_dir = Path(raw_data_dir).expanduser().absolute() if raw_data_dir else None
+    if ui_layout == "sidecar-capsule" and data_dir is None:
         data_dir = _default_data_dir()
     target_profile = codex_home / "worker.config.toml"
+    if legacy_job:
+        _validate_data_dir(Path(args.data_dir), plugins_dir, codex_home)
+        if data_dir is not None:
+            _validate_data_dir(data_dir, plugins_dir, codex_home)
     total_steps = 2 + (0 if args.skip_doctor else 1)
 
     _safe_print(f"[1/{total_steps}] Installing Agy Codex plugin to {target_plugin}")
     _safe_print(f"[2/{total_steps}] Checking Codex worker profile at {target_profile}")
-    codex_run_path = install_plugin(
-        repo_root, plugins_dir, commit_sha=args.commit_sha, py_cmd=py_cmd,
-        target_profile=target_profile, force=args.force,
-        codex_home=codex_home if args.codex_home is not None else None, data_dir=data_dir, ui_layout=args.ui_layout,
-    )
+    with _install_source(repo_root, plugins_dir, legacy_job) as source:
+        codex_run_path = install_plugin(
+            source, plugins_dir, commit_sha=args.commit_sha, py_cmd=py_cmd,
+            target_profile=target_profile, force=args.force,
+            codex_home=codex_home if raw_home or codex_home != default_home else None,
+            data_dir=data_dir, ui_layout=ui_layout,
+        )
 
     legacy_plugin = plugins_dir / "codex-in-anti"
     if legacy_plugin.is_dir():

@@ -43,8 +43,8 @@ import codex_scope  # noqa: E402
 import codex_storage  # noqa: E402
 import codex_updater  # noqa: E402
 import mcp_server  # noqa: E402
+from codex_version import SERVER_VERSION  # noqa: E402
 
-SERVER_VERSION = "1.8.2"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 SIDECAR_ALLOWED_TOOLS = frozenset({
@@ -361,7 +361,8 @@ def _project(state: dict[str, Any], directory_name: str) -> dict[str, Any]:
     review = state.get("review_result")
     if isinstance(review, dict) and review.get("verdict") in ("findings", "no_findings", "inconclusive"):
         findings = review.get("findings")
-        run["review_result"] = {"verdict": review["verdict"], "target_changed": review.get("target_changed") is True,
+        run["review_result"] = {"kind": "review", "verdict": review["verdict"],
+                                "target_changed": review.get("target_changed") is True,
                                 "summary": mcp_server._control_text(review.get("summary"), 512),
                                 "findings": [{**{key: mcp_server._control_text(item.get(key), 384)
                                                  for key in ("title", "message", "path", "severity")},

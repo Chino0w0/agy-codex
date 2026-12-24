@@ -8,6 +8,7 @@ from __future__ import annotations
 
 
 
+import codecs
 import copy
 import hashlib
 import hmac
@@ -89,6 +90,70 @@ def _plugin_root() -> Path:
 
 
 _LOG = logging.getLogger("mcp_server")
+
+_CONTROL_ERRORS = {
+    "control_conflict": "任务控制状态已变化，请刷新后核对最新操作再试。",
+    "turn_mismatch": "当前轮次已切换，请刷新后选择最新轮次。",
+    "stale_head": "目标已不是会话的最新任务，请刷新后重试。",
+    "turn_already_completed": "本轮已结束，无法再插话。请在下一轮继续。",
+    "steer_unavailable": "此任务不支持实时插话。",
+    "closed": "会话已关闭，请重新打开后再试。",
+    "user_thread_forbidden": "不能由代理控制用户发起的会话。",
+    "session_scope_mismatch": "当前会话无权控制此任务，请核对所属会话和回复凭据。",
+    "disabled": "插件已停用，无法发送操作。",
+    "invalid_handoff": "附件或上下文文件无效，请检查路径和大小。",
+    "transport_lost": "实时连接已断开，请刷新并核对任务状态。",
+    "delivery_unknown": "无法确认操作是否送达，请先刷新核对，避免重复发送。",
+    "rpc_error": "Codex 拒绝了本次操作，请刷新并核对任务状态。",
+}
+
+
+def _patch_path(value: str, prefix: str) -> str:
+    # Git 把非 ASCII 字节写成八进制转义，含空格的未引用路径可带制表符分隔符。
+    value = value.partition("\t")[0]
+    if value.startswith('"') and value.endswith('"'):
+        try:
+            value = codecs.escape_decode(value[1:-1].encode("utf-8"))[0].decode("utf-8", errors="replace")
+        except ValueError:
+            return ""
+    return value[len(prefix):] if value.startswith(prefix) else ""
+
+
+def _patch_summary(patch: str) -> tuple[dict[str, int], list[str]]:
+    counts = {"files": 0, "additions": 0, "deletions": 0}
+    paths: dict[str, None] = {}
+    before = ""
+    in_hunk = False
+    for line in patch.split("\n"):
+        line = line.removesuffix("\r")
+        if line.startswith(("diff --git a/", 'diff --git "a/')):
+            counts["files"] += 1
+            before, in_hunk = "", False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif not in_hunk and line.startswith("--- "):
+            before = _patch_path(line[4:], "a/")
+        elif not in_hunk and line.startswith("+++ "):
+            path = before if line[4:] == "/dev/null" else _patch_path(line[4:], "b/")
+            if path and len(paths) < 128:
+                paths[path] = None
+        elif line.startswith("+"):
+            counts["additions"] += 1
+        elif line.startswith("-"):
+            counts["deletions"] += 1
+    return counts, list(paths)
+
+
+def _diff_summary(reverse: Any, patch: str) -> tuple[dict[str, int], list[str]]:
+    if not isinstance(reverse, dict) or reverse.get("source", "observed_git") != "observed_git":
+        return _patch_summary(patch)
+    counts = {"files": reverse.get("file_count"), "additions": reverse.get("added_lines"),
+              "deletions": reverse.get("deleted_lines")}
+    paths = reverse.get("observed_files")
+    if (any(type(value) is not int or value < 0 for value in counts.values())
+            or not isinstance(paths, list) or not all(isinstance(path, str) for path in paths)):
+        return _patch_summary(patch)
+    return counts, paths[:128]
 
 import run_state as _run_state
 import mcp_schemas as _mcp_schemas
@@ -640,27 +705,24 @@ class RunLifecycleMixin:
             with os.fdopen(os.open(patch, flags), "rb") as fh:
                 if not os.path.samestat(info, os.fstat(fh.fileno())):
                     raise OSError("artifact changed")
-                raw = fh.read(max_bytes + 2048)
+                # 老版本可能没有统计数据。读取完整的有界产物，额外超读后再脱敏、裁剪展示内容。
+                raw = fh.read(codex_handoff._PATCH_LIMIT + 2048)
             if b"\x00" in raw:
                 raise ValueError("binary patch omitted")
             available = True
-            truncated = len(raw) > max_bytes
             byte_length = info.st_size
             extra_secrets = _collect_runtime_secret_values(codex_run.get_codex_home(self.codex_home))
-            decoded = codex_handoff._redact_patch_text(raw.decode("utf-8", "replace"))
-            text = _redact_credentials_text(decoded, extra_secrets=extra_secrets)
-            text = text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
-            for line in text.splitlines():
-                if line.startswith("diff --git a/"):
-                    stat_counts["files"] += 1
-                elif line.startswith("+++ b/"):
-                    path = line[6:].strip()
-                    if path and path != "/dev/null" and path not in observed_files:
-                        observed_files.append(path[:240])
-                elif line.startswith("+") and not line.startswith("+++"):
-                    stat_counts["additions"] += 1
-                elif line.startswith("-") and not line.startswith("---"):
-                    stat_counts["deletions"] += 1
+            decoded = raw.decode("utf-8", "replace")
+            reverse = (self._load_persisted_state(rid) or {}).get("reverse_handoff")
+            stat_counts, paths = _diff_summary(reverse, decoded)
+            observed_files = [_redact_credentials_text(codex_handoff._redact_patch_text(path),
+                                                       extra_secrets=extra_secrets)[:240] for path in paths]
+            safe = _redact_credentials_text(codex_handoff._redact_patch_text(decoded), extra_secrets=extra_secrets)
+            encoded = safe.encode("utf-8")
+            truncated = len(raw) > max_bytes or len(encoded) > max_bytes or (
+                isinstance(reverse, dict) and reverse.get("truncated") is True
+            )
+            text = encoded[:max_bytes].decode("utf-8", errors="ignore")
         except (OSError, ValueError):
             pass
         stats_text = (
@@ -669,7 +731,7 @@ class RunLifecycleMixin:
         )
         return {
             "ok": True, "run_id": rid, "available": available, "diff": text, "truncated": truncated,
-            "stats": stats_text, "stat_counts": stat_counts, "observed_files": observed_files[:128],
+            "stats": stats_text, "stat_counts": stat_counts, "observed_files": observed_files,
             "byte_length": int(byte_length),
         }
 
@@ -1330,7 +1392,8 @@ class RunLifecycleMixin:
             raise ValueError("Provide expected_turn_id and a non-negative expected_control_seq.")
         gid, group = self._group_for_run(self._read_groups(), run_id)
         def reject(reason):
-            return {"ok": False, "run_id": run_id, "disposition": "rejected", "reason_code": reason}
+            return {"ok": False, "run_id": run_id, "disposition": "rejected", "reason_code": reason,
+                    "error": _CONTROL_ERRORS[reason]}
         if actor == "agent" and not self._reply_authorized(group, reply_token):
             if group and group.get("origin") != "agent":
                 return reject("user_thread_forbidden")
@@ -1347,7 +1410,8 @@ class RunLifecycleMixin:
                                   expected_control_seq=expected_control_seq, actor=actor,
                                   **{turn_key: expected_turn_id}, **payload)
         if "disposition" not in reply:
-            return {"ok": False, "run_id": run_id, "disposition": "unknown", "reason_code": "delivery_unknown"}
+            return {"ok": False, "run_id": run_id, "disposition": "unknown", "reason_code": "delivery_unknown",
+                    "error": _CONTROL_ERRORS["delivery_unknown"]}
         if isinstance(reply.get("control_events"), list):
             turn_index = (self._load_persisted_state(run_id) or {}).get("turn_index")
             if type(turn_index) is not int or turn_index < 1:
@@ -1357,6 +1421,8 @@ class RunLifecycleMixin:
                 if (item := _control_event(raw))
             ]
         reply["ok"] = reply.get("disposition") == "accepted"
+        if not reply["ok"] and not reply.get("error"):
+            reply["error"] = _CONTROL_ERRORS.get(reply.get("reason_code"), "无法执行本次操作，请刷新并核对任务状态。")
         return reply
 
     def steer_run(self, run_id, expected_turn_id, request_id, expected_control_seq, *, prompt, images=(),
@@ -2094,7 +2160,8 @@ class RunLifecycleMixin:
                 if active:
                     if flag is None:
                         code = cancel_reason_code(actor)
-                        flag = self._write_cancel_flag(state.run_id, cancel_message(code, reason), time.time(),
+                        message = reason if actor == "system" and reason else cancel_message(code, reason)
+                        flag = self._write_cancel_flag(state.run_id, message, time.time(),
                                                        actor=actor, reason_code=code, cancel_reason=reason)
                     cancelled = {"started_at": state.started_at}
                     codex_run.apply_run_cancellation(cancelled, flag)
@@ -2137,7 +2204,7 @@ class RunLifecycleMixin:
 
         def stop(state: RunState) -> None:
             try:
-                self._cancel_live_run(state, actor="system")
+                self._cancel_live_run(state, actor="system", reason="The host process is shutting down.")
             except (OSError, ValueError):
                 pass
 

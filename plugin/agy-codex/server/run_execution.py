@@ -206,7 +206,7 @@ class RunExecutionMixin:
         env.update(filtered)
 
     def _managed_launch_context(self, resolved, *, home_id, home, cwd, mode, worktree, group_id,
-                                codex_bin, profile_env=None):
+                                codex_bin, profile_env=None, raw=False):
         """启动和断线恢复必须使用同一份配置隔离策略和进程池身份。"""
         source_home = codex_run.get_codex_home(self.codex_home)
         oauth = home_id == codex_oauth.OAUTH_PRIVATE_HOME_ID
@@ -222,6 +222,8 @@ class RunExecutionMixin:
         instructions = codex_catalog.build_worker_developer_instructions(
             config.get("worker_cfg") or {}, allow_nested=False, extra_instructions=config.get("preset_instructions"),
         )
+        if raw:
+            instructions = codex_catalog.raw_output_instructions(instructions)
         sandbox = "read-only" if mode == "read-only" else "workspace-write"
         toml, credential_env, policy_hash = build_secret_free_app_server_config(
             config, sandbox_mode=sandbox, extra_instructions=instructions,
@@ -290,6 +292,7 @@ class RunExecutionMixin:
             _, context = self._managed_launch_context(
                 resolved, home_id=home_id, home=home, cwd=cwd, mode=spec.get("mode"),
                 worktree=spec.get("worktree"), group_id=gid, codex_bin=codex_run.find_codex_bin(),
+                raw=bool(spec.get("turn_raw", spec.get("raw"))),
             )
         except (OSError, ValueError, RuntimeError, TypeError, KeyError):
             return self._broker_call("reconcile_run", run_id)
@@ -1100,7 +1103,7 @@ class RunExecutionMixin:
             cwd = Path(state.cwd)
             sandbox, context = self._managed_launch_context(
                 resolved, home_id=state.home_id, home=home, cwd=cwd, mode=state.mode, worktree=state.worktree,
-                group_id=state.thread_group_id, codex_bin=codex_bin, profile_env=profile_env,
+                group_id=state.thread_group_id, codex_bin=codex_bin, profile_env=profile_env, raw=state.raw,
             )
             images = [{**item, "path": item["staged_path"]} for item in (batch or {}).get("images", ())]
             launch_args = dict(

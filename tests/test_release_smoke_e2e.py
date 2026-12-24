@@ -1020,7 +1020,24 @@ class TestReleaseGateOfflineE2E(unittest.TestCase):
         self.assertRegex(manifest_ver, r"^\d+\.\d+\.\d+$")
         self.assertEqual(manifest_ver, mcp_server.SERVER_VERSION)
         self.assertEqual(manifest_ver, runtime_broker.SERVER_VERSION)
-        self.assertIn(f'SERVER_VERSION = "{manifest_ver}"', (SERVER_DIR / "sidecar_server.py").read_text(encoding="utf-8"))
+        import codex_oauth
+        import sidecar_server
+
+        self.assertEqual(manifest_ver, sidecar_server.SERVER_VERSION)
+        self.assertEqual(manifest_ver, codex_oauth.SERVER_VERSION)
+        # 核对实际发给两种 app-server 的握手参数，单查导入常量无法发现内联旧版本。
+        rpc = mock.Mock()
+        app_client.AppServerClient.initialize(rpc)
+        self.assertEqual(rpc.request.call_args.args[1]["clientInfo"]["version"], manifest_ver)
+        with mock.patch.object(codex_oauth, "AppServerClient") as factory:
+            factory.return_value.request.return_value = {"account": {"type": "chatgpt"}}
+            self.assertTrue(codex_oauth._verify(SimpleNamespace(home=PLUGIN_ROOT), ["codex"], {}))
+            init = factory.return_value.request.call_args_list[0]
+            self.assertEqual(init.args[0], "initialize")
+            self.assertEqual(init.args[1]["clientInfo"]["version"], manifest_ver)
+        changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        latest = next(line for line in changelog.splitlines() if line.startswith("## "))
+        self.assertEqual(latest, f"## v{manifest_ver}")
         self.assertEqual(
             json.loads((PLUGIN_ROOT / "ui-src" / "package.json").read_text(encoding="utf-8"))["version"], manifest_ver
         )

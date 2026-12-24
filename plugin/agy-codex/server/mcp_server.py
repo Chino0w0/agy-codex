@@ -75,6 +75,7 @@ import runtime_broker  # noqa: E402
 import codex_broker_telemetry  # noqa: E402
 import codex_scope  # noqa: E402
 import codex_storage  # noqa: E402
+from codex_version import SERVER_VERSION  # noqa: E402
 from codex_app_server_client import (  # noqa: E402
     AppServerClient, AppServerError, build_secret_free_app_server_config, write_private_app_server_config,
 )
@@ -109,7 +110,6 @@ for _source_module in (_mcp_schemas, _run_state):
 
 
 _LOG = logging.getLogger(__name__)
-SERVER_VERSION = "1.8.2"
 _raw_startup_commit = codex_catalog.read_install_receipt(PLUGIN_ROOT).get("commitSha")
 STARTUP_COMMIT = _raw_startup_commit.strip().lower() if isinstance(_raw_startup_commit, str) and _raw_startup_commit.strip() else None
 

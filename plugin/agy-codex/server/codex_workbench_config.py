@@ -84,6 +84,10 @@ _SINGLE_PASS_PRECHECK = (
     "the parent's consolidated decision."
 )
 
+_HANDOFF_FORMAT_HINT = (
+    "Keep the final JSON handoff concise (short summary, key file paths, compact verification notes) and finish writing it well before timeout."
+)
+
 SUBAGENT_ROLE_PREFIX = (
     "[SUBAGENT ROLE DECLARATION / 子代理身份声明] "
     "You are running as a non-interactive LEAF SUBAGENT (子代理/Worker) invoked by an external parent orchestrator (Antigravity), "
@@ -102,7 +106,7 @@ SUBAGENT_ROLE_PREFIX = (
     "inside a Windows restricted sandbox for screenshots or render checks (Named Pipe access denial 0x5 crashes Crashpad/Mojo "
     "and pops modal desktop error dialogs on the host); restrict sandbox web/UI checks to static HTML/CSS/SVG/JS syntax and "
     "Node/Python logic tests, and leave live browser rendering verification to the parent host (such as Antigravity's browser subagent). "
-    "Keep the final JSON handoff concise (short summary, key file paths, compact verification notes) and finish writing it well before timeout."
+    + _HANDOFF_FORMAT_HINT
 )
 
 NESTED_SUBAGENT_PREFIX = (
@@ -115,7 +119,7 @@ NESTED_SUBAGENT_PREFIX = (
     "On Windows inside a restricted sandbox, never launch headless Chromium browsers (msedge.exe, chrome.exe, chromium, or "
     "Playwright/Puppeteer browser binaries) for screenshots or render checks (Named Pipe access denial 0x5 triggers host desktop crash popups); "
     "use static checks and Node/Python logic tests only and defer live browser verification to the parent host. "
-    "Keep the final JSON handoff concise (short summary, key file paths, compact verification notes) and finish writing it well before timeout."
+    + _HANDOFF_FORMAT_HINT
 )
 
 _JSON_HANDOFF_REMINDER = (
@@ -278,6 +282,15 @@ DEFAULT_WORKBENCH_CONFIG: dict[str, Any] = {
     "presets": copy.deepcopy(DEFAULT_PRESETS),
     "disabled_presets": [],
 }
+
+def raw_output_instructions(instructions: str) -> str:
+    """仅移除插件自带的交接格式要求，保留角色、安全约束、预设和用户追加的指令。"""
+    for stock in (DEFAULT_DEVELOPER_INSTRUCTIONS, NESTED_SUBAGENT_INSTRUCTIONS):
+        if instructions.startswith(stock):
+            policy = stock.removesuffix(_JSON_HANDOFF_REMINDER).replace(_HANDOFF_FORMAT_HINT + " ", "")
+            return policy.rstrip() + instructions[len(stock):]
+    return instructions
+
 
 def build_worker_developer_instructions(
     worker_cfg: dict[str, Any], *, allow_nested: bool = False, extra_instructions: str | None = None

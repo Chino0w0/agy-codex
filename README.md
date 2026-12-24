@@ -4,12 +4,12 @@
 
 # Agy Codex
 
-**Antigravity（Neon）× 本机 Codex CLI 双向实时协同开发插件（v1.8.2）**
+**Antigravity（Neon）× 本机 Codex CLI 双向实时协同开发插件（v1.8.3）**
 
 [简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [架构与目录导航](docs/ARCHITECTURE.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
-[![Release](https://img.shields.io/badge/Release-v1.8.2-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.2)
+[![Release](https://img.shields.io/badge/Release-v1.8.3-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.3)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
@@ -51,7 +51,10 @@ flowchart LR
 
 ---
 
-## v1.8.2 模型管理与稳定性增强
+## v1.8.3 工作台与派发更新
+
+- **等待与停止**：进度卡展示任务状态。主 Agent 可先推进独立工作，最终答复前须等待并验收每项任务。停止操作会核对会话和任务；若请求超时，工作台会提示停止尚未确认。
+- **断线与输入保护**：后台刷新会保留输入法组字、草稿和已展开的浮层。工作台会尝试重新连接，并在宿主未加载 MCP 时提示如何恢复。
 
 - **活动 Provider 网关同步与 Magpie 风格一键模型管理**：从活动 Provider 的 `/models` 同步可见模型，兼容 OpenAI、Magpie 与 LiteLLM；`model_catalog_json` 无损合并写入，使用跨进程锁、3 份 `.agy-sync.bak` 滚动备份与原子写，拒绝符号链接，绝不触碰 `config.toml` 或 `auth.json`。
 - **统一模型管理面板**：主列表只显示启用模型，支持前缀筛选胶囊、原生开关、一键隐藏/移除、串行写队列乐观更新、稳定排序、行内参数编辑与 `workbench_only` 备选。
@@ -61,17 +64,15 @@ flowchart LR
 
 ### 1. 深度打磨的 A2A 协作路由与交接契约
 - **安装即自动联动，专有能力智能放行**：通过 Antigravity `SessionStart` / `PreToolUse` / `PreInvocation` 生命周期钩子，自动将编码实现、重构、排障、多文件只读调研、代码审查与并行任务派给 Codex；`browser`、`image-generator` 等 Antigravity 专有子代理自动原样放行。
-- **派发即出胶囊入口**：每次准备派发子 Agent 时当轮立即输出 `[Open Agy Codex]` 胶囊，无需等任务跑完即可一键唤起右侧工作台。
+- **工作台入口**：Sidecar 就绪后，主 Agent 会在最终答复末尾提供一次 `[Open Agy Codex]`。任务运行期间可以从 Plugins 打开工作台。
 - **防防御过度 & 一次性预检熔断**：内置角色约束与 Single-Pass Precheck——子代理动手前先读完参考文件，发现需求与源码冲突时停写并一次性列出编号决策项交回拍板，避免无休止拉锯。
 - **多模型 & 跨网关友好**：完整支持官方 Codex 账号、本地 `models-catelog.local.json` 自定义模型目录、多 Provider / 推理强度预设与非 OpenAI 网关容错（如 DeepSeek 等），对正常退出仅未附 JSON 块的回复自动温和降噪展示原文，不再满屏标红误报崩溃。
 
 ### 2. 盘中实时插话（Live Steer）与常驻 Broker 引擎
 - **解耦实时通道与持久化**：通过 OS-ACL 权限保护的本机常驻 `RuntimeBroker`（Windows 仅当前用户 DACL Named Pipe / POSIX `0o600` Unix Socket）托管 `codex app-server --stdio` 连接池，即使 `persist=false` 的临时无痕只读任务也能享受实时插话、Token 遥测与全量步骤流。
 - **盘中双向沟通**：支持主 Agent（`steer_codex_task`）与人类用户在右侧工作台运行中实时插话，带 `expected_turn_id` / `expected_control_seq` / `request_id` 幂等防撞机制，迟到插话自动保留草稿并支持「作为下一轮发送」；Codex 发起 `requestUserInput` 提问时自动唤醒并呈现待答提示。
-- **高可靠自愈与一键热重载（v1.8.1）**：
-  - **Broker 离线僵尸自愈**：Broker 终态写侧原子回写 `state.json`，读侧自动检测死元数据 PID 与离线账本，秒级同步已终态任务或结算失联超 15 秒的僵尸任务为可续聊终态，彻底告别无限计时「运行中」。
-  - **离线「停止」100% 生效**：即便 Broker 进程已离线，点击红色「停止」也会立即走本地锁内兜底取消并落盘。
-  - **Sidecar 一键热重载**：清晰区分侧边栏进程过期与 MCP 刷新，升级后顶部横幅提供「立即重载工作台」按钮，点击后 1-2 秒无感拉起磁盘新版，无需反复重启 Antigravity。
+- **重连与停止确认**：工作台会根据 Broker 进程、任务记录和上游回执核实执行状态。遇到“停止未确认”时，请先刷新任务状态。强停 Broker 会影响所有会话，且无法保证所有子进程都已退出。
+- **工作台重载**：升级后可通过顶部横幅重载 Sidecar。工作台会检查新实例是否就绪，MCP 需要单独刷新。
 
 ### 3. 类对话框连续聊天工作台（v1.8.1 全面升级）
 - **同线程连续对话流**：在「动态」标签页中按 Turn 1 -> Turn N 纵向连续展示完整线程对话（取消割裂页面的「第 1 轮 | 第 2 轮」切页栏）；较早已完成轮次自动折叠为紧凑步骤摘要且按 `run_id` 懒加载缓存，历史轮次的指令、Diff、控制审计记录仍可在对应子标签页按需切换查看。
@@ -143,12 +144,15 @@ sh ./install.sh
 ```
 
 首次安装完成后重启 Antigravity 即可生效；之后只需像平时一样提需求，点击主对话里的 **「Open Agy Codex」** 胶囊就能在右侧展开完整工作台。
+在 Antigravity v2.39 及以上版本，插件全局入口位于左侧可折叠的 **Plugins** 分组，也可从右侧 **Overview -> Plugins** 或聊天胶囊打开。v2.42 及以上版本若新安装含本地 Hook 的插件并显示 **Needs review** 徽章，请进入插件详情页确认启用。
 
 <details>
 <summary><strong>升级、一键热重载、体检诊断、仅 MCP 布局与安全卸载</strong></summary>
 
 ### 升级与一键热重载
-- **工作台内一键更新**：打开右侧工作台 -> **模型与配置** -> **检查更新 / 一键在线更新同步**；安装完成后直接点击工作台顶部横幅的 **「立即重载工作台」** 即可 1-2 秒热切换新版 Sidecar（刷新 MCP 不会重启侧边栏）。
+从 v1.8.2 升级后，请先确认所有 Codex 任务都已结束，再手动停止一次旧版常驻 `runtime_broker.py`，然后刷新 MCP 或重启 Antigravity。此后的空闲升级支持自动交接。
+
+- **工作台内一键更新**：打开右侧工作台 -> **模型与配置** -> **检查更新 / 一键在线更新同步**；安装完成后直接点击工作台顶部横幅的 **「立即重载工作台」** 即可加载新版 Sidecar（刷新 MCP 不会重启侧边栏）。
 - **命令行更新**：在仓库目录执行 `git pull --ff-only`，然后重新运行 `install.ps1` 或 `install.sh`（自动保留你的配置与历史）。
 
 ### 仅安装 MCP 布局（不启用 Sidecar 胶囊）
@@ -178,6 +182,8 @@ sh ./uninstall.sh
 
 ## 常见问题
 
+- **工作台提示 `MCP_SERVER_STATUS_DISABLED_BY_ADMIN` 怎么办？**
+  若未主动禁用该 MCP，多为启动时 MCP 未完成加载，重启 Antigravity 即可恢复。
 - **刚装完还没配置 Codex CLI，会影响 Antigravity 原本的使用吗？**
   不会。插件会自动检测本机 Codex CLI 与凭据状态，未就绪时自动回退原生子代理，不会卡死对话。
 - **用官方 ChatGPT 账号登录，没有本地自定义模型目录能用吗？**

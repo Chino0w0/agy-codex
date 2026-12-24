@@ -1275,7 +1275,14 @@ finally:
         plugin_root = repo_root / "plugin" / "agy-codex"
         manifest_ver = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))["version"]
         self.assertEqual(manifest_ver, mcp_server.SERVER_VERSION)
-        self.assertIn(f'SERVER_VERSION = "{manifest_ver}"', (plugin_root / "server" / "sidecar_server.py").read_text(encoding="utf-8"))
+        import codex_app_server_client
+        import codex_oauth
+        import runtime_broker
+        import sidecar_server
+        for component in (sidecar_server, runtime_broker, codex_app_server_client, codex_oauth):
+            self.assertEqual(component.SERVER_VERSION, manifest_ver, component.__name__)
+        titles = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(next(title for title in titles if title.startswith("## ")), f"## v{manifest_ver}")
         self.assertIn(f'UI_VERSION = "{manifest_ver}"', (plugin_root / "ui-src" / "version.ts").read_text(encoding="utf-8"))
         self.assertEqual(json.loads((plugin_root / "ui-src" / "package.json").read_text(encoding="utf-8"))["version"], manifest_ver)
         self.assertIn(f'"{manifest_ver}"', (plugin_root / "assets" / "app.html").read_text(encoding="utf-8"))

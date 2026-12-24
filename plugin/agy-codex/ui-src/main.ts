@@ -1897,6 +1897,10 @@ function bindInteractions(scope: ParentNode = document): void {
     promptRailDismissCancelers.set(rail, cancelDismiss);
     rail.addEventListener("pointerenter", () => { cancelDismiss(); rail.classList.remove("is-dismissed"); rail.classList.add("is-open"); });
     rail.addEventListener("pointerleave", () => { cancelDismiss(); rail.classList.remove("is-dismissed"); dismissTimer = window.setTimeout(() => { dismissTimer = null; rail.classList.remove("is-open"); }, 200); });
+    rail.addEventListener("focusout", ({ relatedTarget }) => {
+      if (relatedTarget instanceof Element && rail.contains(relatedTarget)) return;
+      rail.classList.remove("is-dismissed");
+    });
   });
 
   qAll<HTMLElement>("[data-private-oauth-action]").forEach((button) => button.addEventListener("click", () => void handlePrivateOAuthAction(button.dataset.privateOauthAction || "")));
@@ -1992,10 +1996,11 @@ function bindInteractions(scope: ParentNode = document): void {
     });
   });
   qAll<HTMLElement>("[data-jump-anchor]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (event) => {
       const anchorId = btn.getAttribute("data-jump-anchor");
       if (!anchorId) return;
-      btn.blur();
+      // 键盘激活刻度时保留 Tab 起点；鼠标点击仍要失焦，避免移出后回弹。
+      if (event.detail !== 0 || !btn.classList.contains("prompt-rail-tick")) btn.blur();
       if (btn.hasAttribute("data-jump-pending")) {
         if (activeTab === "history") historyActiveDetailTab = "activity";
         else activeDetailTab = "activity";
@@ -2026,7 +2031,8 @@ function bindInteractions(scope: ParentNode = document): void {
         const dismissRail = () => {
           promptRailDismissCancelers.get(rail)?.();
           rail.classList.remove("is-open");
-          rail.classList.add("is-dismissed");
+          // 焦点和指针可能在这一帧之前就已离开，不能再次锁住目录。
+          rail.classList.toggle("is-dismissed", rail.matches(":hover, :focus-within"));
         };
         if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(dismissRail);
         else window.setTimeout(dismissRail, 0);

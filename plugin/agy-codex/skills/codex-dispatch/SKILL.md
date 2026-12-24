@@ -22,7 +22,7 @@ description: >-
 - 可见模型（`visibility != "hide"`，含 `custom_models`、`model_catalog_json`、`models_cache.json` 与 `config.toml`）、支持的 `supported_reasoning_levels` 与 `context_window`；
 - 已脱敏的 `providers`、`presets`（默认包含 `explore` / `coding` / `frontend` / `review` / `adversarial-review` / `debug` / `fast`，含各自 `when_to_use`）与 `excluded_models`。
 - **Orchestrator 与已排除模型禁选**：遵循 `exclude_orchestrator_models=true` 与 `excluded_models`，绝不选择 Orchestrator 编排类模型或已排除模型作为 Codex 子代理目标。
-- **合规默认模型优先与身份如实汇报**：解析顺序为「用户当轮指定模型 -> `preset.model` -> 工作台 `defaults.model` -> 用户 `~/.codex/config.toml` 合规默认模型（`effective_defaults.model` 且未被排除/非 Orchestrator）」。能解析出合规模型时直接派发；若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。汇报模型时必须如实区分 `requested` / `effective` / `observed` 身份，缺失即报未知，禁止猜值。
+- **合规默认模型优先与身份如实汇报**：解析顺序为「用户当轮指定模型 -> `preset.model` -> 工作台 `defaults.model` -> `~/.codex/worker.config.toml` -> `~/.codex/config.toml` 合规默认模型（`effective_defaults.model` 且未被排除/非 Orchestrator）」。能解析出合规模型时直接派发；若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。汇报模型时必须如实区分 `requested` / `effective` / `observed` 身份，缺失即报未知，禁止猜值。
 
 ### 2. 单任务粒度、档位纪律与六段式自包含业务上下文
 
@@ -47,8 +47,8 @@ description: >-
 3. **发车不干等与盘中实时插话（`steer_codex_task`）**：
    - **最小首契约**：支持盘中插话时，不必提前把每个边角细节全部查死，但首次派发仍须写清 4 项底线（1 个可交付目标 + 1 个定位入口 + 至少 1 条可观察验收条件 + 明确读写边界）。
    - **非阻塞调度**：拿到 `run_id` 后，只要主 Agent 自己还有不冲突的只读分析、文档查阅、浏览器核查或独立并行分支需要推进，就立刻继续推进，不要立刻进入 `wait_codex_task` 干等；期间发现新线索/报错截图、或巡检见错时，若 `can_steer_live=true` 可直接调用 `steer_codex_task(run_id, expected_turn_id, request_id, expected_control_seq, prompt=..., images?, context_files?, reply_token?)` 盘中补充（仅限补证据、澄清或缩小范围；若要扩大写权限、换写入根或换模型，必须先 `stop_codex_task` 再另立契约）。
-   - **事件驱动等待与盘中提问**：进度卡仅展示状态，MCP 不会自动唤醒主 Agent。收尾前必须调用 `wait_codex_task` 收取结果。即使 `wait_timed_out=false`，也要继续等待 `still_running_ids`，按任务续传已处理的 `after_control_seq`，勿回塞已完成的 `run_id`。单任务可调用 `wait_codex_task(run_id=..., timeout=120, after_control_seq=...)`（单次等待上限 120 秒以避开 MCP 传输超时）；若因 `wake_reason="control_changed"`（如用户在侧边栏插话）提前唤醒，先读 `control_events` 再决定后续；若因 `wake_reason="question_pending"` 唤醒，仅可对业务歧义调用 `steer_codex_task(run_id, expected_turn_id, request_id, expected_control_seq, answer={question_id, answer_text})` 直接应答原提问，**绝不代人审批危险权限**。若 `steer_codex_task` 返回 `turn_already_completed` / `control_conflict` / `delivery_unknown`，先读最新状态再决定是否显式调 `reply_codex_task`，绝不盲目重发。
-4. **等待超时 ≠ 失败，断网/报错先看 `next_action`**：如果 `wait_codex_task` 返回 `wait_timed_out=true`，任务仍在运行中；若返回 `health="stalled"` 或 `"loop_warning"`，结合 `health_reason` / `recent_errors` 决定继续用 `get_codex_task_status` / `wait_codex_task` 跟踪或调用 `stop_codex_task(run_id)`，**禁止重复启动同一任务造成写冲突**。若终态为 `error` / `cancelled` 且 `can_resume_next_turn=true`（`next_action="reply"`），先核对上轮已发生副作用，再用 `reply_codex_task` 在原线程续跑，避免重头再做。
+   - **事件驱动等待与盘中提问**：进度卡仅展示状态，MCP 不会自动唤醒主 Agent。派发后可推进不冲突的独立工作，收尾前必须调用 `wait_codex_task` 收取结果，最终答复前必须逐项等到终态并验收。即使 `wait_timed_out=false`，也要继续等待 `still_running_ids`，按任务续传已处理的 `after_control_seq`，勿回塞已完成的 `run_id`。单任务可调用 `wait_codex_task(run_id=..., reply_token=..., timeout=120, after_control_seq=...)`（单次等待上限 120 秒以避开 MCP 传输超时）；若因 `wake_reason="control_changed"`（如用户在侧边栏插话）提前唤醒，先读 `control_events` 再决定后续；若因 `wake_reason="question_pending"` 唤醒，仅可对业务歧义调用 `steer_codex_task(run_id, expected_turn_id, request_id, expected_control_seq, answer={question_id, answer_text}, reply_token=...)` 直接应答原提问，**绝不代人审批危险权限**。若 `steer_codex_task` 返回 `turn_already_completed` / `control_conflict` / `delivery_unknown`，先读最新状态再决定是否显式调 `reply_codex_task`，绝不盲目重发。
+4. **等待超时 ≠ 失败，断网/报错先看 `next_action`**：如果 `wait_codex_task` 返回 `wait_timed_out=true`，任务仍在运行中；若返回 `health="stalled"` 或 `"loop_warning"`，结合 `health_reason` / `recent_errors` 决定继续用 `get_codex_task_status` / `wait_codex_task` 跟踪或调用 `stop_codex_task(run_id=..., reply_token=...)`，**禁止重复启动同一任务造成写冲突**。若终态为 `error` / `cancelled` 且 `can_resume_next_turn=true`（`next_action="reply"`），先核对上轮已发生副作用，再用 `reply_codex_task` 在原线程续跑，避免重头再做。
 5. 待验收完成后，先查看反向交接的 `artifact_ref` 与真实观测变更清单，再调用 `close_codex_task(run_id)` 退出活跃列表；批量清理时附带 `conversation_id`，避免影响其他会话。日志默认保留 24 小时，可在「历史对话」按 Antigravity 会话追溯。
 
 `workbench-config.json` 顶层的 `stop_guard` 默认开启。主 Agent 未调用工具便结束时，若宿主确认空闲且本会话仍有未完成的任务，`Stop` 钩子可针对同一用户输入和任务集合提醒一次。设为 `false` 可关闭提醒；无论开关状态如何，都须主动等待并验收。
@@ -62,4 +62,9 @@ description: >-
    - 同一问题没有新证据或无进展，或临时模式不支持续聊时，由主 Agent 接管，禁止盲目 R3。能确认是执行能力不足且需要更换执行者时，先确保原任务已停止，避免写冲突。
 2. **零盲信验收门禁**：无论 Codex 自报 `status: "done"` 与否，主 Agent 返回前必须核对 `changed_files`、`git diff` 与关键测试输出，由主 Agent 统一整合答复用户。
 
-Use the per-thread `reply_token` from the initial `start_codex_task` for every reply. The same token applies to `start_codex_task(session_id=...)` and is required when host conversation isolation is unavailable. Treat it as a secret: do not put it in prompts, files, or user-facing replies.
+## 线程凭据
+
+宿主无法确认会话归属时，请使用首次 `start_codex_task` 返回的线程凭据。Treat it as a secret: do not put it in prompts, files, or user-facing replies.
+
+- 在 `reply_codex_task`、`start_codex_task(session_id=...)`、`start_codex_task(fork_from_run_id=..., reply_token=...)`、`steer_codex_task` 和 `stop_codex_task` 中传入原线程的 `reply_token`。分叉成功后请使用新线程返回的凭据。
+- `wait_codex_task` 和 `get_codex_task_status` 单条查询可传 `reply_token`，批量查询用 `reply_tokens` 按 `run_id` 分别提供凭据。缺少授权时只能看到受限状态，无法验收任务正文。

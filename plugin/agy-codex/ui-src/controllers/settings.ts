@@ -113,7 +113,7 @@ export function createSettingsController(ctx: SettingsContext) {
       }),
       custom: [...config.custom_models].sort((a, b) => a.slug.localeCompare(b.slug)).map((model) => [
         model.slug, model.display_name, text(model.provider), text(model.default_reasoning_level),
-        model.supported_reasoning_levels, model.context_window ?? null,
+        model.supported_reasoning_levels, model.context_window ?? null, model.visibility ?? "list",
       ]),
     });
   }

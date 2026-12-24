@@ -16,19 +16,24 @@ function Test-Python311Plus {
 $pyExe = $null
 $pyPrefix = @()
 
-foreach ($cmdName in @('python', 'python3')) {
-  $cmd = Get-Command $cmdName -CommandType Application -ErrorAction SilentlyContinue
-  if ($cmd -and (Test-Python311Plus -Exe $cmd.Source)) {
-    $pyExe = $cmd.Source
-    break
+:findPython foreach ($cmdName in @('python', 'python3')) {
+  foreach ($cmd in @(Get-Command $cmdName -All -CommandType Application -ErrorAction SilentlyContinue)) {
+    if (Test-Python311Plus -Exe $cmd.Source) {
+      $pyExe = $cmd.Source
+      break findPython
+    }
   }
 }
 
 if (-not $pyExe) {
-  $pyLauncher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue
-  if ($pyLauncher -and (Test-Python311Plus -Exe $pyLauncher.Source -PrefixArgs @('-3'))) {
-    $pyExe = $pyLauncher.Source
-    $pyPrefix = @('-3')
+  :findLauncher foreach ($cmd in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue)) {
+    foreach ($selector in @('-3', '-3.14', '-3.13', '-3.12', '-3.11')) {
+      if (Test-Python311Plus -Exe $cmd.Source -PrefixArgs @($selector)) {
+        $pyExe = $cmd.Source
+        $pyPrefix = @($selector)
+        break findLauncher
+      }
+    }
   }
 }
 

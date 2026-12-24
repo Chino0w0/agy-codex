@@ -63,6 +63,7 @@ function buildUi() {
   const code = readFileSync("main.ts", "utf8") + `
     Object.assign(window.qa, {
       poll: fetchIncrementalEvents, list: refreshMonitorRuns, select: selectRun, theme: applyDocumentTheme,
+      fullTrace: () => renderTraceView(currentRun, getMonitorTraceViewState(), { compact: false }),
       state: () => ({
         switching: scopeSwitching, active: activeRunId, current: currentRun?.run_id, pending: monitorSelectionPending,
         runs: panelRuns.map(r => r.run_id), seq: panelRuns[0]?.latest_seq, model: currentRun?.model,
@@ -109,7 +110,7 @@ function installHost() {
         if (qa.holdDetail === args.run_id) await new Promise(resolve => { qa.finishOld = resolve; });
         return reply({ ...runs[args.run_id], latest_seq: events.at(-1).seq,
           events: events.filter(e => e.seq > args.since_seq) });
-      case "get_workbench_config": return reply({});
+      case "get_workbench_config": return reply(qa.workbench ?? {});
       case "get_update_status": return reply({ status: "idle" });
       case "cancel_run":
         if (qa.blockCancel) await new Promise(resolve => { qa.acceptCancel = resolve; });
@@ -318,12 +319,91 @@ async function checkTick() {
   return { x, y, trustedClick: true };
 }
 
-async function checkTab() {
-  await click("#steer-prompt");
-  assert(await evaluate(`document.activeElement === q('#steer-prompt')`));
+async function pressTab() {
   for (const type of ["rawKeyDown", "keyUp"]) {
     await cdp("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
   }
+}
+async function checkRailKeyboard() {
+  await move({ x: 300, y: 4 });
+  await evaluate(`{
+    qa.tick = q('.prompt-rail-tick');
+    qa.tick.addEventListener('click', e => { qa.activated = e.isTrusted && e.detail === 0; });
+    qa.tick.focus();
+  }`);
+  const visible = `q('.prompt-rail-popover').checkVisibility()`;
+  assert(await evaluate(visible));
+  const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+  await cdp("Input.dispatchKeyEvent", { ...enter, type: "keyDown", text: "\r" });
+  await cdp("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
+  await until(`qa.activated && !!q('.prompt-jump-rail.is-dismissed')`);
+  assert(await evaluate(`document.activeElement === qa.tick && !${visible}`));
+  await pressTab();
+  assert(await evaluate(`document.activeElement === qa.tick.nextElementSibling && !${visible}`));
+  await evaluate(`q('#steer-prompt').focus()`);
+  assert(await evaluate(`!q('.prompt-jump-rail.is-dismissed') && !${visible}`));
+  await evaluate(`qa.tick.focus()`);
+  assert(await evaluate(visible));
+  return { keyboardJump: true, closedWithinRail: true, reopened: true };
+}
+
+async function checkNarrowStyles() {
+  // 非紧凑页脚在当前监控页默认不显示，使用实际模板单独测量窄栏换行。
+  const sizes = await evaluate(`(() => {
+    const fixture = document.createElement('div');
+    fixture.style.cssText = 'position:fixed;top:0;left:0;width:160px';
+    const template = document.createElement('template');
+    template.innerHTML = qa.fullTrace();
+    const footer = template.content.querySelector('.trace-footer:not(.trace-footer-compact)');
+    const input = footer?.querySelector('.steer-form > input');
+    const submit = footer?.querySelector('.steer-form > [type="submit"]');
+    if (!input || !submit) throw new Error('Missing non-compact steering controls');
+    fixture.innerHTML = '<pre><code>block</code></pre><code>inline</code><div class="context-track"></div>';
+    fixture.prepend(footer);
+    document.body.append(fixture);
+    const result = { input: input.clientWidth, wrapped: submit.getBoundingClientRect().top >= input.getBoundingClientRect().bottom,
+      block: getComputedStyle(fixture.querySelector('pre > code')).paddingLeft,
+      inline: getComputedStyle(fixture.querySelector(':scope > code')).paddingLeft,
+      track: getComputedStyle(fixture.querySelector('.context-track')).overflow };
+    fixture.style.width = '340px';
+    result.sameLine = submit.getBoundingClientRect().top < input.getBoundingClientRect().bottom;
+    fixture.remove();
+    return result;
+  })()`);
+  assert(sizes.input > 90 && sizes.wrapped && sizes.sameLine, JSON.stringify(sizes));
+  assert.equal(sizes.block, '0px');
+  assert.notEqual(sizes.inline, '0px');
+  assert.equal(sizes.track, 'hidden');
+  await evaluate(`{
+    qa.prefix = 'long-provider-'.repeat(10);
+    qa.workbench = {
+      models: [qa.prefix + '/a', 'other/b'].map(slug => ({slug, display_name:slug, supported_reasoning_levels:['medium']})),
+      providers: [], standard_efforts: ['medium'], effective_defaults: {},
+      workbench_config: {defaults:{}, mapping:{}, presets:{}, custom_models:[], excluded_models:[]},
+    };
+  }`);
+  await click('.narrow-only-nav[data-nav-tab="models"]');
+  await until(`!!q('#manage-models-btn')`);
+  await evaluate(`q('#manage-models-btn').scrollIntoView({block:'center'})`);
+  await click('#manage-models-btn');
+  const selector = '[data-manager-filter^="prefix:long-"]';
+  await until(`!!q('${selector}')`);
+  const pill = await evaluate(`(() => {
+    const btn = q('${selector}');
+    btn.scrollIntoView({block:'center'});
+    return { width:btn.offsetWidth, container:btn.parentElement.clientWidth, clipped:btn.scrollWidth > btn.clientWidth,
+      ellipsis:getComputedStyle(btn).textOverflow, titled:btn.title === qa.prefix };
+  })()`);
+  assert(pill.width <= pill.container && pill.clipped && pill.ellipsis === 'ellipsis' && pill.titled, JSON.stringify(pill));
+  await click(selector);
+  await until(`q('${selector}').getAttribute('aria-pressed') === 'true' && document.querySelectorAll('.manager-group').length === 1`);
+  return { sizes, pill };
+}
+
+async function checkTab() {
+  await click("#steer-prompt");
+  assert(await evaluate(`document.activeElement === q('#steer-prompt')`));
+  await pressTab();
   const target = await evaluate(`document.activeElement.id`);
   assert.equal(target, "steer-submit-btn");
   assert(await evaluate(`document.activeElement.matches('[data-steer-form] [type=submit]') &&
@@ -543,6 +623,8 @@ try {
   await test("light contrast", checkLight, 360);
   await test("badge", checkBadge, 360);
   await test("tick hit", checkTick, 360);
+  await test("rail keyboard", checkRailKeyboard, 360);
+  await test("narrow styling and prefix filter", checkNarrowStyles, 360);
   await test("cached scope switch", checkCachedSwitch);
 } finally {
   await cdp("Browser.close");

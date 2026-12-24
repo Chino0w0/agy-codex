@@ -480,7 +480,7 @@ class RuntimeBrokerServer:
             if method == "ping" and not params:
                 result: Any = {"owner_epoch": self.broker.owner.owner_epoch, "pid": os.getpid(),
                                "ui_attached": self.broker.ui_attached, "version": self.server_version,
-                               "commit": self.server_commit, "active_runs": self.broker.active_run_count()}
+                               "commit": self.server_commit, **self.broker.slot_counts()}
             elif method == "shutdown_if_idle" and not params:
                 # Never hold _table_lock while acquiring any group.lock (prevents AB-BA deadlock with start_managed_turn).
                 with self.broker._table_lock:

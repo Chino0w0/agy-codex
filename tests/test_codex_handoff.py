@@ -542,6 +542,91 @@ class TestReverseHandoff(HandoffFilesystemCase):
         self.assertEqual((result["stats"], result["added_lines"], result["deleted_lines"], result["file_count"]),
                          ("", 0, 0, 0))
 
+    def test_literal_pathspec_environment_keeps_tracked_patch_and_excludes_sensitive_match(self):
+        (self.work / "[.]env").write_bytes(b"literal name\n")
+        (self.work / ".env").write_bytes(b"must not leak\n")
+        (self.work / "tracked.txt").write_bytes(b"after\n")
+        self.git(self.work, "add", "-f", "--", ".")
+        with mock.patch.dict(os.environ, {"GIT_LITERAL_PATHSPECS": "1"}):
+            result = self.collect(self.work, {"path": str(self.work)})
+        self.assertEqual(result["observed_files"], ["[.]env", "tracked.txt"])
+        self.assertEqual((result["added_lines"], result["deleted_lines"]), (2, 1))
+        patch = (self.run / result["artifact_ref"]).read_bytes()
+        self.assertIn(b"+literal name", patch)
+        self.assertIn(b"+after", patch)
+        self.assertNotIn(b"must not leak", patch)
+
+    def test_literal_file_to_directory_does_not_reinclude_sensitive_descendants(self):
+        parent = self.work / "tracked.txt"
+        parent.rename(self.work / "renamed.txt")
+        parent.mkdir()
+        (parent / ".env").write_bytes(b"not-for-the-patch\n")
+        (parent / "中文 name.txt").write_bytes(b"safe child\n")
+        self.git(self.work, "add", "-f", "--", ".")
+        result = self.collect(self.work, {"path": str(self.work)})
+        self.assertEqual(result["omitted_sensitive_count"], 1)
+        self.assertEqual(result["observed_files"], ["renamed.txt", "tracked.txt", "tracked.txt/中文 name.txt"])
+        patch = (self.run / result["artifact_ref"]).read_bytes()
+        self.assertNotIn(b"not-for-the-patch", patch)
+        self.assertNotIn(b"tracked.txt/.env", patch)
+        self.assertIn(b"-before", patch)
+        self.assertEqual(patch.count(b"+safe child"), 1)
+        self.assertEqual((result["added_lines"], result["deleted_lines"]), (2, 1))
+
+    def test_prefer_nul_stdin_for_both_diff_commands_when_supported(self):
+        (self.work / "tracked.txt").write_bytes(b"after\n")
+        (self.work / "two words.txt").write_bytes(b"new file\n")
+        self.git(self.work, "add", "--", "two words.txt")
+        invoke = codex_run.run_git_limited.__wrapped__  # 绕过会再次分发到 mock 的 facade。
+        modes = []
+
+        def supported(cwd, args, *, max_bytes, stdin_bytes):
+            if "--numstat" in args or "--patch" in args:
+                modes.append("stat" if "--numstat" in args else "patch")
+                self.assertLess(args.index("--literal-pathspecs"), args.index("diff"))
+                self.assertIn("--pathspec-from-file=-", args)
+                self.assertIn("--pathspec-file-nul", args)
+                self.assertNotIn("tracked.txt", args)
+                self.assertEqual(stdin_bytes.rstrip(b"\0").split(b"\0"), [b"tracked.txt", b"two words.txt"])
+                args = [a for a in args if not a.startswith("--pathspec-")]
+                args += ["--", "tracked.txt", "two words.txt"]
+                stdin_bytes = None
+            return invoke(cwd, args, max_bytes=max_bytes, stdin_bytes=stdin_bytes)
+
+        with mock.patch.object(codex_run, "run_git_limited", side_effect=supported):
+            result = self.collect(self.work, {"path": str(self.work)})
+        self.assertEqual(modes, ["stat", "patch"])
+        self.assertEqual((result["added_lines"], result["deleted_lines"]), (2, 1))
+
+    def test_unsupported_pathspec_file_batches_by_quoted_utf16_length_and_counts_before_slice(self):
+        names = [f"{i:03} {'x' * 103} \U0001f30d.txt" for i in range(300)]
+        for name in names:
+            (self.work / name).write_bytes(b"new\n")
+        self.git(self.work, "add", "--", ".")
+        invoke = codex_run.run_git_limited.__wrapped__  # 绕过会再次分发到 mock 的 facade。
+        collected = {"--numstat": [], "--patch": []}
+        def unsupported(cwd, args, *, max_bytes, stdin_bytes):
+            if "--pathspec-from-file=-" in args:
+                return 129, b"", False
+            for mode in collected:
+                if mode in args:
+                    self.assertLess(args.index("--literal-pathspecs"), args.index("diff"))
+                    argv, _ = codex_run._git_invocation(cwd, args)
+                    self.assertLess(len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2, 32767)
+                    collected[mode].append(args[args.index("--") + 1:])
+            return invoke(cwd, args, max_bytes=max_bytes, stdin_bytes=stdin_bytes)
+
+        with mock.patch.object(codex_run, "run_git_limited", side_effect=unsupported):
+            result = self.collect(self.work, {"path": str(self.work)})
+        for batches in collected.values():
+            self.assertGreater(len(batches), 1)
+            self.assertEqual([name for batch in batches for name in batch], names)
+        self.assertEqual(result["observed_files"], names[:200])
+        self.assertEqual(result["file_count"], 300)
+        self.assertEqual(result["added_lines"], 300)
+        self.assertTrue(result["truncated"])
+        self.assertIn("300", result["stats"])
+
     def test_worktree_patch_is_byte_bounded_and_keeps_full_path_list(self):
         (self.work / "tracked.txt").write_bytes("\u00e9".encode("utf-8") * (160 * 1024) + b"\n")
         (self.work / "other.txt").write_bytes(b"another path")

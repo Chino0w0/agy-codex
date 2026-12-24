@@ -6,6 +6,7 @@ import hashlib
 import html
 import http.client
 import json
+import logging
 import math
 import os
 import re
@@ -24,8 +25,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from codex_catalog import ensure_data_receipt, read_install_receipt
 from codex_process import child_process_env
+from codex_storage import atomic_write_text, ensure_data_receipt, read_install_receipt
 
 # 只公开独立随机的进程标识，用于区分重载前后的服务；不复用认证信息或 PID。
 _INSTANCE_ID = uuid.uuid4().hex
@@ -110,17 +111,7 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8", newline="\n") as writer:
-        temp = Path(writer.name)
-        try:
-            json.dump(payload, writer, ensure_ascii=False, indent=2)
-            writer.write("\n")
-            writer.close()
-            os.replace(temp, path)
-        finally:
-            writer.close()
-            temp.unlink(missing_ok=True)
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
 
 
 def _is_link_or_reparse_point(path: Path) -> bool:
@@ -722,12 +713,20 @@ def get_update_status(plugin_root: Path, data_dir: Path) -> dict[str, Any]:
 def _plugin_install(source: Path, plugins_dir: Path, codex_home: Path, data_dir: Path,
                     commit: str | None) -> None:
     script = source / "install.py"
-    args = [sys.executable, str(script), "--skip-doctor", "--plugins-dir", str(plugins_dir),
-            "--codex-home", str(codex_home), "--data-dir", str(data_dir)]
+    args = [sys.executable, str(script), "--skip-doctor", "--plugins-dir", str(plugins_dir)]
+    installed = read_install_receipt(plugins_dir / "agy-codex")
+    # MCP 传入的是运行时解析结果，不代表用户选择了永久绑定。仅传回原绑定或显式覆盖。
+    ambient_home = os.environ.get("CODEX_HOME", "").strip()
+    if "codexHome" in installed:
+        args += ["--codex-home", installed["codexHome"]]
+    elif (codex_home != (Path.home() / ".codex").resolve()
+          and (not ambient_home or codex_home != Path(ambient_home).expanduser().resolve())):
+        args += ["--codex-home", str(codex_home)]
+    if "dataDir" in installed:
+        args += ["--data-dir", installed["dataDir"]]
     installer = script.read_text(encoding="utf-8")
     if commit and "--commit-sha" in installer:
         args += ["--commit-sha", commit]
-    installed = read_install_receipt(plugins_dir / "agy-codex")
     if installed:
         layout = installed.get("uiLayout", "mcp-default")  # Receipts predating the layout field were MCP-only.
         if "--ui-layout" in installer:
@@ -736,7 +735,8 @@ def _plugin_install(source: Path, plugins_dir: Path, codex_home: Path, data_dir:
         elif layout == "sidecar-capsule":
             raise ValueError(f"The target installer cannot preserve UI layout {layout!r}.")
     env = {key: value for key, value in child_process_env().items()
-           if key.upper() not in {"GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"}}
+           if key.upper() not in {"GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
+                                  "CODEX_HOME", "AGY_CODEX_DATA_DIR"}}
     result = subprocess.run(
         args, cwd=source, stdin=subprocess.DEVNULL, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=120,
@@ -746,6 +746,22 @@ def _plugin_install(source: Path, plugins_dir: Path, codex_home: Path, data_dir:
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()[-1200:]
         raise RuntimeError(f"安装程序失败 (退出码 {result.returncode}): {detail}")
+
+
+@contextmanager
+def _update_job(plugins_dir: Path) -> Iterator[Path]:
+    # 让解包源码与数据目录分离。提交成功后的 Windows 清理错误不应触发重复安装。
+    installed = False
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix=".agy-codex-update-", dir=plugins_dir, ignore_cleanup_errors=True,
+        ) as job_path:
+            yield Path(job_path)
+            installed = True
+    except OSError:
+        if not installed:
+            raise
+        logging.getLogger(__name__).warning("插件已安装，但更新临时目录未能完全清理。")
 
 
 def start_plugin_update(
@@ -764,8 +780,11 @@ def start_plugin_update(
     if not target_info["can_self_update"]:
         return _with_phase(initial, "failed", error=target_info["self_update_blocked_reason"])
     target_home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
-    if data_dir.resolve().is_relative_to(target_plugin):
-        return _with_phase(initial, "failed", error="更新数据目录不能位于目标插件目录内")
+    resolved_data = data_dir.resolve()
+    installed = read_install_receipt(target_plugin)
+    for protected in (target_plugins, target_home, Path(installed.get("codexHome", target_home)).resolve()):
+        if resolved_data.is_relative_to(protected) or protected.is_relative_to(resolved_data):
+            return _with_phase(initial, "failed", error="更新数据目录不能与插件目录或 CODEX_HOME 重叠")
     try:
         ensure_data_receipt(data_dir)
     except (OSError, ValueError) as exc:
@@ -825,12 +844,7 @@ def start_plugin_update(
             if not check["update_available"] or not url:
                 raise RuntimeError("没有可安装的更新")
             advance("downloading", target_version=version, target_commit=commit, channel=actual_channel)
-            jobs = data_dir / "update-jobs"
-            if jobs.resolve() != jobs:
-                raise ValueError("更新临时目录不能是链接")
-            jobs.mkdir(exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=f"{job_id}-", dir=jobs) as job_path:
-                job = Path(job_path)
+            with _update_job(target_plugins) as job:
                 archive = job / "update.zip"
                 _download_zip(url, archive, fetcher=fetcher)
                 advance("verifying")

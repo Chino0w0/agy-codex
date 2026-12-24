@@ -90,4 +90,4 @@ flowchart TB
 3. **Windows 零黑窗**：服务端所有 `subprocess.Popen` / `subprocess.run` 必须传入 `CREATE_NO_WINDOW`（`test_release_smoke_e2e.py::test_1` 静态 AST 门禁）。
 4. **全链路零凭据/零 `reply_token` 泄露**：日志、文本简报、Diff 预览、控制事件与跨会话查询均须脱敏；`ephemeral_broker` 断链后 fail-closed 禁止 reconcile。
 5. **零 `U+00B7`（Unicode 中点字符）**：前端源码、CSS 与编译产物 `assets/app.html` / `progress.html` 均不得出现中点字符。
-6. **版本 7 处同步**：发版时必须同步 `plugin.json`、`mcp_server.py`、`sidecar_server.py`、`runtime_broker.py`、`codex_app_server_client.py`、`ui-src/package.json`、`ui-src/version.ts` 并重建 `assets/*.html`。
+6. **版本同步**：`server/codex_version.py` 提供 MCP、Sidecar、Broker、app-server 客户端和私有 OAuth 握手使用的版本号。发布时同步更新 `plugin.json`、`ui-src/package.json`、`ui-src/version.ts`、README 和 CHANGELOG 的最新版本，并重建 `assets/*.html`。

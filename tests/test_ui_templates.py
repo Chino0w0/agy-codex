@@ -106,6 +106,22 @@ assert.match(ui.renderAttentionQueue(alerts, "s"), /data-jump-attention-run="err
 assert.match(ui.renderAttentionQueue(alerts, "s", "error"), /data-jump-attention-run="blocked"/);
 """)
 
+    def test_unknown_snapshot_and_review_without_line_number(self) -> None:
+        self.check_js(r"""
+const snapshot = { ...run, status: "unknown", started_at: null, elapsed_sec: null,
+  completed_commands: null, control_seq: null, turn_index: null };
+const overview = ui.renderMonitorOverview([{ ...group, runs: [snapshot] }], null);
+assert.match(overview, /状态未知/);
+assert.doesNotMatch(overview, /\| unknown|NaN/);
+const review_result = { kind: "review", verdict: "findings", findings: [
+  { path: "first.py", line: null, message: "no location", severity: "P1" },
+  { path: "second.py", line: 3, message: "has location" },
+] };
+const view = slots({ ...snapshot, status: "done", review_result });
+assert.match(view.tabActivity, /<code>first.py<\/code>/);
+assert.match(view.tabActivity, /<code>second.py:3<\/code>/);
+""")
+
     def test_steer_stop_and_persistent_question(self) -> None:
         self.check_js(r"""
 assert.doesNotMatch(slots({}, { isSidecarSurface: false }).footer, /data-steer-input/);
@@ -226,8 +242,14 @@ assert.equal(pop.style.left, "128px");
 assert.equal(pop.style.top, "36px");
 const tablist = () => ({ isConnected: true, firstElementChild: {}, lastElementChild: {} });
 const a = tablist(), b = tablist();
+// 只支持无参 scroll() 的浏览器仍要启用溢出观察器。
+CSS.supports = (property, value) => property === "animation-timeline" && value === "scroll()";
 controller.attachTablistOverflowHints(a);
 controller.attachTablistOverflowHints(b);
+assert.equal(observers.length, 2);
+CSS.supports = (property, value) => property === "animation-timeline" && value === "scroll(self inline)";
+controller.attachTablistOverflowHints(tablist());
+assert.equal(observers.length, 2);
 a.isConnected = false;
 controller.disconnectAllTablistObservers();
 assert.equal(observers[0].disconnected, true);
