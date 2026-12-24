@@ -53,6 +53,8 @@ for line in sys.stdin:
         send({"jsonrpc":"2.0", "id":rid, "result":{"thread":{"id":"fork-1"}, "source":params.get("threadId")}})
     elif method == "turn/start":
         send({"jsonrpc":"2.0", "id":rid, "result":{"turn":{"id":"turn-1", "status":"inProgress"}}})
+        for name in ("turn/started", "codex/event/turn_context", "turn_context", "turn/context"):
+            send({"jsonrpc":"2.0", "method":name, "params":{"threadId":params["threadId"], "turnId":"turn-1", "model":"test-model", "effort":"high"}})
         send({"jsonrpc":"2.0", "method":"thread/status/changed", "params":{"threadId":params["threadId"], "status":{"type":"active"}}})
         send({"jsonrpc":"2.0", "method":"turn/diff/updated", "params":{"threadId":params["threadId"], "turnId":"turn-1", "diff":"diff-one"}})
         send({"jsonrpc":"2.0", "method":"turn/plan/updated", "params":{"threadId":params["threadId"], "turnId":"turn-1", "plan":[]}})
@@ -127,6 +129,9 @@ class AppServerClientTests(unittest.TestCase):
             client.turn_start("thread-1", [{"type":"text", "text":"hello"}])
             self.assertTrue(done.wait(2))
             methods = {method for method, _ in events}
+            for method in ("turn/started", "codex/event/turn_context", "turn_context", "turn/context"):
+                self.assertEqual(dict(events)[method], {"threadId": "thread-1", "turnId": "turn-1",
+                                                        "model": "test-model", "effort": "high"})
             self.assertIn("thread/status/changed", methods)
             self.assertIn("turn/diff/updated", methods)
             self.assertIn("turn/plan/updated", methods)
@@ -185,6 +190,16 @@ class AppServerClientTests(unittest.TestCase):
         finally:
             AppServerClient.respond_server_request = original
 
+    def test_toml_round_trip_non_bmp_keys_values_and_controls(self):
+        import tomllib
+        import codex_app_server_client as asc
+
+        key = 'emoji-🧪"'
+        value = 'quote=" control=\x00\x1f\x7f\b\t\n\f\r🧪' + chr(92) + chr(0xD800)
+        encoded = asc._toml_scalar({key: [value]})
+        self.assertEqual(tomllib.loads("nested = " + encoded)["nested"], {key: [value[:-1] + "\ufffd"]})
+        self.assertNotIn(r"\ud83e", encoded.lower())
+
     def test_close_forced_kill_terminates_process_tree(self):
         import queue
         from unittest import mock
@@ -218,6 +233,7 @@ class AppServerClientTests(unittest.TestCase):
 
         client = AppServerClient.__new__(AppServerClient)
         client._lock = threading.RLock()
+        client._write_lock = threading.Lock()
         client._closed = False
         client._disconnected = False
         client._pending = {}
@@ -228,6 +244,63 @@ class AppServerClientTests(unittest.TestCase):
         with mock.patch.object(asc.codex_process, "terminate_process_tree") as terminate_tree:
             client.close(timeout=0.01)
         terminate_tree.assert_called_once_with(client.process, force=True)
+
+    def test_windows_close_waits_for_eof_then_uses_tree_before_direct_kill(self):
+        import queue
+        from unittest import mock
+        import codex_app_server_client as asc
+
+        client = AppServerClient.__new__(AppServerClient)
+        client._lock = threading.RLock()
+        client._write_lock = threading.Lock()
+        client._closed = client._disconnected = False
+        client._pending, client._notif_queue = {}, queue.Queue()
+        client._reader = threading.current_thread()
+        client._stderr_reader = client._notif_worker = mock.Mock()
+        client._stderr_reader.join.side_effect = RuntimeError("join failed")
+        proc = client.process = mock.Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = subprocess.TimeoutExpired(["test"], 0.5)
+        proc.kill.side_effect = OSError("already gone")
+        proc.stdin.close.side_effect = [RuntimeError("write collision"), None]
+        with (mock.patch.object(asc, "os", name="nt") as system,
+              mock.patch.object(asc.codex_process, "terminate_process_tree") as tree):
+            system.name = "nt"
+            proc.attach_mock(tree, "tree")
+            client.close(timeout=3.0)
+        proc.terminate.assert_not_called()
+        self.assertEqual(proc.wait.call_args_list[0], mock.call(timeout=0.5))
+        tree.assert_called_once_with(proc, force=True)
+        calls = [call[0] for call in proc.mock_calls if call[0] in ("stdin.close", "wait", "tree", "kill")]
+        self.assertEqual(calls, ["stdin.close", "wait", "tree", "wait", "kill", "wait", "stdin.close"])
+        self.assertTrue(client._disconnected)
+
+    def test_close_unblocks_real_full_stdin_pipe(self):
+        script = "import time; time.sleep(20)"
+        client = AppServerClient([sys.executable, "-c", script], cwd=self.root, env=self.env)
+        self.addCleanup(client.close)
+        errors = []
+
+        def send():
+            try:
+                client.notify("flood", {"data": "x" * (2 * 1024 * 1024)})
+            except AppServerError as exc:
+                errors.append(exc.reason_code)
+
+        writer = threading.Thread(target=send, daemon=True)
+        writer.start()
+        deadline = time.monotonic() + 2
+        while not client._write_lock.locked() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(client._write_lock.locked())
+        start = time.monotonic()
+        client.close(timeout=0.5)
+        writer.join(1)
+        self.assertLess(time.monotonic() - start, 5.0)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(errors, ["transport_lost"])
+        self.assertIsNotNone(client.process.poll())
+        self.assertTrue(client.process.stdin.closed)
 
     def test_eof_wakes_rpc_but_disconnect_waits_for_notifications_even_on_close(self):
         started, release, disconnected = threading.Event(), threading.Event(), threading.Event()

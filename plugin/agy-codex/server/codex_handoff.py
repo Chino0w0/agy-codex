@@ -15,6 +15,7 @@ from typing import Any, BinaryIO
 
 import codex_catalog
 import codex_run
+from codex_app_server_client import redact_diagnostic_text
 
 __all__ = [
     "decode_structured_handoff", "decode_native_review", "stage_handoff_batch", "collect_reverse_handoff",
@@ -239,13 +240,23 @@ def decode_structured_handoff(
     return None, [warning], reason
 
 
+_REVIEW_ROLE = re.compile(r"^codex[ \t]*(?:\r?\n|$)", re.IGNORECASE)
+_REVIEW_TOKENS = re.compile(r"(?:^|\n)[ \t]*tokens[ \t]+used[ \t]*\r?\n[ \t]*[0-9][0-9,]*$", re.IGNORECASE)
+_REVIEW_ERROR = re.compile(r"^(?:ERROR\b|(?i:error:|fatal:|authentication failed\b|failed to (?:start|run) review\b))")
 _NO_FINDINGS = re.compile(
-    r"^(?:no (?:actionable )?(?:issues?|findings|problems?)(?: (?:were )?(?:found|identified|detected))?(?=[.!:,\s]*$|\s+(?:in|with|to report)\b)|"
-    r"(?:i (?:did not|didn't|could not|couldn't) (?:find|identify) (?:any )?"
-    r"(?:actionable )?(?:issues?|findings|problems?))\b|(?:未发现|没有发现)(?:任何)?问题)",
+    r"^(?:no (?:(?:actionable|significant|concrete|blocking|new) )*(?:issues?|findings?|problems?|bugs?)"
+    r"(?: (?:were )?(?:found|identified|detected))?(?=[.!:,\s]*$|[.!:]|\s+(?:in|with|to report)\b)|"
+    r"i (?:did not|didn't|could not|couldn't) (?:find|identify|see|spot) (?:any )?"
+    r"(?:(?:actionable|significant|concrete|blocking|new|correctness) )*(?:issues?|findings?|problems?|bugs?)\b|"
+    r"(?:未发现|没有发现|未找到|没有找到)(?:任何)?(?:可操作的|明显的|明确的)?(?:问题|缺陷))",
     re.IGNORECASE,
 )
-_NO_FINDINGS_CAVEAT = re.compile(r"\b(?:yet|so far|but|however|unless|inconclusive)\b|但|暂未", re.IGNORECASE)
+_NO_FINDINGS_CAVEAT = re.compile(
+    r"\b(?:yet|so far|but|however|unless|inconclusive|because|unavailable|inaccessible|unable|"
+    r"missing (?:context|checkout|diff)|(?:without|insufficient|lack of) (?:the )?(?:context|access)|"
+    r"(?:could not|couldn't|cannot|can't|failed to) (?:access|check out|inspect|review|read))\b|"
+    r"但|暂未|无法|缺少|缺失|不足|未能|不可用", re.IGNORECASE,
+)
 _REVIEW_HEADING = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?\[P[0-9]+\]\s+(.+)$", re.IGNORECASE)
 _REVIEW_LOCATION = re.compile(r"^(.*?)\s+(?:\u2014|\u2013|-)\s+(.+?):([1-9][0-9]*)(?:[-:][0-9]+)?$")
 
@@ -271,12 +282,11 @@ def _finding(item: Any) -> dict[str, Any] | None:
     return result
 
 
-def _review_content(text: str) -> tuple[str, list[dict[str, Any]], str] | None:
-    obj = _json_object(text)
+def _review_content(text: str, obj: dict[str, Any] | None) -> tuple[str, list[dict[str, Any]], str] | None:
     if obj is not None:
         summary = _text(obj.get("summary")) or _text(obj.get("overall_explanation"))
         status = _text(obj.get("status")).lower()
-        incomplete_status = bool(status and status not in {"done", "completed", "ok"})
+        incomplete_status = bool(status and status not in {"done", "completed", "ok"}) or bool(_NO_FINDINGS_CAVEAT.search(summary))
         if _text(obj.get("verdict")) == "inconclusive" or status in {"error", "failed", "cancelled", "blocked"}:
             return "inconclusive", [], summary or "Review did not complete conclusively."
         entries = obj.get("findings")
@@ -312,8 +322,16 @@ def _review_content(text: str) -> tuple[str, list[dict[str, Any]], str] | None:
         return "findings", findings, "Review reported findings."
     conclusion = re.sub(r"^review (?:output|summary):\s*", "", text, flags=re.IGNORECASE)
     if _NO_FINDINGS.match(conclusion) and not _NO_FINDINGS_CAVEAT.search(conclusion):
-        return "no_findings", [], codex_run.truncate_text(conclusion, 1000)
+        return "no_findings", [], conclusion
     return None
+
+
+def _review_body(raw: str) -> str:
+    return _REVIEW_TOKENS.sub("", _REVIEW_ROLE.sub("", raw.strip())).strip()
+
+
+def clean_review_text(raw: str) -> str:
+    return redact_diagnostic_text(_redact_patch_text(_review_body(raw)), limit=16000, preserve_layout=True)
 
 
 def decode_native_review(
@@ -321,7 +339,8 @@ def decode_native_review(
     timed_out: bool, cancelled: bool, target_changed: bool = False,
 ) -> dict[str, Any]:
     """Decode explicit review evidence without mistaking a failed review for a clean one."""
-    verdict, findings, summary = "inconclusive", [], "No recognizable review result."
+    verdict, findings, summary = "inconclusive", [], "Review produced no output."
+    failed = True
     if cancelled:
         summary = "Review was cancelled."
     elif timed_out:
@@ -329,12 +348,29 @@ def decode_native_review(
     elif exit_code != 0:
         summary = f"Review exited with code {exit_code}."
     else:
-        for text in _texts(raw_output, last_agent_message):
-            if (result := _review_content(text)) is not None:
+        for raw in _texts(raw_output, last_agent_message):
+            text = _review_body(raw)
+            if not text:
+                continue
+            obj = _json_object(text)
+            failed = bool(_REVIEW_ERROR.match(text) or (obj is not None and (
+                _text(obj.get("status")).lower() in {"error", "failed", "cancelled", "blocked"} or obj.get("error")
+            )))
+            if failed:
+                summary = (_text(obj.get("summary")) if obj else "") or text
+            elif (result := _review_content(text, obj)) is not None:
                 verdict, findings, summary = result
-                break
+            else:
+                # 纯文本结论也是有效输出；无法证明审查干净时不猜测为 no_findings。
+                summary = text
+            break
+
+    for finding in findings:
+        finding["message"] = clean_review_text(finding["message"])
+        if "path" in finding:
+            finding["path"] = clean_review_text(finding["path"])
     return {"kind": "review", "target": dict(target), "verdict": verdict, "findings": findings,
-            "summary": summary, "target_changed": target_changed}
+            "summary": clean_review_text(summary), "target_changed": target_changed, "failed": failed}
 
 
 def _check_path_syntax(raw: str, label: str) -> None:

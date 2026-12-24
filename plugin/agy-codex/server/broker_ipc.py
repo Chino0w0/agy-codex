@@ -168,22 +168,43 @@ def _win_pipe_call(endpoint: str, payload: bytes, timeout: float) -> bytes:
             k32.WaitNamedPipeW(endpoint, max(10, int(min(rem, 0.25) * 1000)))
             continue
         raise ConnectionError(f"cannot connect to broker pipe (winerror={err})")
-    timer: threading.Timer | None = None
+    lock = threading.Lock()
+    closed = timed_out = False
+
+    def cancel_io() -> None:
+        nonlocal timed_out
+        while True:
+            with lock:
+                if closed:
+                    return
+                timed_out = True
+                k32.CancelIoEx(handle, None)
+            # 超时也可能发生在两次同步 I/O 之间，补发至主线程确认关闭。
+            time.sleep(0.015)
+
+    timer = threading.Timer(max(0.05, deadline - time.monotonic()), cancel_io)
+    timer.daemon = True
     try:
-        rem = max(0.05, deadline - time.monotonic())
-        timer = threading.Timer(rem, lambda: k32.CancelIoEx(handle, None))
-        timer.daemon = True
         timer.start()
         _win_pipe_write_all(c, w, k32, handle, _encode_frame(payload, max_bytes=_MAX_IPC_BODY))
         header = _win_pipe_read_exact(c, w, k32, handle, 4)
         (size,) = struct.unpack("!I", header)
         if not 0 < size <= _MAX_IPC_RESPONSE_BODY:
             raise ValueError("invalid IPC response length")
-        return _win_pipe_read_exact(c, w, k32, handle, size)
+        result = _win_pipe_read_exact(c, w, k32, handle, size)
+    except (OSError, EOFError) as exc:
+        with lock:
+            if timed_out:
+                raise TimeoutError("broker pipe timed out") from exc
+        raise
     finally:
-        if timer is not None:
-            timer.cancel()
+        with lock:
+            closed = True
+        timer.cancel()
         k32.CloseHandle(handle)
+    if timed_out:
+        raise TimeoutError("broker pipe timed out")
+    return result
 
 
 def _unix_socket_call(endpoint: str, payload: bytes, timeout: float) -> bytes:

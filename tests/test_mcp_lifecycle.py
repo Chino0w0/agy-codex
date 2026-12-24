@@ -385,22 +385,26 @@ class TestMcpLifecycle(McpServerTestBase):
             "diagnostic_output": "pool diagnostic", "thread_id": None, "turn_id": None,
         }
         params = {"cwd": str(self.workdir), "mode": "read-only", "prompt": "inspect"}
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with (mock.patch.object(self.manager, "_execute_broker", wraps=self.manager._execute_broker) as execute,
+              ThreadPoolExecutor(max_workers=3) as pool):
             futures = [pool.submit(self.manager.start_run, params) for _ in range(3)]
             for future in futures:
-                with self.assertRaisesRegex(RuntimeError, "pool_exhausted"):
+                with self.assertRaisesRegex(mcp_server.CapacityExhaustedError, "pool_exhausted"):
                     future.result(timeout=8)
         self.assertEqual(broker.start_managed_turn.call_count, 3)
         self.assertFalse(self.manager._read_groups())
         self.assertEqual(self.manager.active_count(), 0)
-        for state in self.manager._runs.values():
+        self.assertEqual(execute.call_count, 3)
+        self.assertFalse(self.manager._runs)
+        for call in execute.call_args_list:
+            state = call.args[0]
             state.worker.join(timeout=2)
             self.assertFalse(state.worker.is_alive())
             self.assertTrue(state.launch_failed and state.launch_rolled_back and state.done_event.is_set())
             self.assertFalse(state.launch_confirmed)
             self.assertEqual(state.reason_code, "pool_exhausted")
             self.assertEqual(state.diagnostic_output, "pool diagnostic")
-            self.assertTrue(self.manager._load_persisted_state(state.run_id)["launch_rolled_back"])
+            self.assertFalse((self.manager.runs_dir / state.run_id).exists())
 
     def test_cancel_flag_persist_notifies_after_unlock(self):
         state = self._test_state()

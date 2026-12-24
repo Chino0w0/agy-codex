@@ -93,7 +93,7 @@ _SIDECAR_PRIVATE_TOOLS = frozenset({"force_stop_broker", "steer_run", "start_pri
 
 _CONTROL_KINDS = {"steer", "interrupt", "question_pending", "question_answer", "question_expired", "question_disconnected"}
 
-_CONTROL_REASONS = {"delivery_unknown", "question_expired", "question_disconnected", "timeout", "transport_lost",
+_CONTROL_REASONS = {"delivery_unknown", "question_expired", "question_disconnected", "timeout", "idle_timeout", "transport_lost",
                     "rpc_error", "app_server_error", "turn_already_completed",
                     "user_cancelled", "agent_stopped", "remote_interrupted", "broker_offline"}
 
@@ -200,8 +200,8 @@ def _pending_question(value: Any) -> dict[str, Any] | None:
 _RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 _ERROR_LINE_RE = re.compile(
-    r"\b(?:401|403|429)\b|unauthorized|rate limit|connection refused|timed out|"
-    r"error:|fatal:|invalid|denied|not found|traceback", re.IGNORECASE,
+    r"\b(?:401|403|429)\b(?!\s*[:-])|unauthorized|rate limit|connection refused|timed out|"
+    r"\b(?:error:|fatal:|invalid\b|denied\b|E_ACCESSDENIED\b|not found\b|traceback\b)", re.IGNORECASE,
 )
 
 _ISSUE_STATUSES = frozenset({"error", "blocked", "partial", "cancelled"})
@@ -532,6 +532,7 @@ class RunState:
     exit_code: int | None = None
     session_id: str | None = None
     tokens_used: int | None = None
+    thread_total: dict[str, int] | None = None
     context_window: int | None = None
     last_turn_usage: dict[str, int] | None = None
     _stdout_last_turn_usage: bool = field(default=False, repr=False)
@@ -558,6 +559,7 @@ class RunState:
     seq: int = 0
     last_agent_message: str = ""
     _last_state_write: float = field(default=0.0, repr=False)
+    _review_header: bool = field(default=True, repr=False)
     _snapshot_seq: int = field(default=0, repr=False)
     _written_seq: int = field(default=0, repr=False)
     process: subprocess.Popen[str] | None = field(default=None, repr=False)
@@ -682,7 +684,7 @@ class RunState:
             "missing_structured_handoff", "incomplete_structured_handoff",
             "malformed_structured_handoff", "invalid_structured_handoff",
         }
-        if (self.handoff_failure_reason in structured_handoff_failures and self.result is None
+        if ((self.review_result is not None or (self.handoff_failure_reason in structured_handoff_failures and self.result is None))
                 and self.exit_code in (0, None) and isinstance(self.last_agent_message, str)
                 and self.last_agent_message.strip()):
             handoff_reply = _redact_credentials_text(self.last_agent_message)[:16000]
@@ -779,6 +781,7 @@ class RunState:
             "exit_code": self.exit_code,
             "session_id": self.session_id,
             "tokens_used": self.tokens_used,
+            **({"thread_total": dict(self.thread_total)} if self.thread_total is not None else {}),
             "usage": dict(usage) if usage is not None else None,
             "usage_source": self.usage_source,
             "last_turn_usage_source": "last_token_usage" if self.last_turn_usage is not None else None,

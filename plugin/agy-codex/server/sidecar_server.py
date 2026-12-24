@@ -400,34 +400,40 @@ def _iter_runs(data_dir: Path, manager: mcp_server.RunManager | None = None) -> 
     runs_dir = data_dir / "runs"
     if _regular_stat(data_dir, stat.S_ISDIR) is None or _regular_stat(runs_dir, stat.S_ISDIR) is None:
         return
-    groups = manager._read_groups() if manager is not None else None
+    try:
+        groups = manager._read_groups() if manager is not None else None
+    except (OSError, ValueError, RecursionError):
+        groups = {}
     retention_hours = manager._retention_hours() if manager is not None else None
     try:
         for run_dir in runs_dir.iterdir():
             if _regular_stat(run_dir, stat.S_ISDIR) is not None:
                 state = _read_object(run_dir / "state.json")
                 if state:
-                    if manager is not None and state.get("backend") == "broker":
-                        try:
-                            state = manager._get_summary(
-                                run_dir.name, groups=groups, retention_hours=retention_hours,
+                    try:
+                        if manager is not None and state.get("backend") == "broker":
+                            try:
+                                state = manager._get_summary(
+                                    run_dir.name, groups=groups, retention_hours=retention_hours,
+                                )
+                            except (OSError, ValueError):
+                                pass
+                        turn_index = state.get("turn_index") if type(state.get("turn_index")) is int else 1
+                        if manager is not None:
+                            events, steer_count, control_seq = manager._control_events_for_run(
+                                run_dir.name, state.get("thread_group_id"), turn_index=turn_index,
                             )
-                        except (OSError, ValueError):
-                            pass
-                    turn_index = state.get("turn_index") if type(state.get("turn_index")) is int else 1
-                    if manager is not None:
-                        events, steer_count, control_seq = manager._control_events_for_run(
-                            run_dir.name, state.get("thread_group_id"), turn_index=turn_index,
-                        )
-                    else:
-                        events, steer_count, control_seq = _control_events_for_run(
-                            data_dir, run_dir.name, state.get("thread_group_id"), turn_index=turn_index,
-                        )
-                    state["control_events"] = events
-                    state["steer_count"] = steer_count
-                    if control_seq > int(state.get("control_seq") or 0):
-                        state["control_seq"] = control_seq
-                    yield _project(state, run_dir.name)
+                        else:
+                            events, steer_count, control_seq = _control_events_for_run(
+                                data_dir, run_dir.name, state.get("thread_group_id"), turn_index=turn_index,
+                            )
+                        state["control_events"] = events
+                        state["steer_count"] = steer_count
+                        if type(state.get("control_seq")) is not int or control_seq > state["control_seq"]:
+                            state["control_seq"] = control_seq
+                        yield _project(state, run_dir.name)
+                    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                        continue  # 单条损坏快照不影响其余任务。
     except OSError:
         return
 

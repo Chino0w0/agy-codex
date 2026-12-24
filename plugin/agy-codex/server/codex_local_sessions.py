@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import codex_catalog
-from codex_catalog import atomic_write_text, get_codex_home, get_plugin_data_dir
+from codex_catalog import _reject_json_constant, atomic_write_text, get_codex_home, get_plugin_data_dir
 
 STATE_DB_RE = re.compile(r"^state_(\d+)\.sqlite$")
 
@@ -81,13 +81,35 @@ def find_latest_state_db(codex_home: Path) -> Path | None:
     fallback = codex_home / "state.sqlite"
     return fallback if fallback.is_file() else None
 
+def _safe_nonneg_int(value: Any) -> int | None:
+    # 拒绝 bool、截断小数及超大数字串；计数器必须能装入 64 位。
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value.strip()):
+        value = int(value)
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    return value if type(value) is int and 0 <= value < 2**64 else None
+
+
+def _safe_nonneg_finite_float(value: Any) -> float | None:
+    if type(value) not in (int, float, str):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _safe_finite_pos_float(value: Any) -> float | None:
+    return _safe_nonneg_finite_float(value) or None
+
+
 def _normalize_epoch_sec(ms_val: Any, sec_val: Any) -> float:
-    if isinstance(ms_val, (int, float)) and ms_val > 0:
-        return float(ms_val) / 1000.0
-    if isinstance(sec_val, (int, float)) and sec_val > 0:
-        val = float(sec_val)
-        return val / 1000.0 if val > 1e12 else val
-    return 0.0
+    ms = _safe_finite_pos_float(ms_val)
+    if ms is not None:
+        return ms / 1000.0
+    sec = _safe_finite_pos_float(sec_val) or 0.0
+    return sec / 1000.0 if sec > 1e12 else sec
 
 def _read_tail_text(path: Path, max_bytes: int) -> str:
     size = path.stat().st_size
@@ -102,18 +124,19 @@ def _read_tail_text(path: Path, max_bytes: int) -> str:
 def _extract_usage_dict(obj: Any) -> dict[str, int] | None:
     if not isinstance(obj, dict):
         return None
-    in_t = int(obj.get("input_tokens") or 0)
-    c_t = int(obj.get("cached_input_tokens") or 0)
-    out_t = int(obj.get("output_tokens") or 0)
-    r_t = int(obj.get("reasoning_output_tokens") or 0)
-    tot_t = int(obj.get("total_tokens") or (in_t + out_t))
-    return {
-        "input_tokens": in_t,
-        "cached_input_tokens": c_t,
-        "output_tokens": out_t,
-        "reasoning_output_tokens": r_t,
-        "total_tokens": tot_t,
-    }
+    keys = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+    if not any(k in obj for k in ("input_tokens", "output_tokens", "total_tokens")):
+        return None
+    usage = {}
+    for key in keys:
+        value = _safe_nonneg_int(obj.get(key, 0))
+        if value is None:
+            return None
+        usage[key] = value
+    total = _safe_nonneg_int(obj.get("total_tokens", usage["input_tokens"] + usage["output_tokens"]))
+    if total is None:
+        return None
+    return {**usage, "total_tokens": total}
 
 def parse_rollout_tail(rollout_path: Path, cache: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     """Parse token_count & turn_context from a rollout `.jsonl` tail with mtime/size cache."""
@@ -130,7 +153,15 @@ def parse_rollout_tail(rollout_path: Path, cache: dict[str, Any]) -> tuple[dict[
         and cached.get("size") == st.st_size
         and isinstance(cached.get("data"), dict)
     ):
-        return cached["data"], False
+        # 缓存可能来自旧版本，命中也不能绕过数值检查。
+        raw = cached["data"]
+        clean = {key: raw[key] for key in ("model", "effort", "cwd") if isinstance(raw.get(key), str)}
+        for field in ("total_token_usage", "last_token_usage"):
+            if usage := _extract_usage_dict(raw.get(field)):
+                clean[field] = usage
+        if window := _safe_nonneg_int(raw.get("model_context_window")):
+            clean["model_context_window"] = window
+        return clean, False
 
     data: dict[str, Any] = {}
     for tail_bytes in (96 * 1024, 512 * 1024):
@@ -138,14 +169,14 @@ def parse_rollout_tail(rollout_path: Path, cache: dict[str, Any]) -> tuple[dict[
             text = _read_tail_text(rollout_path, tail_bytes)
         except OSError:
             return {}, False
-        lines = text.splitlines()
+        lines = text.split("\n")
         for line in reversed(lines):
             stripped = line.strip()
             if not stripped.startswith("{"):
                 continue
             try:
-                evt = json.loads(stripped)
-            except json.JSONDecodeError:
+                evt = json.loads(stripped, parse_constant=_reject_json_constant)
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(evt, dict):
                 continue
@@ -170,9 +201,8 @@ def parse_rollout_tail(rollout_path: Path, cache: dict[str, Any]) -> tuple[dict[
                     if last is not None:
                         data["last_token_usage"] = last
                 if "model_context_window" not in data:
-                    cw = info.get("model_context_window")
-                    if isinstance(cw, (int, float)) and int(cw) > 0:
-                        data["model_context_window"] = int(cw)
+                    if cw := _safe_nonneg_int(info.get("model_context_window")):
+                        data["model_context_window"] = cw
 
             if "model" not in data and etype == "turn_context":
                 if isinstance(payload.get("model"), str) and payload["model"].strip():
@@ -199,9 +229,9 @@ def _load_telemetry_cache(data_dir: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
         return raw if isinstance(raw, dict) else {}
-    except Exception:
+    except (OSError, ValueError, RecursionError):
         return {}
 
 def _save_telemetry_cache(data_dir: Path, cache: dict[str, Any]) -> None:
@@ -212,9 +242,9 @@ def _save_telemetry_cache(data_dir: Path, cache: dict[str, Any]) -> None:
     try:
         atomic_write_text(
             data_dir / "telemetry-cache.json",
-            json.dumps(cache, ensure_ascii=False),
+            json.dumps(cache, ensure_ascii=False, allow_nan=False),
         )
-    except OSError:
+    except (OSError, ValueError, RecursionError):
         pass
 
 def _open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
@@ -229,14 +259,14 @@ def _classify_local_source(row: dict[str, Any]) -> tuple[str, str | None]:
     parent_id: str | None = None
     if isinstance(raw_src, str) and raw_src.strip().startswith("{"):
         try:
-            src_obj = json.loads(raw_src)
+            src_obj = json.loads(raw_src, parse_constant=_reject_json_constant)
             if isinstance(src_obj, dict) and isinstance(src_obj.get("subagent"), dict):
                 sub = src_obj["subagent"]
                 if isinstance(sub.get("thread_spawn"), dict):
                     pid = sub["thread_spawn"].get("parent_thread_id")
                     if isinstance(pid, str) and pid:
                         parent_id = pid
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             pass
     if not parent_id and isinstance(row.get("attached_thread_parent_id"), str):
         parent_id = row.get("attached_thread_parent_id") or None
@@ -377,22 +407,14 @@ def read_local_codex_sessions(
                     cache_dirty = True
                 enriched_count += 1
 
-        tot_usage = rollout_data.get("total_token_usage")
-        last_usage = rollout_data.get("last_token_usage")
-        cw = rollout_data.get("model_context_window")
-
-        sqlite_tokens = int(row.get("tokens_used") or 0)
-        if isinstance(tot_usage, dict):
-            usage = {
-                "input_tokens": int(tot_usage.get("input_tokens") or 0),
-                "cached_input_tokens": int(tot_usage.get("cached_input_tokens") or 0),
-                "output_tokens": int(tot_usage.get("output_tokens") or 0),
-                "reasoning_output_tokens": int(tot_usage.get("reasoning_output_tokens") or 0),
-            }
-            tokens_used = usage["input_tokens"] + usage["output_tokens"]
-        else:
-            usage = None
-            tokens_used = sqlite_tokens
+        tot_usage = _extract_usage_dict(rollout_data.get("total_token_usage"))
+        last_usage = _extract_usage_dict(rollout_data.get("last_token_usage"))
+        cw = _safe_nonneg_int(rollout_data.get("model_context_window")) or None
+        usage = None
+        tokens_used = _safe_nonneg_int(row.get("tokens_used")) or 0
+        if tot_usage:
+            usage = {k: v for k, v in tot_usage.items() if k != "total_tokens"}
+            tokens_used = usage["input_tokens"] + usage["output_tokens"] or tot_usage["total_tokens"]
 
         title = str(row.get("title") or row.get("preview") or row.get("first_user_message") or "").strip()
         sessions.append(
@@ -441,13 +463,13 @@ def _extract_recent_rollout_snippets(rollout_path: Path, max_snippets: int = 5) 
     except OSError:
         return []
     snippets: list[dict[str, str]] = []
-    for line in reversed(text.splitlines()):
+    for line in reversed(text.split("\n")):
         stripped = line.strip()
         if not stripped.startswith("{"):
             continue
         try:
-            evt = json.loads(stripped)
-        except json.JSONDecodeError:
+            evt = json.loads(stripped, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
             continue
         if not isinstance(evt, dict):
             continue
@@ -505,29 +527,21 @@ def get_local_session_detail(
             rdata, dirty = parse_rollout_tail(rp, cache)
             if dirty:
                 _save_telemetry_cache(get_plugin_data_dir(data_dir), cache)
-            if isinstance(rdata.get("total_token_usage"), dict):
-                tu = rdata["total_token_usage"]
-                target["usage"] = {
-                    "input_tokens": int(tu.get("input_tokens") or 0),
-                    "cached_input_tokens": int(tu.get("cached_input_tokens") or 0),
-                    "output_tokens": int(tu.get("output_tokens") or 0),
-                    "reasoning_output_tokens": int(tu.get("reasoning_output_tokens") or 0),
-                }
-                target["tokens_used"] = (
-                    target["usage"]["input_tokens"] + target["usage"]["output_tokens"]
-                )
+            if tu := _extract_usage_dict(rdata.get("total_token_usage")):
+                target["usage"] = {k: v for k, v in tu.items() if k != "total_tokens"}
+                target["tokens_used"] = tu["input_tokens"] + tu["output_tokens"] or tu["total_tokens"]
             if rdata.get("last_token_usage"):
                 target["last_token_usage"] = rdata["last_token_usage"]
             if rdata.get("model_context_window"):
                 target["model_context_window"] = rdata["model_context_window"]
             snippets = _extract_recent_rollout_snippets(rp, max_snippets=5)
 
-    last_u = target.get("last_token_usage") or {}
-    cw = target.get("model_context_window")
+    last_u = _extract_usage_dict(target.get("last_token_usage")) or {}
+    cw = _safe_nonneg_int(target.get("model_context_window"))
     context_percent: float | None = None
     context_raw_ratio: float | None = None
-    if isinstance(cw, int) and cw > 0 and isinstance(last_u, dict) and last_u.get("input_tokens"):
-        ratio = (float(last_u["input_tokens"]) / float(cw)) * 100.0
+    if cw and last_u.get("input_tokens"):
+        ratio = last_u["input_tokens"] / cw * 100.0
         context_raw_ratio = round(ratio, 2)
         context_percent = round(max(0.0, min(100.0, ratio)), 1)
 

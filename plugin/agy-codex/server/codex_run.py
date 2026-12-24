@@ -23,7 +23,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -81,6 +81,14 @@ def resolve_config_mode(requested_mode: str, no_worker_profile: bool, quiet: boo
             )
         return "profile"
     return requested_mode
+
+
+def _safe_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 20:
+        value = int(value)
+    return value if type(value) is int and value >= 0 else None
+
+
 def parse_telemetry(log_text: str) -> dict[str, Any]:
     """Extract observed session_id, tokens_used, model, and effort from Codex logs."""
     session_match = re.search(r"session id:\s*([0-9a-fA-F-]+)", log_text)
@@ -89,7 +97,7 @@ def parse_telemetry(log_text: str) -> dict[str, Any]:
     effort_match = re.search(r"^reasoning effort:\s*(.+)$", log_text, re.MULTILINE)
     return {
         "session_id": session_match.group(1) if session_match else None,
-        "tokens_used": int(tokens_match.group(1).replace(",", "")) if tokens_match else None,
+        "tokens_used": _safe_nonneg_int(tokens_match.group(1).replace(",", "")) if tokens_match else None,
         "model": model_match.group(1).strip() if model_match else None,
         "effort": effort_match.group(1).strip() if effort_match else None,
     }
@@ -372,7 +380,7 @@ def extract_mcp_tool_call_event(
                 if tool_name == "get_runtime_identity":
                     try:
                         parsed = json.loads(txt)
-                    except json.JSONDecodeError:
+                    except (ValueError, TypeError, RecursionError):
                         parsed = None
                     if isinstance(parsed, dict):
                         m_val = parsed.get("model")
@@ -404,13 +412,23 @@ def write_prompt_to_stdin(proc: subprocess.Popen[str], stdin_prompt: str | None)
     try:
         proc.stdin.write(stdin_prompt)
         proc.stdin.flush()
-    except OSError:
+    except (OSError, ValueError):
         pass
     finally:
-        try:
+        with suppress(OSError, ValueError):
             proc.stdin.close()
-        except OSError:
-            pass
+
+
+def _validate_launcher_args(cmd: list[str]) -> None:
+    if os.name != "nt" or Path(cmd[0]).suffix.lower() not in (".cmd", ".bat"):
+        return
+    for index, arg in enumerate(cmd[1:], start=1):
+        # -c 使用 TOML 自带的字符串引号；即使在引号内也禁止 cmd.exe 展开和命令连接符。
+        toml_override = cmd[index - 1] == "-c" and "=" in arg
+        if re.search(r'[%!&|<>^\r\n]', arg) or ('"' in arg and not toml_override):
+            raise ValueError("Arguments with shell metacharacters require the native Codex launcher on Windows.")
+
+
 def sanitize_command_for_meta(cmd: list[str], has_prompt: bool) -> list[str]:
     """Redact potential secret `-c` values and prompt text before storing/displaying."""
     redacted: list[str] = []
@@ -505,6 +523,8 @@ def build_codex_command(
         fork_session_id = normalize_session_uuid(fork_session_id)
         subcommand = "fork"
         allow_ephemeral = allow_thread_source = False
+    if search and (review_target is not None or subcommand == "review"):
+        raise ValueError("search cannot be combined with review_target or native review.")
     if review_target is not None:
         if probe_minimal or resume_session_id is not None or resume_last or images or handoff_images:
             raise ValueError("review_target cannot be combined with probe, resume, or images.")
@@ -584,11 +604,6 @@ def build_codex_command(
         capability_warning = "Codex CLI does not support --thread-source; omitting the optional display marker."
         _LOG.warning(capability_warning)
     cmd = _codex_launcher(codex_bin)
-    if os.name == "nt" and Path(cmd[0]).suffix.lower() in (".cmd", ".bat"):
-        if any(re.search(r'["%!&|<>^\r\n]', path) for path in image_args):
-            raise ValueError("Image paths with shell metacharacters require the native Codex launcher on Windows.")
-        if review_target is not None and re.search(r'["%!&|<>^]', review_target.get("ref") or review_target.get("sha") or ""):
-            raise ValueError("Review refs with shell metacharacters require the native Codex launcher on Windows.")
     if allow_search and search:
         cmd.append("--search")
     cmd.append("exec")
@@ -693,8 +708,9 @@ def build_codex_command(
     if allow_json:
         cmd.append("--json")
     cmd.extend(["-o", str(output_file)])
-    if review_target is not None:
+    if subcommand == "review":
         cmd.append("review")
+    if review_target is not None:
         kind = review_target["kind"]
         if kind == "uncommitted":
             cmd.append("--uncommitted")
@@ -715,6 +731,7 @@ def build_codex_command(
     elif subcommand == "exec":
         cmd.append("-")
 
+    _validate_launcher_args(cmd)
     return LaunchPlan(cmd, meta)
 
 def classify_terminal_result(
@@ -855,7 +872,6 @@ class PanelStateSyncer:
         self.events_path = runs_dir / self.run_id / "events.jsonl"
         self.started_at = float(meta.get("started_at") or time.time())
         self._last_state_write = 0.0
-        self.events: list[dict[str, Any]] = []
         self.seq = 0
         prompt_str = str(meta.get("prompt") or "")
         cwd_str = str(meta.get("cwd") or ".")
@@ -926,7 +942,6 @@ class PanelStateSyncer:
         self.seq += 1
         payload["seq"] = self.seq
         payload.setdefault("ts", round(max(0.0, time.time() - self.started_at), 2))
-        self.events.append(payload)
         try:
             self.events_path.parent.mkdir(parents=True, exist_ok=True)
             with self.events_path.open("a", encoding="utf-8", newline="\n") as fh:
@@ -957,6 +972,7 @@ def run_codex(
     codex_home: Path | None = None,
     worktree: Mapping[str, str] | None = None,
     extra_env: Mapping[str, str] | None = None,
+    native_review: bool = False,
 ) -> dict[str, Any]:
     """Execute Codex CLI via Popen, stream milestones to stderr, and capture telemetry."""
     env = build_worker_env(get_codex_home(codex_home), get_plugin_data_dir(data_dir), cwd, worktree=worktree)
@@ -964,7 +980,9 @@ def run_codex(
         env.update(extra_env)
     start = time.monotonic()
     timed_out = False
-    log_lines: list[str] = []
+    fallback = parse_telemetry("")
+    token_header = False
+    review_block: str | None = None
 
     syncer = (
         PanelStateSyncer(get_shared_runs_dir(data_dir), panel_meta)
@@ -1006,41 +1024,66 @@ def run_codex(
         if worktree is not None and not rollback_new_worktree(worktree):
             _LOG.warning("Could not roll back the new worktree: %s", worktree["path"])
         raise
-    if syncer is not None:
-        syncer.state.update(
-            pid=proc.pid,
-            process_create_time=get_process_create_time(proc.pid),
-            owner_instance_id=syncer.owner_instance_id,
-            owner_pid=os.getpid(),
-            owner_process_create_time=get_process_create_time(os.getpid()),
-        )
-        syncer.write(force=True)
-    write_prompt_to_stdin(proc, stdin_prompt)
+    finish_lock = threading.Lock()
+    finishing = False
 
     def on_timeout() -> None:
         nonlocal timed_out
-        timed_out = True
+        with finish_lock:
+            if finishing or proc.poll() is not None:
+                return
+            timed_out = True
+        terminate_process_tree(proc, force=True)
         emit_progress(quiet, f"timeout after {timeout}s; terminating process tree")
-        terminate_process_tree(proc)
 
     timer: threading.Timer | None = None
-    if timeout and timeout > 0:
-        timer = threading.Timer(timeout, on_timeout)
-        timer.daemon = True
-        timer.start()
-
+    writer: threading.Thread | None = None
+    log_stream = None
     try:
+        if timeout and timeout > 0:
+            timer = threading.Timer(timeout, on_timeout)
+            timer.daemon = True
+            timer.start()
+        if syncer is not None:
+            syncer.state.update(
+                pid=proc.pid,
+                process_create_time=get_process_create_time(proc.pid),
+                owner_instance_id=syncer.owner_instance_id,
+                owner_pid=os.getpid(),
+                owner_process_create_time=get_process_create_time(os.getpid()),
+            )
+            syncer.write(force=True)
+        log_stream = log_file.open("w", encoding="utf-8", newline="\n", buffering=1)
+        if stdin_prompt is not None:
+            # 子进程可能先写满 stdout 才读 stdin；主线程须立即排空输出，不能同步写提示。
+            writer = threading.Thread(target=write_prompt_to_stdin, args=(proc, stdin_prompt),
+                                      name="agy-codex-stdin", daemon=True)
+            writer.start()
         assert proc.stdout is not None
         for raw_line in proc.stdout:
-            log_lines.append(raw_line)
+            log_stream.write(raw_line)
             stripped = raw_line.strip()
+            if native_review:
+                if stripped.lower() == "codex":
+                    review_block = ""
+                elif review_block is not None and len(review_block) < 16000:
+                    review_block += raw_line[:16000 - len(review_block)]
             if not stripped:
                 continue
+            if token_header:
+                count = _safe_nonneg_int(stripped.replace(",", ""))
+                if count is not None:
+                    fallback["tokens_used"] = count
+            token_header = stripped.lower() == "tokens used"
+            if stripped.startswith(("session id:", "model:", "reasoning effort:")):
+                for key, value in parse_telemetry(stripped).items():
+                    if value is not None and fallback[key] is None:
+                        fallback[key] = value
 
-            if stripped.startswith("{"):
+            if not native_review and stripped.startswith("{"):
                 try:
-                    event = json.loads(stripped)
-                except json.JSONDecodeError:
+                    event = json.loads(stripped, parse_constant=codex_catalog._reject_json_constant)
+                except (ValueError, TypeError, RecursionError):
                     event = None
                 if isinstance(event, dict):
                     etype = event.get("type")
@@ -1058,7 +1101,9 @@ def run_codex(
                                 syncer.append_event({"kind": "session", "session_id": tid})
                                 syncer.write(force=True)
                     elif etype in ("item.started", "item.completed"):
-                        item = event.get("item") or {}
+                        item = event.get("item")
+                        if not isinstance(item, dict):
+                            continue
                         item_id = str(item.get("id") or "")
                         itype = str(item.get("type") or "")
                         if itype == "command_execution":
@@ -1087,7 +1132,9 @@ def run_codex(
                             if etype == "item.completed":
                                 emit_progress(quiet, itype)
                             if syncer is not None:
-                                changes = item.get("changes") or []
+                                changes = item.get("changes")
+                                if not isinstance(changes, list):
+                                    continue
                                 norm_changes = [
                                     {
                                         "path": str(c.get("path") or ""),
@@ -1139,15 +1186,14 @@ def run_codex(
                     elif etype == "turn.completed":
                         u = event.get("usage")
                         if isinstance(u, dict):
+                            counts = {key: _safe_nonneg_int(u.get(key)) for key in usage_totals}
+                            if all(value is None for value in counts.values()):
+                                continue
                             saw_usage = True
-                            in_t = int(u.get("input_tokens") or 0)
-                            c_t = int(u.get("cached_input_tokens") or 0)
-                            out_t = int(u.get("output_tokens") or 0)
-                            r_t = int(u.get("reasoning_output_tokens") or 0)
-                            usage_totals["input_tokens"] += in_t
-                            usage_totals["cached_input_tokens"] += c_t
-                            usage_totals["output_tokens"] += out_t
-                            usage_totals["reasoning_output_tokens"] += r_t
+                            turn_usage = {key: value or 0 for key, value in counts.items()}
+                            for key, value in turn_usage.items():
+                                usage_totals[key] += value
+                            in_t, c_t, out_t = (turn_usage[key] for key in ("input_tokens", "cached_input_tokens", "output_tokens"))
                             emit_progress(
                                 quiet, f"turn done (in={in_t}, cached={c_t}, out={out_t})"
                             )
@@ -1160,12 +1206,7 @@ def run_codex(
                                 syncer.append_event(
                                     {
                                         "kind": "turn_done",
-                                        "usage": {
-                                            "input_tokens": in_t,
-                                            "cached_input_tokens": c_t,
-                                            "output_tokens": out_t,
-                                            "reasoning_output_tokens": r_t,
-                                        },
+                                        "usage": turn_usage,
                                     }
                                 )
                                 syncer.write()
@@ -1190,43 +1231,51 @@ def run_codex(
                     syncer.append_event({"kind": "log", "text": stripped})
                     syncer.write(force=True)
 
-        if timed_out and proc.poll() is None:
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                terminate_process_tree(proc)
-                proc.wait(timeout=5)
-        else:
-            proc.wait()
+        proc.wait()
+        if timed_out:
+            log_stream.write(f"\n[codex_run] Timed out after {timeout}s\n")
     finally:
+        with finish_lock:
+            finishing = True
         if timer is not None:
             timer.cancel()
-        if proc.stdin is not None and not proc.stdin.closed:
-            try:
+        if proc.poll() is None:
+            terminate_process_tree(proc, force=True)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+        if writer is not None and writer.ident is not None:
+            writer.join(timeout=1)
+        elif proc.stdin is not None:
+            with suppress(OSError, ValueError):
                 proc.stdin.close()
-            except OSError:
-                pass
         if proc.stdout is not None:
-            try:
+            with suppress(OSError, ValueError):
                 proc.stdout.close()
-            except OSError:
-                pass
-
-    if timed_out:
-        log_lines.append(f"\n[codex_run] Timed out after {timeout}s\n")
+        if log_stream is not None:
+            log_stream.close()
 
     exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
     duration_sec = round(time.monotonic() - start, 2)
-    combined_log = "".join(log_lines)
-    log_file.write_text(combined_log, encoding="utf-8", newline="\n")
-
-    raw_output = output_file.read_text(encoding="utf-8").strip() if output_file.is_file() else ""
+    raw_output = output_file.read_text(encoding="utf-8", errors="replace").strip() if output_file.is_file() else ""
     cancelled = syncer is not None and syncer.was_cancelled_externally()
-    parsed_result, handoff_warnings = resolve_handoff_output(
-        raw_output, last_agent_message, raw=raw, exit_code=exit_code, timed_out=timed_out, cancelled=cancelled,
-    )
+    if native_review:
+        import codex_handoff
+        review = codex_handoff.decode_native_review(
+            raw_output, review_block or "", target={}, exit_code=exit_code, timed_out=timed_out, cancelled=cancelled,
+        )
+        parsed_result, handoff_warnings = review["summary"], []
+        if review["failed"]:
+            worker_error = review["summary"]
+        elif review["findings"]:
+            parsed_result = codex_handoff.clean_review_text(raw_output or review_block or "")
+    else:
+        try:
+            parsed_result, handoff_warnings = resolve_handoff_output(
+                raw_output, last_agent_message, raw=raw, exit_code=exit_code, timed_out=timed_out, cancelled=cancelled,
+            )
+        except (ValueError, TypeError, RecursionError):
+            parsed_result, handoff_warnings = None, ["Invalid handoff output."]
 
-    fallback = parse_telemetry(combined_log)
     resolved_session = session_id or fallback["session_id"]
     resolved_tokens = (
         usage_totals["input_tokens"] + usage_totals["output_tokens"]
@@ -1245,6 +1294,8 @@ def run_codex(
         cancelled=cancelled, parsed_result=parsed_result,
         error=f"Timed out after {timeout}s" if timed_out else worker_error,
     )
+    if native_review and worker_error and final_status == "done":
+        final_status, err_msg = "error", worker_error
     if syncer is not None:
         digest_src = handoff_summary or err_msg or str(syncer.state.get("work_digest") or "")
         syncer.state.update(
@@ -1370,9 +1421,10 @@ def main() -> int:
 
     p_review = subparsers.add_parser("review", help="Run a read-only code review.")
     add_shared_options(p_review, default_mode="read-only")
-    p_review.add_argument("--base", default=None, help="Review changes against a base branch.")
-    p_review.add_argument("--commit", default=None, help="Review a specific commit SHA.")
-    p_review.add_argument("--uncommitted", action="store_true", help="Review uncommitted changes.")
+    review_targets = p_review.add_mutually_exclusive_group()
+    review_targets.add_argument("--base", default=None, help="Review changes against a base branch.")
+    review_targets.add_argument("--commit", default=None, help="Review a specific commit SHA.")
+    review_targets.add_argument("--uncommitted", action="store_true", help="Review uncommitted changes.")
     p_review.add_argument("--prompt", default=None, help="Custom review instructions.")
     p_review.add_argument("--prompt-file", default=None, help="File containing custom review instructions.")
 
@@ -1517,6 +1569,15 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
         )
         has_prompt = True
     elif args.subcommand == "review":
+        has_prompt = args.prompt is not None or args.prompt_file is not None
+        if has_prompt and (args.uncommitted or args.base is not None or args.commit is not None):
+            raise ValueError("Custom review instructions cannot be combined with a review target.")
+        if args.base is not None:
+            review_target = {"kind": "base", "ref": args.base}
+        elif args.commit is not None:
+            review_target = {"kind": "commit", "sha": args.commit}
+        else:
+            review_target = None if has_prompt else {"kind": "uncommitted"}
         cmd, meta = build_codex_command(
             codex_bin,
             cwd,
@@ -1540,19 +1601,11 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
             allow_json=False,
             check_git=False,
             quiet=args.quiet, resolved_config=resolved,
-            out_secret_env=secret_env,
+            out_secret_env=secret_env, review_target=review_target, search=args.search,
         )
-        cmd.append("review")
-        if args.uncommitted:
-            cmd.append("--uncommitted")
-        if args.base:
-            cmd.extend(["--base", args.base])
-        if args.commit:
-            cmd.extend(["--commit", args.commit])
-        if args.prompt or args.prompt_file:
+        if has_prompt:
             prompt_text = read_prompt(args.prompt, args.prompt_file)
             cmd.append("-")
-            has_prompt = True
     else:
         raise ValueError(f"Unsupported subcommand: {args.subcommand}")
 
@@ -1580,6 +1633,11 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
         apply_worktree_git_safe_dirs(
             cmd, worktree_info, cwd, inherit_policy=inherit_policy, profile_env_set=profile_env_set,
         )
+        try:
+            _validate_launcher_args(cmd)
+        except ValueError:
+            rollback_new_worktree(worktree_info)
+            raise
         emit_progress(
             args.quiet,
             f"worktree={worktree_info['path']} (branch={worktree_info['branch']})",
@@ -1619,7 +1677,7 @@ def _run_cli_task(args: argparse.Namespace, images: list[str] | None, staging_di
         panel_meta=panel_meta,
         data_dir=data_dir,
         stdin_prompt=prompt_text if has_prompt else None,
-        raw=args.raw or args.subcommand == "review",
+        raw=args.raw or args.subcommand == "review", native_review=args.subcommand == "review",
         cwd=cwd, codex_home=runtime_codex_home, worktree=worktree_info, extra_env=secret_env,
     )
     summary["config_mode"] = eff.get("config_mode")

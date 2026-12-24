@@ -31,7 +31,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -102,7 +102,7 @@ globals().update({name: getattr(_mcp_schemas, name) for name in dir(_mcp_schemas
 _BROKER_ACTIVITY_KINDS = ("command", "file_change", "commentary", "steer", "question_answer")
 _PRE_START_REJECTION_CODES = frozenset({
     "pool_exhausted", "pool_capacity", "spawn_failed", "private_home_required",
-    "invalid_launch", "broker_closing", "group_active", "run_id_conflict", "pool_key_conflict",
+    "invalid_launch", "broker_unavailable", "broker_closing", "group_active", "run_id_conflict", "pool_key_conflict",
 })
 
 def _decode_worker_line(raw: bytes, *, is_stderr: bool) -> str:
@@ -170,17 +170,18 @@ class RunExecutionMixin:
         }
 
     def _broker_call(self, method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        client = self._broker_client()
-        if client is not None:
-            try:
-                return getattr(client, method)(*args, **kwargs)
-            except _BROKER_ERRORS:
-                # Never replay an ambiguous mutation; rediscover on the next call.
-                if isinstance(client, runtime_broker.RuntimeBrokerClient):
-                    with self._broker_guard:
-                        if self.broker is client:
-                            self.broker = None
-                            self._broker_version_verified = False
+        client = self._broker_client(start=method == "start_managed_turn")
+        if client is None:
+            return {"reason_code": "broker_unavailable"}
+        try:
+            return getattr(client, method)(*args, **kwargs)
+        except _BROKER_ERRORS:
+            # Never replay an ambiguous mutation; rediscover on the next call.
+            if isinstance(client, runtime_broker.RuntimeBrokerClient):
+                with self._broker_guard:
+                    if self.broker is client:
+                        self.broker = None
+                        self._broker_version_verified = False
         return {"reason_code": "transport_lost"}
 
     def attach_ui(self) -> None:
@@ -297,18 +298,20 @@ class RunExecutionMixin:
         """Return True when no live local runtime broker process is available."""
         with self._broker_guard:
             client = self.broker
-            if client is not None:
-                if not isinstance(client, runtime_broker.RuntimeBrokerClient):
-                    return False
-                if runtime_broker.is_broker_pid_alive(getattr(client, "pid", None)):
-                    return False
-                self.broker = None
-                self._broker_version_verified = False
+            if client is not None and not isinstance(client, runtime_broker.RuntimeBrokerClient):
+                return False
         try:
             status, _ = runtime_broker.broker_metadata_status(self.data_dir)
-            return status in ("dead", "missing")
         except (OSError, ValueError, TypeError):
             return False  # 无法核实不等于离线。
+        if status not in ("dead", "missing"):
+            return False
+        with self._broker_guard:
+            if self.broker is not client:
+                return False
+            self.broker = None
+            self._broker_version_verified = False
+        return True
 
     def _read_broker_control_run(
         self, run_id: str, group_id: str | None = None,
@@ -329,7 +332,7 @@ class RunExecutionMixin:
                 raw = stream.read(16 * 1024 * 1024 + 1)
             if len(raw) > 16 * 1024 * 1024:
                 return None, None
-            journal = json.loads(raw.decode("utf-8-sig"))
+            journal = json.loads(raw.decode("utf-8-sig"), parse_constant=codex_catalog._reject_json_constant)
         except (OSError, ValueError, UnicodeError, RecursionError):
             return None, None
         if not isinstance(journal, dict):
@@ -369,37 +372,40 @@ class RunExecutionMixin:
                 return
             # 取消凭据与状态在同一把文件锁内提交，不覆盖先完成的任务。
             try:
-                if codex_telemetry.verified_run_directory(self.runs_dir, run_id) is not None:
+                with self._locked_run_storage(groups):
+                    if codex_telemetry.verified_run_directory(self.runs_dir, run_id) is None:
+                        return
                     state_path = self._state_path(run_id)
-                    if codex_telemetry._regular_path(state_path, stat.S_ISREG):
-                        with codex_run.run_state_lock(state_path):
-                            raw = codex_catalog._read_json_object(state_path, reject_symlink=True)
-                            if (raw and raw.get("status") in codex_recovery.TERMINAL_RUN_STATUSES
-                                    and raw.get("finished_at") is not None and raw.get("status") != updates.get("status")):
-                                return
-                            if raw and (raw.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES or raw.get("finished_at") is None):
-                                if cancel_reason:
-                                    self._write_cancel_flag(
-                                        run_id, cancel_reason, float(finished_at),
-                                        actor=ledger_event[0] if ledger_event else "system",
-                                        reason_code=updates.get("reason_code"), cancel_reason=updates.get("cancel_reason"),
-                                    )
-                                raw.update(updates)
-                                raw["finished_at"] = finished_at
-                                raw["updated_at"] = now
-                                raw["in_flight_command"] = None
-                                raw["remaining_timeout_sec"] = None
-                                if updates.get("status") == "done":
-                                    raw["live_phase"] = "completed"
-                                started_at = raw.get("started_at")
-                                if type(started_at) in (int, float) and math.isfinite(started_at) and 0 < started_at <= finished_at:
-                                    dur = round(max(0.0, float(finished_at) - float(started_at)), 2)
-                                    raw["duration_sec"] = dur
-                                    raw["elapsed_sec"] = dur
-                                codex_catalog.atomic_write_text(
-                                    state_path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+                    if not codex_telemetry._regular_path(state_path, stat.S_ISREG):
+                        return
+                    with codex_run.run_state_lock(state_path):
+                        raw = codex_catalog._read_json_object(state_path, reject_symlink=True)
+                        if (raw and raw.get("status") in codex_recovery.TERMINAL_RUN_STATUSES
+                                and raw.get("finished_at") is not None and raw.get("status") != updates.get("status")):
+                            return
+                        if raw and (raw.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES or raw.get("finished_at") is None):
+                            if cancel_reason:
+                                self._write_cancel_flag(
+                                    run_id, cancel_reason, float(finished_at),
+                                    actor=ledger_event[0] if ledger_event else "system",
+                                    reason_code=updates.get("reason_code"), cancel_reason=updates.get("cancel_reason"),
                                 )
-                                self._invalidate_summary(run_id)
+                            raw.update(updates)
+                            raw["finished_at"] = finished_at
+                            raw["updated_at"] = now
+                            raw["in_flight_command"] = None
+                            raw["remaining_timeout_sec"] = None
+                            if updates.get("status") == "done":
+                                raw["live_phase"] = "completed"
+                            started_at = raw.get("started_at")
+                            if type(started_at) in (int, float) and math.isfinite(started_at) and 0 < started_at <= finished_at:
+                                dur = round(max(0.0, float(finished_at) - float(started_at)), 2)
+                                raw["duration_sec"] = dur
+                                raw["elapsed_sec"] = dur
+                            codex_catalog.atomic_write_text(
+                                state_path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+                            )
+                            self._invalidate_summary(run_id)
             except (OSError, ValueError, TypeError) as exc:
                 _LOG.warning("Failed to persist broker state for %s (%s)", run_id, type(exc).__name__)
                 if cancel_reason:
@@ -410,19 +416,20 @@ class RunExecutionMixin:
                 try:
                     if ctrl_path.exists():
                         runtime_broker._regular(ctrl_path)
-                        journal = json.loads(runtime_broker._read(ctrl_path))
+                        journal = json.loads(runtime_broker._read(ctrl_path), parse_constant=codex_catalog._reject_json_constant)
                         if isinstance(journal, dict):
                             runs_map = journal.setdefault("runs", {})
-                            if isinstance(runs_map, dict):
-                                rec = runs_map.get(run_id)
-                                if not isinstance(rec, dict):
-                                    rec = {"run_id": run_id, "group_id": group_id}
-                                if ledger_updates:
-                                    rec.update(ledger_updates)
-                                runs_map[run_id] = rec
+                            if not isinstance(runs_map, dict):
+                                raise ValueError("Invalid broker history.")
+                            rec = runs_map.get(run_id)
+                            if not isinstance(rec, dict):
+                                rec = {"run_id": run_id, "group_id": group_id}
+                            if ledger_updates:
+                                rec.update(ledger_updates)
+                            runs_map[run_id] = rec
                             if ledger_event is not None:
                                 actor, kind, disposition, reason = ledger_event
-                                seq = int(journal.get("control_seq") or 0) + 1
+                                seq = (_positive_int(journal.get("control_seq")) or 0) + 1
                                 journal["control_seq"] = seq
                                 events = journal.setdefault("events", [])
                                 if isinstance(events, list):
@@ -437,7 +444,7 @@ class RunExecutionMixin:
                                 cache = getattr(self, "_control_journal_cache", None)
                                 if cache is not None:
                                     cache.pop(group_id, None)
-                except (OSError, ValueError, TypeError):
+                except (OSError, ValueError, TypeError, RecursionError):
                     pass
             # 更新持锁读取的线程组，不再二次取锁。
             try:
@@ -506,7 +513,7 @@ class RunExecutionMixin:
         group_id = str(data.get("thread_group_id") or run_id)
         journal, rec = self._read_broker_control_run(run_id, group_id)
         now = time.time()
-        control_seq = int((journal or {}).get("control_seq") or data.get("control_seq") or 0)
+        control_seq = _positive_int((journal or {}).get("control_seq")) or _positive_int(data.get("control_seq")) or 0
 
         # Branch 1: Broker ledger already recorded a terminal status (e.g. cancelled/done before MCP exited).
         if isinstance(rec, dict) and rec.get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
@@ -540,7 +547,7 @@ class RunExecutionMixin:
             if rec.get("thread_id"):
                 updates["session_id"] = rec["thread_id"]
             if type(rec.get("completed_commands")) is int and rec["completed_commands"] >= 0:
-                updates["completed_commands"] = max(int(data.get("completed_commands") or 0), rec["completed_commands"])
+                updates["completed_commands"] = max((_positive_int(data.get("completed_commands")) or 0), rec["completed_commands"])
             if isinstance(result, dict) and result.get("summary"):
                 updates["work_digest"] = codex_run.truncate_text(str(result["summary"]), 120)
             raw_last_msg = rec.get("last_agent_message")
@@ -646,7 +653,7 @@ class RunExecutionMixin:
             "reason_code": reason_code,
             "transport": "lost",
             "control_seq": control_seq,
-            "completed_commands": int(data.get("completed_commands") or 0),
+            "completed_commands": (_positive_int(data.get("completed_commands")) or 0),
             "ephemeral": is_ephemeral,
             "recovery": {"can_steer_live": False, "next_action": "none"},
             "telemetry": {},
@@ -710,6 +717,69 @@ class RunExecutionMixin:
             return sanitize_cancel_reason(detail)
         return cancel_message(view.get("reason_code"), view.get("cancel_reason"))
 
+    def _broker_usage_baseline(self, data):
+        """只读取直接父轮的快照，不递归合并 Broker 视图，也不按组扫描历史。"""
+        fork = data.get("forked_from_run_id")
+        parent_id = fork or data.get("parent_run_id")
+        if not parent_id or parent_id == data.get("run_id"):
+            return None
+        try:
+            parent = self._load_persisted_state(parent_id)
+        except (OSError, TypeError, ValueError, RecursionError):
+            return None
+        if not parent:
+            return None
+        if not fork and (not data.get("thread_group_id")
+                         or parent.get("thread_group_id") != data["thread_group_id"]
+                         or (parent.get("session_id") and data.get("session_id")
+                             and parent["session_id"] != data["session_id"])):
+            return None
+        total = _normalize_broker_usage_dict(parent.get("thread_total"))
+        if total is not None:
+            return total
+        # 旧版 Broker 把线程累计值放在 usage/tokens_used；不能将新版增量当基线。
+        first = not (parent.get("parent_run_id") or parent.get("forked_from_run_id"))
+        if (parent.get("usage_source") not in (None, "thread/tokenUsage/updated")
+                and not (first and parent.get("usage_source") in ("none", "private_rollout"))):
+            return None
+        tokens = parent.get("tokens_used")
+        usage = _normalize_broker_usage_dict(parent.get("usage"))
+        if type(tokens) is int and tokens >= 0 and (not usage or usage["total_tokens"] != tokens):
+            return {"total_tokens": tokens}
+        return usage
+
+    def _broker_run_usage(self, data, total, last, *, source="thread/tokenUsage/updated"):
+        """线程累计量留作下一轮基线；本轮只计增量，缺少可靠基线时不猜。"""
+        inherited = data.get("forked_from_run_id") or (not data.get("retry_of_run_id") and (
+            data.get("parent_run_id") or (type(data.get("turn_index")) is int and data["turn_index"] > 1)
+        ))
+        # 同一快照已结算时直接复用，父轮稍后过期不应改变历史增量。
+        if (total is not None and data.get("thread_total") == total
+                and data.get("usage_source") == source + ":delta" and type(data.get("tokens_used")) is int):
+            return
+        usage = total
+        if total is not None:
+            data["thread_total"] = total
+        if inherited and total is not None:
+            base = self._broker_usage_baseline(data)
+            usage = None
+            if base and total["total_tokens"] >= base["total_tokens"]:
+                delta = total["total_tokens"] - base["total_tokens"]
+                if (base.get("input_tokens", 0) + base.get("output_tokens", 0) != base["total_tokens"]
+                        or total["input_tokens"] + total["output_tokens"] != total["total_tokens"]):
+                    # 只有累计总数时，不能把父轮的分项算给子轮。
+                    usage = {"total_tokens": delta}
+                elif all(total[k] >= base.get(k, 0) for k in _USAGE_KEYS):
+                    usage = {k: total[k] - base.get(k, 0) for k in (*_USAGE_KEYS, "total_tokens")}
+                source += ":delta"
+        if usage is None:
+            usage, source = last, "last_token_usage" if last else "unknown"
+        data["usage_source"] = source
+        data["tokens_used"] = usage["total_tokens"] if usage else None
+        data["usage"] = ({k: usage[k] for k in _USAGE_KEYS}
+                         if usage and "input_tokens" in usage
+                         and usage["input_tokens"] + usage["output_tokens"] == usage["total_tokens"] else None)
+
     def _broker_merge(self, data, *, view=None, groups=None):
         if data.get("backend") != "broker":
             return data
@@ -765,7 +835,7 @@ class RunExecutionMixin:
         recovery = view.get("recovery") or {}
         pending = view.get("pending_questions") or []
         plan = (telemetry.get("turn/plan/updated") or {}).get("plan")
-        data.update(status=status, ok=status == "done", session_id=view.get("thread_id"),
+        data.update(status=status, ok=status == "done", session_id=view.get("thread_id") or data.get("session_id"),
                     live_phase=view.get("live_phase") or codex_broker_telemetry.compute_live_phase(
                         status, in_flight_command=view.get("in_flight_command"),
                         completed_commands=view.get("completed_commands") or 0,
@@ -783,7 +853,7 @@ class RunExecutionMixin:
                                        for x in (plan[:20] if isinstance(plan, list) else []) if isinstance(x, dict)])
         broker_commands = view.get("completed_commands")
         if type(broker_commands) is int and broker_commands >= 0:
-            data["completed_commands"] = max(int(data.get("completed_commands") or 0), broker_commands)
+            data["completed_commands"] = max((_positive_int(data.get("completed_commands")) or 0), broker_commands)
         inflight = view.get("in_flight_command")
         data["in_flight_command"] = (
             _control_text(inflight, 240)
@@ -824,11 +894,12 @@ class RunExecutionMixin:
                     and result is None and isinstance(raw_last_msg, str) and raw_last_msg.strip()):
                 data["last_agent_message"] = _redact_credentials_text(raw_last_msg)[:16000]
             if isinstance(result, dict) and result.get("summary"):
-                data["work_digest"] = codex_run.truncate_text(result["summary"], 120)
+                data["work_digest"] = codex_run.truncate_text(str(result["summary"]), 120)
             if data.get("ephemeral_broker"):
                 data["next_action"] = "none"
                 data["can_resume_next_turn"] = False
-        token_usage = (telemetry.get("thread/tokenUsage/updated") or {}).get("tokenUsage")
+        notice = telemetry.get("thread/tokenUsage/updated")
+        token_usage = notice.get("tokenUsage") if isinstance(notice, dict) else None
         obs_model = (data.get("observed") or {}).get("model") if isinstance(data.get("observed"), dict) else None
         eff_model = (data.get("effective") or {}).get("model") if isinstance(data.get("effective"), dict) else data.get("model")
         model_changed = bool(obs_model and eff_model and obs_model != eff_model)
@@ -843,16 +914,15 @@ class RunExecutionMixin:
                 data["last_turn_usage_source"] = "last_token_usage"
                 data.update(_context_fields(data.get("context_window"), last_u))
             tot_u = _normalize_broker_usage_dict(token_usage.get("total") or token_usage.get("total_token_usage"))
-            if tot_u:
-                data["usage"] = {k: tot_u[k] for k in _USAGE_KEYS}
-                data["usage_source"] = "thread/tokenUsage/updated"
-                data["tokens_used"] = tot_u.get("total_tokens") or (tot_u["input_tokens"] + tot_u["output_tokens"])
+            if tot_u or last_u:
+                self._broker_run_usage(data, tot_u, last_u)
+        # 历史轮次查询也会经过这里，不能用最新 rollout 的线程总数覆盖已结束轮次。
         if data.get("last_turn_usage") is None and data.get("codex_home_mode") == "private" and data.get("session_id"):
             home_id = data.get("home_id") or "default"
             try:
-                private_home = codex_catalog.get_private_codex_home_by_id(self.data_dir, str(home_id))
-                rollout = self._probe_private_rollout(private_home, str(data["session_id"]))
-                if rollout is not None:
+                private_home = self._managed_rollout_home(home_id)
+                rollout = self._probe_private_rollout(private_home, str(data["session_id"])) if private_home else None
+                if self._rollout_cache_valid(rollout, private_home, str(data["session_id"])):
                     with self._cache_lock:
                         if len(self._rollout_usage_cache) > 256:
                             self._rollout_usage_cache.clear()
@@ -870,6 +940,16 @@ class RunExecutionMixin:
         last_usage = data.get("last_turn_usage") if isinstance(data.get("last_turn_usage"), dict) else None
         data.update(_context_fields(data.get("context_window"), last_usage))
         return data
+
+    @staticmethod
+    def _rollout_cache_valid(rollout, home, sid):
+        try:
+            return (rollout is not None and isinstance(sid, str) and rollout.is_relative_to(home / "sessions")
+                    and rollout.name.lower().endswith(f"-{sid.lower()}.jsonl")
+                    and not any(_data_path_is_link(p) for p in (rollout, *rollout.parents) if p.is_relative_to(home))
+                    and rollout.is_file())
+        except (OSError, ValueError):
+            return False
 
     def _probe_private_rollout(self, home, sid):
         key = (home, sid)
@@ -990,8 +1070,31 @@ class RunExecutionMixin:
             self._any_done_cond.notify_all()
 
     def _execute_broker(self, state, codex_bin, resolved, home, batch, fork_session, fork_turn, profile_env):
+        """始终释放启动等待者；镜像异常也必须有可查询的终态。"""
+        try:
+            self._mirror_broker(state, codex_bin, resolved, home, batch, fork_session, fork_turn, profile_env)
+        except Exception as exc:
+            with state.lock:
+                if state.launch_rolled_back:
+                    return
+                if state.status not in codex_recovery.TERMINAL_RUN_STATUSES:
+                    state.launch_failed = not state.launch_confirmed
+                    state.status = "error"
+                    state.reason_code = "invalid_launch" if state.launch_failed else "broker_mirror_failed"
+                    state.error = f"Managed task synchronization failed ({type(exc).__name__})."
+                    state.finished_at = state.updated_at = time.time()
+            with suppress(OSError, ValueError, TypeError):
+                self._persist_state(state, force=True)
+            self._notify_done(state)
+            if state.launch_confirmed:
+                self._record_group_session(state)
+        finally:
+            state.launch_event.set()
+
+    def _mirror_broker(self, state, codex_bin, resolved, home, batch, fork_session, fork_turn, profile_env):
         """Mirror durable broker state for legacy history; never own the transport."""
         run_dir = self._state_path(state.run_id).parent
+        submitting = False
         try:
             cwd = Path(state.cwd)
             sandbox, context = self._managed_launch_context(
@@ -999,8 +1102,8 @@ class RunExecutionMixin:
                 group_id=state.thread_group_id, codex_bin=codex_bin, profile_env=profile_env,
             )
             images = [{**item, "path": item["staged_path"]} for item in (batch or {}).get("images", ())]
-            view = self._broker_call(
-                "start_managed_turn", state.thread_group_id, run_id=state.run_id, cwd=cwd, run_dir=run_dir, **context,
+            launch_args = dict(
+                run_id=state.run_id, cwd=cwd, run_dir=run_dir, **context,
                 thread_id=state.resume_session_id, fork_from_thread_id=fork_session, fork_last_turn_id=fork_turn,
                 input_items=AppServerClient.build_user_inputs(state.prompt, staged_images=images),
                 thread_options={"sandbox": sandbox, "model": state.model, "approval_policy": "never", "ephemeral": bool(state.ephemeral_broker)},
@@ -1008,18 +1111,19 @@ class RunExecutionMixin:
                               "effort": state.effort, "model": state.model},
                 artifact_registry=self.artifact_registry, initial_handoff_batch_seq=state.handoff_batch_seq,
                 initial_handoff_bytes=state.handoff_run_bytes, worktree=state.worktree, timeout_sec=state.timeout_sec,
+                idle_timeout_sec=state.idle_timeout_sec,
                 **({"lenient_handoff": True} if state.lenient_handoff else {}),
             )
+            submitting = True
+            view = self._broker_call("start_managed_turn", state.thread_group_id, **launch_args)
             with state.lock:
                 abandoned = state.launch_rolled_back
                 if not abandoned:
                     reason = view.get("reason_code")
-                    pre_start_rejection = (
-                        view.get("status") == "error" and not view.get("turn_id")
-                        and (reason in _PRE_START_REJECTION_CODES or not view.get("thread_id"))
-                    )
-                    state.launch_confirmed = bool(view.get("status") or reason == "transport_lost") and not pre_start_rejection
-                    state.launch_failed = pre_start_rejection or not state.launch_confirmed
+                    # 只有明确的投递前拒绝才允许删除启动资产。回包丢失时仍通过 get_run 对账。
+                    pre_start_rejection = not view.get("turn_id") and reason in _PRE_START_REJECTION_CODES
+                    state.launch_confirmed = not pre_start_rejection
+                    state.launch_failed = pre_start_rejection
                     if state.launch_failed:
                         detail = view.get("error") or view.get("diagnostic_output") or reason or (
                             "The runtime broker rejected the managed launch."
@@ -1036,25 +1140,24 @@ class RunExecutionMixin:
                 return
             if not state.launch_failed:
                 self._persist_state(state, force=True)
-        except (OSError, ValueError, RuntimeError, TypeError):
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
             with state.lock:
                 if state.launch_rolled_back:
                     return
-                state.launch_failed = not state.launch_confirmed
-                if state.launch_failed:
-                    state.reason_code = state.reason_code or "invalid_launch"
+                if submitting:
+                    state.launch_confirmed = True
+                    state.launch_failed = False
+                else:
+                    state.launch_failed = True
+                    state.reason_code = "invalid_launch"
                     state.status, state.error = "error", "Could not prepare the managed launch."
                     state.finished_at = time.time()
-            view = {}
-        finally:
-            state.launch_event.set()
+            view = {"reason_code": "delivery_unknown"}
         if state.launch_failed:
-            try:
-                self._persist_state(state, force=True)
-            except (OSError, ValueError):
-                pass
+            # start_run 负责撤销占位和已知文件，唤醒后不得再创建这些文件。
             self._notify_done(state)
             return
+        state.launch_event.set()
         prev_sig = None
         seen_broker_events = {self._broker_activity_key(event) for event in state.events
                               if event.get("kind") in _BROKER_ACTIVITY_KINDS}
@@ -1080,12 +1183,7 @@ class RunExecutionMixin:
                     state.context_window = restored["context_window"]
                 if isinstance(restored.get("last_turn_usage"), dict):
                     state.last_turn_usage = dict(restored["last_turn_usage"])
-                if isinstance(restored.get("usage"), dict):
-                    state.usage = {k: int(restored["usage"].get(k) or 0) for k in _USAGE_KEYS}
-                    state.saw_usage = True
-                    state.usage_source = str(restored.get("usage_source") or "thread/tokenUsage/updated")
-                if restored.get("tokens_used") is not None:
-                    state.tokens_used = restored["tokens_used"]
+                self._restore_broker_usage(state, restored)
                 restored_activity = restored.get("last_activity_at")
                 if type(restored_activity) in (int, float) and math.isfinite(restored_activity) and restored_activity > 0:
                     state.last_activity_at = max(state.last_activity_at, float(restored_activity))
@@ -1170,6 +1268,9 @@ class RunExecutionMixin:
         log_tail: deque[str] = deque(maxlen=128)
         raw_output = ""
         review_stdout: deque[str] = deque(maxlen=256)
+        review_response: deque[str] = deque(maxlen=256)
+        in_response = False
+        pipes_stuck = False
         fallback: dict[str, Any] = {}
 
         def enqueue(stderr: bool, line: str | None) -> None:
@@ -1277,6 +1378,11 @@ class RunExecutionMixin:
             with log_file.open("w", encoding="utf-8", newline='\n', buffering=1) as log:
                 while open_pipes or proc.poll() is None:
                     now = time.monotonic()
+                    if proc.poll() is not None and open_pipes:
+                        piped_exit_at = piped_exit_at or now
+                        if now - piped_exit_at >= 1:
+                            pipes_stuck = True
+                            break
                     if now >= next_cancel_poll and proc.poll() is None:
                         next_cancel_poll = now + 0.15
                         if flag := codex_run.read_run_cancellation(state_path):
@@ -1294,11 +1400,7 @@ class RunExecutionMixin:
                     try:
                         stderr, raw_line = lines.get(timeout=0.1)
                     except queue.Empty:
-                        if proc.poll() is not None:
-                            piped_exit_at = piped_exit_at or now
-                            if now - piped_exit_at >= 1:
-                                break  # 子进程已退出，不无限等待继承管道的后代。
-                        else:
+                        if proc.poll() is None:
                             with state.lock:
                                 backfilled = (not state._stdout_last_turn_usage and state.session_id
                                               and state.codex_home_mode == "private"
@@ -1308,27 +1410,36 @@ class RunExecutionMixin:
                             if idle_timeout:
                                 on_timeout(idle=True)
                         continue
-                    piped_exit_at = None
                     if raw_line is None:
                         open_pipes -= 1
                         continue
-                    log.write(raw_line)
+                    log.write(_redact_credentials_text(raw_line, extra_secrets=tuple((secret_env or {}).values())))
                     if len(log_head) < 128:
                         log_head.append(raw_line[:8192])
                     else:
                         log_tail.append(raw_line[:8192])
-                    if state.review_target is not None and not stderr:
-                        review_stdout.append(raw_line[:8192])
+                    if state.review_target is not None:
+                        if not stderr:
+                            review_stdout.append(raw_line[:8192])
+                        else:
+                            role = raw_line.strip().lower()
+                            if role in ("codex", "exec", "user", "thinking"):
+                                in_response = role == "codex"
+                                review_response.clear()
+                            elif in_response:
+                                review_response.append(raw_line[:8192])
                     self._handle_worker_line(state, raw_line, stderr, stderr_tail)
                 with state.lock:
                     finishing = True
 
             if state.status != "cancelled":
                 output_file = self._run_file(state.run_id, output_file.name)
-                raw_output = output_file.read_text(encoding="utf-8").strip() if output_file.is_file() else ""
+                raw_output = output_file.read_text(encoding="utf-8", errors="replace").strip() if output_file.is_file() else ""
                 if state.review_target is not None and not raw_output:
-                    raw_output = "".join(review_stdout)
+                    raw_output = "".join(review_stdout).strip() or "".join(review_response).strip()
                 fallback = codex_run.parse_telemetry("".join([*log_head, *log_tail]))
+                if state.review_target is not None:
+                    fallback.pop("session_id", None)  # 只认 CLI 头，不能从被审源码反推会话。
         except Exception as exc:
             with state.lock:
                 if state.status == "running" and not timed_out:
@@ -1349,13 +1460,22 @@ class RunExecutionMixin:
                     else:
                         state.warnings.append(f"Could not roll back the new worktree: {state.worktree['path']}")
                 if proc is not None:
-                    if proc.poll() is None or (os.name != "nt" and any(not p.closed for p in active_pipes)):
+                    if pipes_stuck and os.name == "nt":
+                        # Windows 的 Popen 句柄仍在，PID 没有复用。按 PID 尝试回收继承管道的子树。
+                        codex_run.terminate_process_tree(proc.pid, force=True)
+                        for pipe in active_pipes:
+                            if not pipe.closed:
+                                with suppress(OSError, ValueError):
+                                    getattr(pipe, "raw", pipe).close()
+                    elif proc.poll() is None or (os.name != "nt" and any(not p.closed for p in active_pipes)):
                         codex_run.terminate_process_tree(proc, force=True)
                     try:
                         proc.wait(timeout=1)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=1)
+                        with suppress(OSError):
+                            proc.kill()
+                        with suppress(subprocess.TimeoutExpired, OSError):
+                            proc.wait(timeout=1)
                     for pipe in (proc.stdin, proc.stdout, proc.stderr):
                         if pipe is not None and pipe not in active_pipes:
                             pipe.close()
@@ -1363,22 +1483,23 @@ class RunExecutionMixin:
                 with state.lock:
                     state.launch_failed = state.launch_failed or proc is None
                     state.launch_rolled_back |= state.launch_failed and state.turn_index > 1
-                state.launch_event.set()
                 try:
                     self._finish_worker(
                         state, proc, timeout, timed_out, idle_timeout_error, raw_output, fallback, stderr_tail
                     )
                 finally:
+                    state.launch_event.set()
                     self._notify_done(state)
 
     def _handle_worker_line(
         self, state: RunState, raw_line: str, stderr: bool, stderr_tail: deque[str]
     ) -> None:
         stripped = _clean_error_text(raw_line).strip()
-        if stripped.startswith("{"):
+        review = state.review_target is not None
+        if not review and stripped.startswith("{"):
             try:
-                event = json.loads(stripped)
-            except json.JSONDecodeError:
+                event = json.loads(stripped, parse_constant=codex_catalog._reject_json_constant)
+            except (ValueError, RecursionError):
                 event = None
             if isinstance(event, dict):
                 self._handle_json_event(state, event)
@@ -1386,14 +1507,40 @@ class RunExecutionMixin:
         with state.lock:
             if state.status != "running":
                 return
+            if review and stripped.lower() in ("user", "exec", "thinking", "codex"):
+                state._review_header = False
+            match = re.fullmatch(r"session id:\s*([0-9a-f-]{36})", stripped, re.I)
+            if not state.session_id and match and _SESSION_UUID_RE.fullmatch(match[1]) and (not review or state._review_header):
+                state.session_id = match[1].lower()
             if stderr and stripped:
+                stripped = _redact_credentials_text(stripped)
                 stderr_tail.append(codex_run.truncate_text(stripped, 300))
-                if _ERROR_LINE_RE.search(stripped):
+                cli_error = re.match(r"^(?:ERROR\b|fatal:|Error:|Authentication failed\b|Network error:)", raw_line)
+                issue = cli_error if review else _ERROR_LINE_RE.search(stripped)
+                if issue:
                     state.record_error(stripped)
                     self._append_event(state, {"kind": "log", "text": stripped})
-            elif "ERROR" in stripped or "fatal" in stripped.lower() or "warning:" in stripped.lower():
+            elif not review and ("ERROR" in stripped or "fatal" in stripped.lower() or "warning:" in stripped.lower()):
                 self._append_event(state, {"kind": "log", "text": stripped})
         self._persist_state(state)
+
+    @staticmethod
+    def _restore_broker_usage(state, restored):
+        if isinstance(restored.get("thread_total"), dict):
+            state.thread_total = dict(restored["thread_total"])
+        usage = restored.get("usage")
+        if usage is not None or restored.get("tokens_used") is not None or restored.get("usage_source") == "unknown":
+            state.saw_usage = isinstance(usage, dict)
+            state.usage = _usage_snapshot(usage if state.saw_usage else {})
+            state._snapshot_usage = None
+            state.usage_source = str(restored.get("usage_source") or "thread/tokenUsage/updated")
+            state.tokens_used = restored.get("tokens_used")
+
+    def _managed_rollout_home(self, home_id):
+        home = codex_catalog.get_private_codex_home_by_id(self.data_dir, home_id or "default")
+        if any(_data_path_is_link(path) for path in (self.data_dir, home.parent, home)):
+            return None
+        return home
 
     def _backfill_usage_from_private_rollout(self, state: RunState, *, force: bool = False) -> bool:
         """Backfill last_turn_usage and context_window from a plugin-owned private rollout JSONL."""
@@ -1402,16 +1549,15 @@ class RunExecutionMixin:
         now_mono = time.monotonic()
         if not force and (now_mono - state._last_rollout_probe_at) < 3.0:
             return False
-        state._last_rollout_probe_at = now_mono
         try:
-            private_root = (self.data_dir / "codex_home").resolve()
-            runtime_home = Path(state.runtime_codex_home).resolve()
-            if not runtime_home.is_relative_to(private_root):
+            runtime_home = self._managed_rollout_home(state.home_id)
+            if runtime_home is None or Path(state.runtime_codex_home).absolute() != runtime_home.absolute():
                 return False
         except (OSError, ValueError):
             return False
+        state._last_rollout_probe_at = now_mono
         rollout = state._rollout_path_cache
-        if rollout is None or _data_path_is_link(rollout) or not rollout.is_file():
+        if not self._rollout_cache_valid(rollout, runtime_home, state.session_id):
             rollout = _find_private_rollout(runtime_home, state.session_id)
             if rollout is None:
                 return False
@@ -1436,19 +1582,29 @@ class RunExecutionMixin:
             if snap != state.last_turn_usage:
                 state.last_turn_usage = snap
                 updated = True
-        if not state.saw_usage:
+        if state.backend == "broker":
+            if state.thread_total is None and state.tokens_used is None:
+                total = _normalize_broker_usage_dict(rdata.get("total_token_usage"))
+                if total or state.last_turn_usage:
+                    data = state.to_summary_dict()
+                    self._broker_run_usage(data, total, _normalize_broker_usage_dict(state.last_turn_usage),
+                                           source="private_rollout")
+                    self._restore_broker_usage(state, data)
+                    updated = True
+        elif not state.saw_usage:
             cumulative = rdata.get("total_token_usage")
             chosen = last if state.resume_session_id else (cumulative or last)
             if isinstance(chosen, dict) and any(
                 type(chosen.get(k)) is int and chosen.get(k) > 0
                 for k in ("input_tokens", "output_tokens", "total_tokens")
             ):
-                usage = {k: int(chosen.get(k) or 0) for k in _USAGE_KEYS}
-                state.usage = usage
-                state.saw_usage = True
+                # rollout 仅用于实时展示；不置 saw_usage，也不参与 turn.completed 的累加。
+                usage = _usage_snapshot(chosen)
+                tokens = (usage["input_tokens"] + usage["output_tokens"]) or _positive_int(chosen.get("total_tokens"))
+                updated |= usage != state._snapshot_usage or tokens != state.tokens_used
+                state.usage = state._snapshot_usage = usage
                 state.usage_source = "private_rollout"
-                state.tokens_used = (usage["input_tokens"] + usage["output_tokens"]) or int(chosen.get("total_tokens") or 0)
-                updated = True
+                state.tokens_used = tokens
         return updated
 
     def _finish_worker(
@@ -1456,6 +1612,13 @@ class RunExecutionMixin:
         idle_timeout_error: str | None, raw_output: str | None, fallback: dict[str, Any],
         stderr_tail: deque[str],
     ) -> None:
+        target_changed = fingerprint_failed = review_failed = False
+        if state.review_target is not None and state.review_target["kind"] == "uncommitted":
+            try:
+                target_changed = (codex_run.compute_uncommitted_fingerprint(Path(state.cwd))
+                                  != state.review_target["initial_fingerprint"])
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                target_changed = fingerprint_failed = True
         with state.lock:
             state.process = None
             state.pid = None
@@ -1483,18 +1646,15 @@ class RunExecutionMixin:
             external_cancel = codex_run.read_run_cancellation(self._state_path(state.run_id))
             cancelled = state.status == "cancelled" or external_cancel is not None
             if state.review_target is not None:
-                target_changed = False
-                if state.review_target["kind"] == "uncommitted":
-                    try:
-                        target_changed = (codex_run.compute_uncommitted_fingerprint(Path(state.cwd))
-                                          != state.review_target["initial_fingerprint"])
-                    except ValueError:
-                        target_changed = True
-                        state.warnings.append("Could not verify the uncommitted review target after execution.")
+                if fingerprint_failed:
+                    state.warnings.append("Could not verify the uncommitted review target after execution.")
                 state.result = state.review_result = codex_handoff.decode_native_review(
                     raw_output or "", state.last_agent_message, target=state.review_target,
                     exit_code=state.exit_code, timed_out=timed_out, cancelled=cancelled, target_changed=target_changed,
                 )
+                review_failed = state.review_result.pop("failed", False)
+                if not state.last_agent_message:
+                    state.last_agent_message = state.review_result["summary"]
             elif not state.saw_turn_failed:
                 try:
                     resolve_kwargs: dict[str, Any] = {
@@ -1519,7 +1679,23 @@ class RunExecutionMixin:
                             and state.last_agent_message.strip()):
                         state.last_agent_message = state.last_agent_message[:16000]
 
-            if cancelled:
+            reported = state.result.get("changed_files", []) if isinstance(state.result, dict) else []
+        # Git 调用在锁外执行，但完成态必须与反向交接一起发布，避免 wait 读到半成品。
+        handoff = handoff_warning = None
+        if proc is not None:
+            try:
+                handoff = codex_handoff.collect_reverse_handoff(
+                    self._state_path(state.run_id).parent, Path(state.cwd), worktree=state.worktree,
+                    base_oid=(state.worktree or {}).get("base_oid"), model_changed_files=reported,
+                )
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                handoff_warning = f"Could not write the reverse handoff artifact: {exc}"
+        with state.lock:
+            state.reverse_handoff = handoff
+            if handoff_warning:
+                state.warnings.append(handoff_warning)
+            external_cancel = external_cancel or codex_run.read_run_cancellation(self._state_path(state.run_id))
+            if cancelled or state.status == "cancelled" or external_cancel:
                 state.status = "cancelled"
                 state.reason_code = (external_cancel or {}).get("reason_code") or state.reason_code
                 state.cancel_actor = (external_cancel or {}).get("actor") or state.cancel_actor
@@ -1527,7 +1703,8 @@ class RunExecutionMixin:
                 state.error = (external_cancel or {}).get("reason") or state.error or cancel_message(state.reason_code)
             elif state.status == "running":
                 if timed_out:
-                    state.reason_code = state.cancel_actor = "timeout"
+                    state.reason_code = "idle_timeout" if idle_timeout_error else "timeout"
+                    state.cancel_actor = "timeout"
                     count = state.completed_commands
                     error = idle_timeout_error or (
                         f"执行超时 ({timeout}s)，中止前已完成 {count} 条命令"
@@ -1541,7 +1718,7 @@ class RunExecutionMixin:
                     )
                 if state.saw_turn_failed and not timed_out:
                     state.status, state.error = "error", error or "Codex turn failed."
-                elif state.review_result is not None and state.review_result["verdict"] == "inconclusive":
+                elif state.review_result is not None and review_failed:
                     state.status, state.error = "error", error or state.review_result["summary"]
                 else:
                     classify_raw = (
@@ -1552,15 +1729,6 @@ class RunExecutionMixin:
                         raw=classify_raw, exit_code=state.exit_code, timed_out=timed_out,
                         cancelled=False, parsed_result=state.result, error=error,
                     )
-            if proc is not None and state.status in codex_recovery.TERMINAL_RUN_STATUSES:
-                reported = state.result.get("changed_files", []) if isinstance(state.result, dict) else []
-                try:
-                    state.reverse_handoff = codex_handoff.collect_reverse_handoff(
-                        self._state_path(state.run_id).parent, Path(state.cwd), worktree=state.worktree,
-                        base_oid=(state.worktree or {}).get("base_oid"), model_changed_files=reported,
-                    )
-                except (OSError, RuntimeError, ValueError) as exc:
-                    state.warnings.append(f"Could not write the reverse handoff artifact: {exc}")
             error_event = state.error if state.status == "error" else None
         if error_event:
             self._append_event(state, {"kind": "error", "message": error_event})
@@ -1698,11 +1866,15 @@ class RunExecutionMixin:
             elif etype == "turn.completed":
                 u = evt.get("usage")
                 if isinstance(u, dict):
+                    turn_usage = _usage_snapshot(u)
+                    if not state.saw_usage:
+                        state.usage = dict(turn_usage)
+                        state._snapshot_usage = None
+                    else:
+                        for key, value in turn_usage.items():
+                            state.usage[key] += value
                     state.saw_usage = True
                     state.usage_source = "turn.completed"
-                    turn_usage = _usage_snapshot(u)
-                    for key, value in turn_usage.items():
-                        state.usage[key] += value
                     state.tokens_used = state.usage["input_tokens"] + state.usage["output_tokens"]
                     self._append_event(state, {"kind": "turn_done", "usage": turn_usage})
                     force_write = True
@@ -1732,18 +1904,11 @@ class RunExecutionMixin:
                         snap_u = info_obj.get("total_token_usage")
                         source = "total_token_usage"
                 if isinstance(snap_u, dict) and snap_u:
-                    in_t = int(snap_u.get("input_tokens") or 0)
-                    c_t = int(snap_u.get("cached_input_tokens") or 0)
-                    out_t = int(snap_u.get("output_tokens") or 0)
-                    r_t = int(snap_u.get("reasoning_output_tokens") or 0)
-                    state._snapshot_usage = {
-                        "input_tokens": in_t,
-                        "cached_input_tokens": c_t,
-                        "output_tokens": out_t,
-                        "reasoning_output_tokens": r_t,
-                    }
+                    snap = _usage_snapshot(snap_u)
+                    state._snapshot_usage = snap
                     state.usage_source = source
-                    state.tokens_used = (in_t + out_t) if (in_t or out_t) else int(snap_u.get("total_tokens") or 0)
+                    state.tokens_used = (snap["input_tokens"] + snap["output_tokens"]
+                                         or _positive_int(snap_u.get("total_tokens")) or 0)
 
         self._persist_state(state, force=force_write)
 

@@ -21,6 +21,8 @@ if str(SERVER) not in sys.path:
     sys.path.insert(0, str(SERVER))
 
 import runtime_broker as rb
+import broker_ipc
+import broker_storage
 from codex_app_server_client import AppServerError, AppServerPool
 from codex_catalog import ensure_private_codex_home_with_receipt
 from codex_handoff import stage_handoff_batch
@@ -31,6 +33,7 @@ from runtime_broker import (BrokerSingletonLock, GroupControlLedger, RuntimeBrok
 class _WriterTrackingClient:
     active_writers: dict[str, "_WriterTrackingClient"] = {}
     next_thread = 1
+    next_turn = 1
 
     def __init__(self, *, fail_resume_count: int = 0, **kwargs):
         self._closed = False
@@ -80,7 +83,9 @@ class _WriterTrackingClient:
         return {"thread": {"id": thread_id, "turns": []}}
 
     def turn_start(self, thread_id, inputs, **kwargs):
-        return {"turn": {"id": f"turn-{thread_id}", "status": "inProgress"}}
+        turn_id = f"turn-{thread_id}-{self.next_turn}"
+        type(self).next_turn += 1
+        return {"turn": {"id": turn_id, "status": "inProgress"}}
 
     def stderr_tail(self, limit=16):
         return []
@@ -112,14 +117,25 @@ for line in sys.stdin:
     params = message.get("params", {})
     result = {}
     if method in ("thread/start", "thread/resume", "thread/fork"):
+        if hold in ("stale", "empty"):
+            thread_id = params["threadId"]
         result = {"thread": {"id":thread_id}}
+        if hold in ("stale", "empty"):
+            result["thread"]["turns"] = [{"id":"historical", "status":"completed"}]
+        if hold == "observe":
+            result.update(model="reported", reasoningEffort="high")
     elif method == "thread/read":
         req_tid = params.get("threadId") or thread_id
         entries = [{"id":turn_id, "status":status}] if params.get("includeTurns") is True and turn_id and req_tid == thread_id else []
+        if hold in ("stale", "empty"):
+            entries = [{"id":"historical", "status":"completed"}, {"id":"", "status":"inProgress"}]
         result = {"thread": {"id":req_tid, "turns":entries}}
     elif method == "turn/start":
         count += 1
         turn_id, status = "turn-%s" % count, "inProgress"
+        if hold in ("stale", "empty"):
+            turn_id = "historical" if hold == "stale" else ""
+            note("turn/completed", turn={"id":turn_id, "status":"completed"})
         result = {"turn": {"id":turn_id, "status":status}}
     elif method == "turn/steer":
         if params.get("expectedTurnId") != turn_id or params.get("threadId") != thread_id or status != "inProgress":
@@ -148,6 +164,8 @@ for line in sys.stdin:
             "threadId":thread_id, "turnId":turn_id, "itemId":"item-1",
             "questions":params.get("questions", [{"id":"q1", "header":"Decision", "question":"Which option?"}]),
         })
+    elif method == "test/context":
+        note("codex/event/turn_context", turnId=turn_id, msg={"model":"measured", "effort":"medium"})
     elif method == "test/diffs":
         note("turn/diff/updated", turnId=turn_id, diff="first")
         note("turn/diff/updated", turnId=turn_id, diff="replacement")
@@ -187,6 +205,56 @@ def eventually(condition, timeout=5.0):
 
 
 class BrokerRegressionTests(unittest.TestCase):
+    def test_metadata_uses_lock_not_reused_pid_and_cleans_damaged_endpoints(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            meta = root / rb.BROKER_INFO_FILE
+            token = root / rb.TOKEN_FILE
+            with BrokerSingletonLock(root) as owner:
+                published = owner.publish("local", ui_attached=False)
+                self.assertEqual(rb.broker_metadata_status(root), ("alive", published))
+                published["process_create_time"] = 1
+                meta.write_text(json.dumps(published), encoding="utf-8")
+                with mock.patch.object(broker_storage.codex_process, "process_identity_status", return_value="reused"):
+                    self.assertEqual(rb.broker_metadata_status(root)[0], "invalid")
+                self.assertFalse(rb.cleanup_stale_broker_metadata(root))
+                self.assertTrue(meta.exists() and token.exists())
+            meta.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+            self.assertEqual(rb.broker_metadata_status(root)[0], "dead")
+            self.assertFalse(meta.exists())
+            meta.write_bytes(bytes([255]))
+            token.write_bytes(b"orphan")
+            self.assertTrue(rb.cleanup_stale_broker_metadata(root))
+            self.assertFalse(meta.exists() or token.exists())
+            self.assertTrue((root / rb.EPOCH_FILE).exists())
+
+    def test_windows_timeout_retries_between_io_calls_but_never_cancels_closed_handle(self):
+        import ctypes
+        kernel = mock.Mock()
+        kernel.CreateFileW.return_value = 123
+        repeated = threading.Event()
+        calls = []
+
+        def cancel(handle, _):
+            calls.append((handle, kernel.CloseHandle.called))
+            if len(calls) == 2:
+                repeated.set()
+
+        def wait_for_cancel(*_):
+            self.assertTrue(repeated.wait(2))
+            raise OSError("cancelled read")
+
+        kernel.CancelIoEx.side_effect = cancel
+        with (mock.patch.object(broker_ipc, "_win_ipc_api", return_value=(ctypes, None, None, kernel, None)),
+              mock.patch.object(broker_ipc, "_win_pipe_write_all"),
+              mock.patch.object(broker_ipc, "_win_pipe_read_exact", side_effect=wait_for_cancel)):
+            with self.assertRaises(TimeoutError):
+                broker_ipc._win_pipe_call("fixture", b"hello", 0.05)
+        kernel.CloseHandle.assert_called_once_with(123)
+        time.sleep(0.05)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(set(calls), {(123, False)})
+
     def test_matching_broker_is_reused_and_attaches_ui_once(self):
         client = mock.Mock(server_version="1.8.0", server_commit="a" * 40)
         with (
@@ -302,6 +370,179 @@ class BrokerTests(unittest.TestCase):
             proc.kill()
         proc.communicate(timeout=10)
 
+    def test_restore_isolates_bad_ledgers_and_settles_ownerless_starters_before_handoff(self):
+        ledger = GroupControlLedger(self.data, "healthy")
+        ledger.save_run({"group_id": "healthy", "run_id": "orphan", "status": "starting",
+                         "thread_id": None, "turn_id": None}, head=True)
+        cancelled = GroupControlLedger(self.data, "stopping")
+        cancelled.save_run({"group_id": "stopping", "run_id": "cancelled", "status": "starting",
+                            "thread_id": "orphan-thread", "turn_id": None,
+                            "cancel_actor": "agent", "reason_code": "agent_stopped"}, head=True)
+        other = GroupControlLedger(self.data, "other")
+        other.save_run({"group_id": "other", "run_id": "pending", "status": "starting",
+                        "thread_id": "orphan-thread", "turn_id": None}, head=True)
+        for idx, bad in enumerate((b"{", b"[]", b"{}", bytes([255]), b'{"x":NaN}')):
+            (ledger.path.parent / f"bad{idx}.json").write_bytes(bad)
+        partial = GroupControlLedger(self.data, "damaged")
+        partial.save_run({"group_id": "damaged", "run_id": "valid", "status": "running",
+                          "thread_id": "thread", "turn_id": "turn"}, head=True)
+        partial.save_run({"group_id": "damaged", "run_id": "wrong"})
+        server = self.server()
+        with RuntimeBrokerClient(self.data) as client:
+            self.assertEqual(client.get_run("valid")["reason_code"], "run_not_found")
+            self.assertEqual(client.get_run("orphan")["reason_code"], "delivery_unknown")
+            self.assertEqual(client.get_run("orphan")["status"], "error")
+            self.assertEqual(client.get_run("cancelled")["reason_code"], "agent_stopped")
+            self.assertEqual(client.ping()["active_runs"], 1)
+            self.assertEqual(client.interrupt_turn("pending")["status"], "cancelled")
+            self.assertTrue(client.shutdown_if_idle()["shutdown"])
+        server.join()
+        self.assertEqual(GroupControlLedger(self.data, "healthy").runs()[0]["status"], "error")
+
+    def test_stale_or_empty_start_notification_ack_and_readback_are_rejected_even_after_restart(self):
+        for mode in ("stale", "empty"):
+            with self.subTest(mode=mode):
+                directory = self.root / ("data-" + mode)
+                launch = {**self.launch, "cmd": [*self.cmd, mode]}
+                home, _ = ensure_private_codex_home_with_receipt(directory, self.root / "personal-home")
+                launch["env"] = dict(self.env, CODEX_HOME=str(home))
+                with RuntimeBroker(directory) as broker:
+                    run = broker.start_managed_turn("group", run_id="run", thread_id="thread", prompt="next", **launch)
+                    self.assertEqual((run["status"], run["reason_code"]), ("starting", "delivery_unknown"))
+                    self.assertIsNone(run["turn_id"])
+                    self.assertFalse(broker._run("run").starter_active)
+                with RuntimeBroker(directory) as successor:
+                    self.assertEqual(successor._run("run").prior_turn_ids, {"historical"})
+                    view = successor.reconcile_run("run", cmd=launch["cmd"], env=launch["env"])
+                    self.assertEqual(view["status"], "error")
+                    self.assertIsNone(view["turn_id"])
+
+    def test_legacy_starting_ledger_never_adopts_previous_completed_turn(self):
+        ledger = GroupControlLedger(self.data, "group")
+        ledger.save_run({"group_id": "group", "run_id": "old", "status": "done",
+                         "thread_id": "thread", "turn_id": "historical"})
+        ledger.save_run({"group_id": "group", "run_id": "new", "status": "starting",
+                         "thread_id": "thread", "turn_id": None, "cwd": str(self.cwd)}, head=True)
+        broker = self.broker()
+        run = broker.reconcile_run("new", cmd=[*self.cmd, "stale"], env=self.env)
+        self.assertEqual((run["status"], run["turn_id"]), ("error", None))
+        self.assertEqual(broker.get_run("old")["status"], "done")
+
+    def test_disconnect_during_start_never_attaches_a_missing_client_or_issues_late_turn(self):
+        broker = self.broker()
+        for method in ("thread/start", "turn/start"):
+            run_id = method.split("/")[0]
+            with self.subTest(method=method), concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+                start = workers.submit(broker.start_managed_turn, run_id, run_id=run_id, prompt="hello",
+                                       cmd=[*self.cmd, method], cwd=self.cwd, env=self.env)
+                eventually(lambda: wire(self.root, method))
+                peer = broker._run(run_id).client
+                try:
+                    broker._on_disconnect(broker._group(run_id), {"client": peer})
+                    self.assertEqual(broker.forget_group(run_id)["reason_code"], "group_active")
+                finally:
+                    peer.request("test/release", {"method": method})
+                view = start.result(timeout=3)
+                self.assertEqual(view["transport"], "lost")
+                self.assertIsNone(broker._run(run_id).client)
+                if method == "thread/start":
+                    self.assertFalse(wire(self.root, "turn/start"))
+                    self.assertEqual(view["status"], "error")
+                else:
+                    self.assertEqual(view["reason_code"], "delivery_unknown")
+                    self.assertEqual(broker.interrupt_turn(run_id)["status"], "cancelled")
+
+    def test_timeout_readback_preserves_cancel_and_interrupt_retry_is_exclusive(self):
+        broker = self.broker()
+        real_start = rb.AppServerClient.turn_start
+        real_interrupt = rb.AppServerClient.turn_interrupt
+        entered, release = threading.Event(), threading.Event()
+
+        def lose_start(peer, *args, **kwargs):
+            real_start(peer, *args, **kwargs)
+            broker.interrupt_turn("run", actor="agent")
+            raise AppServerError("lost start response", reason_code="timeout")
+
+        def lose_interrupt(peer, *args):
+            real_interrupt(peer, *args)
+            entered.set()
+            release.wait(5)
+            raise AppServerError("lost interrupt response", reason_code="timeout")
+
+        with (mock.patch.object(rb.AppServerClient, "turn_start", lose_start),
+              mock.patch.object(rb.AppServerClient, "turn_interrupt", lose_interrupt),
+              concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers):
+            future = workers.submit(broker.start_managed_turn, "group", run_id="run", prompt="hi", **self.launch)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(broker.interrupt_turn("run")["status"], "interrupting")
+                self.assertEqual(len(wire(self.root, "turn/interrupt")), 1)
+            finally:
+                release.set()
+            self.assertEqual(future.result(timeout=3)["reason_code"], "timeout")
+        retried = broker.interrupt_turn("run")
+        self.assertEqual(retried["reason_code"], "agent_stopped")
+        self.assertEqual(len(wire(self.root, "turn/interrupt")), 2)
+        self.peer(broker, retried).request("test/complete", {"status": "interrupted"})
+        self.assertEqual(broker.wait_for_events(["run"], timeout=3)["runs"][0]["cancel_actor"], "agent")
+
+    def test_completing_blocks_interrupt_questions_and_forget_then_evicts_writer(self):
+        broker = self.broker()
+        run = self.start(broker)
+        peer = self.peer(broker, run)
+        entered, release = threading.Event(), threading.Event()
+        original = broker._resolve_completion
+
+        def blocked(prepared):
+            entered.set()
+            release.wait(5)
+            return original(prepared)
+
+        with mock.patch.object(broker, "_resolve_completion", side_effect=blocked):
+            peer.request("test/complete", {"final": "finished"})
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertFalse(broker.register_pending_question(
+                    "group1", run_id="run1", turn_id=run["turn_id"], rpc_id=5, questions=[{"id": "late"}]))
+                broker.interrupt_turn("run1")
+                self.assertFalse(wire(self.root, "turn/interrupt"))
+                self.assertEqual(broker.forget_group("group1")["reason_code"], "group_active")
+            finally:
+                release.set()
+            self.assertEqual(broker.wait_for_events(["run1"], timeout=3)["runs"][0]["status"], "done")
+        self.assertTrue(broker.forget_group("group1")["deleted"])
+        self.assertEqual(len(broker.pool), 0)
+        self.assertFalse(broker._key_owners)
+        self.assertIsNotNone(peer.process.poll())
+
+    def test_idle_timer_uses_wire_activity_and_observed_comes_only_from_responses(self):
+        server = self.server()
+        with RuntimeBrokerClient(self.data) as client:
+            run = client.start_managed_turn("group", run_id="run", prompt="hi", idle_timeout_sec=1,
+                                            timeout_sec=10, turn_options={"model": "requested", "effort": "low"},
+                                            **self.launch)
+            self.assertEqual(run["observed"], {"model": None, "effort": None})
+            peer = self.peer(server.broker, run)
+            first_timer = server.broker._run("run").timeout_timer
+            time.sleep(0.45)
+            peer.request("test/context", {})
+            measured = {"model": "measured", "effort": "medium"}
+            eventually(lambda: client.get_run("run")["observed"] == measured)
+            eventually(lambda: server.broker._run("run").timeout_timer is not first_timer)
+            self.assertFalse(wire(self.root, "turn/interrupt"))
+            eventually(lambda: wire(self.root, "turn/interrupt"))
+            peer.request("test/complete", {"status": "interrupted"})
+            done = client.wait_for_events(["run"], timeout=3)["runs"][0]
+            self.assertEqual((done["status"], done["cancel_actor"], done["reason_code"]),
+                             ("cancelled", "timeout", "idle_timeout"))
+            self.assertEqual(done["observed"], measured)
+            ledger = GroupControlLedger(self.data, "group")
+            self.assertEqual(ledger.runs()[0]["observed"], measured)
+            self.assertEqual(ledger.events_after(0)["control_events"][0]["reason_code"], "idle_timeout")
+            reported = client.start_managed_turn("second", run_id="next", prompt="hi", cmd=[*self.cmd, "observe"],
+                                                  cwd=self.cwd, env=self.env)
+            self.assertEqual(reported["observed"], {"model": "reported", "effort": "high"})
+
     def test_ipc_fork_pins_source_turn_and_uses_new_thread(self):
         server = self.server()
         with RuntimeBrokerClient(self.data) as client:
@@ -384,7 +625,9 @@ lock.release()
         import runtime_broker as rb
         server = self.server()
         meta = json.loads((self.data / "runtime-broker.json").read_text())
-        self.assertEqual(set(meta), {"pid", "owner_epoch", "ipc_transport", "ipc_endpoint", "started_at", "ui_attached"})
+        self.assertEqual(set(meta), {"pid", "process_create_time", "owner_epoch", "ipc_transport", "ipc_endpoint",
+                                     "started_at", "ui_attached"})
+        self.assertEqual(meta["process_create_time"], broker_storage.codex_process.get_process_create_time(os.getpid()))
         self.assertFalse(meta["ui_attached"])
         self.assertNotIn("ipc_port", meta)
         self.assertNotIn("ipc_host", meta)
@@ -590,6 +833,11 @@ broker.steer_turn("group1", run_id="run1", expected_turn_id=run["turn_id"], prom
         process = self.process(code, self.data, json.dumps(launch))
         _, stderr = process.communicate(timeout=10)
         self.assertEqual(process.returncode, 73, stderr)
+        if os.name == "nt":
+            # os._exit 不等待测试 peer 处理管道 EOF；Windows 在其退出前仍锁着 workspace。
+            pids = [int(path.stem.split("-")[1]) for path in self.root.glob("wire-*.jsonl")]
+            self.assertTrue(pids)
+            eventually(lambda: not any(rb.is_broker_pid_alive(pid) for pid in pids))
         path = self.data / "broker-control" / "group1.json"
         state = json.loads(path.read_text())
         self.assertTrue(next(iter(state["receipts"].values()))["pending_intent"])

@@ -397,6 +397,53 @@ codex_probe.save_probe_result(Path(sys.argv[2]), sys.argv[3], {"status": "verifi
             self.assertFalse(report["checks"]["config"]["ok"])
             self.assertEqual(report["onboarding"]["status"], "config_error")
 
+    def test_probe_retries_transient_failures_and_clears_both_success_caches(self):
+        binary = self.root / "fake-cli"
+        binary.touch()
+        calls = []
+        codex_run.clear_cli_probe_cache()
+        self.addCleanup(codex_run.clear_cli_probe_cache)
+
+        def run(argv, **kwargs):
+            self.assertFalse(codex_run._CLI_PROBE_LOCK.locked())
+            args = tuple(argv[1:])
+            calls.append(args)
+            if args in (("exec", "--help"), ("app-server", "--help")) and calls.count(args) == 1:
+                raise subprocess.TimeoutExpired(argv, 5)
+            return subprocess.CompletedProcess(argv, 0, "Usage: test\n--json\n--stdio", "")
+
+        with mock.patch.object(codex_run.subprocess, "run", side_effect=run):
+            self.assertFalse(codex_run.probe_cli_capabilities(str(binary))["probed"])
+            self.assertFalse(codex_run.supports_app_server(str(binary)))
+            for _ in range(2):
+                self.assertTrue(codex_run.probe_cli_capabilities(str(binary))["probed"])
+                self.assertTrue(codex_run.supports_app_server(str(binary)))
+            self.assertEqual(len(calls), 8)
+            codex_run.clear_cli_probe_cache()
+            self.assertTrue(codex_run.probe_cli_capabilities(str(binary))["probed"])
+            self.assertTrue(codex_run.supports_app_server(str(binary)))
+            self.assertEqual(len(calls), 12)
+
+    def test_windows_executable_search_uses_only_absolute_path_directories(self):
+        import codex_process
+
+        bin_dir = self.root / "safe-bin"
+        bin_dir.mkdir()
+        for name in ("codex.exe", "git.exe"):
+            (bin_dir / name).touch()
+        env = {"PATH": os.pathsep.join(("", ".", "relative", f'"{bin_dir}"'))}
+        with (mock.patch.object(codex_process, "os", wraps=os) as system,
+              mock.patch.object(codex_process.shutil, "which", side_effect=AssertionError("implicit cwd search")),
+              mock.patch.object(codex_process, "_FIND_CODEX_CACHE", None)):
+            system.name, system.environ, system.pathsep = "nt", env, os.pathsep
+            self.assertEqual(codex_process._absolute_path_dirs(env), [bin_dir])
+            self.assertEqual(codex_run.find_codex_bin(), str(bin_dir / "codex.exe"))
+            self.assertEqual(codex_run.find_git_bin(env), str(bin_dir / "git.exe"))
+            env["PATH"] = "."
+            self.assertIsNone(codex_run.find_git_bin(env))
+            with self.assertRaises(FileNotFoundError):
+                codex_run.find_codex_bin()
+
     def test_find_npm_can_use_supplied_path(self) -> None:
         npm = self.root / ("npm.cmd" if os.name == "nt" else "npm")
         npm.touch(mode=0o755)

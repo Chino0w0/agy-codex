@@ -318,6 +318,27 @@ def verified_run_directory(runs_dir: Path, run_id: str) -> Path | None:
         pass
     return None
 
+def _safe_rmtree(root: Path) -> None:
+    """删除已核实的运行目录；Windows 快照只读位不能传播到用户源文件。"""
+    if not _regular_path(root, stat.S_ISDIR) or root.resolve(strict=True) != root.parent.resolve(strict=True) / root.name:
+        raise ValueError("Refusing to delete linked run directory.")
+
+    def retry(func, filename, error):
+        exc = error[1] if isinstance(error, tuple) else error
+        path = Path(filename)
+        if (not isinstance(exc, PermissionError) or func not in (os.unlink, os.remove, os.rmdir)
+                or not path.is_relative_to(root) or path.resolve(strict=True) != root.resolve(strict=True) / path.relative_to(root)):
+            raise exc
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise exc
+        if info.st_mode & stat.S_IWRITE or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+            raise exc
+        path.chmod(info.st_mode | stat.S_IREAD | stat.S_IWRITE)
+        func(filename)
+
+    shutil.rmtree(root, **({"onexc": retry} if sys.version_info >= (3, 12) else {"onerror": retry}))
+
 def prune_expired_runs(
     runs_dir: Path,
     data_dir: Path | None = None,
@@ -353,7 +374,7 @@ def prune_expired_runs(
                 data["run_id"] = child.name
                 if not data.get("launch_rolled_back"):
                     append_ledger_record(ddir, data)
-                shutil.rmtree(child)
+                _safe_rmtree(child)
             except (OSError, ValueError):
                 continue
             pruned_ids.append(child.name)

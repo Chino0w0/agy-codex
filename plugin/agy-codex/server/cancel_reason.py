@@ -17,6 +17,7 @@ _DEFAULT_MESSAGES = {
     "agent_stopped": "Stopped by parent agent.",
     "user_cancelled": "Cancelled by user.",
     "timeout": "Timed out.",
+    "idle_timeout": "Timed out due to inactivity.",
     "remote_interrupted": "Interrupted remotely.",
     "transport_lost": "Connection lost.",
 }

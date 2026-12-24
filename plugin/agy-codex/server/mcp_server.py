@@ -79,11 +79,12 @@ _BROKER_ERRORS = (AppServerError, OSError, ValueError, KeyError, TypeError, http
 
 
 class CapacityExhaustedError(RuntimeError):
-    def __init__(self, active_runs: int, max_concurrent_runs: int) -> None:
+    def __init__(self, active_runs: int, max_concurrent_runs: int, *, pool_reason: str | None = None) -> None:
         self.active_runs = int(active_runs)
         self.max_concurrent_runs = int(max_concurrent_runs)
         self.reason_code = "capacity_exhausted"
         super().__init__(
+            f"{pool_reason}: Broker cannot allocate another client." if pool_reason else
             f"Active runs ({self.active_runs}) reached max_concurrent_runs ({self.max_concurrent_runs})."
         )
 
@@ -208,6 +209,7 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         self._reconcile_attempts: dict[str, tuple[float, float]] = {}
         self._rollout_probes: dict[tuple[Path, str], tuple[float, Path | None]] = {}
         self._any_done_cond = threading.Condition(self._lock)
+        self._broker_waiters: set[threading.Event] = set()
         self._shutting_down = False
         try:
             self._resolved_runs_dir = self.runs_dir.resolve() if self.runs_dir.exists() else self.runs_dir
@@ -368,17 +370,23 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         codex_run.apply_run_cancellation(data, flag)
         return True
 
-    def _live_summary(self, state: RunState, *, include_recovery: bool = True, groups=None) -> dict[str, Any]:
-        return self._live_summary_with_broker(state, include_recovery=include_recovery, groups=groups)[0]
+    def _live_summary(self, state: RunState, *, include_recovery: bool = True, groups=None,
+                      retention_hours=None, use_cache=True) -> dict[str, Any]:
+        return self._live_summary_with_broker(state, include_recovery=include_recovery, groups=groups,
+                                              retention_hours=retention_hours, use_cache=use_cache)[0]
 
-    def _live_summary_with_broker(self, state: RunState, *, include_recovery: bool = True, groups=None):
+    def _live_summary_with_broker(self, state: RunState, *, include_recovery: bool = True, groups=None,
+                                  retention_hours=None, use_cache=True):
         data = state.to_summary_dict()
         self._apply_cancellation(data, state.run_id)
         if persisted := self._load_persisted_state(state.run_id):
             data.update(_pin_fields(persisted))
         broker_view = self._broker_summary_view(data, groups=groups)
         if include_recovery:
-            summary = self._summary_recovery(data, broker_view=broker_view, retention_hours=state.retention_hours, groups=groups)
+            summary = self._summary_recovery(
+                data, broker_view=broker_view, groups=groups, use_cache=use_cache,
+                retention_hours=state.retention_hours if retention_hours is None else retention_hours,
+            )
         else:
             summary = self._broker_merge(data, view=broker_view, groups=groups)
         return summary, broker_view
@@ -387,9 +395,21 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
         return int((wb_cfg.get("mapping") or {}).get("retention_hours", 24))
 
-    def _locked_run_storage(self):
-        # Stable across run deletion. Lock order: groups, lifecycle storage, on-disk run state.
-        return codex_run.run_state_lock(self._groups_path, lock_name=".run-lifecycle.lock")
+    @contextmanager
+    def _locked_run_storage(self, groups=None):
+        # 组 -> 生命周期 -> 单轮。清理调用终态归并时复用同线程持有的外层锁，绝不重取文件锁。
+        owner = threading.get_ident()
+        if getattr(groups, "locked", False) and getattr(groups, "storage_owner", None) == owner:
+            yield
+            return
+        with codex_run.run_state_lock(self._groups_path, lock_name=".run-lifecycle.lock"):
+            if getattr(groups, "locked", False):
+                groups.storage_owner = owner
+            try:
+                yield
+            finally:
+                if getattr(groups, "locked", False):
+                    groups.storage_owner = None
 
     @staticmethod
     def _pid_identity_status(pid: Any, create_time: Any) -> str:
@@ -429,6 +449,71 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
             return False  # Same RunManager instance: local worker liveness is authoritative.
         return self._pid_identity_status(owner_pid, data.get("owner_process_create_time")) not in ("exited", "reused")
 
+    def _check_launch_capacity(self, wb_cfg):
+        """准备昂贵资产前预检；最终在组锁下再次核实并登记。"""
+        broker_active = 0
+        broker = self.broker
+        if broker is not None:
+            try:
+                if hasattr(broker, "active_run_count"):
+                    broker_active = int(broker.active_run_count())
+                elif hasattr(broker, "ping"):
+                    pong = broker.ping()
+                    broker_active = int((pong or {}).get("active_runs") or 0)
+                else:
+                    broker_active = int(getattr(broker, "active_runs", 0) or 0)
+            except Exception:
+                broker_active = 0
+        with self._lock:
+            if self._shutting_down:
+                raise ValueError("The run manager is shutting down.")
+            mapping = wb_cfg.get("mapping") or {}
+            try:
+                max_conc = max(1, min(20, int(mapping.get("max_concurrent_runs", 5))))
+            except (TypeError, ValueError):
+                max_conc = 5
+            local_active = sum(
+                1 for current in self._runs.values()
+                if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
+            )
+            local_broker_active = sum(
+                1 for current in self._runs.values()
+                if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
+                and current.backend == "broker"
+            )
+            cur_active = local_active + max(0, broker_active - local_broker_active)
+            if cur_active >= max_conc:
+                raise CapacityExhaustedError(cur_active, max_conc)
+            return cur_active, max_conc
+
+    def _discard_unstarted_run(self, run_id: str, batch) -> None:
+        # 只删本次创建的固定文件。未知的输出、链接或其他进程的文件一律不动。
+        with self._locked_run_storage():
+            run_dir = codex_telemetry.verified_run_directory(self.runs_dir, run_id)
+            if run_dir is None:
+                return
+            for name in ("prompt.txt", "launch-spec.json", "state.json", ".state.lock"):
+                path = run_dir / name
+                if not _data_path_is_link(path) and path.is_file():
+                    path.unlink()
+            self._invalidate_summary(run_id)
+            if batch is not None:
+                folder = Path(batch["batch_dir"])
+                if (folder.parent == run_dir / "handoff" and not _data_path_is_link(folder.parent)
+                        and not _data_path_is_link(folder) and folder.is_dir()):
+                    for attachment in [*batch["images"], *batch["context_items"]]:
+                        if staged := attachment.get("staged_path"):
+                            path = Path(staged)
+                            if (path.parent == folder and not _data_path_is_link(path) and path.is_file()
+                                    and path.stat().st_nlink == 1):
+                                path.chmod(stat.S_IREAD | stat.S_IWRITE)
+                                path.unlink()
+                    for directory in (folder, folder.parent):
+                        if not any(directory.iterdir()):
+                            directory.rmdir()
+            if not any(run_dir.iterdir()):
+                run_dir.rmdir()
+
     def start_run(
         self, params: dict[str, Any], *, bypass_enabled_check: bool = False,
         transition: dict[str, Any] | None = None,
@@ -456,7 +541,9 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         raw_prompt = params.get("prompt")
         if native_review:
             self._validate_review_arguments(params)
-            prompt = "Native Git review"
+            kind = str(review_target.get("kind"))
+            option = {"base": f"--base {review_target.get('ref')}", "commit": f"--commit {review_target.get('sha')}"}
+            prompt = f"Native Git review ({option.get(kind, '--uncommitted')})"
         elif not isinstance(raw_prompt, str) or not (prompt := raw_prompt.strip()):
             raise ValueError("Provide 'prompt' or 'review_target'.")
 
@@ -636,7 +723,8 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 out_secret_env=secret_env,
             )
 
-        run_dir_created = False
+        active_at_check, max_conc = self._check_launch_capacity(wb_cfg)
+        run_dir_created = worktree_created = worktree_committed = False
         state = None
         try:
             if input_images or context_files:
@@ -689,6 +777,10 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 p_obj = (wb_cfg.get("presets") or {}).get(eff["preset"])
                 if isinstance(p_obj, dict):
                     preset_label = codex_catalog._clean_optional_str(p_obj.get("label"))
+            if native_review and (meta.get("review_target") or {}).get("kind") == "uncommitted":
+                base = meta["review_target"].get("base_oid")
+                if base:
+                    effective_prompt = prompt = f"Native Git review (--uncommitted @ {base[:12]})"
             preview = self._redact_attachment_paths({"prompt_preview": prompt, "images": meta["images"]}, input_images or ())
             display_prompt = _redact_credentials_text(preview["prompt_preview"])
             safe_task_prompt = _safe_task_prompt(display_prompt)
@@ -731,15 +823,12 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
             if wants_worktree:
                 wt_name = codex_catalog._clean_optional_str(worktree_arg)
                 worktree_info = codex_run.create_isolated_worktree(initial_cwd, wt_name, run_id, data_dir=self.data_dir)
+                worktree_created = True
                 cwd = Path(worktree_info["path"])
-                try:
-                    if native_review:
-                        cmd, meta = build(cwd, check_git=False)
-                    else:
-                        codex_run.relocate_command_cwd(cmd, initial_cwd, cwd)
-                except (OSError, ValueError, RuntimeError):
-                    codex_run.rollback_new_worktree(worktree_info)
-                    raise
+                if native_review:
+                    cmd, meta = build(cwd, check_git=False)
+                else:
+                    codex_run.relocate_command_cwd(cmd, initial_cwd, cwd)
             inherit_policy, profile_env_set = codex_run.extract_shell_env_policy(
                 resolved, config_mode=str(eff.get("config_mode") or "isolated"),
             )
@@ -747,6 +836,7 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 cmd, worktree_info, cwd, inherit_policy=inherit_policy, profile_env_set=profile_env_set,
             )
 
+            codex_run._validate_launcher_args(cmd)
             selected = resolved.get("selected_model") or {}
             context_window = _positive_int(selected.get("context_window")) if isinstance(selected, dict) else None
             if context_window is None and eff.get("model"):
@@ -884,39 +974,7 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 if transition:
                     group.update(closed=False, closed_at=None, closed_by=None)
                 group["pending_launch"] = old_group
-                broker_active = 0
-                broker = self.broker if self.enable_broker else None
-                if broker is not None:
-                    try:
-                        if hasattr(broker, "active_run_count"):
-                            broker_active = int(broker.active_run_count())
-                        elif hasattr(broker, "ping"):
-                            pong = broker.ping()
-                            broker_active = int((pong or {}).get("active_runs") or 0)
-                        else:
-                            broker_active = int(getattr(broker, "active_runs", 0) or 0)
-                    except (OSError, TypeError, ValueError, RuntimeError):
-                        broker_active = 0
-                with self._lock:
-                    if self._shutting_down:
-                        raise ValueError("The run manager is shutting down.")
-                    mapping = wb_cfg.get("mapping") or {}
-                    try:
-                        max_conc = max(1, min(20, int(mapping.get("max_concurrent_runs", 5))))
-                    except (TypeError, ValueError):
-                        max_conc = 5
-                    local_active = sum(
-                        1 for current in self._runs.values()
-                        if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
-                    )
-                    local_broker_active = sum(
-                        1 for current in self._runs.values()
-                        if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
-                        and current.backend == "broker"
-                    )
-                    cur_active = local_active + max(0, broker_active - local_broker_active)
-                    if cur_active >= max_conc:
-                        raise CapacityExhaustedError(cur_active, max_conc)
+                self._check_launch_capacity(wb_cfg)
                 # 组锁保护检查与登记，磁盘 I/O 不占用全局内存锁。
                 self._persist_state(state, force=True)
                 state_written = True
@@ -945,6 +1003,8 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                             groups[group_id] = old_group
                     elif "pending_launch" in head:
                         head.pop("pending_launch")
+                        if state.launch_failed:
+                            head.update(status=state.status, finished_at=state.finished_at)
                     else:
                         return
                     self._write_groups(groups)
@@ -970,17 +1030,21 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                             state.launch_failed = state.launch_rolled_back = True
                             state.reason_code = "launch_timeout"
                             raise RuntimeError("Timed out waiting for Codex launch confirmation.")
-                if state.launch_failed and (transition or state.reason_code in ("pool_exhausted", "pool_capacity")):
+                if state.launch_failed and state.reason_code in ("pool_exhausted", "pool_capacity"):
+                    raise CapacityExhaustedError(active_at_check, max_conc, pool_reason=state.reason_code)
+                if state.launch_failed and (transition or state.backend == "broker"):
                     raise RuntimeError(state.error or "Failed to launch Codex CLI.")
             except BaseException as exc:
-                # 包含线程启动被 KeyboardInterrupt 打断的窗口；清理后原样抛出。
+                # 已确认投递或仅调用方被中断时，不冒险撤销在途工作。
+                if state.launch_confirmed or (state.worker.ident is not None and not state.launch_failed):
+                    worktree_committed = True
+                    raise
                 with state.lock:
                     if state.status == "running":
                         state.status, state.error = "error", str(exc)
                         state.finished_at = time.time()
                     state.launch_rolled_back = True
-                    if isinstance(exc, CapacityExhaustedError):
-                        state.reason_code = exc.reason_code
+                    state.reason_code = state.reason_code or getattr(exc, "reason_code", None)
                 try:
                     if state_written:
                         self._persist_state(state, force=True)
@@ -990,12 +1054,12 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                             settle_registration(rollback=True)
                     finally:
                         self._notify_done(state)
-                        if (wants_worktree and state.worktree is not None and state.reason_code != "launch_timeout"
-                                and not codex_run.rollback_new_worktree(state.worktree)):
-                            raise RuntimeError(f"{exc}. Could not roll back the new worktree: {state.worktree['path']}") from exc
+                        with self._lock:
+                            self._runs.pop(run_id, None)
                 if isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
                     raise self._storage_write_error(str(exc)) from exc
                 raise
+            worktree_committed = True
             try:
                 settle_registration(rollback=False)
             except OSError:
@@ -1004,21 +1068,21 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
             if raw_reply_token is not None and reply_credentials is not None:
                 reply_credentials["reply_token"] = raw_reply_token
             return state
-        finally:
-            if run_dir_created and (state is None or (not state.launch_confirmed and state.reason_code != "launch_timeout")):
-                if batch is not None:
-                    batch_dir = Path(batch["batch_dir"])
-                    if batch_dir.is_dir() and not _data_path_is_link(batch_dir):
-                        for attachment in [*batch["images"], *batch["context_items"]]:
-                            if staged := attachment.get("staged_path"):
-                                path = Path(staged)
-                                if path.parent == batch_dir and path.is_file() and not _data_path_is_link(path):
-                                    path.chmod(stat.S_IREAD | stat.S_IWRITE)
-                                    path.unlink()
-                        batch_dir.rmdir()
-                        batch_dir.parent.rmdir()
-                if not any(run_dir.iterdir()):
-                    run_dir.rmdir()
+        except BaseException:
+            # 超时不等于对端没有执行；保留其目录和工作树供对账。
+            if not worktree_committed and (state is None or not state.launch_confirmed and state.reason_code != "launch_timeout"):
+                try:
+                    if (worktree_created and worktree_info and (state is None or state.worktree is not None)
+                            and not codex_run.rollback_new_worktree(worktree_info)):
+                        _LOG.warning("Could not roll back new worktree for %s", run_id)
+                except (OSError, ValueError, RuntimeError):
+                    _LOG.warning("New worktree retained for %s", run_id)
+                if run_dir_created:
+                    try:
+                        self._discard_unstarted_run(run_id, batch)
+                    except (OSError, ValueError):
+                        _LOG.warning("Unstarted run retained for %s", run_id)
+            raise
 
 class McpServer:
     """Minimal JSON-RPC 2.0 stdio MCP server for Agy Codex."""
@@ -2009,7 +2073,7 @@ def serve_stdio(
             executor.submit(_dispatch_request, req)
     finally:
         server.manager.shutdown()
-        executor.shutdown(wait=True)
+        executor.shutdown(wait=False, cancel_futures=True)
 
 def main() -> int:
     for stream in (sys.stdin, sys.stdout):

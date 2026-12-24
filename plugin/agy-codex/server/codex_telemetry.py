@@ -10,7 +10,6 @@ patches continue to work.
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import shutil
@@ -25,7 +24,9 @@ from pathlib import Path
 from typing import Any
 
 import codex_catalog
-from codex_catalog import atomic_write_text, get_codex_home, get_plugin_data_dir
+from codex_catalog import (
+    _is_link_or_reparse_point, _reject_json_constant, atomic_write_text, get_codex_home, get_plugin_data_dir,
+)
 
 LEDGER_FILENAME = "stats-ledger.jsonl"
 
@@ -47,6 +48,7 @@ import codex_local_sessions as _local_sessions
 import codex_retention as _retention
 
 from codex_local_sessions import (  # noqa: E402,F401
+    _safe_nonneg_int, _safe_nonneg_finite_float,
     normalize_windows_path, find_latest_state_db, _normalize_epoch_sec,
     _read_tail_text, _extract_usage_dict, parse_rollout_tail,
     _load_telemetry_cache, _save_telemetry_cache, _open_readonly_sqlite,
@@ -173,8 +175,11 @@ def _normalize_ledger_record(run_summary: dict[str, Any]) -> dict[str, Any]:
         "closed_by": run_summary.get("closed_by"),
         "error": run_summary.get("error"),
     }
+    for key in ("last_turn_usage", "thread_total"):
+        if isinstance(run_summary.get(key), dict):
+            record[key] = dict(run_summary[key])
     for key in ("origin", "thread_group_id", "parent_run_id", "retry_of_run_id", "cloned_from_run_id",
-                "persist_fallback_reason", "codex_home_mode"):
+                "forked_from_run_id", "usage_source", "turn_origin", "persist_fallback_reason", "codex_home_mode"):
         value = run_summary.get(key)
         if isinstance(value, str):
             record[key] = value
@@ -197,6 +202,8 @@ def _normalize_ledger_record(run_summary: dict[str, Any]) -> dict[str, Any]:
 @contextmanager
 def _ledger_lock(path: Path) -> Iterator[None]:
     """Cross-process OS kernel lock (safe across concurrent Windows/POSIX MCP servers)."""
+    if _is_link_or_reparse_point(path):
+        raise OSError("Unsafe stats ledger lock path")
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + 5.0
     fh = path.open("a+b")
@@ -256,56 +263,101 @@ def append_ledger_record(data_dir: Path, run_summary: dict[str, Any]) -> None:
     if not run_id:
         return
 
-    ddir.mkdir(parents=True, exist_ok=True)
     ledger_path = ddir / LEDGER_FILENAME
-    line_str = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-    with _LEDGER_LOCK, _ledger_lock(ddir / ".stats-ledger.lock"):
+    lock_path = ddir / ".stats-ledger.lock"
+    if _is_link_or_reparse_point(ddir):
+        raise OSError("Unsafe stats ledger directory")
+    ddir.mkdir(parents=True, exist_ok=True)
+    line_str = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    with _LEDGER_LOCK, _ledger_lock(lock_path):
+        if _is_link_or_reparse_point(ledger_path):
+            raise OSError("Unsafe stats ledger path")
         try:
-            existing = ledger_path.read_text(encoding="utf-8")
+            existing = ledger_path.read_bytes()
         except FileNotFoundError:
-            existing = ""
+            existing = b""
         lines = []
         insert_at = None
         # JSONL 只以物理换行分隔；字符串内部允许 U+2028 和 U+2029。
-        for raw_line in existing.split("\n"):
-            if not raw_line.strip():
+        for raw in existing.split(b"\n"):
+            if not raw.strip():
                 continue
             try:
-                obj = json.loads(raw_line)
-            except json.JSONDecodeError:
+                raw_line = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            try:
+                obj = json.loads(raw_line, parse_constant=_reject_json_constant)
+            except (ValueError, RecursionError):
+                # 可解码的损坏记录仍保留，供只读诊断报告。
                 obj = None
-            if isinstance(obj, dict) and str(obj.get("run_id") or "").strip() == run_id:
+            if isinstance(obj, dict) and isinstance(obj.get("run_id"), str) and obj["run_id"].strip() == run_id:
                 insert_at = len(lines)
             else:
                 lines.append(raw_line)
         lines.insert(len(lines) if insert_at is None else insert_at, line_str)
         updated = "\n".join(lines) + "\n"
-        if updated != existing:
+        if updated.encode("utf-8") != existing:
             atomic_write_text(ledger_path, updated)
 
 def _convert_ledger_numbers(record: dict[str, Any]) -> None:
     for key in ("started_at", "finished_at", "duration_sec", "closed_at"):
-        value = record[key]
-        if value is not None:
-            number = float(value)
-            if not math.isfinite(number):
-                raise ValueError(f"Invalid ledger number: {key}")
-            if key == "started_at" and number > 0:
-                # 避免超出平台时间戳范围的值在日统计聚合阶段中断请求。
-                datetime.fromtimestamp(number)
-            record[key] = number
-    if record["tokens_used"] is not None:
-        record["tokens_used"] = int(record["tokens_used"])
-    usage = record["usage"]
-    if usage is not None:
-        for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"):
-            if key in usage and usage[key] is not None:
-                usage[key] = int(usage[key])
+        if record.get(key) is None:
+            continue
+        number = _safe_nonneg_finite_float(record[key])
+        if number is None or (key == "duration_sec" and number > 2**64):
+            raise ValueError(f"Invalid ledger number: {key}")
+        if key == "started_at" and number > 0:
+            datetime.fromtimestamp(number)
+        record[key] = number
+    if record.get("tokens_used") is not None:
+        tokens = _safe_nonneg_int(record["tokens_used"])
+        if tokens is None:
+            raise ValueError("Invalid tokens_used")
+        record["tokens_used"] = tokens
+    for field in ("usage", "last_turn_usage", "thread_total"):
+        usage = record.get(field)
+        if usage is None:
+            continue
+        if not isinstance(usage, dict):
+            raise TypeError(f"Invalid {field}")
+        counters = {}
+        for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"):
+            if usage.get(key) is not None:
+                value = _safe_nonneg_int(usage[key])
+                if value is None:
+                    raise ValueError(f"Invalid {field}.{key}")
+                counters[key] = value
+        record[field] = counters or None
+
+
+def _valid_stats_records(records: Iterable[Any], *, local: bool = False) -> Iterator[dict[str, Any]]:
+    """先逐条校验，避免坏记录覆盖账本、参与谱系判断或在聚合途中留下半条计数。"""
+    for raw in records:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            record = dict(raw)
+            if local:
+                if not isinstance(record.get("thread_id"), str):
+                    continue
+                record["started_at"] = record.get("updated_at") or record.get("created_at")
+            _convert_ledger_numbers(record)
+            for key in ("status", "role", "model", "provider", "effort", "error", "run_id", "parent_session_id", "agent_role"):
+                if record.get(key) is not None and not isinstance(record[key], str):
+                    raise TypeError(f"Invalid {key}")
+        except (TypeError, ValueError, OverflowError, OSError, RecursionError):
+            continue
+        yield record
+
 
 def read_ledger_records_with_diagnostics(data_dir: Path) -> tuple[list[dict[str, Any]], int]:
     """逐行读取账本，保留每个 run_id 的最后一条有效记录并报告损坏行数。"""
     try:
-        content = (Path(data_dir) / LEDGER_FILENAME).read_bytes()
+        ledger = Path(data_dir) / LEDGER_FILENAME
+        if _is_link_or_reparse_point(ledger.parent) or _is_link_or_reparse_point(ledger):
+            return [], 0
+        content = ledger.read_bytes()
     except OSError:
         return [], 0
 
@@ -315,7 +367,7 @@ def read_ledger_records_with_diagnostics(data_dir: Path) -> tuple[list[dict[str,
         if not line.strip():
             continue
         try:
-            obj = json.loads(line.decode("utf-8"))
+            obj = json.loads(line.decode("utf-8"), parse_constant=_reject_json_constant)
             if not isinstance(obj, dict):
                 raise TypeError("Ledger record must be an object")
             norm = _normalize_ledger_record(obj)
@@ -323,7 +375,7 @@ def read_ledger_records_with_diagnostics(data_dir: Path) -> tuple[list[dict[str,
             if not rid:
                 raise ValueError("Ledger record must have a run_id")
             _convert_ledger_numbers(norm)
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, OverflowError, OSError):
+        except (TypeError, ValueError, OverflowError, OSError, RecursionError):
             corrupt_count += 1
             continue
         norm["ok"] = norm["status"] == "done"
@@ -383,7 +435,7 @@ def _first_turns_by_group(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any
                 continue
         elif run.get("parent_run_id"):
             continue
-        started_at = float(run.get("started_at") or 0)
+        started_at = run.get("started_at") or 0.0
         if group_id not in first_times or started_at < first_times[group_id]:
             first_turns[group_id] = run
             first_times[group_id] = started_at
@@ -413,7 +465,7 @@ def compute_stats(
     ledger_records, corrupt_count = read_ledger_records_with_diagnostics(ddir)
     by_run_id = {r["run_id"]: r for r in ledger_records}
     merged_plugin_runs: list[dict[str, Any]] = []
-    for run in plugin_runs:
+    for run in _valid_stats_records(plugin_runs):
         rid = str(run.get("run_id") or "").strip()
         if rid:
             by_run_id[rid] = run
@@ -436,7 +488,7 @@ def compute_stats(
         warnings.extend(local_res.get("warnings") or [])
         # Strict partition deduplication: exclude local threads already owned by plugin runs
         local_sessions = [
-            s for s in local_res["sessions"] if s["thread_id"] not in plugin_session_ids
+            s for s in _valid_stats_records(local_res["sessions"], local=True) if s["thread_id"] not in plugin_session_ids
         ]
 
     selected_items: list[dict[str, Any]] = []
@@ -447,7 +499,7 @@ def compute_stats(
         # 先在全量谱系中定位首轮，再应用日期、模型和 Provider 筛选。
         first_turns = _first_turns_by_group(merged_plugin_runs)
         for r in merged_plugin_runs:
-            ts = float(r.get("started_at") or 0)
+            ts = r.get("started_at") or 0.0
             if cutoff is not None and ts < cutoff:
                 continue
             rmodel = str(r.get("model") or "")
@@ -480,7 +532,7 @@ def compute_stats(
                     "provider": rprov or "(default)",
                     "effort": str(r.get("effort") or "(default)"),
                     "role": rrole,
-                    "tokens_used": int(r.get("tokens_used") or 0),
+                    "tokens_used": r.get("tokens_used") or 0,
                     "usage": r.get("usage") if isinstance(r.get("usage"), dict) else None,
                     "duration_sec": r.get("duration_sec"),
                     "error": r.get("error"),
@@ -489,7 +541,7 @@ def compute_stats(
 
     if scope in ("all", "codex_local"):
         for s in local_sessions:
-            ts = float(s.get("updated_at") or s.get("created_at") or 0)
+            ts = s.get("started_at") or 0.0
             if cutoff is not None and ts < cutoff:
                 continue
             smodel = str(s.get("model") or "")
@@ -509,7 +561,7 @@ def compute_stats(
                     "provider": sprov or "(default)",
                     "effort": str(s.get("effort") or "(default)"),
                     "role": srole,
-                    "tokens_used": int(s.get("tokens_used") or 0),
+                    "tokens_used": s.get("tokens_used") or 0,
                     "usage": s.get("usage") if isinstance(s.get("usage"), dict) else None,
                 }
             )
@@ -570,14 +622,14 @@ def compute_stats(
 
         u = item.get("usage")
         if isinstance(u, dict):
-            in_t = int(u.get("input_tokens") or 0)
-            c_t = int(u.get("cached_input_tokens") or 0)
-            out_t = int(u.get("output_tokens") or 0)
-            r_t = int(u.get("reasoning_output_tokens") or 0)
-            tok = in_t + out_t
+            in_t = u.get("input_tokens") or 0
+            c_t = u.get("cached_input_tokens") or 0
+            out_t = u.get("output_tokens") or 0
+            r_t = u.get("reasoning_output_tokens") or 0
+            tok = in_t + out_t or u.get("total_tokens") or item.get("tokens_used") or 0
         else:
             in_t = c_t = out_t = r_t = 0
-            tok = int(item.get("tokens_used") or 0)
+            tok = item.get("tokens_used") or 0
 
         total_tokens += tok
         input_tokens += in_t
@@ -653,7 +705,7 @@ def compute_stats(
     finished_plugin = done_count + error_count
     success_rate = round((done_count / finished_plugin) * 100.0, 1) if finished_plugin > 0 else None
     cache_hit_rate = (
-        round((cached_input_tokens / cache_in_denom) * 100.0, 1) if cache_in_denom > 0 else None
+        round(min(1.0, cached_input_tokens / cache_in_denom) * 100.0, 1) if cache_in_denom > 0 else None
     )
     avg_duration_sec = round(dur_sum / dur_count, 2) if dur_count > 0 else None
 
@@ -673,7 +725,7 @@ def compute_stats(
                     "input_tokens": in_sum,
                     "cached_tokens": val["cached_tokens"],
                     "output_tokens": val["output_tokens"],
-                    "cache_hit_rate": round((val["cached_tokens"] / in_sum) * 100.0, 1)
+                    "cache_hit_rate": round(min(1.0, val["cached_tokens"] / in_sum) * 100.0, 1)
                     if in_sum > 0
                     else None,
                     "errors": errors,

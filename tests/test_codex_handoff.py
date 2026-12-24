@@ -254,6 +254,32 @@ class TestDecoders(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.review("", text)["verdict"], "no_findings")
 
+    def test_native_review_strips_cli_role_tokens_and_preserves_plain_text(self):
+        for text in ("codex\nNo issues found.", "No issues found.\n\ntokens used\n1,234",
+                     " CoDeX  \r\nNo issues found.\r\n\r\nTokens Used\r\n  2,300  "):
+            with self.subTest(text=text):
+                result = self.review(text)
+                self.assertFalse(result["failed"])
+                self.assertEqual((result["summary"], result["verdict"]), ("No issues found.", "no_findings"))
+        result = self.review("codex\n", "codex\nLooks consistent.\n\napi_key=test-value-only\ntokens used\n7")
+        self.assertEqual(result["summary"], "Looks consistent.\n\napi_key=<redacted>")
+        self.assertFalse(result["failed"])
+        self.assertEqual(result["verdict"], "inconclusive")
+        self.assertEqual(self.review("I didn't identify any actionable bugs.")["verdict"], "no_findings")
+
+    def test_no_findings_needs_available_checkout_and_context(self):
+        for text in ("I could not find any issues because the checkout was unavailable",
+                     "No findings. Missing context prevented a review.", "未发现问题，但无法检出代码。",
+                     '{"findings":[],"summary":"No findings. I could not inspect the diff."}'):
+            with self.subTest(text=text):
+                result = self.review(text)
+                self.assertEqual(result["verdict"], "inconclusive")
+                self.assertFalse(result["failed"])
+        for text in ("", "codex\ntokens used\n12", "ERROR request failed", "fatal: bad ref",
+                     '{"status":"failed","findings":[]}'):
+            with self.subTest(text=text):
+                self.assertTrue(self.review(text)["failed"])
+
     def test_native_review_inconclusive_for_partial_or_failed_output(self):
         for text in ("", "reviewing", "No issues found so far", "No issues were checked",
                      '{"findings":[]', '{"findings":[{}]}',

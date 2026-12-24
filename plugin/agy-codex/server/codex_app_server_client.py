@@ -60,7 +60,8 @@ def _redact_url_for_diag(match: re.Match[str]) -> str:
         return "<redacted>"
 
 
-def redact_diagnostic_text(text: str, extra_secrets: Sequence[str] = (), *, limit: int = 512) -> str:
+def redact_diagnostic_text(text: str, extra_secrets: Sequence[str] = (), *, limit: int = 512,
+                           preserve_layout: bool = False) -> str:
     """Clean control/NUL bytes and scrub high-confidence secrets and env secret values."""
     if not isinstance(text, str):
         return ""
@@ -74,7 +75,8 @@ def redact_diagnostic_text(text: str, extra_secrets: Sequence[str] = (), *, limi
     for secret in extra_secrets:
         if isinstance(secret, str) and len(secret) >= 4:
             cleaned = cleaned.replace(secret, "<redacted>")
-    cleaned = " ".join(cleaned.split())
+    if not preserve_layout:
+        cleaned = " ".join(cleaned.split())
     if limit > 3 and len(cleaned) > limit:
         return cleaned[: limit - 3] + "..."
     return cleaned[:limit]
@@ -139,8 +141,30 @@ def _is_reparse_or_link(path: Path) -> bool:
     return False
 
 
+_TOML_ESCAPES = {'\\': '\\\\', '"': '\\"', '\x08': '\\b', '\t': '\\t', '\n': '\\n', '\x0c': '\\f', '\r': '\\r'}
+
+
+def _toml_basic_string(value: str) -> str:
+    # TOML 转义表示 Unicode 标量，不能把非 BMP 字符拆成 JSON 的 UTF-16 代理对。
+    parts = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch in _TOML_ESCAPES:
+            parts.append(_TOML_ESCAPES[ch])
+        elif 0xD800 <= code <= 0xDFFF:
+            parts.append(r"\uFFFD")
+        elif code > 0xFFFF:
+            parts.append(rf"\U{code:08X}")
+        elif code < 0x20 or code == 0x7F:
+            parts.append(rf"\u{code:04X}")
+        else:
+            parts.append(ch)
+    parts.append('"')
+    return "".join(parts)
+
+
 def _toml_key(key: str) -> str:
-    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else json.dumps(key, ensure_ascii=True)
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else _toml_basic_string(key)
 
 def _toml_scalar(value: Any) -> str:
     if isinstance(value, bool):
@@ -156,7 +180,7 @@ def _toml_scalar(value: Any) -> str:
         return "{ " + ", ".join(pairs) + " }"
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_toml_scalar(item) for item in value) + "]"
-    return json.dumps(str(value), ensure_ascii=True)
+    return _toml_basic_string(str(value))
 
 
 
@@ -754,7 +778,7 @@ class AppServerClient:
             for line in self.process.stdout:
                 try:
                     message = json.loads(line)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, RecursionError):
                     continue
                 if not isinstance(message, dict):
                     continue
@@ -808,38 +832,64 @@ class AppServerClient:
             if self._closed:
                 return
             self._closed = True
-        try:
-            if self.process.stdin:
-                self.process.stdin.close()
-        except OSError:
-            pass
-        if self.process.poll() is None:
-            self.process.terminate()
+        proc = self.process
+        timeout = max(0.0, timeout)
+        errors = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+
+        def wait_for_exit(seconds: float) -> bool:
+            with suppress(*errors):
+                if proc.poll() is None:
+                    proc.wait(timeout=seconds)
+                return True
+            return False
+
+        # 写线程可能卡在满管道；不能先阻塞等锁或在写入期间关闭 TextIOWrapper。
+        stdin_closed = proc.stdin is None
+        if not stdin_closed and self._write_lock.acquire(blocking=False):
             try:
-                self.process.wait(timeout=max(0.0, timeout))
-            except subprocess.TimeoutExpired:
-                codex_process.terminate_process_tree(self.process, force=True)
-                try:
-                    self.process.wait(timeout=max(0.1, timeout))
-                except subprocess.TimeoutExpired:
-                    # The process-tree helper is authoritative for descendants;
-                    # retain a final direct kill fallback for an uncooperative parent.
-                    self.process.kill()
-                    self.process.wait(timeout=max(0.1, timeout))
-        if self._reader.is_alive():
-            self._reader.join(timeout=max(0.0, timeout))
+                with suppress(*errors):
+                    proc.stdin.close()
+                    stdin_closed = True
+            finally:
+                self._write_lock.release()
+
+        if os.name == "nt":
+            # Windows 的 terminate 会直接杀父进程，使 taskkill /T 再也找不到后代。
+            exited = wait_for_exit(min(timeout, 0.5))
+        else:
+            with suppress(*errors):
+                if proc.poll() is None:
+                    proc.terminate()
+            exited = wait_for_exit(timeout)
+        if not exited:
+            with suppress(*errors):
+                codex_process.terminate_process_tree(proc, force=True)
+            if not wait_for_exit(max(0.1, timeout)):
+                with suppress(*errors):
+                    proc.kill()
+                wait_for_exit(max(0.1, timeout))
+        if not stdin_closed and self._write_lock.acquire(timeout=timeout):
+            try:
+                with suppress(*errors):
+                    proc.stdin.close()
+            finally:
+                self._write_lock.release()
+
+        def join(worker: threading.Thread) -> None:
+            with suppress(*errors):
+                if worker is not threading.current_thread() and worker.is_alive():
+                    worker.join(timeout=timeout)
+
+        join(self._reader)
         self._mark_disconnected("closed")
         self._notif_queue.put(None)
-        if self._notif_worker is not threading.current_thread() and self._notif_worker.is_alive():
-            self._notif_worker.join(timeout=max(0.0, timeout))
-        if self._stderr_reader.is_alive():
-            self._stderr_reader.join(timeout=max(0.0, timeout))
-        for stream in (self.process.stdout, self.process.stderr):
-            try:
-                if stream is not None:
+        join(self._notif_worker)
+        join(self._stderr_reader)
+        for stream, worker in ((proc.stdout, self._reader), (proc.stderr, self._stderr_reader)):
+            # 正在读的缓冲流可能仍持锁；超时后交给读线程自然退出。
+            with suppress(*errors):
+                if stream is not None and not worker.is_alive():
                     stream.close()
-            except OSError:
-                pass
 
 
 class AppServerPool:
@@ -967,7 +1017,8 @@ class AppServerPool:
             self._clients.clear()
             self._leases.clear()
         for client in clients:
-            client.close()
+            with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                client.close()
 
     def __len__(self) -> int:
         with self._lock:

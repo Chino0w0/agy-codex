@@ -223,16 +223,15 @@ def is_broker_pid_alive(pid: int | None) -> bool:
         return False
 
 
-def cleanup_stale_broker_metadata(data_dir: Path | str) -> bool:
-    root = _directory(Path(data_dir), private=True)
-    lock_path = root / LOCK_FILE
-    fd = None
+def _try_owner_lock(root: Path) -> int | None:
+    """与选主共用同一把锁；探测不递增 epoch，也不生成新 token。"""
+    path = root / LOCK_FILE
+    before = None
+    with suppress(FileNotFoundError):
+        before = _regular(path)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | _FILE_FLAGS, 0o600)
     try:
-        before = None
-        with suppress(FileNotFoundError):
-            before = _regular(lock_path)
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | _FILE_FLAGS, 0o600)
-        _verified_fd(fd, lock_path, before)
+        _verified_fd(fd, path, before)
         try:
             if os.name == "nt":
                 import msvcrt
@@ -240,52 +239,78 @@ def cleanup_stale_broker_metadata(data_dir: Path | str) -> bool:
             else:
                 import fcntl
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return False
-        _verified_fd(fd, lock_path)
-        meta = root / _METADATA
-        try:
-            raw = json.loads(_read(meta))
-        except (OSError, ValueError, TypeError):
-            return False
-        if not isinstance(raw, dict) or is_broker_pid_alive(raw.get("pid")):
-            return False
-        removed = False
-        for name in (_METADATA, _TOKEN):
-            path = root / name
-            try:
-                _regular(path); path.unlink(); removed = True
-            except (OSError, ValueError):
-                pass
-        if os.name == "posix":
-            path = root / _IPC_SOCKET
-            try:
-                if stat.S_ISSOCK(path.lstat().st_mode): path.unlink(); removed = True
-            except OSError:
-                pass
-        return removed
-    except OSError:
-        return False
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                return None
+            raise
+        _verified_fd(fd, path)
+        locked, fd = fd, -1
+        return locked
     finally:
-        if fd is not None:
+        if fd != -1:
             os.close(fd)
 
 
-def broker_metadata_status(data_dir: Path | str) -> tuple[str, dict[str, Any] | None]:
-    root = _directory(Path(data_dir), private=True)
-    path = root / _METADATA
+def _remove_endpoints_locked(root: Path) -> bool:
+    removed = False
+    for name in (_METADATA, _TOKEN):
+        path = root / name
+        with suppress(OSError, ValueError):
+            _regular(path)
+            path.unlink()
+            removed = True
+    if os.name == "posix":
+        path = root / _IPC_SOCKET
+        with suppress(OSError, ValueError):
+            if stat.S_ISSOCK(path.lstat().st_mode):
+                path.unlink()
+                removed = True
+    return removed
+
+
+def cleanup_stale_broker_metadata(data_dir: Path | str) -> bool:
     try:
-        raw = json.loads(_read(path))
+        root = _directory(Path(data_dir), private=True)
+        fd = _try_owner_lock(root)
+        if fd is None:
+            return False
+        try:
+            return _remove_endpoints_locked(root)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return False
+
+
+def broker_metadata_status(data_dir: Path | str) -> tuple[str, dict[str, Any] | None]:
+    try:
+        root = _directory(Path(data_dir), private=True)
+        fd = _try_owner_lock(root)
     except FileNotFoundError:
         return "missing", None
-    except (OSError, ValueError, TypeError, UnicodeError):
+    except (OSError, ValueError):
         return "invalid", None
-    if not isinstance(raw, dict) or type(raw.get("pid")) is not int or raw["pid"] <= 0:
-        return "invalid", raw if isinstance(raw, dict) else None
-    if is_broker_pid_alive(raw["pid"]):
-        return "alive", raw
-    cleanup_stale_broker_metadata(root)
-    return "dead", raw
+    try:
+        try:
+            raw = json.loads(_read(root / _METADATA), parse_constant=codex_catalog._reject_json_constant)
+        except FileNotFoundError:
+            # 新所有者可能已经拿锁但尚未发布，不能据此触发离线写回。
+            return ("missing" if fd is not None else "invalid"), None
+        except (OSError, ValueError, TypeError, RecursionError):
+            return "invalid", None
+        if not isinstance(raw, dict) or type(raw.get("pid")) is not int or raw["pid"] <= 0:
+            return "invalid", None
+        if fd is not None:
+            return "dead", raw
+        # 锁被占用但身份不符只能判为未知，不能清理正在交接的端点。
+        identity = codex_process.process_identity_status(raw["pid"], raw.get("process_create_time"))
+        return ("invalid" if identity in ("exited", "reused") else "alive"), raw
+    finally:
+        if fd is not None:
+            try:
+                _remove_endpoints_locked(root)
+            finally:
+                os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -334,25 +359,10 @@ class BrokerSingletonLock:
         if self._fd is not None:
             raise RuntimeError("broker lock already acquired")
         _directory(self.data_dir, create=True, private=True)
-        path = self.data_dir / "runtime-broker.lock"
-        before = None
-        with suppress(FileNotFoundError):
-            before = _regular(path)
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | _FILE_FLAGS, 0o600)
+        fd = _try_owner_lock(self.data_dir)
+        if fd is None:
+            return False
         try:
-            _verified_fd(fd, path, before)
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                    return False
-                raise
-            _verified_fd(fd, path)
             epoch_path = self.data_dir / "runtime-broker.epoch"
             previous = 0
             with suppress(FileNotFoundError):
@@ -375,26 +385,17 @@ class BrokerSingletonLock:
             raise RuntimeError("cannot publish broker without a lock and listener")
         metadata = {"pid": os.getpid(), "owner_epoch": self.owner_epoch, "ipc_transport": ipc_transport,
                     "ipc_endpoint": ipc_endpoint, "started_at": self.started_at, "ui_attached": bool(ui_attached)}
+        metadata["process_create_time"] = codex_process.get_process_create_time(metadata["pid"])
         # 仅独立启动的本插件 Broker 可被强停，嵌入式服务绝不授权终止其宿主。
         if (sys.argv[1:] == ["--serve", str(self.data_dir)] and Path(sys.argv[0]).resolve() == _BROKER_SCRIPT):
             metadata["broker_script"] = str(_BROKER_SCRIPT)
-            metadata["process_create_time"] = codex_process.get_process_create_time(metadata["pid"])
         _atomic_write(self.data_dir / _METADATA, _json(metadata))
         return metadata
 
     def release(self) -> None:
         if self._fd is not None:
             try:
-                for name in (_METADATA, _TOKEN):
-                    path = self.data_dir / name
-                    with suppress(OSError):
-                        _regular(path)
-                        path.unlink()
-                if os.name == "posix":
-                    sock_path = self.data_dir / _IPC_SOCKET
-                    with suppress(OSError):
-                        if stat.S_ISSOCK(sock_path.lstat().st_mode):
-                            sock_path.unlink()
+                _remove_endpoints_locked(self.data_dir)
             finally:
                 os.close(self._fd)
                 self._fd = None
@@ -422,12 +423,19 @@ class GroupControlLedger:
         folder = _directory(Path(data_dir) / "broker-control", create=True, private=True)
         self.path = folder / f"{group_id}.json"
         try:
-            state = json.loads(_read(self.path))
+            state = json.loads(_read(self.path), parse_constant=codex_catalog._reject_json_constant)
         except FileNotFoundError:
             state = {"group_id": group_id, "control_seq": 0, "events": [], "receipts": {},
                      "head_run_id": None, "runs": {}}
-        if state["group_id"] != group_id:
-            raise ValueError("aliased broker group identifier")
+        if (not isinstance(state, dict) or state.get("group_id") != group_id
+                or type(state.get("control_seq")) is not int or state["control_seq"] < 0
+                or not isinstance(state.get("runs"), dict) or not isinstance(state.get("receipts"), dict)
+                or not isinstance(state.get("events"), list) or "head_run_id" not in state
+                or (state["head_run_id"] is not None and state["head_run_id"] not in state["runs"])
+                or any(not isinstance(event, dict) or type(event.get("seq")) is not int for event in state["events"])
+                or any(not isinstance(entry, dict) or not isinstance(entry.get("receipt"), dict)
+                       or not isinstance(entry.get("payload_hash"), str) for entry in state["receipts"].values())):
+            raise ValueError("invalid broker control ledger")
         self._state = state
         recovered = copy.deepcopy(state)
         for entry in recovered["receipts"].values():

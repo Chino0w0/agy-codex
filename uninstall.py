@@ -334,7 +334,22 @@ def _remove_managed_data(
         if _overlaps_home(item, protected_homes):
             _safe_print(f"Preserved directory overlapping a personal Codex home: {item}")
             continue
-        shutil.rmtree(item)
+        # 卸载器可单文件运行，不从待删除目录加载 Python 模块。
+        def retry_attachment(func, filename, error):
+            exc = error[1] if isinstance(error, tuple) else error
+            path = Path(filename)
+            if (name != "runs" or not isinstance(exc, PermissionError) or func not in (os.remove, os.unlink)
+                    or _is_link_or_reparse_point(path) or not path.is_relative_to(item)
+                    or path.resolve(strict=True) != item.resolve(strict=True) / path.relative_to(item)):
+                raise exc
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 or info.st_mode & stat.S_IWRITE:
+                raise exc
+            path.chmod(info.st_mode | stat.S_IWRITE)
+            func(filename)
+
+        options = {"onexc": retry_attachment} if sys.version_info >= (3, 12) else {"onerror": retry_attachment}
+        shutil.rmtree(item, **options)
 
     # 不递归清空 private_homes，逐个核对子目录及其收据。
     for private, home_id in _private_home_candidates(data_dir):

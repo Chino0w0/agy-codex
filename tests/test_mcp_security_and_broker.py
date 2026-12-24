@@ -771,7 +771,12 @@ class TestMcpSecurityAndBroker(McpServerTestBase):
         rid = root["run_id"]
         groups_path = self.manager._groups_path
 
+        real_start = threading.Thread.start
+
         def crash_after_registration(_thread):
+            # Windows Popen 探测也会开读管道线程；只中断已登记的目标 Worker。
+            if not any(item.worker is _thread for item in self.manager._runs.values()):
+                return real_start(_thread)
             groups = json.loads(groups_path.read_text(encoding="utf-8"))
             next_run = self.manager.runs_dir / groups[rid]["head_run_id"]
             self.assertNotEqual(next_run.name, rid)

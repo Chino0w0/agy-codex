@@ -1346,6 +1346,10 @@ class TestMcpServerAndRunner(McpServerTestBase):
                                                                        "review_target": {"kind": "uncommitted"}})
                 self.assertIn("mutually exclusive", rejected["error"]["message"])
         self.assertIn("error", self._call_tool_raw(503, "start_codex_task", {"cwd": cwd}))
+        rejected = self._call_tool_raw(504, "start_codex_task", {
+            "cwd": cwd, "search": True, "review_target": {"kind": "uncommitted"},
+        })
+        self.assertIn("search", rejected["error"]["message"])
         # The same porcelain status must not mask a content-only mutation.
         (self.workdir / "working.txt").write_text("edited before review", encoding="utf-8")
         for target, flags, verdict, changed in (
@@ -1358,6 +1362,8 @@ class TestMcpServerAndRunner(McpServerTestBase):
                 argv_path = Path(start["output_file"]).with_name("worker-argv.json")
                 result = self.manager.wait_runs([start["run_id"]], timeout=10)
                 review = result["review_result"]
+                self.assertIn(" ".join(flags), result["task_prompt"])
+                self.assertEqual(result["last_agent_message"], review["summary"])
                 self.assertEqual(result["result"], review)
                 self.assertEqual((review["kind"], review["verdict"], review["target_changed"]), ("review", verdict, changed))
                 self.assertEqual(review["target"]["base_oid"], oid)

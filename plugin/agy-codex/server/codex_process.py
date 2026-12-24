@@ -78,6 +78,20 @@ def _cli_install_dirs(env: Mapping[str, str]) -> list[Path]:
     return [Path("/opt/homebrew/bin"), Path("/usr/local/bin"), home / ".local" / "bin",
             home / ".cargo" / "bin", home / ".volta" / "bin", home / ".local" / "share" / "pnpm"]
 
+def _absolute_path_dirs(env: Mapping[str, str]) -> list[Path]:
+    # Windows 的 which 可能隐式搜索当前工作区；也不要接受空项、相对路径或盘符相对路径。
+    return [path for part in env.get("PATH", "").split(os.pathsep)
+            if (path := Path(part.strip('"'))).is_absolute()]
+
+
+def _windows_path_executable(env: Mapping[str, str], names: tuple[str, ...]) -> str | None:
+    for directory in _absolute_path_dirs(env):
+        for name in names:
+            if (candidate := directory / name).is_file():
+                return str(candidate)
+    return None
+
+
 @_facade_compatible("find_codex_bin")
 def find_codex_bin() -> str:
     """Locate the Codex CLI without picking PowerShell shims on Windows."""
@@ -93,8 +107,10 @@ def find_codex_bin() -> str:
             ):
                 return cached[2]
     names = ("codex.exe", "codex.cmd", "codex.bat", "codex") if os.name == "nt" else ("codex",)
-    candidates = [os.environ.get("CODEX_BIN"), *(shutil.which(name) for name in names)]
-    candidates.extend(str(directory / name) for directory in _cli_install_dirs(os.environ) for name in names)
+    on_path = _windows_path_executable(os.environ, names) if os.name == "nt" else shutil.which("codex")
+    candidates = [os.environ.get("CODEX_BIN"), on_path]
+    candidates.extend(str(directory / name) for directory in _cli_install_dirs(os.environ)
+                      if directory.is_absolute() for name in names)
     for candidate in candidates:
         if (candidate and not candidate.lower().endswith(".ps1") and Path(candidate).is_file()
                 and (os.name == "nt" or os.access(candidate, os.X_OK))):
@@ -114,7 +130,7 @@ def find_npm_bin(env: Mapping[str, str] | None = None) -> str | None:
     names = ("npm.cmd", "npm.exe", "npm") if os.name == "nt" else ("npm",)
     # Search explicit PATH directories, not Windows' implicit current-directory search.
     # Doctor may execute --version even when no install has been confirmed.
-    path_dirs = [Path(part.strip('"')) for part in env.get("PATH", "").split(os.pathsep) if part.strip('"')]
+    path_dirs = _absolute_path_dirs(env)
     dirs = _cli_install_dirs(env)
     if os.name == "nt":
         dirs[:0] = [Path(env[key]) for key in ("FNM_MULTISHELL_PATH", "NVM_SYMLINK") if env.get(key)]
@@ -182,7 +198,7 @@ def _codex_launcher(codex_bin: str) -> list[str]:
         entry = package / "bin" / "codex.js"
         if entry.is_file():
             local_node = shim.with_name("node.exe")
-            node = str(local_node) if local_node.is_file() else shutil.which("node.exe")
+            node = str(local_node) if local_node.is_file() else _windows_path_executable(os.environ, ("node.exe",))
             if node:
                 return [node, str(entry)]
     return [codex_bin]
@@ -190,17 +206,16 @@ def _codex_launcher(codex_bin: str) -> list[str]:
 @_facade_compatible("find_git_bin")
 def find_git_bin(env: Mapping[str, str]) -> str | None:
     """Locate Git from the supplied environment without implicit current-directory search."""
-    names = ("git.exe", "git") if os.name == "nt" else ("git",)
-    for name in names:
-        if found := shutil.which(name, path=env.get("PATH", "")):
-            return found
-    if os.name == "nt":
-        for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "USERPROFILE"):
-            if root := env.get(key):
-                for relative in ("Git/cmd/git.exe", "Programs/Git/cmd/git.exe", "scoop/shims/git.exe"):
-                    path = Path(root) / relative
-                    if path.is_file():
-                        return str(path)
+    if os.name != "nt":
+        return shutil.which("git", path=env.get("PATH", ""))
+    if found := _windows_path_executable(env, ("git.exe", "git")):
+        return found
+    for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "USERPROFILE"):
+        if root := env.get(key):
+            for relative in ("Git/cmd/git.exe", "Programs/Git/cmd/git.exe", "scoop/shims/git.exe"):
+                path = Path(root) / relative
+                if path.is_absolute() and path.is_file():
+                    return str(path)
     return None
 
 
@@ -424,14 +439,19 @@ _DEFAULT_RUN_CAPABILITIES = frozenset({"ignore_user_config", "sandbox", "json", 
 _CLI_PROBE_CACHE: dict[tuple[Path, int, int], dict[str, Any]] = {}
 
 _CLI_PROBE_LOCK = threading.Lock()
+_APP_SERVER_PROBE_CACHE: dict[tuple[Path, int, int], bool] = {}
+_PROBE_GENERATION = 0
 
 _CLI_OPTION_RE = re.compile(r"^\s*(?:-[A-Za-z](?:,\s*|\s+))?--([a-z][a-z-]*)(?:[\s=,]|$)", re.M)
 
 @_facade_compatible("clear_cli_probe_cache")
 def clear_cli_probe_cache() -> None:
     """Invalidate cached CLI capabilities after installation or upgrade."""
+    global _PROBE_GENERATION
     with _CLI_PROBE_LOCK:
+        _PROBE_GENERATION += 1
         _CLI_PROBE_CACHE.clear()
+        _APP_SERVER_PROBE_CACHE.clear()
 
 @_facade_compatible("probe_cli_capabilities")
 def probe_cli_capabilities(codex_bin: str, *, env: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -459,24 +479,28 @@ def probe_cli_capabilities(codex_bin: str, *, env: Mapping[str, str] | None = No
 
     with _CLI_PROBE_LOCK:
         cached = _CLI_PROBE_CACHE.get(key)
-        if cached is None:
-            version_ok, version = probe("--version")
-            exec_ok, exec_help = probe("exec", "--help")
-            resume_ok, resume_help = probe("exec", "resume", "--help")
-            cached = {
-                "probed": exec_ok and bool(re.search(r"^\s*Usage:", exec_help, re.M | re.I)
-                                           or _CLI_OPTION_RE.search(exec_help)),
-                "version_ok": version_ok,
-                "version": version,
-                "flags": flags(exec_help) if exec_ok else [],
-                "resume_flags": flags(resume_help) if resume_ok else [],
-            }
-            if len(_CLI_PROBE_CACHE) >= 32:
-                _CLI_PROBE_CACHE.pop(next(iter(_CLI_PROBE_CACHE)))
-            _CLI_PROBE_CACHE[key] = cached
-        return {**cached, "flags": list(cached["flags"]), "resume_flags": list(cached["resume_flags"])}
+        generation = _PROBE_GENERATION
+    if cached is None:
+        # 子进程可能各阻塞数秒，不能在探测期间占住其他版本和 app-server 的缓存锁。
+        version_ok, version = probe("--version")
+        exec_ok, exec_help = probe("exec", "--help")
+        resume_ok, resume_help = probe("exec", "resume", "--help")
+        cached = {
+            "probed": exec_ok and bool(re.search(r"^\s*Usage:", exec_help, re.M | re.I)
+                                       or _CLI_OPTION_RE.search(exec_help)),
+            "version_ok": version_ok,
+            "version": version,
+            "flags": flags(exec_help) if exec_ok else [],
+            "resume_flags": flags(resume_help) if resume_ok else [],
+        }
+        if cached["probed"] and version_ok and resume_ok:
+            with _CLI_PROBE_LOCK:
+                if generation == _PROBE_GENERATION:
+                    if len(_CLI_PROBE_CACHE) >= 32:
+                        _CLI_PROBE_CACHE.pop(next(iter(_CLI_PROBE_CACHE)))
+                    _CLI_PROBE_CACHE[key] = cached
+    return {**cached, "flags": list(cached["flags"]), "resume_flags": list(cached["resume_flags"])}
 
-_APP_SERVER_PROBE_CACHE: dict[tuple[Path, int, int], bool] = {}
 
 @_facade_compatible("supports_app_server")
 def supports_app_server(codex_bin: str, *, env: Mapping[str, str] | None = None) -> bool:
@@ -489,6 +513,7 @@ def supports_app_server(codex_bin: str, *, env: Mapping[str, str] | None = None)
         return False
     key = (binary, info.st_mtime_ns, info.st_size)
     with _CLI_PROBE_LOCK:
+        generation = _PROBE_GENERATION
         cached = _APP_SERVER_PROBE_CACHE.get(key)
         if cached is not None:
             return cached
@@ -502,7 +527,8 @@ def supports_app_server(codex_bin: str, *, env: Mapping[str, str] | None = None)
     except (OSError, subprocess.TimeoutExpired):
         supported = False
     with _CLI_PROBE_LOCK:
-        if len(_APP_SERVER_PROBE_CACHE) >= 32:
-            _APP_SERVER_PROBE_CACHE.pop(next(iter(_APP_SERVER_PROBE_CACHE)))
-        _APP_SERVER_PROBE_CACHE[key] = supported
+        if supported and generation == _PROBE_GENERATION:
+            if len(_APP_SERVER_PROBE_CACHE) >= 32:
+                _APP_SERVER_PROBE_CACHE.pop(next(iter(_APP_SERVER_PROBE_CACHE)))
+            _APP_SERVER_PROBE_CACHE[key] = True
     return supported

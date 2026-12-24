@@ -355,7 +355,13 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
         self.assertFalse(token_path.exists())
         self.assertEqual(epoch_path.read_text(encoding="utf-8").strip(), "7")
 
-        # Live PID: never deleted.
+        # PID 可能复用；没有单例锁时不能单凭 PID 认定服务存活。
+        _write_json(meta_path, {"pid": os.getpid()})
+        self.assertEqual(broker_storage.broker_metadata_status(self.data)[0], "dead")
+        self.assertFalse(meta_path.exists())
+        lock = broker_storage.BrokerSingletonLock(self.data)
+        self.assertTrue(lock.acquire())
+        self.addCleanup(lock.release)
         _write_json(meta_path, {"pid": os.getpid(), "transport": "named_pipe", "address": r"\\.\pipe\live-test"})
         token_path.write_text("live-token\n", encoding="utf-8")
         with mock.patch.object(broker_storage, "is_broker_pid_alive", return_value=True):
@@ -366,9 +372,6 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
         self.assertTrue(token_path.exists())
 
         # Held BrokerSingletonLock prevents cleanup even if PID check returns False.
-        lock = broker_storage.BrokerSingletonLock(self.data)
-        self.assertTrue(lock.acquire())
-        self.addCleanup(lock.release)
         with mock.patch.object(broker_storage, "is_broker_pid_alive", return_value=False):
             self.assertFalse(broker_storage.cleanup_stale_broker_metadata(self.data))
         self.assertTrue(meta_path.exists())

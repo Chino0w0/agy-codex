@@ -33,6 +33,75 @@ class TestTelemetry(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def test_rollout_and_sqlite_invalid_numbers_are_isolated(self):
+        rollout = self.codex_home / "rollout-session.jsonl"
+        def event(tokens):
+            return json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": tokens, "output_tokens": 3},
+                "last_token_usage": {"input_tokens": tokens}, "model_context_window": 100,
+            }}})
+
+        lines = [event(22), event(True), event("junk"), event(float("nan")), event(float("inf")),
+                 '{"bad":' + '[' * 1500 + '0' + ']' * 1500 + '}']
+        rollout.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+        (self.data_dir / "telemetry-cache.json").write_bytes(b'{"bad":NaN}')
+        with sqlite3.connect(self.codex_home / "state_5.sqlite") as db:
+            db.execute("CREATE TABLE threads(id TEXT, source TEXT, tokens_used, updated_at, rollout_path TEXT)")
+            db.executemany("INSERT INTO threads VALUES(?, ?, ?, ?, ?)", [
+                ("bad", '{"subagent":NaN}', "oops", float("inf"), ""),
+                ("ok", "user", 7, time.time(), str(rollout)),
+            ])
+        db.close()
+        rows = codex_telemetry.read_local_codex_sessions(self.codex_home, self.data_dir)["sessions"]
+        sessions = {r["thread_id"]: r for r in rows}
+        self.assertEqual(sessions["bad"]["updated_at"], 0.0)
+        self.assertEqual(sessions["bad"]["tokens_used"], 0)
+        self.assertEqual(sessions["ok"]["tokens_used"], 25)
+        detail = codex_telemetry.get_local_session_detail(self.codex_home, self.data_dir, "ok")
+        self.assertEqual(detail["context_percent"], 22.0)
+        json.dumps(detail, allow_nan=False)
+
+    def test_ledger_upsert_survives_bad_bytes_and_rejects_nan(self):
+        path = self.data_dir / codex_telemetry.LEDGER_FILENAME
+        path.write_bytes(b'{"run_id":"before"}\n\xff\n{"run_id":"after"}\n')
+        codex_telemetry.append_ledger_record(self.data_dir, {"run_id": "new", "tokens_used": 7})
+        records, corrupt = codex_telemetry.read_ledger_records_with_diagnostics(self.data_dir)
+        self.assertEqual(([r["run_id"] for r in records], corrupt), (["before", "after", "new"], 0))
+        previous = path.read_bytes()
+        with self.assertRaises(ValueError):
+            codex_telemetry.append_ledger_record(self.data_dir, {"run_id": "broken", "duration_sec": float("nan")})
+        self.assertEqual(path.read_bytes(), previous)
+
+    def test_ledger_refuses_linked_files_and_locks(self):
+        target = self.data_dir / "outside.txt"
+        target.write_bytes(b"original")
+        for name in (codex_telemetry.LEDGER_FILENAME, ".stats-ledger.lock"):
+            parent = self.data_dir / name.strip(".")
+            parent.mkdir()
+            try:
+                (parent / name).symlink_to(target)
+            except OSError as exc:
+                self.skipTest(f"Symlinks unavailable: {exc}")
+            with self.assertRaises(OSError):
+                codex_telemetry.append_ledger_record(parent, {"run_id": "new"})
+            self.assertEqual(target.read_bytes(), b"original")
+
+    def test_stats_bad_numbers_rejected_before_aggregation_and_cache_rates_clamped(self):
+        valid = dict(run_id="good", started_at=time.time(), status="done", duration_sec=1.5,
+                     usage={"input_tokens": 10, "cached_input_tokens": 20, "output_tokens": 2})
+        records = [valid, None, [], {"started_at": 1e100}]
+        for bad in (True, -1, "n/a", float("nan"), float("inf")):
+            records.extend([dict(valid, tokens_used=bad), dict(valid, duration_sec=bad),
+                            dict(valid, started_at=bad), dict(valid, usage={"input_tokens": bad})])
+        stats = codex_telemetry.compute_stats(records, self.codex_home, self.data_dir, time_range="all")
+        self.assertEqual(stats["overview"]["total_items"], 1)
+        self.assertEqual(stats["overview"]["total_tokens"], 12)
+        self.assertEqual(stats["overview"]["avg_duration_sec"], 1.5)
+        self.assertEqual(stats["overview"]["cache_hit_rate"], 100.0)
+        for axis in ("by_model", "by_provider", "by_role", "by_effort"):
+            self.assertEqual(stats[axis][0]["cache_hit_rate"], 100.0)
+        json.dumps(stats, allow_nan=False)
+
     def test_missing_sqlite_graceful_degradation(self) -> None:
         now = time.time()
         plugin_runs = [

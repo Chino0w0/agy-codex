@@ -501,6 +501,8 @@ def format_stop_or_close_brief(payload: dict[str, Any], *, action: str) -> str:
     if action == "stop":
         rid = payload.get("run_id") or ""
         status = payload.get("status") or "cancelled"
+        if status != "cancelled":
+            return f"Task {rid} already finished (status={status}); no stop issued."
         detail = payload.get("error")
         if detail and detail != "Cancelled by user.":
             return f"Codex task {rid} (status={status}): {detail}"
