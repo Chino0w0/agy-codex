@@ -41,6 +41,7 @@ import codex_briefs
 import codex_handoff
 import codex_oauth
 import codex_probe
+from codex_process import child_process_env
 import codex_recovery
 import codex_telemetry
 import codex_updater
@@ -200,9 +201,9 @@ class RunExecutionMixin:
 
     @staticmethod
     def _strip_sidecar_env(env: dict[str, str]) -> None:
-        for key in tuple(env):
-            if key.upper().startswith("ANTIGRAVITY_SIDECAR_"):
-                del env[key]
+        filtered = child_process_env(env)
+        env.clear()
+        env.update(filtered)
 
     def _managed_launch_context(self, resolved, *, home_id, home, cwd, mode, worktree, group_id,
                                 codex_bin, profile_env=None):
@@ -1264,6 +1265,7 @@ class RunExecutionMixin:
         active_pipes = set()
         lines: queue.Queue[tuple[bool, str | None]] = queue.Queue(maxsize=256)
         stderr_tail: deque[str] = deque(maxlen=12)
+        extra_secrets = tuple((secret_env or {}).values())
         log_head: list[str] = []
         log_tail: deque[str] = deque(maxlen=128)
         raw_output = ""
@@ -1324,7 +1326,7 @@ class RunExecutionMixin:
                 "stdin": subprocess.PIPE if stdin_prompt is not None else subprocess.DEVNULL,
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.PIPE,
-                "env": worker_env,
+                "env": child_process_env(worker_env),
             }
             if os.name == "nt":
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1413,21 +1415,23 @@ class RunExecutionMixin:
                     if raw_line is None:
                         open_pipes -= 1
                         continue
-                    log.write(_redact_credentials_text(raw_line, extra_secrets=tuple((secret_env or {}).values())))
+                    raw_line = codex_run.redact_secret_values(raw_line, extra_secrets)
+                    safe_line = _redact_credentials_text(raw_line)
+                    log.write(safe_line)
                     if len(log_head) < 128:
-                        log_head.append(raw_line[:8192])
+                        log_head.append(safe_line[:8192])
                     else:
-                        log_tail.append(raw_line[:8192])
+                        log_tail.append(safe_line[:8192])
                     if state.review_target is not None:
                         if not stderr:
-                            review_stdout.append(raw_line[:8192])
+                            review_stdout.append(safe_line[:8192])
                         else:
                             role = raw_line.strip().lower()
                             if role in ("codex", "exec", "user", "thinking"):
                                 in_response = role == "codex"
                                 review_response.clear()
                             elif in_response:
-                                review_response.append(raw_line[:8192])
+                                review_response.append(safe_line[:8192])
                     self._handle_worker_line(state, raw_line, stderr, stderr_tail)
                 with state.lock:
                     finishing = True
@@ -1512,8 +1516,8 @@ class RunExecutionMixin:
             match = re.fullmatch(r"session id:\s*([0-9a-f-]{36})", stripped, re.I)
             if not state.session_id and match and _SESSION_UUID_RE.fullmatch(match[1]) and (not review or state._review_header):
                 state.session_id = match[1].lower()
+            stripped = _redact_credentials_text(stripped)
             if stderr and stripped:
-                stripped = _redact_credentials_text(stripped)
                 stderr_tail.append(codex_run.truncate_text(stripped, 300))
                 cli_error = re.match(r"^(?:ERROR\b|fatal:|Error:|Authentication failed\b|Network error:)", raw_line)
                 issue = cli_error if review else _ERROR_LINE_RE.search(stripped)
@@ -1677,7 +1681,7 @@ class RunExecutionMixin:
                     if (state.result is None and state.exit_code in (0, None)
                             and isinstance(state.last_agent_message, str)
                             and state.last_agent_message.strip()):
-                        state.last_agent_message = state.last_agent_message[:16000]
+                        state.last_agent_message = _redact_credentials_text(state.last_agent_message)[:16000]
 
             reported = state.result.get("changed_files", []) if isinstance(state.result, dict) else []
         # Git 调用在锁外执行，但完成态必须与反向交接一起发布，避免 wait 读到半成品。
@@ -1796,9 +1800,9 @@ class RunExecutionMixin:
                 item_id = str(item.get("id") or "")
                 itype = str(item.get("type") or "")
                 if itype == "command_execution":
-                    raw_cmd = str(item.get("command") or "")
+                    raw_cmd = _redact_credentials_text(str(item.get("command") or ""))
                     display_command = codex_run.strip_shell_wrapper(raw_cmd)
-                    output = str(item.get("aggregated_output") or "")[:12000]
+                    output = _redact_credentials_text(str(item.get("aggregated_output") or ""))[:12000]
                     if etype == "item.started":
                         state.in_flight_command = display_command
                     else:
@@ -1848,7 +1852,7 @@ class RunExecutionMixin:
                             {
                                 "kind": "commentary",
                                 "item_id": item_id,
-                                "text": text.strip(),
+                                "text": _redact_credentials_text(text.strip()),
                             },
                         )
                 elif itype == "mcp_tool_call":
@@ -1887,7 +1891,7 @@ class RunExecutionMixin:
                     or (err_obj.get("message") if isinstance(err_obj, dict) else err_obj)
                     or json.dumps(evt, ensure_ascii=False)
                 )
-                state.error = str(msg)
+                state.error = _redact_credentials_text(str(msg))
                 state.record_error(state.error)
                 self._append_event(state, {"kind": "error", "message": state.error})
                 force_write = True

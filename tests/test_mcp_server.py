@@ -131,7 +131,12 @@ class TestMcpServerAndRunner(McpServerTestBase):
         for name in ("open_codex_panel", "list_runs", "get_workbench_config"):
             with self.subTest(name=name), mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "user-direct"}):
                 args = {"parent_session_id": "user-direct"} if name == "get_workbench_config" else {}
-                payload = self._call_tool_raw(7, name, args)["result"]["structuredContent"]
+                if name == "open_codex_panel":
+                    untrusted = self._call_tool_raw(7, name, args)["result"]["structuredContent"]
+                    self.assertEqual(untrusted["default_cwd"], "")
+                    payload = self.server._call_tool(name, args, trusted_ui=True)["structuredContent"]
+                else:
+                    payload = self._call_tool_raw(7, name, args)["result"]["structuredContent"]
                 self.assertEqual(Path(payload["default_cwd"]).resolve(), self.workdir.resolve())
                 if name == "get_workbench_config":
                     self.assertEqual(payload["plugin_version"], payload["disk_version"])
@@ -773,7 +778,7 @@ class TestMcpServerAndRunner(McpServerTestBase):
                 "jsonrpc": "2.0",
                 "id": 25,
                 "method": "tools/call",
-                "params": {"name": "stop_codex_task", "arguments": {"run_id": r_slow["run_id"]}},
+                "params": {"name": "stop_codex_task", "arguments": {"run_id": r_slow["run_id"], "reply_token": r_slow["reply_token"]}},
             }
         )["result"]["structuredContent"]
         self.assertEqual(stopped["status"], "cancelled")

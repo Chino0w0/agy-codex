@@ -266,12 +266,12 @@ class RunLifecycleMixin:
                                 group["session_id"] = head.get("session_id")
                         if any(rid not in snapshots for rid in turns):
                             group["status"] = "starting"  # A missing or unverifiable turn is not cleanup evidence.
-                        pairs = {(group.get("home_id", "default"), group.get("session_id"))}
+                        pairs = {(group.get("home_id") or "default", group.get("session_id"))}
                         for rid in turns:
                             data = snapshots.get(rid, {})
                             if data.get("codex_home_mode") != "private" or not isinstance(data.get("session_id"), str):
                                 continue
-                            pair = (data.get("home_id", "default"), data["session_id"])
+                            pair = (data.get("home_id") or "default", data["session_id"])
                             if pair not in pairs:
                                 pairs.add(pair)
                                 # A fresh-thread retry can leave previous private sessions in the same group.
@@ -304,7 +304,7 @@ class RunLifecycleMixin:
                                        if entry["reason"] == "active_home")
                     for group in private_refs.values():
                         sid = group.get("session_id")
-                        if isinstance(sid, str) and (group.get("home_id", "default"), sid.lower()) in retry_pairs:
+                        if isinstance(sid, str) and (group.get("home_id") or "default", sid.lower()) in retry_pairs:
                             protected_ids.update(group["turns"])
                     if report["errors"]:
                         _LOG.warning("Private Codex rollout cleanup reported %d retryable errors", len(report["errors"]))
@@ -473,30 +473,18 @@ class RunLifecycleMixin:
         self, conversation_id: str | None, conversation_title: str | None = None,
         *, resolve_remote_title: bool = False, fallback_workspace: str | None = None,
     ) -> dict[str, Any] | None:
-        if self.storage_error is not None:
-            return
-        path = self.data_dir / codex_scope.ACTIVE_SCOPE_FILENAME
+        cid = codex_scope._valid_conversation_id(conversation_id)
+        if self.storage_error is not None or not cid:
+            return None
         try:
-            if _data_path_is_link(self.data_dir) or _data_path_is_link(path):
-                return
+            if _data_path_is_link(self.data_dir) or _data_path_is_link(self.data_dir / codex_scope.ACTIVE_SCOPE_FILENAME):
+                return None
         except (OSError, ValueError):
-            return
-        authoritative_title = None
-        if conversation_id and conversation_id.casefold() not in {
-            "default", "unscoped", "user-direct",
-        }:
-            # Resolve remote title first (60s TTL cache inside lookup) so renames propagate,
-            # then fall back to any cached native title when offline.
-            remote_title = (
-                codex_scope.lookup_conversation_title(self.data_dir, conversation_id, env=os.environ)
-                if resolve_remote_title else None
-            )
-            authoritative_title = remote_title or self._cached_scope_titles(self.data_dir).get(conversation_id)
-        recorded = codex_scope.record_active_scope(
-            self.data_dir, conversation_id, authoritative_title or conversation_title,
-            env=os.environ, fallback_workspace=fallback_workspace,
+            return None
+        return codex_scope.record_active_scope(
+            self.data_dir, cid, conversation_title, resolve_remote_title=resolve_remote_title,
+            fallback_workspace=fallback_workspace,
         )
-        return {**recorded, "authoritative_title": authoritative_title} if recorded is not None else None
 
     def read_active_scope_meta(self) -> dict[str, Any]:
         empty: dict[str, Any] = {
@@ -652,17 +640,16 @@ class RunLifecycleMixin:
             with os.fdopen(os.open(patch, flags), "rb") as fh:
                 if not os.path.samestat(info, os.fstat(fh.fileno())):
                     raise OSError("artifact changed")
-                raw = fh.read(max_bytes + 1)
+                raw = fh.read(max_bytes + 2048)
             if b"\x00" in raw:
                 raise ValueError("binary patch omitted")
             available = True
             truncated = len(raw) > max_bytes
-            if truncated:
-                raw = raw[:max_bytes]
             byte_length = info.st_size
             extra_secrets = _collect_runtime_secret_values(codex_run.get_codex_home(self.codex_home))
             decoded = codex_handoff._redact_patch_text(raw.decode("utf-8", "replace"))
             text = _redact_credentials_text(decoded, extra_secrets=extra_secrets)
+            text = text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
             for line in text.splitlines():
                 if line.startswith("diff --git a/"):
                     stat_counts["files"] += 1
@@ -2358,7 +2345,7 @@ class RunLifecycleMixin:
         scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
         owner = codex_catalog._clean_optional_str(group.get("trusted_owner_session_id"))
         if scope or owner:
-            return bool(scope and owner and scope == owner)
+            return bool(codex_scope._valid_conversation_id(scope) and scope == owner)
         expected = codex_catalog._clean_optional_str(group.get("reply_token_hash"))
         presented = codex_catalog._clean_optional_str(reply_token)
         if not expected or not expected.isascii() or not presented:
@@ -2434,6 +2421,9 @@ class RunLifecycleMixin:
         result = []
         for summary in summaries:
             access = self._status_access(summary, groups, reply_token, reply_tokens)
+            if summary.get("authorized") is False:
+                # 二次投影不能靠同名 run_id 或原始组把已裁剪的记录补回完整状态。
+                access = "foreign"
             if access == "authorized":
                 summary = dict(summary, authorized=True)
                 # 原始 prompt 可能含完整附件；线程凭据不能随状态回传。
@@ -2751,9 +2741,8 @@ class RunLifecycleMixin:
                                    transition=transition)
         except (ValueError, RuntimeError, OSError) as exc:
             error = str(exc)
-            capacity_error = getattr(_mcp(), "CapacityExhaustedError", None)
-            if (capacity_error is not None and isinstance(exc, capacity_error)) or "capacity_exhausted" in error or "pool_exhausted" in error:
-                return fail("capacity_exhausted", error)
+            if getattr(exc, "reason_code", None) == "capacity_exhausted":
+                return fail(exc.reason_code, error)
             reason = ("unsupported_image_flag" if error.startswith("unsupported_image_flag:") else
                       "invalid_images" if error.startswith(("Image", "images")) else
                       "invalid_context_files" if error.startswith("Context file") else
@@ -2865,9 +2854,7 @@ class RunLifecycleMixin:
                 state = self.start_run(params, bypass_enabled_check=spec["origin"] == "user", transition=transition)
             except (ValueError, RuntimeError, OSError) as exc:
                 error = str(exc)
-                capacity_error = getattr(_mcp(), "CapacityExhaustedError", None)
-                reason = "capacity_exhausted" if ((capacity_error is not None and isinstance(exc, capacity_error))
-                                                   or "capacity_exhausted" in error or "pool_exhausted" in error) else (
+                reason = getattr(exc, "reason_code", None) or (
                     "policy_changed" if error.startswith("policy_changed:") else "launch_failed"
                 )
                 return fail(reason, error)
@@ -2999,9 +2986,11 @@ class RunLifecycleMixin:
     def group_summaries(self, runs, *, model_visible=False, reply_token=None, cached_titles=None, groups=None,
                         snapshot_runs=None):
         runs = list(runs)
-        titles = self._apply_cached_session_titles(runs, cached_titles)
         if groups is None:
             groups = self._read_groups()
+        if model_visible:
+            runs = self.redact_model_recovery(runs, groups=groups, reply_token=reply_token, strict_projection=True)
+        titles = self._apply_cached_session_titles((r for r in runs if r.get("authorized") is not False), cached_titles)
         # 模型可见的摘要不可用未投影的快照补全。工作台可复用窗口外的同组运行状态。
         by_id = {run["run_id"]: run for run in runs}
         snapshot = {} if model_visible or snapshot_runs is None else {run["run_id"]: run for run in snapshot_runs}
@@ -3012,19 +3001,25 @@ class RunLifecycleMixin:
         retention_hours = self._retention_hours()
         now = time.time()
         for group_id, subset in members.items():
+            projected = model_visible or any(item.get("authorized") is False for item in subset)
+            if any(item.get("authorized") is False for item in subset):
+                # 缺少组授权时不披露真实 head、组成员、会话标题、用量或置顶信息。
+                for item in subset:
+                    rid = item["run_id"]
+                    result.append({"thread_group_id": rid, "head_run_id": rid, "turn_count": 1,
+                                   "status": item.get("status"), "turns": [rid], "runs": [item], "authorized": False})
+                continue
             group = groups.get(group_id, {})
             head_id = group.get("head_run_id") or subset[0]["run_id"]
             turns = group.get("turns", [run["run_id"] for run in subset])
             all_turns = {rid: run for rid in turns if (
-                run := by_id.get(rid) or snapshot.get(rid) or self._summary_if_present(rid, groups=groups)
+                run := by_id.get(rid) or (None if projected else snapshot.get(rid) or self._summary_if_present(rid, groups=groups))
             )}
             if head_id not in by_id and head_id in snapshot:
                 head_copy = dict(snapshot[head_id])
                 self._apply_recovery_to_runs([head_copy], groups=groups, retention_hours=retention_hours)
                 all_turns[head_id] = head_copy
             head = all_turns.get(head_id) or subset[0]
-            if model_visible and not self._reply_authorized(group, reply_token):
-                head = _apply_recovery(dict(head), authorized=False)
             pins = _pin_fields(group if "pinned" in group else head)
             status = "running" if any(run.get("status") == "running" for run in all_turns.values()) else head.get("status")
             ref = max((ref for run in all_turns.values() if (ref := codex_telemetry.retention_reference(run)) is not None),
@@ -3051,7 +3046,7 @@ class RunLifecycleMixin:
                 "runs": subset,
             })
         # A group's persisted head may not be in the supplied run window.
-        self._apply_cached_session_titles(result, titles)
+        self._apply_cached_session_titles((g for g in result if g.get("authorized") is not False), titles)
         return result
 
     def get_progress_snapshot(self, run_ids, conversation_id=None, *, model_visible=False):
@@ -3060,8 +3055,8 @@ class RunLifecycleMixin:
         requested = list(dict.fromkeys(self._validate_run_id(run_id) for run_id in run_ids))
         scope = codex_catalog._clean_optional_str(conversation_id)
         host_scope = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
-        if model_visible and host_scope:
-            scope = host_scope
+        if model_visible:
+            scope = codex_scope.root_scope_for_owner(self.data_dir, host_scope)
         groups = self._read_groups()
         items = []
         seen = set()
@@ -3075,19 +3070,36 @@ class RunLifecycleMixin:
             run = self._summary_if_present(head_id, groups=groups)
             if not run or run.get("status") not in _ISSUE_STATUSES | active | {"done"}:
                 continue
-            if scope and self._run_parent_session_id(run) not in (scope, "unscoped"):
-                continue
-            if model_visible and run.get("origin") not in (None, "agent"):
+            parent = codex_scope._valid_conversation_id(self._run_parent_session_id(run))
+            local_projection = False
+            if model_visible:
+                if run.get("origin") != "agent" or not parent or not group or run.get("thread_group_id") != group_id:
+                    continue
+                access = self._status_access(run, groups)
+                if access == "foreign":
+                    continue
+                if access == "local":
+                    # 未经授权不通过旧轮 ID 发现同组的后续轮次。
+                    if run_id != head_id:
+                        continue
+                    local_projection = True
+                    run, = self.redact_model_recovery([run], groups=groups)
+                elif scope and parent != scope:
+                    # 角色归属以宿主身份核验，不能用模型自报的 conversation_id 授权。
+                    if group.get("trusted_owner_session_id") != host_scope:
+                        continue
+            elif scope and self._run_parent_session_id(run) not in (scope, "unscoped"):
                 continue
             seen.add(group_id)
             items.append({
                 "attention_kind": self._attention_kind(run),
-                "run_id": head_id, "head_run_id": head_id, "thread_group_id": group_id,
-                "turn_index": int(run.get("turn_index") or 1), "turn_count": len(group["turns"]) if group else 1,
+                "run_id": head_id, "head_run_id": head_id, "thread_group_id": head_id if local_projection else group_id,
+                "turn_index": int(run.get("turn_index") or 1),
+                "turn_count": len(group["turns"]) if group and not local_projection else 1,
                 "title": run.get("title") or head_id, "role": run.get("role") or "",
                 "status": run["status"], "health": run.get("health") or "healthy", "health_reason": run.get("health_reason"),
                 "elapsed_sec": float(run.get("elapsed_sec") or 0), "completed_commands": int(run.get("completed_commands") or 0),
-                "latest_step": run.get("in_flight_command") or None, "model": run.get("model"),
+                "latest_step": (_control_text(run.get("in_flight_command"), 240) or None), "model": run.get("model"),
             })
         return {"conversation_id": scope, "requested_run_ids": requested, "items": items,
                 "running_count": sum(item["status"] in active for item in items),

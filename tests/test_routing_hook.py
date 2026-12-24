@@ -31,6 +31,7 @@ class TestRoutingHook(unittest.TestCase):
         self.data_dir = self.root / "plugin_data"
         self.codex_home.mkdir(parents=True, exist_ok=True)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        codex_catalog.ensure_data_receipt(self.data_dir)
 
         fake_py = self.root / "fake_codex.py"
         fake_py.write_text("print('codex-cli 0.172.0')\n", encoding="utf-8")
@@ -466,16 +467,16 @@ class TestRoutingHook(unittest.TestCase):
         self.assertEqual(routing_hook.handle_pre_tool_use(self._subagent_payload(), self.codex_home, not_dir),
                          {"decision": "allow"})
 
-    def test_main_uses_install_receipt_only_for_missing_environment_paths(self) -> None:
+    def test_main_prefers_installed_data_binding_over_environment(self) -> None:
         receipt = {"codexHome": str(self.root / "receipt-codex"), "dataDir": str(self.root / "receipt-data")}
         for env, expected_home, expected_data in (
             ({}, Path(receipt["codexHome"]), Path(receipt["dataDir"])),
             ({"CODEX_HOME": str(self.codex_home)}, self.codex_home, Path(receipt["dataDir"])),
-            ({"AGY_CODEX_DATA_DIR": str(self.data_dir)}, Path(receipt["codexHome"]), self.data_dir),
+            ({"AGY_CODEX_DATA_DIR": str(self.data_dir)}, Path(receipt["codexHome"]), Path(receipt["dataDir"])),
             ({"CODEX_WORKER_DATA_DIR": str(self.data_dir), "CODEX_HOME": " ", "PLUGIN_DATA": " "},
-             Path(receipt["codexHome"]), self.data_dir),
+             Path(receipt["codexHome"]), Path(receipt["dataDir"])),
             ({"PLUGIN_DATA": str(self.data_dir), "AGY_CODEX_DATA_DIR": str(self.root / "ignored")},
-             Path(receipt["codexHome"]), self.data_dir),
+             Path(receipt["codexHome"]), Path(receipt["dataDir"])),
         ):
             with (self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True),
                   mock.patch.object(codex_catalog, "read_install_receipt", return_value=receipt),
@@ -521,6 +522,24 @@ class TestRoutingHook(unittest.TestCase):
         self.assertEqual(p2.returncode, 0)
         out2 = json.loads(p2.stdout)
         self.assertEqual(out2["decision"], "deny")
+
+    def test_root_conversation_scope_wins(self) -> None:
+        payload = {
+            "rootConversationId": "root-conversation",
+            "conversationId": "child-conversation",
+            "conversationTitle": "Child title",
+        }
+        with mock.patch.object(routing_hook.codex_scope, "record_active_scope") as record:
+            routing_hook.handle_pre_invocation(payload, self.data_dir)
+        self.assertEqual(record.call_args.args[1:], ("root-conversation", None))
+        self.assertEqual(record.call_args.kwargs["thread_session_id"], "child-conversation")
+
+    def test_override_requires_an_agent_and_honors_chinese_boundaries(self):
+        for text, expected in (("用原生 CSS", False), ("用原生子代理", True), ("使用原生 agent", True),
+                               ("不要用codex做这个", True), ("不要用codex2", False), ("不要用原生代理", False)):
+            with self.subTest(text=text):
+                self.assertEqual(any(m.group("override") for m in routing_hook.USER_NATIVE_OVERRIDE_RE.finditer(text)), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

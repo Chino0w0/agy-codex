@@ -16,6 +16,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import codex_catalog
 import codex_run
+from codex_process import child_process_env
 from codex_app_server_client import AppServerClient, AppServerError
 from runtime_broker import _FILE_FLAGS, _regular, _verified_fd, _directory
 
@@ -28,7 +29,8 @@ _AUTH_URL = re.compile(r"https://auth\.openai\.com/[A-Za-z0-9/?=%&_.~+:-]+")
 _OAUTH_QUERY_KEYS = {"response_type", "client_id", "redirect_uri", "scope", "code_challenge",
                      "code_challenge_method", "state", "id_token_add_organizations", "codex_cli_simplified_flow",
                      "originator", "prompt", "audience", "login_hint", "organization_id"}
-_DEVICE_CODE = re.compile(r"\b[A-Z0-9]{4,5}-[A-Z0-9]{4,5}\b")
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\x5c))")
+_DEVICE_CODE = re.compile(r"(?<![A-Za-z0-9_-])(?!CODEX-HOME)[A-Z0-9]{4,5}-[A-Z0-9]{4,5}(?![A-Za-z0-9_-])")
 _ENV_NAMES = frozenset({"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE", "HOME", "APPDATA",
                         "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "SSL_CERT_FILE",
                         "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "BROWSER"})
@@ -53,7 +55,8 @@ _outcomes: dict[Path, str] = {}
 
 def private_oauth_env(home: Path) -> dict[str, str]:
     """Exclude inherited API auth and credential-store/endpoint overrides."""
-    env = {name: value for name, value in os.environ.items() if name.upper() in _ENV_NAMES}
+    env = {name: value for name, value in child_process_env().items() if name.upper() in _ENV_NAMES}
+    env["NO_COLOR"] = "1"
     env["CODEX_HOME"] = str(home)
     return env
 
@@ -163,7 +166,7 @@ def _response(home_id: str, status: str, *, exists: bool = False, verified: bool
                str(reason_code or status) if ui_state == "error" else None)
     last_error = str(reason_code or status) if ui_state == "error" else None
     private_oauth = {
-        "state": ui_state, "status": status, "ready": ready, "home_id": home_id,
+        "state": ui_state, "status": status, "ready": ready, "home_id": home_id, "auth_exists": exists,
         "login_url": login_url, "device_code": device_code, "message": message,
         "last_error": last_error, "reason_code": reason_code,
     }
@@ -188,7 +191,7 @@ def get_private_oauth_status(data_dir: Path, source_codex_home: Path, *, home_id
         with _guard:
             if job := _jobs.get(home):
                 return _response(home_id, "cancelling" if job.cancelled.is_set() else "login_pending",
-                                 login_url=job.login_url, device_code=job.device_code)
+                                 exists=_present(home, "auth.json"), login_url=job.login_url, device_code=job.device_code)
             outcome = _outcomes.get(home)
         exists = _present(home, "auth.json")
         verified = False
@@ -234,11 +237,14 @@ def _remove_credentials(home: Path, home_id: str, source: Path | None = None) ->
 def _capture(job: _Job, line: str) -> None:
     # Never retain raw output or arbitrary URLs. OAuth state is needed in the
     # browser URL; it is only returned to the authenticated UI, never logged.
+    line = _ANSI.sub("", line)
     with _guard:
         if job.cancelled.is_set():
             return
         for match in _AUTH_URL.finditer(line):
-            url = match.group()
+            if job.login_url is not None:
+                break
+            url = match.group().rstrip(".:,;)")
             parsed = urlsplit(url)
             if len(url) <= 2500 and parsed.netloc == "auth.openai.com" and parsed.path in (
                 "/oauth/authorize", "/codex/device", "/activate", "/device",
@@ -250,7 +256,7 @@ def _capture(job: _Job, line: str) -> None:
                 if all(key in _OAUTH_QUERY_KEYS for key, _ in pairs):
                     job.login_url = url
                     break
-        if job.device_auth and (match := _DEVICE_CODE.search(line)):
+        if job.device_auth and job.device_code is None and (match := _DEVICE_CODE.search(line)):
             job.device_code = match.group()
 
 
@@ -267,7 +273,7 @@ def _verify(job: _Job, launcher: list[str], env: dict[str, str]) -> bool:
     try:
         client.request("initialize", {"clientInfo": {"name": "agy-codex-oauth", "version": "1.7.6"}}, timeout=10)
         client._send({"jsonrpc": "2.0", "method": "initialized"})
-        account = client.request("account/read", {"refreshToken": False}, timeout=10).get("account")
+        account = client.request("account/read", {"refreshToken": True}, timeout=10).get("account")
         return isinstance(account, dict) and account.get("type") == "chatgpt"
     finally:
         client.close()
@@ -347,7 +353,11 @@ def start_private_oauth_login(data_dir: Path, source_codex_home: Path, *, codex_
             current = get_private_oauth_status(data_dir, source_codex_home, home_id=home_id)
             if current["ready"] or current["status"] == "unsafe_home":
                 return current
-            had_auth = _present(home, "auth.json")
+            had_auth = current["auth_exists"]
+            # 首次过期先尝试刷新；用户选择设备码或上次验证失败后，才重置已核验归属的私有凭据。
+            if had_auth and (device_auth or current["status"] == "login_failed"):
+                _remove_credentials(home, home_id, source_codex_home)
+                had_auth = False
             env = private_oauth_env(home)
             launch_attempted = True
             if not had_auth:
@@ -363,7 +373,7 @@ def start_private_oauth_login(data_dir: Path, source_codex_home: Path, *, codex_
             threading.Thread(target=_finish, args=(job, home_id, launcher, env), kwargs={"had_auth": had_auth},
                              daemon=True).start()
             fd = None  # Ownership transferred to the watcher.
-            return _response(home_id, "login_pending", login_url=None, device_code=None)
+            return _response(home_id, "login_pending", exists=had_auth, login_url=None, device_code=None)
         except (OSError, ValueError, RuntimeError):
             if launch_attempted:
                 _jobs.pop(home, None)

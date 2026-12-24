@@ -26,6 +26,14 @@ _FIND_CODEX_CACHE: tuple[tuple[str | None, str | None], float, str] | None = Non
 _FIND_CODEX_CACHE_LOCK = threading.RLock()
 
 
+def child_process_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """仅宿主进程可用的 Sidecar 和语言服务凭据不得传给子进程。"""
+    source = os.environ if env is None else env
+    return {key: value for key, value in source.items()
+            if not key.upper().startswith("ANTIGRAVITY_SIDECAR_")
+            and key.upper() not in ("ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_LS_ADDRESS")}
+
+
 def _facade():
     """Return the legacy codex_run module when it is loaded."""
     return sys.modules.get("codex_run")
@@ -311,7 +319,7 @@ def get_process_create_time(pid: int) -> int | str | None:
         try:
             proc = subprocess.run(
                 ["/bin/ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
-                encoding="ascii", errors="replace", env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, timeout=2,
+                encoding="ascii", errors="replace", env={**child_process_env(), "LC_ALL": "C", "TZ": "UTC"}, timeout=2,
                 **_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
@@ -391,7 +399,7 @@ def terminate_process_tree(proc_or_pid: subprocess.Popen[Any] | int | None, *, f
             return
         try:
             result = subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                ["taskkill", "/PID", str(pid), "/T", "/F"], env=child_process_env(),
                 capture_output=True,
                 timeout=5,
                 **_silent_subprocess_kwargs(),
@@ -468,7 +476,7 @@ def probe_cli_capabilities(codex_bin: str, *, env: Mapping[str, str] | None = No
         try:
             proc = subprocess.run(
                 [*launcher, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                env=env, timeout=5, **_silent_subprocess_kwargs(),
+                env=child_process_env(env), timeout=5, **_silent_subprocess_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired):
             return False, ""
@@ -520,7 +528,7 @@ def supports_app_server(codex_bin: str, *, env: Mapping[str, str] | None = None)
     try:
         proc = subprocess.run(
             [*launcher, "app-server", "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace",
-            env=env, timeout=5, **_silent_subprocess_kwargs(),
+            env=child_process_env(env), timeout=5, **_silent_subprocess_kwargs(),
         )
         out = "\n".join((proc.stdout, proc.stderr)).strip()
         supported = proc.returncode == 0 and bool(re.search(r"(?:^|\s)--stdio(?:\s|,|$)", out, re.M))

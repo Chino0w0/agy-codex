@@ -402,7 +402,7 @@ def extract_mcp_tool_call_event(
         "display_command": label,
         "status": status,
         "exit_code": exit_code,
-        "output": "\n".join(out_parts)[:4000],
+        "output": redact_credentials_text("\n".join(out_parts))[:4000],
     }
     return ev, obs_model, obs_effort
 def write_prompt_to_stdin(proc: subprocess.Popen[str], stdin_prompt: str | None) -> None:
@@ -427,6 +427,32 @@ def _validate_launcher_args(cmd: list[str]) -> None:
         toml_override = cmd[index - 1] == "-c" and "=" in arg
         if re.search(r'[%!&|<>^\r\n]', arg) or ('"' in arg and not toml_override):
             raise ValueError("Arguments with shell metacharacters require the native Codex launcher on Windows.")
+
+
+# CLI、MCP 摘要和 Brief 共用同一套规则，必须在截断或删除空白之前匹配。
+_CREDENTIAL_PATTERN = (
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)"
+    r"|\b(?:sk|ghp|github_pat|xox[baprs]|AIza|AKIA)[-_]?[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_.-]{12,}"
+    r"|\b(?:bearer|basic)\s+\S+|\breply[_-]?token\b\s+[^\s,;:=]+"
+    r"|[\"']?\b(?:[A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key)[A-Za-z0-9_]*|authorization)"
+    r"[\"']?\s*[:=]\s*(?:\"(?:\\.|[^\"\\])*(?:\"|\Z)|'(?:\\.|[^'\\])*(?:'|\Z)|(?:bearer|basic)\s+\S+|[^\s,;]+)"
+)
+_CREDENTIAL_REDACT_RE = re.compile(_CREDENTIAL_PATTERN + r"|https?://[^/\s<>]+:[^@\s<>]+@[^\s<>]+", re.I | re.S)
+_SECRET_HINT = re.compile(_CREDENTIAL_PATTERN + r"|https?://[^\s<>]+", re.I | re.S)
+
+
+def redact_credentials_text(value: Any, *, extra_secrets: Sequence[str] = ()) -> str:
+    if not isinstance(value, str):
+        return ""
+    return _CREDENTIAL_REDACT_RE.sub("[redacted]", redact_secret_values(value, extra_secrets))
+
+
+def redact_secret_values(text: str, secrets: Sequence[str]) -> str:
+    """解析事件前只剥离已知值，不用凭据正则改写 JSON 键或截断消息。"""
+    for secret in secrets:
+        if secret and len(secret) >= 8:
+            text = text.replace(secret, "[redacted]")
+    return text
 
 
 def sanitize_command_for_meta(cmd: list[str], has_prompt: bool) -> list[str]:
@@ -469,7 +495,7 @@ def archive_codex_thread(
     try:
         result = subprocess.run(
             [*_codex_launcher(codex_bin), "archive", normalize_session_uuid(session_id)],
-            env=env, capture_output=True, timeout=5, **_silent_subprocess_kwargs(),
+            env=child_process_env(env), capture_output=True, timeout=5, **_silent_subprocess_kwargs(),
         )
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
@@ -632,7 +658,7 @@ def build_codex_command(
             cli_config_mode=effective_config_mode,
             extra_instructions=extra_instructions,
             probe_minimal=probe_minimal,
-            resolved_config=resolved_cfg if probe_minimal else None,
+            resolved_config={**resolved_cfg, "effective": meta["effective"]},
             out_secret_env=out_secret_env,
         )
         for key, val in overrides:
@@ -685,6 +711,8 @@ def build_codex_command(
         )
         cmd.extend(["-c", f"developer_instructions={codex_catalog.to_toml_literal(dev_inst)}"])
     raw_overrides = [cmd[index + 1] for index, arg in enumerate(cmd[:-1]) if arg == "-c"]
+    if effective_config_mode == "isolated" and iso_meta.get("forwarded_env_digest"):
+        raw_overrides.append("forwarded-env:" + iso_meta["forwarded_env_digest"])
     meta["raw_overrides_digest"] = hashlib.sha256(
         json.dumps(raw_overrides, ensure_ascii=True, separators=(",", ":")).encode("ascii")
     ).hexdigest()
@@ -873,7 +901,7 @@ class PanelStateSyncer:
         self.started_at = float(meta.get("started_at") or time.time())
         self._last_state_write = 0.0
         self.seq = 0
-        prompt_str = str(meta.get("prompt") or "")
+        prompt_str = redact_credentials_text(meta.get("prompt"))
         cwd_str = str(meta.get("cwd") or ".")
         self.state: dict[str, Any] = {
             "run_id": self.run_id,
@@ -885,7 +913,7 @@ class PanelStateSyncer:
             "owner_process_create_time": get_process_create_time(os.getpid()),
             "ok": False,
             "status": "running",
-            "title": meta.get("title") or derive_short_title(prompt_str, 16),
+            "title": redact_credentials_text(meta.get("title")) or derive_short_title(prompt_str, 16),
             "role": meta.get("role")
             or ("只读探索" if meta.get("mode") == "read-only" else "代码实现"),
             "work_digest": truncate_text(prompt_str, 120),
@@ -1011,7 +1039,7 @@ def run_codex(
         "encoding": "utf-8",
         "errors": "replace",
         "bufsize": 1,
-        "env": env,
+        "env": child_process_env(env),
     }
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
@@ -1060,14 +1088,17 @@ def run_codex(
                                       name="agy-codex-stdin", daemon=True)
             writer.start()
         assert proc.stdout is not None
+        extra_secrets = tuple((extra_env or {}).values())
         for raw_line in proc.stdout:
-            log_stream.write(raw_line)
+            raw_line = redact_secret_values(raw_line, extra_secrets)
+            safe_line = redact_credentials_text(raw_line)
+            log_stream.write(safe_line)
             stripped = raw_line.strip()
             if native_review:
                 if stripped.lower() == "codex":
                     review_block = ""
                 elif review_block is not None and len(review_block) < 16000:
-                    review_block += raw_line[:16000 - len(review_block)]
+                    review_block += safe_line[:16000 - len(review_block)]
             if not stripped:
                 continue
             if token_header:
@@ -1107,7 +1138,7 @@ def run_codex(
                         item_id = str(item.get("id") or "")
                         itype = str(item.get("type") or "")
                         if itype == "command_execution":
-                            raw_cmd = str(item.get("command") or "")
+                            raw_cmd = redact_credentials_text(str(item.get("command") or ""))
                             cmd_txt = truncate_text(raw_cmd, 100)
                             if etype == "item.started":
                                 emit_progress(quiet, f"run: {cmd_txt}")
@@ -1124,7 +1155,7 @@ def run_codex(
                                         "display_command": strip_shell_wrapper(raw_cmd),
                                         "status": str(item.get("status") or ""),
                                         "exit_code": item.get("exit_code"),
-                                        "output": str(item.get("aggregated_output") or "")[:12000],
+                                        "output": redact_credentials_text(item.get("aggregated_output"))[:12000],
                                     }
                                 )
                                 syncer.write()
@@ -1161,7 +1192,7 @@ def run_codex(
                                         {
                                             "kind": "commentary",
                                             "item_id": item_id,
-                                            "text": txt.strip(),
+                                            "text": redact_credentials_text(txt.strip()),
                                         }
                                     )
                                     syncer.write()
@@ -1217,15 +1248,16 @@ def run_codex(
                             or (err_obj.get("message") if isinstance(err_obj, dict) else None)
                             or stripped
                         )
-                        worker_error = str(msg)
+                        worker_error = redact_credentials_text(str(msg))
                         emit_progress(quiet, f"error: {truncate_text(worker_error, 160)}")
                         if syncer is not None:
-                            syncer.state["error"] = str(msg)
-                            syncer.append_event({"kind": "error", "message": str(msg)})
+                            syncer.state["error"] = worker_error
+                            syncer.append_event({"kind": "error", "message": worker_error})
                             syncer.write(force=True)
                     continue
 
             if "ERROR" in stripped or "fatal" in stripped.lower():
+                stripped = safe_line.strip()
                 emit_progress(quiet, truncate_text(stripped, 160))
                 if syncer is not None:
                     syncer.append_event({"kind": "log", "text": stripped})
@@ -1345,7 +1377,7 @@ def run_codex(
 # Compatibility facade: these imports intentionally remain on codex_run so legacy
 # callers and mock.patch("codex_run.<name>") targets keep working.
 from codex_process import (  # noqa: E402,F401
-    _cli_install_dirs, find_codex_bin, find_npm_bin, _npm_codex_package, _npm_codex_exe, _codex_launcher,
+    child_process_env, _cli_install_dirs, find_codex_bin, find_npm_bin, _npm_codex_package, _npm_codex_exe, _codex_launcher,
     _silent_subprocess_kwargs, _PROCESS_QUERY_LIMITED_INFORMATION, _STILL_ACTIVE, _open_windows_process,
     _windows_process_exit_status, _windows_process_is_alive, _windows_process_create_time, is_pid_alive,
     get_process_create_time, process_identity_status, has_process_identity, terminate_verified_process,

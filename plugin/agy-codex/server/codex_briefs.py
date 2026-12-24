@@ -31,6 +31,14 @@ _SIDECAR_CAPSULE_HINT = (
 )
 
 
+def _brief(value: Any, limit: int = 128) -> str:
+    """动态字段只能占一行；先去控制符、脱敏，再按显示预算裁剪。"""
+    if value is None:
+        return ""
+    clean = "".join(c if c.isprintable() else " " if c.isspace() else "" for c in str(value))
+    return codex_run.truncate_text(codex_run.redact_credentials_text(clean), limit)
+
+
 def _fmt_ctx_window(ctx: Any) -> str:
     if isinstance(ctx, (int, float)) and not isinstance(ctx, bool) and ctx > 0:
         if ctx >= 1000:
@@ -40,6 +48,7 @@ def _fmt_ctx_window(ctx: Any) -> str:
 
 
 def _start_progress_note(run_id: str, sidecar_ready: bool = False) -> str:
+    run_id = _brief(run_id)
     note = (
         f'Next: call show_codex_progress(run_ids=["{run_id}"]) once (batch run IDs if applicable), '
         f'then wait_codex_task(run_id="{run_id}", timeout=120). '
@@ -52,7 +61,7 @@ def _start_progress_note(run_id: str, sidecar_ready: bool = False) -> str:
 def _format_live_control_line(summary: dict[str, Any], *, prefix: str) -> str | None:
     if summary.get("can_steer_live") is not True:
         return None
-    turn_id = codex_catalog._clean_optional_str(summary.get("active_turn_id"))
+    turn_id = _brief(summary.get("active_turn_id"))
     if not turn_id:
         return None
     seq = summary.get("control_seq")
@@ -64,31 +73,31 @@ def _format_pending_question_lines(summary: dict[str, Any]) -> list[str]:
     pq = summary.get("pending_question")
     if not isinstance(pq, dict):
         return []
-    qid = codex_catalog._clean_optional_str(pq.get("question_id"))
+    qid = _brief(pq.get("question_id"))
     if not qid:
         return []
-    qturn = codex_catalog._clean_optional_str(pq.get("turn_id")) or codex_catalog._clean_optional_str(summary.get("active_turn_id"))
-    header = codex_catalog._clean_optional_str(pq.get("header"))
-    question = codex_catalog._clean_optional_str(pq.get("question")) or ""
+    qturn = _brief(pq.get("turn_id")) or _brief(summary.get("active_turn_id"))
+    header = _brief(pq.get("header"), 80)
+    question = _brief(pq.get("question"), 400)
     parts = [f"question_id={qid}"]
     if qturn:
         parts.append(f"turn_id={qturn}")
     if header:
-        parts.append(f"header={codex_run.truncate_text(header, 80)}")
+        parts.append(f"header={header}")
     out = [f"  pending_question: {' | '.join(parts)}"]
     if question:
-        out.append(f"    question: {codex_run.truncate_text(question, 400)}")
+        out.append(f"    question: {question}")
     options = pq.get("options") if isinstance(pq.get("options"), list) else []
     rendered_opts: list[str] = []
     for opt in options[:8]:
         if not isinstance(opt, dict):
             continue
-        label = codex_catalog._clean_optional_str(opt.get("label"))
-        desc = codex_catalog._clean_optional_str(opt.get("description"))
+        label = _brief(opt.get("label"), 60)
+        desc = _brief(opt.get("description"), 100)
         if label and desc:
-            rendered_opts.append(f"{codex_run.truncate_text(label, 60)} ({codex_run.truncate_text(desc, 100)})")
+            rendered_opts.append(f"{label} ({desc})")
         elif label:
-            rendered_opts.append(codex_run.truncate_text(label, 60))
+            rendered_opts.append(label)
     if rendered_opts or pq.get("is_other") is True:
         opt_text = "; ".join(rendered_opts) if rendered_opts else "(freeform)"
         if pq.get("is_other") is True:
@@ -115,15 +124,15 @@ def _format_control_events_lines(payload: dict[str, Any]) -> list[str]:
         for ev in events[-5:]:
             if not isinstance(ev, dict):
                 continue
-            seq = ev.get("seq")
-            actor = ev.get("actor") or "?"
-            kind = ev.get("kind") or "event"
-            disp = ev.get("disposition") or "?"
-            reason = codex_catalog._clean_optional_str(ev.get("reason_code"))
+            seq = _brief(ev.get("seq"), 40)
+            actor = _brief(ev.get("actor"), 40) or "?"
+            kind = _brief(ev.get("kind"), 40) or "event"
+            disp = _brief(ev.get("disposition"), 40) or "?"
+            reason = _brief(ev.get("reason_code"), 64)
             tag = f"#{seq} {actor}/{kind}:{disp}" + (f"({reason})" if reason else "")
             items.append(tag)
         if items:
-            out.append(f"  control_events ({rid}): {', '.join(items)}{suffix}")
+            out.append(f"  control_events ({_brief(rid)}): {', '.join(items)}{suffix}")
     return out
 
 
@@ -131,12 +140,12 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
     """Format a compact ~25-line plain-text dispatch brief for Antigravity."""
     enabled = bool(payload.get("enabled", True))
     intercept = bool(payload.get("intercept_native_subagents", True))
-    max_conc = int(payload.get("max_concurrent_runs", 5))
+    max_conc = _brief(payload.get("max_concurrent_runs", 5), 16)
     eff = payload.get("effective_defaults") or {}
     eff_model = codex_catalog._clean_optional_str(eff.get("model"))
-    eff_prov = codex_catalog._clean_optional_str(eff.get("provider")) or "auto"
-    eff_effort = codex_catalog._clean_optional_str(eff.get("effort")) or "default"
-    cfg_mode = codex_catalog._clean_optional_str(eff.get("config_mode")) or "isolated"
+    eff_prov = _brief(eff.get("provider")) or "auto"
+    eff_effort = _brief(eff.get("effort")) or "default"
+    cfg_mode = _brief(eff.get("config_mode")) or "isolated"
 
     default_blocked = bool(payload.get("default_model_blocked"))
     account_default = payload.get("all_models_count") == 0 and eff_model is None and not default_blocked
@@ -151,16 +160,16 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
         "(Codex account default)" if account_default else "(none - ask user to pick from Available Models below)"
     )
     presets = payload.get("presets") or {}
-    preset_names = [str(k) for k, v in presets.items() if isinstance(v, dict)]
+    preset_names = [_brief(k) for k, v in presets.items() if isinstance(v, dict)]
     preset_hint = "|".join(preset_names) if preset_names else "coding|explore|frontend|review|adversarial-review|debug|fast"
     lines = [
         "# Agy Codex Dispatch Brief",
         (
             f"Status: enabled={str(enabled).lower()} | intercept_native={str(intercept).lower()} "
-            f"| slots={active_runs}/{max_conc} | worker_timeout=workbench (0=unlimited) | wait_timeout<=120s"
+            f"| slots={_brief(active_runs, 16)}/{max_conc} | worker_timeout=workbench (0=unlimited) | wait_timeout<=120s"
         ),
         (
-            f"Default: {default_label} "
+            f"Default: {_brief(default_label)} "
             f"(provider={eff_prov}, effort={eff_effort}, config_mode={cfg_mode})"
         ),
         (
@@ -176,11 +185,12 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
     for pname, pobj in presets.items():
         if not isinstance(pobj, dict):
             continue
-        pmode = pobj.get("mode") or "write"
-        peff = pobj.get("effort") or "default"
-        pmodel = codex_catalog._clean_optional_str(pobj.get("model"))
-        plabel = codex_catalog._clean_optional_str(pobj.get("label")) or pname
-        pwhen = codex_catalog._clean_optional_str(pobj.get("when_to_use")) or ""
+        pname = _brief(pname)
+        pmode = _brief(pobj.get("mode")) or "write"
+        peff = _brief(pobj.get("effort")) or "default"
+        pmodel = _brief(pobj.get("model"), 128)
+        plabel = _brief(pobj.get("label"), 128) or pname
+        pwhen = _brief(pobj.get("when_to_use"), 300) or ""
         pmeta = f"{pmode}, effort={peff}" + (f", model={pmodel}" if pmodel else "")
         desc = f"{plabel} - {pwhen}" if pwhen else plabel
         lines.append(f"- {pname} [{pmeta}]: {desc}")
@@ -199,8 +209,8 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
         for m in available:
             slug = str(m.get("slug") or "")
             efforts = m.get("supported_reasoning_levels") or []
-            eff_str = ",".join(str(x) for x in efforts) if efforts else (
-                codex_catalog._clean_optional_str(m.get("default_reasoning_level")) or "default"
+            eff_str = ",".join(_brief(x, 40) for x in efforts) if efforts else (
+                _brief(m.get("default_reasoning_level"), 40) or "default"
             )
             tags = [f"efforts: {eff_str}"]
             ctx_str = _fmt_ctx_window(m.get("context_window"))
@@ -211,17 +221,17 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
             if m.get("supports_search_tool") is False:
                 tags.append("no-search")
             default_mark = " (default)" if compliant_default and slug == compliant_default else ""
-            lines.append(f"- {slug} [{', '.join(tags)}]{default_mark}")
+            lines.append(f"- {_brief(slug)} [{', '.join(tags)}]{default_mark}")
 
     if guarded:
         g_items = [
-            f"{m.get('slug')} [{'orchestrator-guarded' if m.get('orchestrator_excluded') else 'excluded'}]"
+            f"{_brief(m.get('slug'))} [{'orchestrator-guarded' if m.get('orchestrator_excluded') else 'excluded'}]"
             for m in guarded
         ]
         lines.append("")
         lines.append("Excluded / Guarded (do not select): " + ", ".join(g_items))
 
-    warnings = [str(w).strip() for w in (payload.get("warnings") or []) if str(w).strip()]
+    warnings = [_brief(w, 400) for w in (payload.get("warnings") or []) if str(w).strip()]
     if default_blocked:
         warnings.insert(0, "The default model is excluded. Choose another model or remove its exclusion.")
     if warnings:
@@ -233,15 +243,15 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
 
 def format_start_brief(summary: dict[str, Any]) -> str:
     """Format a compact launch confirmation for start_codex_task."""
-    run_id = summary.get("run_id") or ""
-    title = summary.get("title") or run_id
+    run_id = _brief(summary.get("run_id"))
+    title = _brief(summary.get("title"), 240) or run_id
     eff = summary.get("effective") or {}
-    eff_model = eff.get("model") or summary.get("model") or "auto"
-    eff_prov = eff.get("provider") or summary.get("provider") or "auto"
-    eff_effort = eff.get("effort") or summary.get("effort") or "default"
-    mode = summary.get("mode") or "write"
+    eff_model = _brief(eff.get("model") or summary.get("model")) or "auto"
+    eff_prov = _brief(eff.get("provider") or summary.get("provider")) or "auto"
+    eff_effort = _brief(eff.get("effort") or summary.get("effort")) or "default"
+    mode = _brief(summary.get("mode")) or "write"
     timeout_sec = summary.get("timeout_sec")
-    timeout_label = f"{timeout_sec}s" if timeout_sec else "unlimited"
+    timeout_label = f"{_brief(timeout_sec, 24)}s" if timeout_sec else "unlimited"
     active = summary.get("active_runs", 1)
     max_conc = summary.get("max_concurrent_runs", 5)
 
@@ -249,40 +259,44 @@ def format_start_brief(summary: dict[str, Any]) -> str:
         f"Started Codex task: {run_id} ({title})",
         (
             f"Config: model={eff_model} | provider={eff_prov} | effort={eff_effort} "
-            f"| mode={mode} | timeout={timeout_label} | slots={active}/{max_conc}"
+            f"| mode={mode} | timeout={timeout_label} | slots={_brief(active, 16)}/{_brief(max_conc, 16)}"
         ),
     ]
     if live_line := _format_live_control_line(summary, prefix="Live control: "):
         lines.append(live_line)
     wt = summary.get("worktree")
     if isinstance(wt, dict) and wt.get("branch"):
-        lines.append(f"Worktree: {wt.get('branch')} ({wt.get('path') or ''})")
-    warnings = [str(w).strip() for w in (summary.get("warnings") or []) if str(w).strip()]
+        lines.append(f"Worktree: {_brief(wt.get('branch'))} ({_brief(wt.get('path'), 400)})")
+    warnings = [_brief(w, 400) for w in (summary.get("warnings") or []) if str(w).strip()]
     if warnings:
         lines.append("Warnings: " + "; ".join(warnings))
-    if token := summary.get("reply_token"):
+    if token := _brief(summary.get("reply_token"), 512):
         lines.append(
             f"Reply token: {token} (secret: pass only as reply_token on this thread; "
             "never put in prompts, files, or user replies)"
         )
-    lines.append(summary.get("note") or _start_progress_note(run_id, bool(summary.get("sidecar_ready"))))
+    note = summary.get("note")
+    if isinstance(note, str) and note.endswith(_SIDECAR_CAPSULE_HINT):
+        lines.append(_brief(note.removesuffix(_SIDECAR_CAPSULE_HINT), 1024) + _SIDECAR_CAPSULE_HINT)
+    else:
+        lines.append(_brief(note, 1024) or _start_progress_note(run_id, bool(summary.get("sidecar_ready"))))
     return "\n".join(lines)
 
 
 def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
-    rid = r.get("run_id") or ""
-    status = r.get("status") or "unknown"
-    title = r.get("title") or rid
-    model = r.get("model") or "auto"
-    effort = r.get("effort") or "default"
+    rid = _brief(r.get("run_id"))
+    status = _brief(r.get("status"), 32) or "unknown"
+    title = _brief(r.get("title"), 240) or rid
+    model = _brief(r.get("model"), 128) or "auto"
+    effort = _brief(r.get("effort"), 40) or "default"
     elapsed = r.get("elapsed_sec")
     if elapsed is None:
         elapsed = r.get("duration_sec")
-    elapsed_str = f"{elapsed}s" if elapsed is not None else "n/a"
+    elapsed_str = f"{_brief(elapsed, 24)}s" if elapsed is not None else "n/a"
     cmds = r.get("completed_commands")
     cmd_part = f" | cmds={cmds}" if isinstance(cmds, int) else ""
     tok = r.get("tokens_used")
-    tok_str = str(tok) if tok is not None else "n/a"
+    tok_str = _brief(tok, 24) if tok is not None else "n/a"
 
     out = [f"- {rid} [{status}] {title} | model={model} ({effort}) | {elapsed_str}{cmd_part} | tokens={tok_str}"]
 
@@ -291,10 +305,10 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
             out.append(live_line)
     out.extend(_format_pending_question_lines(r))
 
-    health = r.get("health") or "healthy"
+    health = _brief(r.get("health"), 40) or "healthy"
     resumable = bool(r.get("can_resume_next_turn", r.get("resumable", False)))
     if health != "healthy":
-        reason = r.get("health_reason")
+        reason = _brief(r.get("health_reason"), 300)
         out.append(f"  health: {health}" + (f" ({reason})" if reason else ""))
     elif status == "blocked":
         out.append(
@@ -310,17 +324,17 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
         )
     if status == "running":
         for recent in (r.get("recent_errors") or [])[-2:]:
-            out.append(f"  recent_error: {recent}")
+            out.append(f"  recent_error: {_brief(recent, 300)}")
 
     res = r.get("result") or r.get("review_result")
     if isinstance(res, dict):
         if res.get("kind") == "review":
-            verdict = codex_catalog._clean_optional_str(res.get("verdict")) or "inconclusive"
+            verdict = _brief(res.get("verdict"), 80) or "inconclusive"
             changed_note = " | target_changed=true" if res.get("target_changed") is True else ""
             out.append(f"  review: verdict={verdict}{changed_note}")
-        summary_txt = codex_catalog._clean_optional_str(res.get("summary"))
+        summary_txt = _brief(res.get("summary"), 300)
         if summary_txt:
-            out.append(f"  summary: {codex_run.truncate_text(summary_txt, 300)}")
+            out.append(f"  summary: {summary_txt}")
         if res.get("kind") == "review":
             findings = [
                 f for f in (res.get("findings") if isinstance(res.get("findings"), list) else [])
@@ -329,8 +343,8 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
             if findings:
                 out.append(f"  findings ({len(findings)}):")
                 for item in findings[:10]:
-                    msg = codex_run.truncate_text(str(item.get("message") or "").strip(), 200)
-                    path = codex_catalog._clean_optional_str(item.get("path"))
+                    msg = _brief(item.get("message"), 200)
+                    path = _brief(item.get("path"), 300)
                     line = item.get("line") if type(item.get("line")) is int and item.get("line") > 0 else None
                     loc = f"{path}:{line}" if path and line else (path or "")
                     if loc and msg:
@@ -341,31 +355,29 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
                     out.append(f"    (+{len(findings) - 10} more findings)")
         changed = [str(p) for p in (res["changed_files"] if isinstance(res.get("changed_files"), list) else []) if str(p).strip()]
         if changed:
-            shown = changed[:15]
+            shown = [_brief(path, 300) for path in changed[:15]]
             suffix = f" (+{len(changed) - 15} more)" if len(changed) > 15 else ""
             out.append("  changed_files: " + ", ".join(shown) + suffix)
         verifs = [v for v in (res["verification"] if isinstance(res.get("verification"), list) else []) if isinstance(v, dict)]
         if verifs:
             passed_cnt = sum(1 for v in verifs if v.get("passed"))
             failed_cmds = [str(v.get("command") or "") for v in verifs if not v.get("passed") and v.get("command")]
-            fail_note = f" (failed: {', '.join(failed_cmds[:3])})" if failed_cmds else ""
+            fail_note = f" (failed: {', '.join(_brief(cmd, 200) for cmd in failed_cmds[:3])})" if failed_cmds else ""
             out.append(f"  verification: {passed_cnt}/{len(verifs)} passed{fail_note}")
-        risks = [
-            formatted
-            for rk in (res["risks"] if isinstance(res.get("risks"), list) else [])
-            if (formatted := codex_run.format_handoff_list_item(rk))
-        ]
-        if risks:
-            shown = risks if status in ("blocked", "partial") else risks[:10]
-            remaining = len(risks) - len(shown)
-            out.append("  risks: " + "; ".join(shown) + (f" (+{remaining} more)" if remaining else ""))
+        risks = res.get("risks")
+        if isinstance(risks, list) and risks:
+            cap = 30 if status in ("blocked", "partial") else 10
+            shown = [text for rk in risks[:cap] if (text := _brief(codex_run.format_handoff_list_item(rk), 300))]
+            remaining = len(risks) - cap
+            if shown:
+                out.append("  risks: " + "; ".join(shown) + (f" (+{remaining} more)" if remaining > 0 else ""))
     elif isinstance(res, str) and res.strip():
-        out.append(f"  output: {codex_run.truncate_text(res.strip(), 240)}")
+        out.append(f"  output: {_brief(res, 240)}")
 
-    err = codex_catalog._clean_optional_str(r.get("error"))
+    err = _brief(r.get("error"), 400)
     if err:
         out.append(f"  error: {err}")
-        log_file = codex_catalog._clean_optional_str(r.get("log_file"))
+        log_file = _brief(r.get("log_file"), 400)
         if log_file:
             out.append(f"  log_file: {log_file}")
 
@@ -374,24 +386,23 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
 
     reverse = r.get("reverse_handoff")
     if isinstance(reverse, dict):
-        source = reverse.get("source") or "unknown"
+        source = _brief(reverse.get("source")) or "unknown"
         observed = reverse.get("observed_files") if isinstance(reverse.get("observed_files"), list) else []
-        artifact = reverse.get("artifact_ref") or "none"
+        artifact = _brief(reverse.get("artifact_ref")) or "none"
         truncated = str(bool(reverse.get("truncated"))).lower()
         out.append(f"  reverse_handoff: {source} | files={len(observed)} | artifact_ref={artifact} | truncated={truncated}")
 
     if status == "running":
         latest = r.get("latest_event")
         if isinstance(latest, dict):
-            kind = latest.get("kind") or "event"
+            kind = _brief(latest.get("kind"), 40) or "event"
             detail = (
                 latest.get("display_command")
                 or latest.get("text")
                 or latest.get("message")
-                or latest.get("command")
                 or ""
             )
-            detail_str = codex_run.truncate_text(str(detail).strip(), 140) if detail else ""
+            detail_str = _brief(detail, 140)
             out.append(f"  latest_step: [{kind}] {detail_str}".rstrip())
 
     return out
@@ -415,7 +426,7 @@ def _wait_ids(payload: dict[str, Any], runs: list[Any]) -> tuple[list[str], list
         elif (run.get("status") in ("starting", "running", "interrupting")
               or run.get("pending_question") or run.get("has_pending_question")):
             running[rid] = None
-    return list(finished), [rid for rid in running if rid not in finished]
+    return [_brief(rid) for rid in finished], [_brief(rid) for rid in running if rid not in finished]
 
 
 def _question_answer_hint(run: dict[str, Any]) -> str:
@@ -425,7 +436,7 @@ def _question_answer_hint(run: dict[str, Any]) -> str:
     seq = run.get("control_seq")
 
     def field(value: Any) -> str:
-        return json.dumps(value) if isinstance(value, str) and value else "..."
+        return json.dumps(_brief(value)) if isinstance(value, str) and value else "..."
 
     return (
         f'steer_codex_task(run_id={field(run.get("run_id"))}, '
@@ -445,10 +456,10 @@ def format_wait_or_status_brief(payload: dict[str, Any], *, is_wait: bool = Fals
         runs = []
 
     wait_timed_out = bool(payload.get("wait_timed_out"))
-    wake_reason = codex_catalog._clean_optional_str(payload.get("wake_reason"))
+    wake_reason = _brief(payload.get("wake_reason"), 64)
     lines: list[str] = []
     if is_wait:
-        mode = payload.get("wait_mode") or "single"
+        mode = _brief(payload.get("wait_mode"), 32) or "single"
         wake_part = f", wake_reason={wake_reason}" if wake_reason else ""
         lines.append(f"Codex Wait Result (mode={mode}, wait_timed_out={str(wait_timed_out).lower()}{wake_part})")
         if payload.get("wait_timeout_clamped_sec"):
@@ -465,7 +476,7 @@ def format_wait_or_status_brief(payload: dict[str, Any], *, is_wait: bool = Fals
         active = payload.get("active_runs", 0)
         max_conc = payload.get("max_concurrent_runs", 5)
         wake_part = f", wake_reason={wake_reason}" if wake_reason else ""
-        lines.append(f"Codex Status (slots={active}/{max_conc}, tracked={len(runs)}{wake_part})")
+        lines.append(f"Codex Status (slots={_brief(active, 16)}/{_brief(max_conc, 16)}, tracked={len(runs)}{wake_part})")
 
     for r in runs:
         if isinstance(r, dict):
@@ -499,16 +510,16 @@ def format_wait_or_status_brief(payload: dict[str, Any], *, is_wait: bool = Fals
 def format_stop_or_close_brief(payload: dict[str, Any], *, action: str) -> str:
     """Format a concise one-line confirmation for stop_codex_task / close_codex_task."""
     if action == "stop":
-        rid = payload.get("run_id") or ""
-        status = payload.get("status") or "cancelled"
+        rid = _brief(payload.get("run_id"))
+        status = _brief(payload.get("status"), 32) or "cancelled"
         if status != "cancelled":
             return f"Task {rid} already finished (status={status}); no stop issued."
-        detail = payload.get("error")
+        detail = _brief(payload.get("error"), 400)
         if detail and detail != "Cancelled by user.":
             return f"Codex task {rid} (status={status}): {detail}"
         return f"Stopped Codex task {rid} (status={status})."
-    closed_ids = [str(x) for x in (payload.get("closed_ids") or [])]
-    skipped = [str(x) for x in (payload.get("skipped_running_ids") or [])]
+    closed_ids = [_brief(x) for x in (payload.get("closed_ids") or [])]
+    skipped = [_brief(x) for x in (payload.get("skipped_running_ids") or [])]
     closed_str = ", ".join(closed_ids) if closed_ids else "none"
     msg = f"Closed Codex task(s): {closed_str}."
     if skipped:

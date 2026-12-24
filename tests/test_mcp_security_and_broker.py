@@ -292,7 +292,10 @@ class TestMcpSecurityAndBroker(McpServerTestBase):
         self._call_tool_raw(903, "wait_codex_task", {"run_ids": [run_a["run_id"], run_b["run_id"]], "timeout": 10})
 
         with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": ""}):
-            panel = self._call_tool_raw(904, "open_codex_panel", {"tab": "subagents"})["result"]["structuredContent"]
+            limited = self._call_tool_raw(904, "open_codex_panel", {"tab": "subagents"})["result"]["structuredContent"]
+            self.assertEqual(limited["active_sessions"], [])
+            self.assertIsNone(limited["latest_session_title"])
+            panel = self.server._call_tool("open_codex_panel", {"tab": "subagents"}, trusted_ui=True)["structuredContent"]
         # Global open_codex_panel stays backward-compatible while exposing latest_session_id & active_sessions for Sidecar isolation.
         self.assertIsNone(panel["scope_session_id"])
         self.assertEqual(panel["scope_mode"], "all")
@@ -652,7 +655,8 @@ class TestMcpSecurityAndBroker(McpServerTestBase):
         path = self.data_dir / "thread-groups.json"
         groups = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(groups[root["run_id"]]["trusted_owner_session_id"], "conv-b")
-        self.assertEqual(root["parent_session_id"], "conv-a")
+        # 未经 Hook 确认的自报 ID 不得抢占宿主跟随焦点。
+        self.assertEqual(root["parent_session_id"], "conv-b")
         groups[old["run_id"]].pop("trusted_owner_session_id")
         path.write_text(json.dumps(groups), encoding="utf-8")
 
@@ -669,7 +673,7 @@ class TestMcpSecurityAndBroker(McpServerTestBase):
         with mock.patch.dict(os.environ, scope):
             reply = self._runtime_tool("start_codex_task", session_id=root["session_id"], prompt="same owner")
         self.assertTrue(reply["ok"], reply)
-        self.assertEqual(reply["parent_session_id"], "conv-a")
+        self.assertEqual(reply["parent_session_id"], "conv-b")
         self.manager.wait_runs([reply["run_id"]], timeout=10)
 
     def test_reply_token_without_host_scope_is_thread_bound_and_never_persisted(self) -> None:

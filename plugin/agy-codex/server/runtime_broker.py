@@ -34,6 +34,7 @@ import codex_broker_telemetry
 import codex_handoff
 import codex_recovery
 import codex_run
+from codex_process import child_process_env
 import codex_telemetry
 from cancel_reason import cancel_message, cancel_reason_code, normalize_cancel_actor, sanitize_cancel_reason
 from codex_app_server_client import (
@@ -461,6 +462,8 @@ class RuntimeBroker:
         run.record = next_record
         if next_record.get("status") in _TERMINAL:
             self._sync_terminal_state_file(run)
+            # 终态日志和持久化已完成，长寿命 Broker 不再需要保留明文。
+            run.env_secrets = ()
         self._notify()
 
     def _release(self, run: _Run) -> None:
@@ -529,7 +532,7 @@ class RuntimeBroker:
         if not workdir.is_dir():
             raise ValueError("invalid working directory")
         staged = _directory(Path(run_dir) if run_dir is not None else self.data_dir / "runs" / run_id)
-        launch_env = dict(env) if env is not None else dict(os.environ)
+        launch_env = child_process_env(env)
         env_secrets = _env_secret_values(launch_env)
         if pool_key is None:
             generation = hashlib.sha256(_json(launch_env).encode()).hexdigest()
@@ -974,7 +977,7 @@ class RuntimeBroker:
             if turn_err_msg:
                 diag_output = redact_diagnostic_text(turn_err_msg, run.env_secrets, limit=600)
             elif reason:
-                preview = redact_diagnostic_text(last, limit=400) if last else ""
+                preview = redact_diagnostic_text(last, run.env_secrets, limit=400) if last else ""
                 diag_output = f"{reason}: {preview}" if preview else reason
         stderr_lines = (
             run.client.stderr_tail(16)
@@ -985,7 +988,9 @@ class RuntimeBroker:
             "status": status, "reason": reason, "final": final, "diagnostic_output": diag_output,
             "stderr_lines": stderr_lines,
             "expired_questions": expired, "question_client": run.client if run.transport == "attached" else None,
-            "last_agent_message": encoded[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore"),
+            "last_agent_message": redact_diagnostic_text(
+                last, run.env_secrets, limit=_MAX_FINAL_BYTES, preserve_layout=True,
+            ).encode("utf-8")[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore"),
             "run_dir": run.run_dir, "cwd": run.cwd, "worktree": copy.deepcopy(run.worktree),
             "model_changed_files": list(final.get("changed_files", ())) if isinstance(final, dict) else [],
         }
@@ -1575,7 +1580,7 @@ class RuntimeBroker:
         verified_read = False
         try:
             if reader_client is None and cmd and thread_id and cwd is not None:
-                launch_env = dict(env) if env is not None else dict(os.environ)
+                launch_env = child_process_env(env)
                 if self._require_private_home:
                     home = _directory(Path(launch_env["CODEX_HOME"]))
                     home_id = str(pool_key[0]) if pool_key and len(pool_key) == 5 else "default"
@@ -1962,7 +1967,7 @@ def start_or_connect_broker(data_dir: Path | str, *, enable_ui: bool = False,
     isolation = (windows_no_window_popen_kwargs(new_process_group=True)
                  if os.name == "nt" else {"start_new_session": True})
     child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             close_fds=True, **isolation)
+                             env=child_process_env(), close_fds=True, **isolation)
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         client = connect()

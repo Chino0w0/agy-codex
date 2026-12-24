@@ -622,13 +622,11 @@ def _untracked_patch(name: str, lines: list[str], *, ends_with_newline: bool) ->
 
 _MANIFEST_BYTE_LIMIT = 512 * 1024
 _OBSERVED_FILES_LIMIT = 200
+# 残缺的密钥最多吞到当前文件结尾，绝不跨越下一个 diff 头寻找 END。
 _PATCH_PEM_RE = re.compile(
-    r"(?m)^([ +-]?)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?^[ +-]?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-    re.DOTALL | re.IGNORECASE,
-)
-_PATCH_PEM_TRUNC_RE = re.compile(
-    r"(?m)^([ +-]?)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*\Z",
-    re.IGNORECASE,
+    r"^([ +-]?[ \t]*[\"']?)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
+    r"(?:^[ +-]?[ \t]*[\"']?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?=^diff --git |\Z))",
+    re.MULTILINE | re.DOTALL | re.IGNORECASE,
 )
 _PATCH_CRED_URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@\"'<>:]+:[^\s/@\"'<>]+@)")
 _PATCH_BEARER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
@@ -645,9 +643,10 @@ _PATCH_SECRET_TOKEN_RE = re.compile(
 
 def _redact_patch_text(text: str) -> str:
     """Scrub high-confidence credentials from reverse diff patches without altering safe diffs."""
-    text = _PATCH_PEM_RE.sub(r"\1<redacted-private-key>", text)
-    if "PRIVATE KEY-----" in text.upper():
-        text = _PATCH_PEM_TRUNC_RE.sub(r"\1<redacted-private-key>", text)
+    def replace_key(match: re.Match[str]) -> str:
+        return match[1] + "<redacted-private-key>" + ("\n" if match[0].endswith("\n") else "")
+
+    text = _PATCH_PEM_RE.sub(replace_key, text)
     text = _PATCH_CRED_URL_RE.sub(r"\1<redacted>@", text)
     text = _PATCH_BEARER_RE.sub(r"\1 <redacted>", text)
     text = _PATCH_SECRET_TOKEN_RE.sub("<redacted>", text)
@@ -734,17 +733,16 @@ def collect_reverse_handoff(
                     if rem <= 0:
                         patch_trunc = True
                     else:
-                        part_raw, part_trunc = _git_limited(root, *diff, "--patch", base_oid, "--", *chunk, max_bytes=rem)
-                        patch_bytes.extend(part_raw)
-                        if part_trunc:
-                            patch_trunc = True
+                        # 每块始于新的文件，超读以识别跨预算边界的令牌，再按字节裁剪。
+                        part_raw, part_trunc = _git_limited(
+                            root, *diff, "--patch", base_oid, "--", *chunk, max_bytes=rem + 2048,
+                        )
+                        safe = _redact_patch_text(part_raw.decode("utf-8", errors="ignore")).encode("utf-8")
+                        patch_bytes.extend(safe[:rem])
+                        patch_trunc = part_trunc or len(safe) > rem
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return result
     overflow = patch_trunc or stat_trunc or tracked_trunc or untracked_trunc
-    tracked_patch = _redact_patch_text(patch_bytes.decode("utf-8", errors="ignore")).encode("utf-8")
-    patch_bytes = bytearray(tracked_patch[:_PATCH_LIMIT])
-    if len(tracked_patch) > _PATCH_LIMIT:
-        patch_trunc = overflow = True
     if omitted_sensitive:
         note = f"\n# Omitted {omitted_sensitive} sensitive file(s) from reverse diff patch\n".encode("utf-8")
         if len(patch_bytes) + len(note) <= _PATCH_LIMIT:

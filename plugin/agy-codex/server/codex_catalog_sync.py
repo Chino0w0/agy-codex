@@ -105,7 +105,8 @@ def _clean_positive_int(raw: Any, *, min_val: int = 1, max_val: int = MAX_CONTEX
 
 
 def _scrub_secrets(text: str, secrets: Sequence[str]) -> str:
-    cleaned = str(text or "")
+    # 先移除整个查询串，再替换已知明文；否则编码后的凭据仍可能残留。
+    cleaned = re.sub(r"(?i)(https?://[^?\s<>\"']+)\?[^\s<>\"']*", r"\1", str(text or ""))
     for secret in secrets:
         if isinstance(secret, str) and len(secret) >= 4:
             cleaned = cleaned.replace(secret, "<redacted>")
@@ -200,6 +201,23 @@ def _read_auth_json_token(codex_home: Path) -> str | None:
     return None
 
 
+def _allows_personal_credentials(provider: str, cfg: Mapping[str, Any]) -> bool:
+    # 显式指定环境变量即限定了凭据来源；私有登录只可回退至官方 HTTPS 端点。
+    requires_auth = cfg.get("requires_openai_auth")
+    if "env_key" in cfg or requires_auth is False or (provider != "openai" and requires_auth is not True):
+        return False
+    if "base_url" not in cfg:
+        return provider == "openai"
+    url = _wb._clean_optional_str(cfg.get("base_url"))
+    if not url:
+        return False
+    try:
+        parts = urlsplit(url)
+        return parts.scheme == "https" and parts.netloc.lower() in ("api.openai.com", "api.openai.com:443")
+    except ValueError:
+        return False
+
+
 def _resolve_provider_headers(
     codex_home: Path,
     provider: str,
@@ -250,7 +268,7 @@ def _resolve_provider_headers(
                 if candidate:
                     token = candidate
                     break
-        if not token and (provider_cfg.get("requires_openai_auth") is True or provider == "openai"):
+        if not token and _allows_personal_credentials(provider, provider_cfg):
             for key in ("CODEX_API_KEY", "OPENAI_API_KEY"):
                 candidate = _wb._clean_optional_str(env.get(key))
                 if candidate:
@@ -929,7 +947,9 @@ def _apply_workbench_changes(
     custom = {m["slug"]: dict(m) for m in original_custom}
     excluded = dict.fromkeys(original_excluded)
     original_custom_slugs = set(custom)
+    visible_custom = {slug for slug, row in custom.items() if row.get("visibility") != "hide"}
     hide_set = set(hide_slugs)
+    remove_set = set(remove_slugs)
     removed_custom_count = sum(slug in custom for slug in remove_slugs)
     hidden: set[str] = set()
     added_count = unhidden_count = updated_count = 0
@@ -940,15 +960,16 @@ def _apply_workbench_changes(
         if slug not in hide_set:
             excluded.pop(slug, None)
 
+    # 两种目标都可能删除覆盖项而重新暴露 config/cache，不能只检查目录中的 slug。
+    backed: dict[str, dict[str, Any]] = {}
+    if (catalog_slugs is None and (update_items or unhide_slugs)) or (hide_set - (catalog_slugs or set())):
+        models, _ = codex_catalog._collect_all_models(chome, base_cfg, worker_cfg, {
+            **wb_cfg, "custom_models": [],
+            "mapping": {**(wb_cfg.get("mapping") or {}), "include_models_cache": True},
+        })
+        backed = {m["slug"]: m for m in models}
+
     if catalog_slugs is None:
-        backed: dict[str, dict[str, Any]] = {}
-        if update_items or unhide_slugs or (hide_set & original_custom_slugs):
-            # Check non-custom sources independently, including cache entries hidden by cache policy.
-            models, _ = codex_catalog._collect_all_models(chome, base_cfg, worker_cfg, {
-                **wb_cfg, "custom_models": [],
-                "mapping": {**(wb_cfg.get("mapping") or {}), "include_models_cache": True},
-            })
-            backed = {m["slug"]: m for m in models}
         for item in add_items:
             slug = item["slug"]
             added_count += slug not in custom
@@ -964,22 +985,6 @@ def _apply_workbench_changes(
             elif backed.get(slug, {}).get("visibility") == "hide" and slug not in custom:
                 custom[slug] = {**_workbench_entry(backed[slug], provider=provider), "visibility": "list"}
                 unhidden_count += 1
-        for slug in hide_slugs:
-            # Preserve custom-only overlays as reversible hidden entries.
-            if (slug in original_custom_slugs and slug not in remove_slugs
-                    and slug not in backed and slug in custom):
-                if custom[slug].get("visibility") != "hide":
-                    custom[slug]["visibility"] = "hide"
-                    hidden.add(slug)
-                excluded.pop(slug, None)
-                continue
-            custom.pop(slug, None)
-            if slug in original_custom_slugs or slug not in excluded:
-                hidden.add(slug)
-            if slug in original_custom_slugs and slug not in backed:
-                excluded.pop(slug, None)
-            else:
-                excluded[slug] = None
         for item in update_items:
             slug = item["slug"]
             if slug not in custom:
@@ -994,24 +999,34 @@ def _apply_workbench_changes(
             excluded.pop(slug, None)
             if slug in catalog_slugs:
                 custom.pop(slug, None)
-        for slug in hide_slugs:
-            custom.pop(slug, None)
-            if slug in original_custom_slugs:
-                hidden.add(slug)
-            if slug in catalog_slugs or slug in original_custom_slugs:
-                excluded.pop(slug, None)
-            elif slug not in excluded:
-                excluded[slug] = None
-                hidden.add(slug)
         for item in update_items:
             slug = item["slug"]
             if slug not in catalog_slugs and slug in custom:
                 updated_count += _patch_model_parameters(custom[slug], item, catalog=False)
 
+    for slug in hide_slugs:
+        was_custom = slug in original_custom_slugs
+        in_catalog = catalog_slugs is not None and slug in catalog_slugs
+        if catalog_slugs is None and slug in custom and slug not in backed:
+            # 仅工作台模式下没有后备来源的覆盖项可以原地隐藏，保留可逆性。
+            custom[slug]["visibility"] = "hide"
+            excluded.pop(slug, None)
+        else:
+            custom.pop(slug, None)
+            if in_catalog or (was_custom and slug not in backed):
+                excluded.pop(slug, None)
+            else:
+                if (not was_custom and slug not in excluded and slug in backed
+                        and backed[slug].get("visibility") != "hide"):
+                    hidden.add(slug)
+                excluded[slug] = None
+        if slug in visible_custom and (slug not in remove_set or in_catalog or slug in backed):
+            hidden.add(slug)
+
     next_custom = list(custom.values())
     next_excluded = list(excluded)
     if next_custom != original_custom or next_excluded != original_excluded:
-        codex_catalog.save_workbench_config(
+        _wb._save_workbench_config(
             {"custom_models": next_custom, "excluded_models": next_excluded}, ddir,
         )
     return added_count, unhidden_count, hidden, updated_count, removed_custom_count
@@ -1053,9 +1068,32 @@ def apply_catalog_sync(
 
     chome = _storage.get_codex_home(codex_home)
     ddir = _storage.get_plugin_data_dir(data_dir)
-    base_cfg, _ = _wb.load_toml_file(chome / "config.toml")
-    worker_cfg, _ = _wb.load_toml_file(chome / "worker.config.toml")
-    wb_cfg = codex_catalog.load_workbench_config(ddir)
+    base_cfg, base_err = _wb.load_toml_file(chome / "config.toml")
+    worker_cfg, worker_err = _wb.load_toml_file(chome / "worker.config.toml")
+    if base_err or worker_err:
+        raise RuntimeError(base_err or worker_err)
+    if codex_catalog.load_workbench_config(ddir).get("_config_error"):
+        raise ValueError("Workbench config is damaged or unreadable; repair it before syncing.")
+
+    # 先认领再加锁；固定顺序为工作台锁 -> 目录锁，锁内禁止调用公开保存接口重入。
+    _storage.ensure_data_receipt(ddir)
+    with _storage._workbench_config_lock(ddir):
+        wb_cfg = codex_catalog.load_workbench_config(ddir)
+        if wb_cfg.get("_config_error"):
+            raise ValueError("Workbench config is damaged or unreadable; repair it before syncing.")
+        return _apply_catalog_sync_locked(
+            chome, ddir, base_cfg, worker_cfg, wb_cfg, target=target, provider=provider,
+            add_items=add_items, unhide_slugs=unhide_slugs, hide_slugs=hide_slugs,
+            update_items=update_items, remove_slugs=remove_slugs,
+        )
+
+
+def _apply_catalog_sync_locked(
+    chome: Path, ddir: Path, base_cfg: dict[str, Any], worker_cfg: dict[str, Any], wb_cfg: dict[str, Any],
+    *, target: str, provider: str | None, add_items: list[dict[str, Any]], unhide_slugs: list[str],
+    hide_slugs: list[str], update_items: list[dict[str, Any]], remove_slugs: list[str],
+) -> dict[str, Any]:
+    import codex_catalog
 
     resolved_provider = _wb._clean_optional_str(provider) or codex_catalog.resolve_effective_provider(
         workbench_default_provider=(wb_cfg.get("defaults") or {}).get("provider"),
@@ -1068,10 +1106,10 @@ def apply_catalog_sync(
     backup_path: str | None = None
     applied_catalog_path: str | None = None
 
-    def apply_workbench(catalog_slugs: set[str] | None, config: dict[str, Any]) -> int:
+    def apply_workbench(catalog_slugs: set[str] | None) -> int:
         nonlocal added_count, unhidden_count, updated_count
         added, unhidden, wb_hidden, updated, removed = _apply_workbench_changes(
-            chome, ddir, base_cfg, worker_cfg, config, catalog_slugs=catalog_slugs, provider=resolved_provider,
+            chome, ddir, base_cfg, worker_cfg, wb_cfg, catalog_slugs=catalog_slugs, provider=resolved_provider,
             add_items=add_items, unhide_slugs=unhide_slugs, hide_slugs=hide_slugs,
             update_items=update_items, remove_slugs=remove_slugs,
         )
@@ -1083,7 +1121,7 @@ def apply_catalog_sync(
 
     remove_only = bool(remove_slugs) and not (add_items or unhide_slugs or hide_slugs or update_items)
     if target == "workbench_only" or remove_only:
-        removed_custom_count = apply_workbench(None if target == "workbench_only" else set(), wb_cfg)
+        removed_custom_count = apply_workbench(None if target == "workbench_only" else set())
     else:
         unres_catalog, resolved_catalog, writable, reason = inspect_catalog_writability(
             chome, base_cfg, worker_cfg, wb_cfg,
@@ -1092,7 +1130,7 @@ def apply_catalog_sync(
             raise ValueError(reason or "无法写入目标 model_catalog_json，请改用「仅同步到插件工作台」。")
         applied_catalog_path = str(unres_catalog)
 
-        lock_key = hashlib.sha256(str(unres_catalog).encode("utf-8")).hexdigest()[:12]
+        lock_key = hashlib.sha256(os.path.normcase(str(resolved_catalog)).encode("utf-8")).hexdigest()[:12]
         lock_path = ddir / f".catalog-sync-{lock_key}.lock"
         with _storage.file_lock(lock_path):
             # Re-verify symlink / regular-file safety inside the lock.
@@ -1142,14 +1180,13 @@ def apply_catalog_sync(
 
             if update_items:
                 missing_update_slugs = [item["slug"] for item in update_items if item["slug"] not in existing_by_slug]
-                wb_snapshot = codex_catalog.load_workbench_config(ddir)
-                wb_custom_slugs = {m["slug"] for m in (wb_snapshot.get("custom_models") or []) if isinstance(m, Mapping) and m.get("slug")}
+                wb_custom_slugs = {m["slug"] for m in (wb_cfg.get("custom_models") or []) if isinstance(m, Mapping) and m.get("slug")}
                 promote_candidates = [slug for slug in missing_update_slugs if slug not in wb_custom_slugs]
                 backed_for_promote: dict[str, dict[str, Any]] = {}
                 if promote_candidates:
                     models_all, _ = codex_catalog._collect_all_models(chome, base_cfg, worker_cfg, {
-                        **wb_snapshot, "custom_models": [],
-                        "mapping": {**(wb_snapshot.get("mapping") or {}), "include_models_cache": True},
+                        **wb_cfg, "custom_models": [],
+                        "mapping": {**(wb_cfg.get("mapping") or {}), "include_models_cache": True},
                     })
                     backed_for_promote = {m["slug"]: m for m in models_all}
                     base_instructions, truncation_policy, next_priority = _extract_catalog_template_defaults(models_list)
@@ -1182,7 +1219,7 @@ def apply_catalog_sync(
                 serialized = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
                 _storage.atomic_write_text(unres_catalog, serialized)
 
-            removed_custom_count = apply_workbench(set(existing_by_slug), codex_catalog.load_workbench_config(ddir))
+            removed_custom_count = apply_workbench(set(existing_by_slug))
 
     refreshed = codex_catalog.discover_models_and_config(
         chome, ddir, include_hidden=False, include_excluded=True,

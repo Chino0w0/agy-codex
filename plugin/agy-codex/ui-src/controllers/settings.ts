@@ -509,7 +509,7 @@ export function createSettingsController(ctx: SettingsContext) {
       const payload = res?.structuredContent as (PrivateOAuthState & { ok?: boolean; private_oauth?: PrivateOAuthState }) | undefined;
       const state = payload?.private_oauth ?? payload;
       if (!ctx.resourcesActive || !ctx.workbenchData) return;
-      if (state?.state && ["idle", "running", "ready", "error", "cancelled"].includes(state.state)) {
+      if (state?.state && ["idle", "running", "ready", "error", "cancelled", "verification_required"].includes(state.state)) {
         ctx.privateOAuthRevision++;
         ctx.workbenchData = { ...ctx.workbenchData, private_oauth: state };
       } else {

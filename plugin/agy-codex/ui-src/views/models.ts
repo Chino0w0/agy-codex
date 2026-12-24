@@ -224,7 +224,9 @@ function renderPrivateOAuthCard(data: WorkbenchPayload, busy: boolean): string {
   const eligible = data.private_eligible ?? data.private_persist_eligible;
   const reason = data.private_persist_reason;
   const personalOnly = eligible === false && (reason ? /oauth|auth\.json/i.test(reason) : data.private_eligible === false);
-  if (!personalOnly && state !== "running" && state !== "ready" && state !== "error" && state !== "verification_required") return "";
+  const canReset = (oauth && "auth_exists" in oauth && oauth.auth_exists === true) ||
+    state === "error" || state === "cancelled" || state === "verification_required";
+  if (!personalOnly && state !== "running" && state !== "ready" && !canReset) return "";
   const disabled = busy ? " disabled" : "";
   const action = (tool: string, label: string, primary = false) =>
     `<button type="button" class="btn btn-sm${primary ? " btn-primary" : ""}" data-private-oauth-action="${tool}"${disabled}>${label}</button>`;
@@ -241,10 +243,10 @@ function renderPrivateOAuthCard(data: WorkbenchPayload, busy: boolean): string {
       : "私有独立登录（解锁实时插话与断线重连）";
   const actionsHtml = state === "ready"
     ? action("logout_private_oauth", "退出私有登录")
-    : state === "verification_required"
-      ? `${action("start_private_oauth_login", "重新验证/登录", true)}${action("logout_private_oauth", "退出私有登录")}`
-      : state === "running"
-        ? `${link ? `<a class="btn btn-sm" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">打开登录链接</a>` : ""}${action("get_private_oauth_status", "刷新状态")}${action("cancel_private_oauth_login", "取消登录")}`
+    : state === "running"
+      ? `${link ? `<a class="btn btn-sm" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">打开登录链接</a>` : ""}${action("get_private_oauth_status", "刷新状态")}${action("cancel_private_oauth_login", "取消登录")}`
+      : canReset
+        ? `${action("start_private_oauth_login", "重新验证/登录", true)}${action("logout_private_oauth", "退出私有登录")}`
         : action("start_private_oauth_login", "为插件独立登录", true);
   return `<section class="section-card s-card private-oauth-card" aria-label="私有独立登录" aria-busy="${busy}">
     <div class="section-title section-card-head"><span>${title}</span>

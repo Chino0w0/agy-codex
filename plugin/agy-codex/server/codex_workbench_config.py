@@ -437,6 +437,26 @@ def _clean_optional_str(val: Any) -> str | None:
         return s if s else None
     return None
 
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_STATIC_CREDENTIAL_FIELDS = ("api_key", "experimental_bearer_token", "token", "access_token")
+
+
+def _provider_credential(
+    environment: Mapping[str, str], *sources: Mapping[str, Any],
+) -> tuple[str | None, str | None]:
+    """exec 和 Broker 共享凭据优先级；实时环境变量只返回名称，不复制其值。"""
+    name = next((source.get("env_key") for source in sources if source.get("env_key")), None)
+    if not isinstance(name, str) or not _ENV_NAME.fullmatch(name):
+        name = None
+    if name and _clean_optional_str(environment.get(name)):
+        return name, None
+    for source in sources:
+        for field in _STATIC_CREDENTIAL_FIELDS:
+            if value := _clean_optional_str(source.get(field)):
+                return name, value
+    return name, None
+
+
 def _normalize_efforts_list(raw: Any) -> list[str]:
     if not isinstance(raw, list):
         return []

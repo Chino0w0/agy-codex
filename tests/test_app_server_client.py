@@ -43,6 +43,8 @@ for line in sys.stdin:
         sys.stdout.flush()
     if method == "initialize":
         send({"jsonrpc":"2.0", "id":rid, "result":{"server":"fake", "ok":True}})
+    elif method == "fixture/env":
+        send({"jsonrpc":"2.0", "id":rid, "result":{key:os.environ.get(key) for key in params["keys"]}})
     elif method == "thread/start":
         send({"jsonrpc":"2.0", "id":rid, "result":{"thread":{"id":"thread-1"}}})
     elif method == "thread/resume":
@@ -367,6 +369,59 @@ class AppServerClientTests(unittest.TestCase):
         self.assertEqual(path.read_text(encoding="utf-8"), toml)
         self.assertNotIn(secret, path.read_text(encoding="utf-8"))
         self.assertNotIn(secret, " ".join(self.cmd))
+
+    def test_app_server_process_filters_host_credentials(self):
+        blocked = ["ANTIGRAVITY_SIDECAR_UI_TOKEN", "ANTIGRAVITY_SIDECAR_OTHER",
+                   "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_LS_ADDRESS"]
+        self.env.update(dict.fromkeys(blocked, "synthetic-host-value"))
+        client = self.client()
+        try:
+            actual = client.request("fixture/env", {"keys": [*blocked, "FAKE_MARKER"]}, timeout=5)
+        finally:
+            client.close()
+        self.assertEqual(actual, {**dict.fromkeys(blocked), "FAKE_MARKER": "safe"})
+        self.assertEqual(self.env[blocked[0]], "synthetic-host-value")
+
+    def test_private_config_rejects_linked_ancestor_and_catalog_parent(self):
+        import codex_app_server_client as app
+
+        real = self.root / "real"
+        real.mkdir()
+        link = self.root / "linked"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(real), str(link))
+        else:
+            link.symlink_to(real, target_is_directory=True)
+        self.assertTrue(app._is_reparse_or_link(link))
+        with self.assertRaises(ValueError):
+            write_private_app_server_config(link / "nested", 'model = "fixture"')
+        self.assertFalse((real / "nested").exists())
+        (real / "models.json").write_text("{}", encoding="utf-8")
+        text, _, _ = build_secret_free_app_server_config(
+            {"catalog_path": str(link / "models.json")}, sandbox_mode="read-only",
+        )
+        self.assertNotIn("model_catalog_json", text)
+
+    def test_private_config_retries_transient_windows_replace_failures(self):
+        from unittest import mock
+
+        replace = os.replace
+        attempts = []
+
+        def transient(source, target):
+            attempts.append(target)
+            if len(attempts) <= 3:
+                error = PermissionError("transient fixture")
+                error.winerror = (5, 32, 33)[len(attempts) - 1]
+                raise error
+            replace(source, target)
+
+        with mock.patch.object(os, "replace", transient):
+            path = write_private_app_server_config(self.root / "private", 'model = "fixture"\n')
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(path.read_bytes(), b'model = "fixture"\n')
+        self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_build_user_inputs(self):
         items = AppServerClient.build_user_inputs("prompt", staged_images=[{"path":"/tmp/a.png"}], excerpts=[{"path":"x.py", "text":"print(1)"}])

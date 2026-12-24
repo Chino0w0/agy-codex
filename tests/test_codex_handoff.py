@@ -600,6 +600,32 @@ class TestReverseHandoff(HandoffFilesystemCase):
         )
         self.assertEqual(partial_review["verdict"], "inconclusive")
 
+    def test_truncated_quoted_private_key_stops_at_next_file(self):
+        patch = ('diff --git a/one b/one\n+  "-----BEGIN PGP PRIVATE KEY BLOCK-----\n'
+                 '+synthetic-body\ndiff --git a/two b/two\n+keep-this\n'
+                 "-  '-----BEGIN RSA PRIVATE KEY-----\n-other-body\n-  '-----END RSA PRIVATE KEY-----\n"
+                 '+safe-after-end\n')
+        safe = handoff._redact_patch_text(patch)
+        self.assertEqual(safe.count("<redacted-private-key>"), 2)
+        self.assertNotIn("synthetic-body", safe)
+        self.assertNotIn("other-body", safe)
+        self.assertIn("\ndiff --git a/two b/two\n+keep-this\n", safe)
+        self.assertIn("+safe-after-end", safe)
+
+    def test_tracked_token_crossing_patch_limit_redacted_before_slice(self):
+        token = "sk-proj-SYNTHETIC1234567890ABCDEF"
+        (self.work / "tracked.txt").write_bytes(("safe prefix " + token + "\n").encode("utf-8"))
+        full = handoff._git_limited(self.work, "diff", "--no-color", "--patch", self.base, "--", "tracked.txt",
+                                    max_bytes=8192)[0]
+        cap = full.index(token.encode("ascii")) + 6
+        with mock.patch.object(handoff, "_PATCH_LIMIT", cap):
+            result = self.collect(self.work, {"path": str(self.work)})
+        patch = (self.run / result["artifact_ref"]).read_bytes()
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(patch), cap)
+        self.assertTrue(patch.endswith(b"safe prefix <redac"))
+        self.assertNotIn(b"sk-pro", patch)
+
     def test_reverse_handoff_redacts_in_file_credentials_in_diff_patch(self):
         secret_content = "\n".join([
             'API_KEY = "sk-proj-SYNTHETIC1234567890ABCDEF"',

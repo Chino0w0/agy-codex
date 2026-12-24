@@ -294,7 +294,9 @@ def prune_expired_private_homes(
         sid = _session_uuid(group.get("session_id"))
         if sid is None or mode in ("temporary", "shared"):
             continue
-        home_id = group.get("home_id", "default")
+        home_id = group.get("home_id")
+        if home_id is None:
+            home_id = "default"
         try:
             home = codex_catalog.get_private_codex_home_by_id(root, home_id)
         except ValueError as exc:

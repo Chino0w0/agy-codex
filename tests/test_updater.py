@@ -30,6 +30,7 @@ import codex_updater as updater  # noqa: E402
 class TestUpdater(unittest.TestCase):
     repo = "ExampleOrg/example-plugin"
     latest_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    web_latest_url = f"https://github.com/{repo}/releases/latest"
     commit_url = f"https://api.github.com/repos/{repo}/commits/main"
     commit = "b" * 40
     manifest_url = f"https://raw.githubusercontent.com/{repo}/{commit}/plugin/agy-codex/plugin.json"
@@ -58,8 +59,8 @@ class TestUpdater(unittest.TestCase):
     @staticmethod
     def fetcher(responses: dict) -> mock.Mock:
         def fetch(url: str) -> tuple[int, bytes, dict[str, str]]:
-            status, body = responses[url]
-            return status, body if isinstance(body, bytes) else json.dumps(body).encode(), {}
+            status, body, *headers = responses[url]
+            return status, body if isinstance(body, bytes) else json.dumps(body).encode(), headers[0] if headers else {}
         return mock.Mock(side_effect=fetch)
 
     def test_semver_and_repository(self) -> None:
@@ -132,8 +133,8 @@ class TestUpdater(unittest.TestCase):
         self.assertEqual(fetch.call_args_list, [mock.call(url) for url in (self.commit_url, self.manifest_url)])
 
     def test_check_handles_network_and_rate_limit(self) -> None:
-        for fetch in (mock.Mock(side_effect=TimeoutError("timed out")), self.fetcher({self.latest_url: (403, {})}),
-                      self.fetcher({self.latest_url: (429, {})})):
+        for fetch in (mock.Mock(side_effect=TimeoutError("timed out")), self.fetcher({self.latest_url: (403, {}), self.web_latest_url: (503, {})}),
+                      self.fetcher({self.latest_url: (429, {}), self.web_latest_url: (429, {})})):
             result = updater.check_for_updates(self.plugin, self.data, force=True, fetcher=fetch)
             self.assertFalse(result["ok"])
             self.assertFalse(result["update_available"])
@@ -189,7 +190,34 @@ class TestUpdater(unittest.TestCase):
         self.assertTrue(updater.check_for_updates(self.plugin, self.data, force=True, respect_auto_check=True, fetcher=fetch)["ok"])
         self.assertEqual(fetch.call_count, 2)
 
-    def test_api_rate_limit_falls_back_to_main_atom_feed(self) -> None:
+    def test_rate_limit_uses_release_tag_and_never_main_without_confirmed_404(self) -> None:
+        tag_url = f"https://github.com/{self.repo}/releases/tag/v1.6.0"
+        for channel in ("auto", "release"):
+            for status in (403, 429):
+                with self.subTest(channel=channel, status=status):
+                    fetch = self.fetcher({self.latest_url: (status, {}),
+                                          self.web_latest_url: (302, b"", {"Location": tag_url})})
+                    remote, archive, _ = updater._remote_update(self.repo, channel, fetch)
+                    self.assertEqual((remote["channel"], remote["remote_version"]), ("release", "1.6.0"))
+                    self.assertEqual(archive, f"https://codeload.github.com/{self.repo}/zip/refs/tags/v1.6.0")
+                    self.assertEqual(fetch.call_args_list, [mock.call(self.latest_url), mock.call(self.web_latest_url)])
+            for response in ((302, b"", {"location": tag_url.replace(self.repo, "other/other")}),
+                             (302, b"", {"Location": tag_url.replace("v1.6.0", "main")}), (200, b""), (503, b"")):
+                with self.subTest(channel=channel, response=response):
+                    fetch = self.fetcher({self.latest_url: (429, {}), self.web_latest_url: response})
+                    result = updater.check_for_updates(self.plugin, self.data, channel=channel, force=True, fetcher=fetch)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(fetch.call_args_list, [mock.call(self.latest_url), mock.call(self.web_latest_url)])
+
+    def test_auto_update_rejects_release_to_main_change_even_at_same_version(self) -> None:
+        fetch = self.fetcher({self.latest_url: (404, {}), self.commit_url: (200, {"sha": self.commit}),
+                              self.manifest_url: (200, {"version": "1.6.0"})})
+        result = updater.start_plugin_update(self.plugin, self.data, expected_version="1.6.0", fetcher=fetch, sync=True)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("通道", result["error"])
+        self.assertEqual(fetch.call_count, 3)
+
+    def test_rate_limit_falls_back_to_main_atom_only_after_no_release_or_explicit_main(self) -> None:
         atom_url = f"https://github.com/{self.repo}/commits/main.atom"
         atom_xml = (
             b'<?xml version="1.0" encoding="UTF-8"?><feed><entry>'
@@ -200,6 +228,7 @@ class TestUpdater(unittest.TestCase):
         )
         fetch = self.fetcher({
             self.latest_url: (403, {}),
+            self.web_latest_url: (404, {}),
             self.commit_url: (429, {}),
             atom_url: (200, atom_xml),
             self.manifest_url: (200, {"version": "1.6.0"}),
@@ -216,6 +245,32 @@ class TestUpdater(unittest.TestCase):
         self.assertTrue(res_main["ok"])
         self.assertEqual(res_main["channel"], "main")
         self.assertEqual(res_main["remote_commit"], self.commit)
+
+    def test_fetch_drops_api_auth_on_redirect_and_intercepts_latest_tag(self) -> None:
+        seen = []
+        cdn = f"https://codeload.github.com/{self.repo}/zip/v1.6.0"
+        tag = f"https://github.com/{self.repo}/releases/tag/v1.6.0"
+        redirects = {self.latest_url: cdn, self.web_latest_url: tag}
+
+        class OfflineHTTPS(urllib.request.HTTPSHandler):
+            def https_open(self, request):
+                seen.append((request.full_url, request.get_header("Authorization")))
+                headers = Message()
+                status = 200
+                if request.full_url in redirects:
+                    headers["Location"] = redirects[request.full_url]
+                    status = 302
+                response = urllib.response.addinfourl(io.BytesIO(), headers, request.full_url, status)
+                response.msg = "Found" if status == 302 else "OK"
+                return response
+
+        opener = urllib.request.build_opener(updater._GitHubRedirectHandler(), OfflineHTTPS())
+        with (mock.patch.object(updater.urllib.request, "build_opener", return_value=opener),
+              mock.patch.dict(os.environ, {"GITHUB_TOKEN": "test-only"})):
+            self.assertEqual(updater._fetch(self.latest_url)[0], 200)
+            status, _, headers = updater._fetch(self.web_latest_url)
+            self.assertEqual((status, headers["Location"]), (302, tag))
+        self.assertEqual(seen, [(self.latest_url, "Bearer test-only"), (cdn, None), (self.web_latest_url, None)])
 
     def test_download_blocks_non_https_and_off_domain_redirects(self) -> None:
         url = "https://github.com/example/source"
@@ -437,6 +492,16 @@ class TestUpdater(unittest.TestCase):
         self.assertTrue((codex_home / "worker.config.toml").is_file())
         self.assertFalse((self.data / "update.lock").exists())
         self.assertEqual(list((self.data / "update-jobs").iterdir()), [])
+
+    def test_installer_child_has_no_host_or_api_credentials(self) -> None:
+        source = self.root / "installer"
+        source.mkdir()
+        keys = ("ANTIGRAVITY_SIDECAR_UI_TOKEN", "ANTIGRAVITY_SIDECAR_EXTRA", "ANTIGRAVITY_CSRF_TOKEN",
+                "ANTIGRAVITY_LS_ADDRESS", "GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY")
+        (source / "install.py").write_text(
+            f"import os; assert not set({keys!r}).intersection(os.environ)", encoding="utf-8")
+        with mock.patch.dict(os.environ, dict.fromkeys(keys, "test-only")):
+            updater._plugin_install(source, self.plugin.parent, self.root / "codex", self.data, None)
 
     def test_plugin_install_preserves_target_layout(self) -> None:
         source = self.root / "source"

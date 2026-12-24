@@ -20,6 +20,21 @@ from typing import Any, Mapping
 
 import codex_storage
 
+_HOST_KEYS = ("ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_LS_ADDRESS")
+_HOST_ENV: dict[str, str] = {}
+
+
+def capture_host_environment() -> None:
+    """服务入口在启动任何子进程前取走只供宿主回环请求使用的字段。"""
+    for key in _HOST_KEYS:
+        if value := os.environ.pop(key, None):
+            _HOST_ENV[key] = value
+
+
+def host_environment() -> dict[str, str]:
+    return {key: os.environ.get(key, _HOST_ENV.get(key, "")) for key in _HOST_KEYS}
+
+
 ACTIVE_SCOPE_FILENAME = "active-scope.json"
 TITLE_CACHE_FILENAME = "scope-title-cache.json"
 SCOPE_LOCK_FILENAME = ".scope.lock"
@@ -47,7 +62,11 @@ def _is_link(path: Path) -> bool:
 def _safe_root(data_dir: Path) -> bool:
     try:
         root = Path(data_dir).expanduser()
-        return not _is_link(root) and root.exists() and root.is_dir()
+        canonical = Path(os.path.abspath(root))
+        if ".." in root.parts and root.resolve(strict=True) != canonical:
+            return False
+        codex_storage._check_private_directory_chain(canonical)
+        return not _is_link(root) and root.is_dir()
     except (OSError, ValueError):
         return False
 
@@ -109,6 +128,8 @@ def _root_lock(data_dir: Path) -> threading.RLock:
 def _scope_lock(data_dir: Path) -> Iterator[None]:
     """同根目录的写入和嵌套读取共享可重入锁，不阻塞其他工作区。"""
     root = Path(data_dir).expanduser()
+    if not _safe_root(root) or not codex_storage.is_valid_data_receipt(root):
+        raise ValueError("Scope writes require an owned data directory.")
     with _root_lock(root), codex_storage.file_lock(root / SCOPE_LOCK_FILENAME):
         yield
 
@@ -291,7 +312,7 @@ def sync_conversation_titles(data_dir: Path, conversation_ids: Iterable[str] = (
     """Refresh the shared title cache from the Sidecar's host connection when available."""
     if not _safe_root(data_dir):
         return {}
-    environment = os.environ if env is None else env
+    environment = host_environment() if env is None else env
     token = str(environment.get("ANTIGRAVITY_CSRF_TOKEN", ""))
     if not token or not (address := _loopback_address(str(environment.get("ANTIGRAVITY_LS_ADDRESS", "")))):
         return read_cached_titles(data_dir)
@@ -366,7 +387,7 @@ def lookup_conversation_title(data_dir: Path, conversation_id: str, *, env: Mapp
     entry = _read_title_cache(data_dir).get(conversation_id)
     if now - _cache_timestamp(entry) <= cache_ttl_sec and (title := _cached_title(conversation_id, entry)):
         return title
-    environment = os.environ if env is None else env
+    environment = host_environment() if env is None else env
     address = _loopback_address(str(environment.get("ANTIGRAVITY_LS_ADDRESS", "")))
     token = str(environment.get("ANTIGRAVITY_CSRF_TOKEN", ""))
     if not address or not token:
@@ -386,15 +407,27 @@ def lookup_conversation_title(data_dir: Path, conversation_id: str, *, env: Mapp
     return title
 
 
-def record_active_scope(data_dir: Path, conversation_id: str | None, conversation_title: str | None = None, *, resolve_remote_title: bool = False, env: Mapping[str, str] | None = None, fallback_workspace: str | None = None) -> dict[str, Any] | None:
+def root_scope_for_owner(data_dir: Path, owner: str | None) -> str | None:
+    """Hook 记录只决定展示归组；控制权限始终来自独立的宿主会话身份。"""
+    owner = _valid_conversation_id(owner)
+    if not owner:
+        return None
+    meta = read_active_scope_meta(data_dir)
+    return meta["conversation_id"] if meta.get("thread_session_id") == owner else owner
+
+
+def record_active_scope(
+    data_dir: Path, conversation_id: str | None, conversation_title: str | None = None, *,
+    resolve_remote_title: bool = False, env: Mapping[str, str] | None = None,
+    fallback_workspace: str | None = None, thread_session_id: str | None = None,
+) -> dict[str, Any] | None:
     """Atomically record the active conversation and a trustworthy display title."""
     try:
-        if not _safe_root(data_dir):
-            return None
-        cid = str(conversation_id or "").strip()
-        if not cid or cid.lower() == "default":
+        cid = _valid_conversation_id(conversation_id)
+        if not cid or not _safe_root(data_dir) or not codex_storage.is_valid_data_receipt(data_dir):
             return None
         path = Path(data_dir) / ACTIVE_SCOPE_FILENAME
+        before = read_active_scope_meta(data_dir) if resolve_remote_title else None
         title = clean_scope_title(conversation_title)
         workspace = clean_scope_title(fallback_workspace)
         remote_title = lookup_conversation_title(Path(data_dir), cid, env=env) if resolve_remote_title else None
@@ -407,6 +440,9 @@ def record_active_scope(data_dir: Path, conversation_id: str | None, conversatio
                         old = loaded
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 old = {}
+            if (before is not None and old.get("conversation_id") != cid and
+                    (old.get("conversation_id"), old.get("seq")) != (before["conversation_id"], before["seq"])):
+                return None  # 远端查标题期间用户已切换，旧请求不能抢回跟随焦点。
             old_title = clean_scope_title(old.get("conversation_title")) if old.get("conversation_id") == cid else None
             old_workspace = clean_scope_title(old.get("workspace")) if old.get("conversation_id") == cid else None
             resolved_workspace = workspace or old_workspace
@@ -420,7 +456,13 @@ def record_active_scope(data_dir: Path, conversation_id: str | None, conversatio
                 "updated_at": time.time(),
                 "seq": next_seq,
             }
+            thread = _valid_conversation_id(thread_session_id)
+            if not thread and old.get("conversation_id") == cid:
+                thread = _valid_conversation_id(old.get("thread_session_id"))
+            if thread and thread != cid:
+                result["thread_session_id"] = thread
             _atomic_json(path, result)
+            result["authoritative_title"] = remote_title or read_cached_titles(data_dir).get(cid)
             return result
     except Exception:
         return None
@@ -443,8 +485,8 @@ def read_active_scope_meta(data_dir: Path) -> dict[str, Any]:
             value = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(value, dict):
             return empty
-        cid = str(value.get("conversation_id") or "").strip()
-        if not cid or cid.lower() == "default":
+        cid = _valid_conversation_id(value.get("conversation_id"))
+        if not cid:
             return empty
         raw_seq = value.get("seq")
         seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else None
@@ -453,6 +495,7 @@ def read_active_scope_meta(data_dir: Path) -> dict[str, Any]:
             "conversation_title": clean_scope_title(value.get("conversation_title")),
             "workspace": clean_scope_title(value.get("workspace")),
             "seq": seq,
+            **({"thread_session_id": thread} if (thread := _valid_conversation_id(value.get("thread_session_id"))) else {}),
         }
     except Exception:
         return empty

@@ -97,21 +97,9 @@ _CONTROL_REASONS = {"delivery_unknown", "question_expired", "question_disconnect
                     "rpc_error", "app_server_error", "turn_already_completed",
                     "user_cancelled", "agent_stopped", "remote_interrupted", "broker_offline"}
 
-_SECRET_HINT = re.compile(
-    r"(?is)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-    r"|\b(?:sk|ghp|github_pat|xox[baprs]|AIza|AKIA)[-_]?[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_.-]{12,}"
-    r"|\bbearer\s+\S+|\bbasic\s+\S+"
-    r"|\breply[_-]?token\b(?:\s*[:=]|\s+)[^\s,;]+"
-    r"|\b(?:[A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key)[A-Za-z0-9_]*|authorization)\s*[:=]\s*[^\s,;]+"
-    r"|https?://[^\s<>]+)")
-
-_CREDENTIAL_REDACT_RE = re.compile(
-    r"(?is)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-    r"|\b(?:sk|ghp|github_pat|xox[baprs]|AIza|AKIA)[-_]?[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_.-]{12,}"
-    r"|\bbearer\s+\S+|\bbasic\s+\S+"
-    r"|\breply[_-]?token\b(?:\s*[:=]|\s+)[^\s,;]+"
-    r"|\b(?:[A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key)[A-Za-z0-9_]*|authorization)\s*[:=]\s*[^\s,;]+"
-    r"|https?://[^/\s<>]+:[^@\s<>]+@[^\s<>]+)")
+_SECRET_HINT = _codex_run._SECRET_HINT
+_CREDENTIAL_REDACT_RE = _codex_run._CREDENTIAL_REDACT_RE
+_redact_credentials_text = _codex_run.redact_credentials_text
 
 _ARTIFACT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*\Z")
 
@@ -147,19 +135,12 @@ def _collect_runtime_secret_values(codex_home: Path | None = None) -> tuple[str,
                 values.add(val)
     return tuple(sorted(values, key=len, reverse=True))
 
-def _redact_credentials_text(value: Any, *, extra_secrets: Sequence[str] = ()) -> str:
+def _control_text(value: Any, limit: int | None = 512) -> str:
     if not isinstance(value, str):
         return ""
-    scrubbed = _CREDENTIAL_REDACT_RE.sub("[redacted]", value)
-    for secret in extra_secrets:
-        if secret and len(secret) >= 8 and secret in scrubbed:
-            scrubbed = scrubbed.replace(secret, "[redacted]")
-    return scrubbed
-
-def _control_text(value: Any, limit: int = 512) -> str:
-    if not isinstance(value, str):
-        return ""
-    return _SECRET_HINT.sub("[redacted]", "".join(c for c in value if c.isprintable() or c == "\n"))[:limit]
+    # 移除控制符时保留空白分隔，避免 Bearer 和令牌粘连后绕过脱敏。
+    clean = "".join(c if c.isprintable() or c == "\n" else " " if c.isspace() else "" for c in value)
+    return _SECRET_HINT.sub("[redacted]", clean)[:limit]
 
 def _control_event(value: Any) -> dict[str, Any] | None:
     if (not isinstance(value, dict) or type(value.get("seq")) is not int or value["seq"] < 0
@@ -191,7 +172,8 @@ def _pending_question(value: Any) -> dict[str, Any] | None:
     deadline = value.get("deadline_at")
     if type(deadline) not in (int, float) or not 0 < deadline < math.inf:
         deadline = None
-    return {"deadline_at": deadline, "question_id": value["question_id"][:128], "turn_id": _control_text(value.get("turn_id"), 128),
+    question_id = " ".join(_control_text(value["question_id"], 128).split())
+    return {"deadline_at": deadline, "question_id": question_id, "turn_id": _control_text(value.get("turn_id"), 128),
             "header": _control_text(value.get("header"), 128), "question": _control_text(value.get("question"), 1024),
             "options": [{key: _control_text(item.get(key), 256) for key in ("label", "description")}
                         for item in (options[:8] if isinstance(options, list) else []) if isinstance(item, dict)],
@@ -243,10 +225,7 @@ def _split_task_prompt(raw_prompt: str | None) -> str:
 def _safe_task_prompt(raw_prompt: Any) -> str:
     if not isinstance(raw_prompt, str):
         return ""
-    cleaned = _SECRET_HINT.sub(
-        "[redacted]", "".join(char for char in raw_prompt if char.isprintable() or char == "\n")
-    )
-    return _split_task_prompt(cleaned)
+    return _split_task_prompt(_control_text(raw_prompt, None))
 
 def _normalize_context_file_labels(raw_items: Any) -> list[str]:
     if not isinstance(raw_items, (list, tuple)):
@@ -583,7 +562,7 @@ class RunState:
         return True
 
     def record_error(self, message: str) -> None:
-        compact = codex_run.truncate_text(_clean_error_text(message), 300)
+        compact = codex_run.truncate_text(_redact_credentials_text(_clean_error_text(message)), 300)
         if compact:
             if compact in self.recent_errors:
                 self.recent_errors.remove(compact)
@@ -666,7 +645,7 @@ class RunState:
             if (self.status == "running" and self.timeout_sec > 0)
             else None
         )
-        preview = _redact_credentials_text(self.prompt_preview or self.prompt[:180])
+        preview = _redact_credentials_text(self.prompt_preview) or _redact_credentials_text(self.prompt)[:180]
         digest_src = ""
         if isinstance(self.result, dict):
             digest_src = str(self.result.get("summary") or "")

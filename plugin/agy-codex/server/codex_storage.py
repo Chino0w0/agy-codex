@@ -14,8 +14,9 @@ import math
 import os
 import re
 import stat
+import tempfile
+import threading
 import time
-import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -57,6 +58,7 @@ _HOST_MCP_READINESS = {
 _WORKBENCH_CONFIG_FILENAME = "workbench-config.json"
 
 _WORKBENCH_LOCK_FILENAME = ".workbench-config.lock"
+_RECEIPT_GUARD = threading.Lock()
 
 _LEGACY_DATA_ENTRIES = frozenset({
     _WORKBENCH_CONFIG_FILENAME, _WORKBENCH_LOCK_FILENAME, "stats-ledger.jsonl", "telemetry-cache.json",
@@ -80,6 +82,20 @@ def get_plugin_data_dir(explicit: Path | str | None = None) -> Path:
         return Path(env_dir).expanduser()
     return Path.home() / ".gemini" / "antigravity" / "plugin_data" / "agy-codex"
 
+def bound_data_dir(explicit=None, *, receipt=None) -> Path:
+    """宿主入口共用：命令行、安装绑定、进程环境、个人默认路径。"""
+    if explicit is not None and str(explicit).strip():
+        return get_plugin_data_dir(explicit)
+    installed = (read_install_receipt() if receipt is None else receipt).get("dataDir")
+    if isinstance(installed, str) and installed.strip() and Path(installed).is_absolute():
+        return Path(installed)
+    for name in ("PLUGIN_DATA", "AGY_CODEX_DATA_DIR", "CODEX_WORKER_DATA_DIR"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return get_plugin_data_dir(value)
+    return get_plugin_data_dir()
+
+
 def get_private_codex_home(data_dir: Path | str | None = None) -> Path:
     """Return the worker-only CODEX_HOME path without creating it or populating credentials."""
     return get_plugin_data_dir(data_dir) / PRIVATE_CODEX_HOME_DIRNAME
@@ -100,9 +116,12 @@ def data_dir_fingerprint(data_dir: Path) -> str:
 def atomic_write_bytes(path: Path, payload: bytes) -> None:
     """Atomically write raw bytes with Windows transient-lock retries."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    # 私有配置也走这里，原子替换前先独占创建仅当前用户可读写的临时文件。
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(tmp_name)
     try:
-        tmp.write_bytes(payload)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
         last_exc: OSError | None = None
         for attempt in range(5):
             try:
@@ -547,7 +566,12 @@ def _assert_claimable_data_dir(
         return
     if not data_dir.is_dir():
         raise ValueError(f"Data path is not a directory: {data_dir}")
-    entries = {item.name for item in data_dir.iterdir()} - set(ignore_entries)
+    def lock_only(entry: Path) -> bool:
+        return (entry.name == _WORKBENCH_LOCK_FILENAME or bool(re.fullmatch(r"\.catalog-sync-[A-Za-z0-9_-]+\.lock", entry.name))) and (
+            not _is_link_or_reparse_point(entry) and entry.is_file()
+        )
+
+    entries = {item.name for item in data_dir.iterdir() if not lock_only(item)} - set(ignore_entries)
     private = data_dir / PRIVATE_CODEX_HOME_DIRNAME
     if (private.name in entries and not _is_link_or_reparse_point(private) and private.is_dir()
             and (not any(private.iterdir()) or is_managed_private_codex_home(private))):
@@ -562,32 +586,31 @@ def _assert_claimable_data_dir(
         return
     if _is_legacy_minimal_data_receipt(data_dir) and all_legacy:
         return
-    raise ValueError(f"Refusing to claim non-empty directory without valid Agy Codex data receipt: {data_dir}")
+    if not is_valid_data_receipt(data_dir):
+        raise ValueError(f"Refusing to claim non-empty directory without valid Agy Codex data receipt: {data_dir}")
 
 def ensure_data_receipt(data_dir: Path) -> Path:
     """Atomically mark an empty directory or migrate a known installation."""
     path = data_dir / DATA_RECEIPT_FILENAME
     if _is_link_or_reparse_point(data_dir) or _is_link_or_reparse_point(path):
         raise ValueError("Data directory and receipt must not be a symbolic link or reparse point.")
+    _check_private_directory_chain(data_dir.absolute())
     if is_valid_data_receipt(data_dir):
         return path
-
-    # 加锁前先做归属检查，避免向未认领的非空目录写入锁文件。
-    _assert_claimable_data_dir(data_dir)
-    existed_lock = (data_dir / _WORKBENCH_LOCK_FILENAME).exists()
-    with _workbench_config_lock(data_dir):
-        if _is_link_or_reparse_point(path):
-            raise ValueError("Data receipt must not be a symbolic link or reparse point.")
-        if not is_valid_data_receipt(data_dir):
-            # 锁内二次复核目录条目，消除检查与加锁之间的 TOCTOU 窗口。
-            ignore = frozenset() if existed_lock else frozenset({_WORKBENCH_LOCK_FILENAME})
-            _assert_claimable_data_dir(data_dir, ignore_entries=ignore)
-            receipt = {
-                "product": "agy-codex",
-                "schema_version": 1,
-                "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            }
-            atomic_write_text(path, json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+    with _RECEIPT_GUARD:
+        _assert_claimable_data_dir(data_dir)
+        with _workbench_config_lock(data_dir):
+            if _is_link_or_reparse_point(path):
+                raise ValueError("Data receipt must not be a symbolic link or reparse point.")
+            if not is_valid_data_receipt(data_dir):
+                # 锁内二次复核目录条目，消除检查与加锁之间的 TOCTOU 窗口。
+                _assert_claimable_data_dir(data_dir)
+                receipt = {
+                    "product": "agy-codex",
+                    "schema_version": 1,
+                    "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                }
+                atomic_write_text(path, json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
     return path
 
 def read_install_receipt(plugin_root: Path | None = None) -> dict[str, Any]:

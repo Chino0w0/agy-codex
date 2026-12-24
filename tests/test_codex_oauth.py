@@ -17,6 +17,24 @@ FAKE = r'''
 import os, pathlib, sys, time
 home = pathlib.Path(os.environ['CODEX_HOME'])
 assert 'OPENAI_API_KEY' not in os.environ
+assert not any(k.startswith('ANTIGRAVITY_') for k in os.environ)
+assert os.environ['NO_COLOR'] == '1'
+if 'app-server' in sys.argv:
+    import json
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if 'id' not in msg:
+            continue
+        if msg['method'] == 'initialize':
+            result = {}
+        else:
+            assert msg['method'] == 'account/read' and msg['params']['refreshToken'] is True
+            valid = (home/'auth.json').read_bytes() != b'expired'
+            result = {'account': {'type': 'chatgpt'} if valid else None}
+        print(json.dumps({'id': msg['id'], 'result': result}), flush=True)
+    sys.exit(0)
+assert not (home/'auth.json').exists()
+if sys.argv[1] == 'device': assert '--device-auth' in sys.argv
 assert 'login' in sys.argv
 print('access_token=NEVER_SHOW_THIS', flush=True)
 print('https://example.org/?secret=NEVER_SHOW_THIS', flush=True)
@@ -37,7 +55,7 @@ class PrivateOAuthTests(unittest.TestCase):
         self.personal = self.source / 'auth.json'
         self.personal.write_bytes(b'PERSONAL MUST NOT MOVE')
         self.home = codex_catalog.get_private_codex_home_by_id(self.data, oauth.OAUTH_PRIVATE_HOME_ID)
-        verify = patch.object(oauth, '_verify', return_value=True)
+        verify = patch.object(oauth, '_verify', wraps=oauth._verify)
         self.verify = verify.start()
         self.addCleanup(verify.stop)
 
@@ -52,20 +70,22 @@ class PrivateOAuthTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail('OAuth state did not settle')
 
-    def start(self, mode):
+    def start(self, mode, *, device_auth=True):
         def cleanup():
             oauth.cancel_private_oauth_login(self.data)
             self.until(lambda: self.home not in oauth._jobs)
         self.addCleanup(cleanup)
         with patch.object(oauth.codex_run, '_codex_launcher', return_value=[sys.executable, '-u', '-c', FAKE, mode]), \
-                patch.dict(os.environ, {'OPENAI_API_KEY': 'NEVER_INHERIT'}):
-            return oauth.start_private_oauth_login(self.data, self.source, codex_bin=sys.executable, device_auth=True)
+                patch.dict(os.environ, {'OPENAI_API_KEY': 'NEVER_INHERIT', 'ANTIGRAVITY_CSRF_TOKEN': 'test-only',
+                                        'ANTIGRAVITY_SIDECAR_UI_TOKEN': 'test-only', 'ANTIGRAVITY_LS_ADDRESS': 'local'}):
+            return oauth.start_private_oauth_login(self.data, self.source, codex_bin=sys.executable, device_auth=device_auth)
 
     def test_success_verifies_private_account_then_logout_leaves_personal_auth_untouched(self):
         self.assertEqual(self.status()['status'], 'not_logged_in')
         self.assertEqual(self.start('ok')['status'], 'login_pending')
         ready = self.until(lambda: info if (info := self.status())['ready'] else None)
         self.assertTrue(ready['handshake_verified'])
+        self.assertTrue(ready['private_oauth']['auth_exists'])
         self.verify.assert_called_once()
         self.assertEqual(self.verify.call_args.args[0].home, self.home)
         self.assertTrue((self.home / 'auth.json').is_file())
@@ -120,3 +140,41 @@ class PrivateOAuthTests(unittest.TestCase):
         self.assertEqual(expired['state'], 'verification_required')
         self.assertEqual(expired['private_oauth']['state'], 'verification_required')
         self.assertFalse(expired['private_oauth']['ready'])
+        self.assertTrue(expired['private_oauth']['auth_exists'])
+
+    def test_existing_auth_failed_refresh_then_interactive_login(self):
+        self.start('ok')
+        self.until(lambda: self.status()['ready'])
+        (self.home / oauth._HANDSHAKE).unlink()
+        (self.home / 'auth.json').write_bytes(b'expired')
+        self.assertTrue(self.start('ok', device_auth=False)['private_oauth']['auth_exists'])
+        self.until(lambda: self.status()['status'] == 'login_failed')
+        self.assertTrue(self.status()['private_oauth']['auth_exists'])
+        self.assertIsNone(self.verify.call_args.args[0].proc)
+        self.start('ok', device_auth=False)
+        self.until(lambda: self.status()['ready'])
+        self.assertIsNotNone(self.verify.call_args.args[0].proc)
+        self.assertEqual(self.personal.read_bytes(), b'PERSONAL MUST NOT MOVE')
+
+    def test_device_auth_forces_login_with_stale_credentials(self):
+        self.start('ok')
+        self.until(lambda: self.status()['ready'])
+        (self.home / oauth._HANDSHAKE).unlink()
+        self.start('device')
+        self.until(lambda: self.status()['ready'])
+        self.assertIsNotNone(self.verify.call_args.args[0].proc)
+        self.assertEqual(self.verify.call_count, 2)
+        self.assertEqual(self.personal.read_bytes(), b'PERSONAL MUST NOT MOVE')
+
+    def test_capture_strips_ansi_and_keeps_first_valid_url_and_device_code(self):
+        job = oauth._Job(self.home, self.source, -1, True)
+        oauth._capture(job, 'CODEX-HOME 12345678-ABCD-4567-EFFF-1234567890AB')
+        self.assertIsNone(job.device_code)
+        oauth._capture(job, 'https://auth.openai.com/device?secret=NO')
+        self.assertIsNone(job.login_url)
+        esc = chr(27)
+        oauth._capture(job, f'{esc}[32mhttps://auth.openai.com/codex/device.:,;){esc}[0m')
+        oauth._capture(job, f'{esc}[1mABCD-{esc}[32mEFGH{esc}[0m')
+        oauth._capture(job, 'https://auth.openai.com/activate SECOND: AAAA-BBBB')
+        self.assertEqual(job.login_url, 'https://auth.openai.com/codex/device')
+        self.assertEqual(job.device_code, 'ABCD-EFGH')

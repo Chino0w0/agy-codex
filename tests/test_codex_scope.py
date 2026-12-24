@@ -26,6 +26,7 @@ class TestCodexScope(unittest.TestCase):
     def test_atomic_scope_raw_titles_and_corrupt_recovery(self) -> None:
         with TemporaryDirectory(dir=Path.cwd()) as root:
             data = Path(root)
+            codex_storage.ensure_data_receipt(data)
             (data / codex_scope.ACTIVE_SCOPE_FILENAME).write_text("{corrupt", encoding="utf-8")
             result = codex_scope.record_active_scope(data, "cid", fallback_workspace="workspace")
             self.assertIsNotNone(result)
@@ -37,6 +38,7 @@ class TestCodexScope(unittest.TestCase):
     def test_loopback_query_bypass_proxy_and_cache(self) -> None:
         with TemporaryDirectory(dir=Path.cwd()) as root:
             data = Path(root)
+            codex_storage.ensure_data_receipt(data)
             response = mock.Mock()
             response.__enter__ = lambda self: self
             response.__exit__ = lambda *args: None
@@ -60,6 +62,7 @@ class TestCodexScope(unittest.TestCase):
     def test_title_cache_refreshes_after_sixty_seconds(self) -> None:
         with TemporaryDirectory(dir=Path.cwd()) as root:
             data = Path(root)
+            codex_storage.ensure_data_receipt(data)
             response = mock.MagicMock()
             response.__enter__.return_value = response
             response.read.side_effect = [
@@ -108,6 +111,7 @@ class TestCodexScope(unittest.TestCase):
     def test_record_scope_uses_remote_cache_argument_then_workspace(self) -> None:
         with TemporaryDirectory(dir=Path.cwd()) as root:
             data = Path(root)
+            codex_storage.ensure_data_receipt(data)
             (data / codex_scope.TITLE_CACHE_FILENAME).write_text(
                 json.dumps({"cid": {"title": "Cached title", "updated_at": 0}}), encoding="utf-8",
             )
@@ -133,6 +137,7 @@ class TestCodexScope(unittest.TestCase):
     def test_record_scope_preserves_title_only_for_same_conversation(self) -> None:
         with TemporaryDirectory(dir=Path.cwd()) as root:
             data = Path(root)
+            codex_storage.ensure_data_receipt(data)
             codex_scope.record_active_scope(data, "cid", "Previous title")
             result = codex_scope.record_active_scope(data, "cid")
             self.assertEqual(result["conversation_title"], "Previous title")
@@ -198,6 +203,7 @@ class TestCodexScope(unittest.TestCase):
               mock.patch.object(codex_scope.time, "time") as clock,
               mock.patch.dict(codex_scope._LIST_SYNC_TIMES, clear=True)):
             data = Path(root)
+            codex_storage.ensure_data_receipt(data)
             child = data / "child"
             child.mkdir()
             (data / codex_scope.TITLE_CACHE_FILENAME).write_text(json.dumps({
@@ -309,6 +315,7 @@ class TestCodexScope(unittest.TestCase):
             data = Path(root) / "data"
             codex_home = Path(root) / "codex"
             data.mkdir()
+            codex_storage.ensure_data_receipt(data)
             codex_home.mkdir()
             res = routing_hook.handle_pre_invocation(
                 {"conversationId": "conv-abc", "workspacePaths": [str(Path(root) / "my-proj")]},
@@ -334,6 +341,7 @@ class TestCodexScope(unittest.TestCase):
     def test_localhost_poisoning_rejected_and_verified_loopback_canonicalized(self) -> None:
         with TemporaryDirectory(dir=Path.cwd()) as root:
             data = Path(root)
+            codex_storage.ensure_data_receipt(data)
             # 1. Poisoned localhost resolving to non-loopback IP must be rejected fail-closed.
             with mock.patch(
                 "codex_scope.socket.getaddrinfo",
@@ -380,8 +388,10 @@ class TestCodexScope(unittest.TestCase):
 
         entered, release = threading.Event(), threading.Event()
         with TemporaryDirectory() as td, ThreadPoolExecutor(max_workers=2) as pool:
+            codex_storage.ensure_data_receipt(Path(td))
             other = Path(td) / "other"
             other.mkdir()
+            codex_storage.ensure_data_receipt(other)
             codex_scope.record_active_scope(other, "reader", "Some title")
             original_lock = codex_storage.file_lock
 
@@ -451,6 +461,7 @@ class TestCodexScope(unittest.TestCase):
 
         with TemporaryDirectory(dir=Path.cwd()) as root:
             data = Path(root)
+            codex_storage.ensure_data_receipt(data)
 
             def fake_open(req, timeout=None):
                 payload = json.loads(req.data.decode("utf-8"))
@@ -505,6 +516,7 @@ class TestCodexScope(unittest.TestCase):
     def test_title_sync_needed_respects_ttl_and_missing_candidates(self) -> None:
         with TemporaryDirectory(dir=Path.cwd()) as td:
             data = Path(td)
+            codex_storage.ensure_data_receipt(data)
             self.assertTrue(codex_scope.title_sync_needed(data, ("conv-1",)))
             response = mock.MagicMock()
             response.__enter__.return_value = response

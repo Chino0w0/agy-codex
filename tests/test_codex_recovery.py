@@ -193,6 +193,17 @@ class TestPersistenceAndPrune(unittest.TestCase):
         self.assertEqual(self.prune(groups)["pruned_sessions"][0]["home_id"], "relay")
         self.assertFalse(same_id_named.exists())
 
+    def test_null_home_id_protects_default_session_without_merging_named_homes(self):
+        path = self.rollout()
+        named = self.rollout("relay")
+        groups = {"expired": self.group(), "pin": self.group(None, pinned=True), "relay": self.group("relay")}
+        result = self.prune(groups)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["skipped_active"], [{"home_id": "default", "session_id": SID,
+                                                     "group_id": "pin", "reason": "pinned"}])
+        self.assertTrue(path.exists())
+        self.assertFalse(named.exists())
+
     def test_prune_keeps_active_pinned_newer_and_unverified_references(self):
         path = self.rollout()
         groups = {"expired": self.group(), "protect": self.group()}

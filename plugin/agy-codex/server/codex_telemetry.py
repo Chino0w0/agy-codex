@@ -63,18 +63,37 @@ from codex_retention import (  # noqa: E402,F401
     prune_expired_runs, compute_archive_metrics, _SESSION_UUID_RE,
 )
 
+_BRIDGE_LOCK = threading.RLock()
+_BRIDGE_ACTIVE: dict[tuple[Any, str], tuple[Any, int]] = {}
+
+
 @contextmanager
 def _facade_bindings(module: Any, names: tuple[str, ...]) -> Iterator[None]:
-    """Temporarily route moved-module lookups through this compatibility facade."""
-    originals = {name: getattr(module, name) for name in names if hasattr(module, name)}
+    """生产路径不改模块；仅将调用者替换的门面函数临时传给旧实现。"""
+    active = []
     try:
-        for name in names:
-            if name in globals() and hasattr(module, name):
-                setattr(module, name, globals()[name])
+        with _BRIDGE_LOCK:
+            for name in names:
+                value = globals()[name]
+                if value is _FACADE_ORIGINALS[name] or not hasattr(module, name):
+                    continue
+                key = (module, name)
+                original, count = _BRIDGE_ACTIVE.get(key, (getattr(module, name), 0))
+                if not count:
+                    setattr(module, name, value)
+                _BRIDGE_ACTIVE[key] = (original, count + 1)
+                active.append(key)
         yield
     finally:
-        for name, value in originals.items():
-            setattr(module, name, value)
+        if active:
+            with _BRIDGE_LOCK:
+                for key in active:
+                    original, count = _BRIDGE_ACTIVE[key]
+                    if count == 1:
+                        setattr(module, key[1], original)
+                        del _BRIDGE_ACTIVE[key]
+                    else:
+                        _BRIDGE_ACTIVE[key] = (original, count - 1)
 
 
 _LOCAL_BRIDGED = (
@@ -795,3 +814,7 @@ def compute_stats(
         "recent_blocked": [r for r in recent_errors if r["status"] in ("blocked", "partial")][:20],
         "warnings": warnings,
     }
+
+
+# 包装器本身也是公开门面，要在全部定义完成后记录身份。
+_FACADE_ORIGINALS = {name: globals()[name] for name in (*_LOCAL_BRIDGED, *_RETENTION_BRIDGED)}

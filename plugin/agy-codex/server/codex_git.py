@@ -25,6 +25,7 @@ from typing import Any
 import codex_catalog
 from codex_process import (
     _SubprocessProxy,
+    child_process_env,
     _cli_install_dirs,
     _facade,
     _facade_compatible,
@@ -138,7 +139,7 @@ def build_exec_env(
     extra_safe_dirs: Sequence[Path | str] | None = None,
 ) -> dict[str, str]:
     """Prepare the worker environment; only trust the exact validated workspace/worktree directories."""
-    env = os.environ.copy()
+    env = child_process_env()
     path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
     for directory in reversed(_cli_install_dirs(env)):
         prefix = str(directory)
@@ -367,20 +368,16 @@ def create_isolated_worktree(
             f"Invalid worktree name {slug!r}. Use only letters, digits, '.', '_', or '-'."
         )
 
-    wt_root = get_plugin_data_dir(data_dir) / "worktrees"
+    wt_root = get_plugin_data_dir(data_dir).absolute() / "worktrees"
     wt_candidate = wt_root / slug
-    for path in (wt_root, wt_candidate):
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError(f"Worktree path must not be a symbolic link or junction: {path}")
+    # resolve 会抹掉 Junction 边界，必须先检查原始路径的整个祖先链。
+    codex_catalog._check_private_directory_chain(wt_candidate)
     wt_root = wt_root.resolve()
     wt_path = wt_candidate.resolve()
     if wt_path == wt_root or not wt_path.is_relative_to(wt_root):
         raise ValueError(f"Worktree path must be inside the worktree root: {wt_path}")
     wt_root.mkdir(parents=True, exist_ok=True)
+    codex_catalog._check_private_directory_chain(wt_candidate)
     branch = f"codex/{slug}"
 
     if wt_path.exists():

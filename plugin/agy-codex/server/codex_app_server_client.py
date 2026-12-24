@@ -10,11 +10,11 @@ import json
 import os
 import queue
 import re
+import stat
 import subprocess
-import tempfile
 import threading
 import time
-from collections import deque
+from collections import ChainMap, deque
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +22,8 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import codex_process
+import codex_storage as _storage
+from codex_workbench_config import _provider_credential
 
 _SECRET_WORDS = re.compile(r"(?:api[-_]?key|bearer|secret|password|authorization|cookie|credential|access[-_]?token|refresh[-_]?token|id[-_]?token|private[-_]?key|jwt)", re.I)
 _SECRET_VALUE_WORDS = re.compile(r"(?:^|[-_])(?:token|key|secret|password|credential|authorization|cookie)$", re.I)
@@ -129,16 +131,14 @@ def _validate_secret_free_url(url: str, *, label: str = "base_url") -> str:
 
 def _is_reparse_or_link(path: Path) -> bool:
     try:
-        if path.is_symlink():
-            return True
-        if os.name == "nt":
-            import stat
-            return bool(getattr(path.stat(), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+        info = path.lstat()
     except FileNotFoundError:
         return False
     except OSError:
         return True
-    return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
 
 
 _TOML_ESCAPES = {'\\': '\\\\', '"': '\\"', '\x08': '\\b', '\t': '\\t', '\n': '\\n', '\x0c': '\\f', '\r': '\\r'}
@@ -314,7 +314,6 @@ def build_secret_free_app_server_config(
             if isinstance(q_val, (str, bool, int, float)):
                 safe_query_params[q_key] = q_val
     wire_api = _clean_text(provider_cfg.get("wire_api") or resolved_config.get("wire_api"))
-    env_key = _clean_text(provider_cfg.get("env_key") or resolved_config.get("env_key"))
 
     def inject(name: str, value: Any) -> str:
         safe = re.sub(r"[^A-Za-z0-9_]", "_", name).upper().strip("_") or "VALUE"
@@ -326,20 +325,12 @@ def build_secret_free_app_server_config(
         child_env[env_name] = str(value)
         return env_name
 
-    static_secret = None
-    for key in ("api_key", "experimental_bearer_token", "token", "access_token"):
-        if provider_cfg.get(key) not in (None, ""):
-            static_secret = provider_cfg[key]
-            break
-    if static_secret is None:
-        for key in ("api_key", "experimental_bearer_token", "token", "access_token"):
-            if resolved_config.get(key) not in (None, ""):
-                static_secret = resolved_config[key]
-                break
-    if static_secret is not None:
-        env_key = env_key or inject("API_KEY", static_secret)
-        if env_key not in child_env:
-            child_env[env_key] = env_sources.get(env_key, str(static_secret))
+    env_key, static_secret = _provider_credential(ChainMap(env_sources, os.environ), provider_cfg, resolved_config)
+    if static_secret:
+        if env_key:
+            child_env[env_key] = static_secret
+        else:
+            env_key = inject("API_KEY", static_secret)
     elif env_key and env_key in env_sources:
         child_env[env_key] = env_sources[env_key]
 
@@ -348,15 +339,18 @@ def build_secret_free_app_server_config(
     )
     model_context_window, auto_compact_limit = _extract_context_window_config(resolved_config, model)
     catalog_path = None
-    catalog_candidates = [resolved_config.get("catalog_path")]
-    for source in (worker_cfg, base_cfg):
-        if isinstance(source, Mapping):
-            catalog_candidates.append(source.get("model_catalog_json"))
+    # 已解析的 None 明确表示禁用或未找到目录，不能从原始配置重新启用。
+    catalog_candidates = ([resolved_config["catalog_path"]] if "catalog_path" in resolved_config else
+                          [worker_cfg.get("model_catalog_json"), base_cfg.get("model_catalog_json")])
     for raw_path in catalog_candidates:
         if not isinstance(raw_path, (str, Path)) or not str(raw_path).strip():
             continue
-        candidate = Path(raw_path).expanduser()
-        if candidate.suffix.lower() != ".json" or not candidate.is_file() or _is_reparse_or_link(candidate):
+        candidate = Path(raw_path).expanduser().absolute()
+        if candidate.suffix.lower() != ".json":
+            continue
+        try:
+            _storage.verify_non_link_regular_file(candidate)
+        except (OSError, ValueError):
             continue
         catalog_path = candidate
         break
@@ -482,27 +476,14 @@ def build_secret_free_app_server_config(
 
 def write_private_app_server_config(private_home: Path, toml_text: str) -> Path:
     """Atomically write config.toml below a verified private home."""
-    private_home = Path(private_home)
-    if _is_reparse_or_link(private_home):
-        raise ValueError("private home must not be a symlink or reparse point")
+    private_home = Path(private_home).absolute()
+    _storage._check_private_directory_chain(private_home)
     private_home.mkdir(parents=True, exist_ok=True)
-    if _is_reparse_or_link(private_home) or not private_home.is_dir():
-        raise ValueError("private home is not a safe directory")
+    _storage._check_private_directory_chain(private_home)
     target = private_home / "config.toml"
     if _is_reparse_or_link(target):
         raise ValueError("config.toml must not be a symlink or reparse point")
-    fd, temp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(private_home))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(toml_text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_name, target)
-    finally:
-        try:
-            os.unlink(temp_name)
-        except FileNotFoundError:
-            pass
+    _storage.atomic_write_text(target, toml_text)
     return target
 
 
@@ -541,7 +522,7 @@ class AppServerClient:
                  on_question_pending: Callable[[Any, dict[str, Any]], None] | None = None) -> None:
         self.cmd = tuple(str(x) for x in cmd)
         self.cwd = Path(cwd)
-        self.env = dict(env)
+        self.env = codex_process.child_process_env(env)
         self.on_notification = on_notification
         self.on_question_request = on_question_request
         self.on_question_pending = on_question_pending

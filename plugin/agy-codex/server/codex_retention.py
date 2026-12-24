@@ -13,7 +13,6 @@ import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import stat
 import sys
@@ -275,7 +274,8 @@ def delete_private_codex_sessions(
     if not ids:
         return 0
     names = re.compile(r"(?<![0-9a-f])(?:" + "|".join(sorted(ids)) + r")(?![0-9a-f])", re.IGNORECASE)
-    home = codex_catalog.get_private_codex_home_by_id(data_dir, home_id).absolute()
+    root = codex_catalog.get_plugin_data_dir(data_dir).absolute()
+    home = codex_catalog.get_private_codex_home_by_id(root, home_id)
     sessions = home / "sessions"
     try:
         directories = {}
@@ -292,7 +292,7 @@ def delete_private_codex_sessions(
             codex_catalog.get_codex_home(codex_catalog.read_install_receipt().get("codexHome")),
         )):
             return 0
-        if codex_catalog._private_home_is_protected(data_dir, home_id):
+        if codex_catalog._private_home_is_protected(root, home_id):
             return 0
     except (OSError, RuntimeError, ValueError):
         return 0
@@ -311,33 +311,65 @@ def verified_run_directory(runs_dir: Path, run_id: str) -> Path | None:
         return None
     child = runs_dir / run_id
     try:
-        if (all(_regular_path(path, stat.S_ISDIR) for path in (runs_dir.parent, runs_dir, child))
-                and child.resolve(strict=True) == runs_dir.resolve(strict=True) / run_id):
+        codex_catalog._check_private_directory_chain(child.absolute())
+        if child.resolve(strict=True) == runs_dir.resolve(strict=True) / run_id:
             return child
     except (OSError, RuntimeError, ValueError):
         pass
     return None
 
 def _safe_rmtree(root: Path) -> None:
-    """删除已核实的运行目录；Windows 快照只读位不能传播到用户源文件。"""
-    if not _regular_path(root, stat.S_ISDIR) or root.resolve(strict=True) != root.parent.resolve(strict=True) / root.name:
+    """先验证完整树，再按反序逐项核验并删除；不让旧版 rmtree 进入 Junction。"""
+    root = root.absolute()
+    codex_catalog._check_private_directory_chain(root)
+    if not _regular_path(root, stat.S_ISDIR):
         raise ValueError("Refusing to delete linked run directory.")
 
-    def retry(func, filename, error):
-        exc = error[1] if isinstance(error, tuple) else error
-        path = Path(filename)
-        if (not isinstance(exc, PermissionError) or func not in (os.unlink, os.remove, os.rmdir)
-                or not path.is_relative_to(root) or path.resolve(strict=True) != root.resolve(strict=True) / path.relative_to(root)):
-            raise exc
+    def checked(path: Path, expected: os.stat_result | None = None) -> os.stat_result:
         info = path.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise exc
-        if info.st_mode & stat.S_IWRITE or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
-            raise exc
-        path.chmod(info.st_mode | stat.S_IREAD | stat.S_IWRITE)
-        func(filename)
+        if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+                or not info.st_ino or (expected is not None and not os.path.samestat(info, expected))):
+            raise ValueError("Unsafe or changed entry in run directory.")
+        return info
 
-    shutil.rmtree(root, **({"onexc": retry} if sys.version_info >= (3, 12) else {"onerror": retry}))
+    entries = {}
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        info = entries[path] = checked(path)
+        if stat.S_ISDIR(info.st_mode):
+            codex_catalog._check_private_directory_chain(path)
+            pending.extend(path.iterdir())
+
+    for path, expected in reversed(entries.items()):
+        codex_catalog._check_private_directory_chain(path.parent)
+        if path != root:
+            checked(path.parent, entries[path.parent])
+        info = checked(path, expected)
+        remove = os.rmdir if stat.S_ISDIR(info.st_mode) else os.unlink
+        if os.name == "posix":
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if (not os.path.samestat(os.fstat(fd), checked(path.parent, entries.get(path.parent)))
+                        or not os.path.samestat(os.lstat(path.name, dir_fd=fd), info)):
+                    raise ValueError("Run entry changed before deletion.")
+                remove(path.name, dir_fd=fd)
+            finally:
+                os.close(fd)
+        else:
+            try:
+                remove(path)
+            except PermissionError:
+                # 只读快照允许重试，但不得沿硬链接修改用户源文件的只读位。
+                codex_catalog._check_private_directory_chain(path.parent)
+                info = checked(path, expected)
+                if info.st_mode & stat.S_IWRITE or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+                    raise
+                path.chmod(info.st_mode | stat.S_IREAD | stat.S_IWRITE)
+                checked(path, expected)
+                remove(path)
+
 
 def prune_expired_runs(
     runs_dir: Path,
@@ -358,29 +390,37 @@ def prune_expired_runs(
     session_ids: set[str] = set()
     excluded = (active_run_ids or set()) | (pinned_run_ids or set()) | (protected_run_ids or set())
     cutoff = time.time() - max(1, int(retention_hours)) * 3600
-    if _regular_path(rdir, stat.S_ISDIR) and _regular_path(ddir, stat.S_ISDIR):
-        for child in sorted(rdir.iterdir()):
-            if child.name in excluded or verified_run_directory(rdir, child.name) is None:
+    try:
+        codex_catalog._check_private_directory_chain(ddir.absolute())
+        codex_catalog._check_private_directory_chain(rdir.absolute())
+        children = sorted(rdir.iterdir()) if _regular_path(ddir, stat.S_ISDIR) else []
+    except (OSError, ValueError):
+        children = []
+    for child in children:
+        if child.name in excluded or verified_run_directory(rdir, child.name) is None:
+            continue
+        state_path = child / "state.json"
+        if not _regular_path(state_path, stat.S_ISREG):
+            continue
+        try:
+            run_info = child.lstat()
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("status") not in _TERMINAL_STATUSES or data.get("pinned") is True:
                 continue
-            state_path = child / "state.json"
-            if not _regular_path(state_path, stat.S_ISREG):
+            if retention_reference(data, state_path.stat().st_mtime) >= cutoff:
                 continue
-            try:
-                data = json.loads(state_path.read_text(encoding="utf-8"))
-                if not isinstance(data, dict) or data.get("status") not in _TERMINAL_STATUSES or data.get("pinned") is True:
-                    continue
-                if retention_reference(data, state_path.stat().st_mtime) >= cutoff:
-                    continue
-                data["run_id"] = child.name
-                if not data.get("launch_rolled_back"):
-                    append_ledger_record(ddir, data)
-                _safe_rmtree(child)
-            except (OSError, ValueError):
+            data["run_id"] = child.name
+            if not data.get("launch_rolled_back"):
+                append_ledger_record(ddir, data)
+            if verified_run_directory(rdir, child.name) != child or not os.path.samestat(run_info, child.lstat()):
                 continue
-            pruned_ids.append(child.name)
-            if (not data.get("launch_rolled_back") and data.get("codex_home_mode") == "private"
-                    and isinstance(data.get("session_id"), str)):
-                session_ids.add(data["session_id"])
+            _safe_rmtree(child)
+        except (OSError, ValueError):
+            continue
+        pruned_ids.append(child.name)
+        if (not data.get("launch_rolled_back") and data.get("codex_home_mode") == "private"
+                and isinstance(data.get("session_id"), str)):
+            session_ids.add(data["session_id"])
     return {"pruned": len(pruned_ids), "pruned_run_ids": pruned_ids, "private_session_ids": sorted(session_ids)}
 
 def compute_archive_metrics(runs_dir: Path, runs: list[dict[str, Any]]) -> dict[str, Any]:

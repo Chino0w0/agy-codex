@@ -408,7 +408,10 @@ class TestCatalogAndWhitelist(unittest.TestCase):
         codex_catalog.save_workbench_config(
             {"mapping": {"forwarded_mcp_servers": ["code_search"]}}, self.data_dir
         )
-        ov_fwd, meta_fwd = codex_catalog.collect_isolated_overrides(self.codex_home, self.data_dir)
+        secret_env = {}
+        ov_fwd, meta_fwd = codex_catalog.collect_isolated_overrides(
+            self.codex_home, self.data_dir, out_secret_env=secret_env,
+        )
         ov_dict = dict(ov_fwd)
         self.assertNotIn("mcp_servers.code_search.type", ov_dict)
         self.assertEqual(ov_dict["features.code_mode.direct_only_tool_namespaces"], ["mcp__code_search"])
@@ -418,13 +421,13 @@ class TestCatalogAndWhitelist(unittest.TestCase):
             codex_catalog.to_toml_literal(ov_dict["mcp_servers.code_search.args"]),
             '["serve", "--enable-shell"]',
         )
-        self.assertEqual(ov_dict["mcp_servers.code_search.env.CODE_SEARCH_BASH"], "D:/Git/bin/bash.exe")
-        self.assertEqual(ov_dict["mcp_servers.code_search.env.API_KEY"], "super-secret-search-key")
+        self.assertEqual(ov_dict["mcp_servers.code_search.env_vars"], ["CODE_SEARCH_BASH", "API_KEY"])
+        self.assertEqual(secret_env, {"CODE_SEARCH_BASH": "D:/Git/bin/bash.exe", "API_KEY": "super-secret-search-key"})
+        self.assertFalse(any(k.startswith("mcp_servers.code_search.env.") for k in ov_dict))
+        self.assertNotIn("super-secret-search-key", json.dumps(ov_fwd))
         self.assertFalse(any(k.startswith("mcp_servers.node_repl") for k in ov_dict))
         self.assertNotIn("super-secret-search-key", json.dumps(meta_fwd))
-        self.assertEqual(
-            meta_fwd["redacted_overrides"]["mcp_servers.code_search.env.API_KEY"], "<redacted>"
-        )
+        self.assertNotIn("mcp_servers.code_search.env.API_KEY", meta_fwd["redacted_overrides"])
 
     def test_v11_workbench_defaults_validation_and_retention_clamping(self) -> None:
         self.assertIs(codex_catalog.DEFAULT_WORKBENCH_CONFIG["enabled"], True)
@@ -691,6 +694,10 @@ base_url = "{safe_url}"
 url = "{endpoint}"
 ''', encoding="utf-8",
         )
+        with self.assertRaisesRegex(ValueError, "mcp_servers.*url must not embed credentials"):
+            codex_catalog.collect_isolated_overrides(self.codex_home, self.data_dir)
+        config = self.codex_home / "config.toml"
+        config.write_text(config.read_text(encoding="utf-8").replace(endpoint, safe_url), encoding="utf-8", newline="\n")
         values, meta = codex_catalog.collect_isolated_overrides(self.codex_home, self.data_dir)
         overrides = dict(values)
         self.assertEqual(overrides["approval_policy"], "never")
@@ -699,7 +706,7 @@ url = "{endpoint}"
             self.assertIs(overrides[key], False)
         self.assertEqual(overrides["sample_pref"], "safe")
         self.assertEqual(overrides["model_providers.provider-fixture.base_url"], safe_url)
-        self.assertEqual(overrides[f"mcp_servers.{server_id}.url"], endpoint)
+        self.assertEqual(overrides[f"mcp_servers.{server_id}.url"], safe_url)
         self.assertEqual(meta["redacted_overrides"][f"mcp_servers.{server_id}.url"], safe_url)
         for key in ("model_providers.provider-fixture.base_url", f"mcp_servers.{server_id}.url"):
             self.assertEqual(codex_run.sanitize_command_for_meta(["-c", f'{key}="{endpoint}"'], False),
@@ -1300,10 +1307,13 @@ catalog.save_workbench_config(json.loads(sys.argv[3]), data_dir)
         (self.codex_home / "config.toml").write_text(
             f'[shell_environment_policy.set]\nHTTPS_PROXY = "{proxy}"\n', encoding="utf-8"
         )
-        values, meta = codex_catalog.collect_isolated_overrides(self.codex_home, self.data_dir)
+        secret_env = {}
+        values, meta = codex_catalog.collect_isolated_overrides(self.codex_home, self.data_dir, out_secret_env=secret_env)
         key = "shell_environment_policy.set.HTTPS_PROXY"
-        self.assertEqual(dict(values)[key], proxy)
-        self.assertEqual(meta["redacted_overrides"][key], "socks5h://localhost:1060/v1")
+        self.assertNotIn(key, dict(values))
+        self.assertEqual(secret_env["HTTPS_PROXY"], proxy)
+        self.assertNotIn("proxy-pass", json.dumps(values))
+        self.assertIn("HTTPS_PROXY", meta["env_set_keys"])
         self.assertNotIn("proxy-pass", json.dumps(meta))
 
     def test_worker_role_migrates_stock_profiles_and_retains_custom_text(self) -> None:

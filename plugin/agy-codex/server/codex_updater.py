@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from codex_catalog import ensure_data_receipt, read_install_receipt
+from codex_process import child_process_env
 
 # 只公开独立随机的进程标识，用于区分重载前后的服务；不复用认证信息或 PID。
 _INSTANCE_ID = uuid.uuid4().hex
@@ -197,6 +198,12 @@ def _validate_download_url(url: str) -> None:
 
 
 class _GitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # 限流时只读取 latest 指向的发布标签，不跟随跳转去解析 HTML。
+        if req.full_url.startswith("https://github.com/") and req.full_url.endswith("/releases/latest"):
+            return fp
+        return super().http_error_302(req, fp, code, msg, headers)
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         try:
             _validate_download_url(newurl)
@@ -224,13 +231,12 @@ def _read_limited(response) -> bytes:
 def _fetch(url: str) -> tuple[int, bytes, dict[str, str]]:
     _validate_download_url(url)
     opener = urllib.request.build_opener(_GitHubRedirectHandler())
-    headers = {"User-Agent": "agy-codex-updater"}
+    request = urllib.request.Request(url, headers={"User-Agent": "agy-codex-updater"})
     if url.startswith("https://api.github.com/"):
-        headers["Accept"] = "application/vnd.github+json"
+        request.add_header("Accept", "application/vnd.github+json")
         token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
         if token:
-            headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, headers=headers)
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with opener.open(request, timeout=15) as response:
             _validate_download_url(response.geturl())
@@ -402,21 +408,41 @@ def _remote_main_from_atom(repo: str, fetcher: Fetcher | None) -> tuple[dict[str
     }, f"https://codeload.github.com/{repo}/zip/{sha}", None
 
 
+def _latest_release(repo: str, fetcher: Fetcher | None) -> dict[str, Any] | None:
+    status, raw, _ = _request(f"https://api.github.com/repos/{repo}/releases/latest", fetcher)
+    if status == 404:
+        return None
+    if status not in (403, 429):
+        _require_success(status)
+        return _as_object(json.loads(raw))
+
+    # REST 限流不等于没有发布版本。只接受同仓库的 HTTPS 发布跳转。
+    latest = f"https://github.com/{repo}/releases/latest"
+    status, _, headers = _request(latest, fetcher)
+    if status == 404:
+        return None
+    if status != 302:
+        _require_success(status)
+        raise ValueError("GitHub 未返回最新 Release 标签跳转")
+    location = next((val for key, val in headers.items() if key.lower() == "location"), "")
+    url = urllib.parse.urljoin(latest, location)
+    _validate_download_url(url)
+    parsed = urllib.parse.urlsplit(url)
+    prefix = f"/{repo}/releases/tag/"
+    if (parsed.hostname != "github.com" or not parsed.path.casefold().startswith(prefix.casefold())
+            or parsed.query or parsed.fragment):
+        raise ValueError("GitHub Release 标签跳转与仓库不匹配")
+    return {"tag_name": urllib.parse.unquote(parsed.path[len(prefix):]), "html_url": url}
+
+
 def _remote_update(repo: str, channel: str, fetcher: Fetcher | None) -> tuple[dict[str, Any], str, str | None]:
     api_url = f"https://api.github.com/repos/{repo}"
     archive_url = f"https://codeload.github.com/{repo}/zip"
     if channel != "main":
-        status, raw, _ = _request(f"{api_url}/releases/latest", fetcher)
-        if status in (403, 429) and channel == "auto":
-            try:
-                return _remote_main_from_atom(repo, fetcher)
-            except Exception:
-                _require_success(status)
-        if status == 404 and channel == "release":
+        release = _latest_release(repo, fetcher)
+        if release is None and channel == "release":
             raise ValueError("GitHub 未找到最新 Release (HTTP 404)；release 通道不会回退到 main")
-        if status != 404:
-            _require_success(status)
-            release = _as_object(json.loads(raw))
+        if release is not None:
             tag = str(release.get("tag_name") or "")
             _version_key(tag)
             version = tag[1:] if tag.startswith(("v", "V")) else tag
@@ -709,10 +735,12 @@ def _plugin_install(source: Path, plugins_dir: Path, codex_home: Path, data_dir:
             args += ["--ui-layout", target_layout]
         elif layout == "sidecar-capsule":
             raise ValueError(f"The target installer cannot preserve UI layout {layout!r}.")
+    env = {key: value for key, value in child_process_env().items()
+           if key.upper() not in {"GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"}}
     result = subprocess.run(
         args, cwd=source, stdin=subprocess.DEVNULL, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=120,
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        env={**env, "PYTHONIOENCODING": "utf-8"},
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if result.returncode:
@@ -788,11 +816,15 @@ def start_plugin_update(
                 raise RuntimeError(check["error"])
             version = check["remote_version"]
             commit = check["remote_commit"]
+            actual_channel = "main" if commit else "release"
+            if (check["channel"] != actual_channel or (channel != "auto" and channel != actual_channel)
+                    or (channel == "auto" and commit and expected_version is not None and "@" not in expected_version)):
+                raise RuntimeError("更新通道已变化，请重新检查后再更新")
             if expected_version is not None and expected_version not in (version, f"v{version}", check["latest_id"]):
                 raise RuntimeError("最新版本已变化，请重新检查后再更新")
             if not check["update_available"] or not url:
                 raise RuntimeError("没有可安装的更新")
-            advance("downloading", target_version=version, target_commit=commit, channel="main" if commit else "release")
+            advance("downloading", target_version=version, target_commit=commit, channel=actual_channel)
             jobs = data_dir / "update-jobs"
             if jobs.resolve() != jobs:
                 raise ValueError("更新临时目录不能是链接")

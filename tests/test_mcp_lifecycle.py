@@ -189,20 +189,15 @@ except TimeoutError:
 
     def test_scope_resolution_looks_up_a_real_title_even_when_supplied(self) -> None:
         manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
-        manager.data_dir = Path("data")
-        manager.storage_error = None
-        with (
-            mock.patch.object(mcp_server.codex_scope, "read_cached_titles", None, create=True),
-            mock.patch.object(mcp_server.codex_scope, "lookup_conversation_title", side_effect=["Remote", None]) as lookup,
-            mock.patch.object(mcp_server.codex_scope, "record_active_scope", side_effect=[
-                {"conversation_title": "Remote"}, {"conversation_title": "Old guessed name"},
-            ]) as record,
-        ):
-            self.assertEqual(manager.record_active_scope("scope", "Supplied", resolve_remote_title=True)["authoritative_title"],
-                             "Remote")
-            self.assertIsNone(manager.record_active_scope("scope", "Supplied", resolve_remote_title=True)["authoritative_title"])
-        self.assertEqual([call.args[:3] for call in record.call_args_list],
-                         [(manager.data_dir, "scope", "Remote"), (manager.data_dir, "scope", "Supplied")])
+        with tempfile.TemporaryDirectory() as root:
+            manager.data_dir = Path(root)
+            manager.storage_error = None
+            mcp_server.codex_catalog.ensure_data_receipt(manager.data_dir)
+            with mock.patch.object(mcp_server.codex_scope, "lookup_conversation_title", side_effect=["Remote", None]) as lookup:
+                self.assertEqual(manager.record_active_scope("scope", "Supplied", resolve_remote_title=True)["authoritative_title"],
+                                 "Remote")
+                self.assertIsNone(manager.record_active_scope("scope", "Supplied", resolve_remote_title=True)["authoritative_title"])
+                self.assertEqual(manager.read_active_scope(), ("scope", "Supplied"))
         self.assertEqual(lookup.call_count, 2)
 
     def test_authoritative_cached_title_overrides_active_sessions_and_history_search(self) -> None:
@@ -269,6 +264,7 @@ except TimeoutError:
 
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as root:
             data = Path(root)
+            mcp_server.codex_catalog.ensure_data_receipt(data)
             mcp_server.codex_scope.record_active_scope(data, "conv-fresh", "空白主会话", fallback_workspace="alpha-app")
             manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
             manager.data_dir = data
@@ -915,7 +911,7 @@ class TestMcpLifecycle(McpServerTestBase):
             any(tok in refused_msg.lower() for tok in ("running", "stop", "运行")),
             f"Unexpected running close refusal message: {refused_msg!r}",
         )
-        self._call_tool_raw(74, "stop_codex_task", {"run_id": slow_id})
+        self._call_tool_raw(74, "stop_codex_task", {"run_id": slow_id, "reply_token": slow_start["reply_token"]})
 
         # Closing finished run sets closed_by="agent" and removes it from default list_runs
         close_response = self._call_tool_raw(75, "close_codex_task", {"run_id": fast_id})
@@ -1051,7 +1047,7 @@ class TestMcpLifecycle(McpServerTestBase):
                 )
         finally:
             try:
-                self._call_tool_raw(104, "stop_codex_task", {"run_id": slow_id})
+                self._call_tool_raw(104, "stop_codex_task", {"run_id": slow_id, "reply_token": slow_start["reply_token"]})
             except Exception:
                 pass
             for stream in (req_writer, r_stream, w_stream, resp_reader):
@@ -1099,7 +1095,7 @@ class TestMcpLifecycle(McpServerTestBase):
             self.assertIsNotNone(live_run)
             self.assertEqual(live_run["status"], "running" if state_disk.get("process_create_time") is not None else "error")
         finally:
-            self._call_tool_raw(111, "stop_codex_task", {"run_id": run_id})
+            self._call_tool_raw(111, "stop_codex_task", {"run_id": run_id, "reply_token": started["reply_token"]})
 
     def test_prompt_txt_full_retrieval_context_files_and_short_write_warning(self) -> None:
         spec_file = self.workdir / "spec.md"
@@ -1282,7 +1278,7 @@ class TestMcpLifecycle(McpServerTestBase):
 
         # Opening panel with run_id from conv A automatically isolates Active Monitor to conv A
         panel_a = self._call_tool_raw(
-            173, "open_codex_panel", {"tab": "subagents", "run_id": run_a["run_id"]}
+            173, "open_codex_panel", {"tab": "subagents", "run_id": run_a["run_id"], "reply_token": run_a["reply_token"]}
         )["result"]["structuredContent"]
         self.assertEqual(panel_a["scope_session_id"], conv_a)
         self.assertEqual(panel_a["scope_mode"], "session")

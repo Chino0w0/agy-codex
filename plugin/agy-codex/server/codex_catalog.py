@@ -65,6 +65,7 @@ from codex_workbench_config import (
     to_toml_key, to_toml_literal, _key_path_parts, _is_sensitive_path, is_sensitive_key,
     _is_sensitive_query_key, validate_secret_free_url, redact_url, _fingerprint_base_url,
     _probe_base_url_digest, _redact_config_value, redact_value_for_key, _clean_optional_str,
+    _ENV_NAME, _STATIC_CREDENTIAL_FIELDS, _provider_credential,
     _normalize_efforts_list, _parse_strict_bool, _normalize_workbench_config, active_presets,
     _validate_workbench_types, _validate_workbench_enums, load_workbench_config,
     save_workbench_config, _save_workbench_config,
@@ -91,13 +92,20 @@ def is_orchestrator_model(slug: str | None, display_name: str | None = "") -> bo
         or "orchestrator" in (display_name or "").lower()
     )
 
+_MAX_CATALOG_BYTES = 16 * 1024 * 1024
+
+
 def parse_catalog_file(path: Path, source_label: str) -> tuple[list[dict[str, Any]], str | None]:
     """Parse a Codex model catalog or `models_cache.json` file."""
-    if not path.is_file():
-        return [], None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:
+        if not path.is_file():
+            return [], None
+        with path.open("rb") as stream:
+            payload = stream.read(_MAX_CATALOG_BYTES + 1)
+        if len(payload) > _MAX_CATALOG_BYTES:
+            raise ValueError("catalog exceeds the 16 MiB size limit")
+        raw = json.loads(payload.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+    except (OSError, ValueError, RecursionError) as exc:
         return [], f"Failed to parse {path}: {exc}"
 
     raw_models: Any
@@ -814,7 +822,7 @@ def collect_isolated_overrides(
     if not probe_minimal:
         # 先应用用户扩展白名单，禁止它改写强制策略或伪造策略键的父级。
         for extra_key in mapping.get("extra_whitelist_keys") or []:
-            if not _valid_extra_key(extra_key):
+            if extra_key == "model_catalog_json" or not _valid_extra_key(extra_key):
                 continue
             for src in (base_cfg, worker_cfg):
                 val = src.get(extra_key)
@@ -830,7 +838,8 @@ def collect_isolated_overrides(
 
     # Keep the configured credential backend available even with --ignore-user-config.
     preferences = ("cli_auth_credentials_store",) if probe_minimal else (
-        "model_reasoning_summary", "service_tier", "personality", "tool_output_token_limit", "allow_login_shell",
+        "cli_auth_credentials_store", "model_reasoning_summary", "service_tier", "personality",
+        "tool_output_token_limit", "allow_login_shell",
     )
     for key in preferences:
         for src in (base_cfg, worker_cfg):
@@ -887,7 +896,7 @@ def collect_isolated_overrides(
         overrides["web_search"] = "disabled"
         overrides["developer_instructions"] = "You are responding to a minimal connectivity check. Reply briefly with OK."
     else:
-        instruction_parts = (extra_instructions, resolved["preset_instructions"])
+        instruction_parts = (extra_instructions, resolved.get("preset_instructions"))
         overrides["developer_instructions"] = build_worker_developer_instructions(
             worker_cfg, allow_nested=allow_nested,
             extra_instructions=" ".join(dict.fromkeys(part for part in instruction_parts if part)),
@@ -897,53 +906,55 @@ def collect_isolated_overrides(
     active_provider = eff.get("provider")
     provider_keys: list[str] = []
     secret_env: dict[str, str] = {}
+    env_values: dict[str, str] = {}
+
+    def _set_child_env(key: str, value: Any) -> None:
+        # 多个 MCP 共享同一子进程环境，不能让后一个服务悄悄拿到其他服务的凭据。
+        if not _ENV_NAME.fullmatch(key):
+            raise ValueError("Invalid forwarded environment variable name.")
+        key_id = os.path.normcase(key)
+        if key_id in env_values and env_values[key_id] != str(value):
+            raise ValueError(f"Conflicting values for forwarded environment variable {key!r}.")
+        env_values[key_id] = secret_env[key] = str(value)
 
     def _inject_secret(name: str, value: Any) -> str:
         safe = re.sub(r"[^A-Za-z0-9_]", "_", name).upper().strip("_") or "VALUE"
         env_name = f"AGY_CODEX_{safe}"
         suffix = 2
-        while env_name in secret_env:
+        while os.path.normcase(env_name) in env_values or env_name in os.environ:
             env_name = f"AGY_CODEX_{safe}_{suffix}"
             suffix += 1
-        secret_env[env_name] = str(value)
+        _set_child_env(env_name, value)
         return env_name
 
     if isinstance(active_provider, str) and active_provider:
         merged_provider = _merged_provider_config(base_cfg, worker_cfg, active_provider)
 
         p_prefix = f"model_providers.{to_toml_key(active_provider)}"
-        existing_env_key = _clean_optional_str(merged_provider.get("env_key"))
-        static_secret = None
-        for secret_field in ("api_key", "experimental_bearer_token", "token", "access_token"):
-            val = merged_provider.get(secret_field)
-            if isinstance(val, (str, bool, int, float)) and str(val).strip():
-                static_secret = val
-                break
-        if static_secret is not None:
-            env_name = existing_env_key if existing_env_key and existing_env_key not in os.environ else _inject_secret("API_KEY", static_secret)
-            secret_env[env_name] = str(static_secret)
+        env_name, static_secret = _provider_credential(os.environ, merged_provider)
+        if static_secret:
+            if env_name:
+                _set_child_env(env_name, static_secret)
+            else:
+                env_name = _inject_secret("API_KEY", static_secret)
+        elif env_name and (live := _clean_optional_str(os.environ.get(env_name))):
+            env_values[os.path.normcase(env_name)] = live
+        if env_name:
             overrides[f"{p_prefix}.env_key"] = env_name
             provider_keys.append("env_key")
 
         for p_key, p_val in merged_provider.items():
-            if not isinstance(p_key, str):
-                continue
-            if p_key in ("api_key", "experimental_bearer_token", "token", "access_token"):
-                continue
-            if p_key == "env_key" and f"{p_prefix}.env_key" in overrides:
+            if not isinstance(p_key, str) or p_key in _STATIC_CREDENTIAL_FIELDS or p_key == "env_key":
                 continue
             if p_key == "base_url" and isinstance(p_val, str) and p_val.strip():
                 validate_secret_free_url(p_val, label=f"{p_prefix}.base_url")
             if isinstance(p_val, (str, bool, int, float)):
                 dotted = f"{p_prefix}.{to_toml_key(p_key)}"
-                if is_sensitive_key(dotted):
-                    env_name = _inject_secret(f"PROVIDER_{p_key}", p_val)
-                    overrides[f"{p_prefix}.env_key"] = env_name
-                    if "env_key" not in provider_keys:
-                        provider_keys.append("env_key")
-                else:
-                    overrides[dotted] = p_val
-                    provider_keys.append(p_key)
+                if is_sensitive_key(p_key):
+                    warnings.append(f"Skipped unsupported sensitive provider field: {dotted}")
+                    continue
+                overrides[dotted] = p_val
+                provider_keys.append(p_key)
             elif isinstance(p_val, dict) and p_key == "http_headers":
                 for sub_k, sub_v in p_val.items():
                     if isinstance(sub_k, str) and isinstance(sub_v, (str, bool, int, float)):
@@ -955,7 +966,7 @@ def collect_isolated_overrides(
                 for sub_k, sub_v in p_val.items():
                     if isinstance(sub_k, str) and isinstance(sub_v, str):
                         dotted = f"{p_prefix}.env_http_headers.{to_toml_key(sub_k)}"
-                        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", sub_v):
+                        if _ENV_NAME.fullmatch(sub_v):
                             overrides[dotted] = sub_v
                         else:
                             overrides[dotted] = _inject_secret(f"HEADER_{sub_k}", sub_v)
@@ -968,11 +979,10 @@ def collect_isolated_overrides(
                         dotted = f"{p_prefix}.query_params.{to_toml_key(sub_k)}"
                         overrides[dotted] = sub_v
                         provider_keys.append(f"query_params.{sub_k}")
-    if out_secret_env is not None:
-        out_secret_env.update(secret_env)
 
-    # Shell environment policy (inherit + proxy/env `set` scalars)
-    env_policy_keys: list[str] = []
+    # 先合并再分类，避免较低优先级的值在 argv 或环境中残留。
+    provider_env = set(secret_env)
+    env_set: dict[str, Any] = {}
     for src in (() if probe_minimal else (base_cfg, worker_cfg)):
         policy = src.get("shell_environment_policy")
         if not isinstance(policy, dict):
@@ -980,13 +990,23 @@ def collect_isolated_overrides(
         inherit = policy.get("inherit")
         if isinstance(inherit, str):
             overrides["shell_environment_policy.inherit"] = inherit
-        env_set = policy.get("set")
-        if isinstance(env_set, dict):
-            for e_key, e_val in env_set.items():
-                if isinstance(e_key, str) and isinstance(e_val, (str, bool, int, float)):
-                    overrides[f"shell_environment_policy.set.{to_toml_key(e_key)}"] = e_val
-                    if e_key not in env_policy_keys:
-                        env_policy_keys.append(e_key)
+        if isinstance(policy.get("set"), dict):
+            env_set.update(policy["set"])
+    env_policy_keys: list[str] = []
+    for e_key, e_val in env_set.items():
+        if not isinstance(e_key, str) or not isinstance(e_val, (str, bool, int, float)):
+            continue
+        env_policy_keys.append(e_key)
+        sensitive = _is_sensitive_query_key(e_key) or os.path.normcase(e_key) in env_values
+        if isinstance(e_val, str) and "://" in e_val:
+            try:
+                validate_secret_free_url(e_val.strip())
+            except ValueError:
+                sensitive = True
+        if sensitive:
+            _set_child_env(e_key, e_val)
+        else:
+            overrides[f"shell_environment_policy.set.{to_toml_key(e_key)}"] = e_val
 
     # Selectively forwarded [mcp_servers.*] entries (opt-in; empty by default)
     forwarded_mcps = [] if probe_minimal else mapping.get("forwarded_mcp_servers") or []
@@ -1021,6 +1041,8 @@ def collect_isolated_overrides(
             ):
                 m_val = mdata.get(m_key)
                 if isinstance(m_val, (str, bool, int, float)):
+                    if m_key == "url" and isinstance(m_val, str):
+                        validate_secret_free_url(m_val, label=f"{m_prefix}.url")
                     overrides[f"{m_prefix}.{to_toml_key(m_key)}"] = m_val
             for m_list_key in ("args", "env_vars", "enabled_tools", "disabled_tools"):
                 m_list = mdata.get(m_list_key)
@@ -1028,18 +1050,33 @@ def collect_isolated_overrides(
                     isinstance(x, (str, bool, int, float)) for x in m_list
                 ):
                     overrides[f"{m_prefix}.{to_toml_key(m_list_key)}"] = list(m_list)
-            for m_map_key in ("env", "http_headers", "env_http_headers"):
-                m_map = mdata.get(m_map_key)
-                if isinstance(m_map, dict):
-                    for sub_k, sub_v in m_map.items():
-                        if isinstance(sub_k, str) and isinstance(sub_v, (str, bool, int, float)):
-                            overrides[
-                                f"{m_prefix}.{to_toml_key(m_map_key)}.{to_toml_key(sub_k)}"
-                            ] = sub_v
+            m_env = mdata.get("env")
+            if isinstance(m_env, dict):
+                for key, value in m_env.items():
+                    if isinstance(key, str) and isinstance(value, (str, bool, int, float)):
+                        _set_child_env(key, value)
+                        names = overrides.setdefault(f"{m_prefix}.env_vars", [])
+                        if key not in names:
+                            names.append(key)
+            for section in ("http_headers", "env_http_headers"):
+                headers = mdata.get(section)
+                if not isinstance(headers, dict):
+                    continue
+                for key, value in headers.items():
+                    if not isinstance(key, str) or not isinstance(value, (str, bool, int, float)):
+                        continue
+                    if section == "env_http_headers" and isinstance(value, str) and _ENV_NAME.fullmatch(value):
+                        ref = value
+                    else:
+                        ref = _inject_secret(f"MCP_{mid}_HEADER_{key}", value)
+                    overrides[f"{m_prefix}.env_http_headers.{to_toml_key(key)}"] = ref
         if active_forwarded_mcps:
             overrides["features.code_mode.direct_only_tool_namespaces"] = [
                 f"mcp__{mid}" for mid in active_forwarded_mcps
             ]
+
+    if out_secret_env is not None:
+        out_secret_env.update(secret_env)
 
     redacted_overrides = {
         k: redact_value_for_key(k, v)
@@ -1062,6 +1099,12 @@ def collect_isolated_overrides(
         "redacted_overrides": redacted_overrides,
         "warnings": warnings,
     }
+    # 从 argv 移走的转发策略仍须纳入续聊一致性检查；不持久化任何配置原值。
+    forwarded = {key: value for key, value in secret_env.items() if key not in provider_env}
+    if forwarded:
+        meta["forwarded_env_digest"] = hashlib.sha256(
+            json.dumps(forwarded, sort_keys=True, separators=(",", ":")).encode("ascii")
+        ).hexdigest()
     return list(overrides.items()), meta
 
 def read_install_receipt(plugin_root: Path | None = None) -> dict[str, Any]:

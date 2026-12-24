@@ -63,13 +63,13 @@ _SKILL_POINTER = (
 )
 
 _NATIVE_TARGET = r"(?:(?:(?:the\s+)?Antigravity\s+)?native\s+subagents?|invoke_subagent)\b"
-_CHINESE_NATIVE_TARGET = r"(?:Antigravity\s*)?原生(?:子代理|子\s*agent|agent)?"
+_CHINESE_NATIVE_TARGET = r"(?:Antigravity\s*)?原生\s*(?:子代理|子\s*agent|agent|代理)"
 USER_NATIVE_OVERRIDE_RE = re.compile(
     # 先吞掉否定指令，避免其中的肯定子串作为单独指令命中。
     r"\b(?:do\s+not|don['’]t|not|never)\s+(?:use|call|invoke|choose)\s+" + _NATIVE_TARGET
     + r"|(?:不要|别|勿|不|禁止)\s*(?:使用|用|调用|选择)\s*" + _CHINESE_NATIVE_TARGET
     + r"|(?P<override>"
-    + r"(?:不|别|勿|不要|停止|关闭|禁用|暂停)\s*(?:使用|用)?\s*codex\b"
+    + r"(?:不|别|勿|不要|停止|关闭|禁用|暂停)\s*(?:使用|用)?\s*codex(?![A-Za-z0-9_])"
     + r"|(?:使用|用|调用)\s*" + _CHINESE_NATIVE_TARGET
     + r"|\b(?:use|call|invoke|choose)\s+" + _NATIVE_TARGET
     + r"|\b(?:bypass|without)\s+codex\b)",
@@ -85,13 +85,8 @@ def _first_env_path(*names: str) -> str | None:
     return None
 
 
-def resolve_hook_data_dir(install_receipt: dict[str, Any] | None = None) -> Path:
-    """Resolve persistent data from the environment, installation receipt, or defaults."""
-    value = _first_env_path("PLUGIN_DATA", "AGY_CODEX_DATA_DIR", "CODEX_WORKER_DATA_DIR")
-    if value:
-        return Path(value).expanduser()
-    receipt = install_receipt if install_receipt is not None else codex_catalog.read_install_receipt()
-    return codex_catalog.get_plugin_data_dir(receipt.get("dataDir"))
+def resolve_hook_data_dir(install_receipt: dict[str, Any] | None = None, *, explicit=None) -> Path:
+    return codex_storage.bound_data_dir(explicit, receipt=install_receipt)
 
 
 def _data_dir_writable(data_dir: Path) -> bool:
@@ -176,20 +171,22 @@ def _sync_scope_from_payload(
 ) -> None:
     """Best-effort synchronization of the active Antigravity conversation scope."""
     try:
-        conversation_id = payload.get("conversationId")
+        thread = codex_scope._valid_conversation_id(payload.get("conversationId"))
+        cid = codex_scope._valid_conversation_id(payload.get("rootConversationId")) or thread
+        if not cid or not codex_storage.is_valid_data_receipt(data_dir):
+            return
         workspace_paths = payload.get("workspacePaths")
         fallback = None
         if isinstance(workspace_paths, list) and workspace_paths:
             first = workspace_paths[0]
             if isinstance(first, str) and first.strip():
                 fallback = Path(first).name or None
-        if not isinstance(conversation_id, str) or not (cid := conversation_id.strip()) or cid.lower() == "default":
-            return
-        title = codex_scope.clean_scope_title(payload.get("conversationTitle"))
+        field = "rootConversationTitle" if thread and thread != cid else "conversationTitle"
+        title = codex_scope.clean_scope_title(payload.get(field))
         workspace = codex_scope.clean_scope_title(fallback)
         if only_if_changed:
             meta = codex_scope.read_active_scope_meta(data_dir)
-            if cid == meta["conversation_id"]:
+            if cid == meta["conversation_id"] and (thread or cid) == (meta.get("thread_session_id") or cid):
                 # 同会话缺省字段沿用旧值，宿主缓存标题优先级与 record_active_scope 一致。
                 cached = codex_scope.read_cached_titles(data_dir).get(cid)
                 effective_title = cached or title or meta["conversation_title"] or workspace
@@ -198,7 +195,7 @@ def _sync_scope_from_payload(
                     return
         if _data_dir_writable(data_dir):
             codex_scope.record_active_scope(
-                data_dir, cid, title, resolve_remote_title=True, fallback_workspace=workspace,
+                data_dir, cid, title, resolve_remote_title=True, fallback_workspace=workspace, thread_session_id=thread,
             )
     except Exception:
         pass
@@ -580,11 +577,11 @@ def main(argv: list[str] | None = None) -> int:
             event_name = str(payload.get("hookEventName") or "")
 
         env_home = _first_env_path("CODEX_HOME")
-        receipt = {}
-        if not env_home or not _first_env_path("PLUGIN_DATA", "AGY_CODEX_DATA_DIR", "CODEX_WORKER_DATA_DIR"):
-            receipt = codex_catalog.read_install_receipt()
+        receipt = codex_catalog.read_install_receipt()
+        codex_scope.capture_host_environment()
         codex_home = codex_catalog.get_codex_home(env_home or receipt.get("codexHome") or Path.home() / ".codex")
-        data_dir = resolve_hook_data_dir(receipt)
+        explicit = args[2] if len(args) == 3 and args[1] == "--data-dir" else None
+        data_dir = resolve_hook_data_dir(receipt, explicit=explicit)
 
         if event_name == "Stop":
             result = handle_stop(payload, data_dir)

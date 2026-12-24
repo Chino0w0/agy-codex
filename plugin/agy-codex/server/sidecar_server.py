@@ -15,6 +15,7 @@ import re
 import secrets
 import signal
 import stat
+import socket
 import sys
 import tempfile
 import threading
@@ -68,7 +69,7 @@ MAX_ID = 256
 
 def _probe_host_mcp_status(*, environment: dict[str, str] | None = None, timeout: float = 0.5) -> dict[str, Any] | None:
     """Probe the Antigravity MCP registry without proxies or non-loopback targets."""
-    env = os.environ if environment is None else environment
+    env = codex_scope.host_environment() if environment is None else environment
     address = codex_scope._loopback_address(str(env.get("ANTIGRAVITY_LS_ADDRESS", "")))
     if not address:
         return None
@@ -439,7 +440,7 @@ def _iter_runs(data_dir: Path, manager: mcp_server.RunManager | None = None) -> 
 
 
 def _has_title_sync_env() -> bool:
-    return bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
+    return all(codex_scope.host_environment().values())
 
 
 def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool, *,
@@ -567,6 +568,13 @@ def _configured_allowed_origins() -> frozenset[tuple[str, str, int]]:
 
 
 class SidecarHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     def __init__(self, port: int, token: str, data_dir: Path, *, broker: Any = None) -> None:
         self.data_dir = data_dir
         self.host_mcp_status: dict[str, Any] | None = None
@@ -834,7 +842,7 @@ class Handler(BaseHTTPRequestHandler):
                 cached_titles = codex_scope.read_cached_titles(self.server.data_dir)
                 if codex_scope.title_sync_needed(self.server.data_dir, candidates):
                     self.server._sync_titles_in_background(candidates)
-            result = self.server.mcp_server._call_tool(tool, arguments)
+            result = self.server.mcp_server._call_tool(tool, arguments, trusted_ui=True)
             if tool in {"open_codex_panel", "list_runs", "get_workbench_config"} and not result.get("isError"):
                 structured = result.get("structuredContent")
                 if isinstance(structured, dict):
@@ -985,11 +993,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--heartbeat-interval", type=_positive_seconds, default=10)
     parser.add_argument("--heartbeat-ttl", type=_positive_seconds, default=30)
     args = parser.parse_args(argv)
-    port, token = _host_port(), os.environ.get("ANTIGRAVITY_SIDECAR_UI_TOKEN")
+    port, token = _host_port(), os.environ.pop("ANTIGRAVITY_SIDECAR_UI_TOKEN", None)
+    codex_scope.capture_host_environment()
     if port is None or not token:
         print("Agy Codex sidecar: missing or invalid host web port or UI token; not starting.", file=sys.stderr)
         return 0
-    raw_data_dir = args.data_dir or os.environ.get("AGY_CODEX_DATA_DIR")
+    raw_data_dir = codex_storage.bound_data_dir(args.data_dir)
     if not raw_data_dir or not Path(raw_data_dir).is_absolute():
         parser.error("--data-dir or AGY_CODEX_DATA_DIR must be an absolute path")
     data_dir = Path(raw_data_dir)
@@ -998,8 +1007,6 @@ def main(argv: list[str] | None = None) -> int:
     except OSError:
         print("Agy Codex sidecar: could not bind the host web port on loopback.", file=sys.stderr)
         return 1
-    # The HTTP server holds the credential; don't inherit it in workbench subprocesses.
-    os.environ.pop("ANTIGRAVITY_SIDECAR_UI_TOKEN", None)
     with server:
         def request_exit(_signum: int, _frame: Any) -> None:
             server.stopped.set()

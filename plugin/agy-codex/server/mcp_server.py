@@ -50,6 +50,9 @@ PLUGIN_ROOT = SERVER_DIR.parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+if __name__ == "__main__":
+    sys.modules.setdefault("mcp_server", sys.modules[__name__])
+
 import codex_briefs  # noqa: E402
 import codex_catalog  # noqa: E402
 import codex_handoff  # noqa: E402
@@ -71,6 +74,7 @@ import codex_updater  # noqa: E402
 import runtime_broker  # noqa: E402
 import codex_broker_telemetry  # noqa: E402
 import codex_scope  # noqa: E402
+import codex_storage  # noqa: E402
 from codex_app_server_client import (  # noqa: E402
     AppServerClient, AppServerError, build_secret_free_app_server_config, write_private_app_server_config,
 )
@@ -78,16 +82,7 @@ from codex_app_server_client import (  # noqa: E402
 _BROKER_ERRORS = (AppServerError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException)
 
 
-class CapacityExhaustedError(RuntimeError):
-    def __init__(self, active_runs: int, max_concurrent_runs: int, *, pool_reason: str | None = None) -> None:
-        self.active_runs = int(active_runs)
-        self.max_concurrent_runs = int(max_concurrent_runs)
-        self.reason_code = "capacity_exhausted"
-        super().__init__(
-            f"{pool_reason}: Broker cannot allocate another client." if pool_reason else
-            f"Active runs ({self.active_runs}) reached max_concurrent_runs ({self.max_concurrent_runs})."
-        )
-
+from run_errors import CapacityExhaustedError
 
 import mcp_schemas as _mcp_schemas
 import run_state as _run_state
@@ -184,7 +179,9 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 raise ValueError("Agy Codex runs directory must not be a symbolic link or reparse point.")
             if not claim_storage:
                 raise ValueError("The Sidecar requires an existing Agy Codex data receipt.")
-            codex_catalog._assert_claimable_data_dir(self.data_dir)
+            # 先拒绝非本插件目录，避免与同进程首个收据的临时文件撞车。
+            with codex_storage._RECEIPT_GUARD:
+                codex_catalog._assert_claimable_data_dir(self.data_dir)
             codex_catalog.ensure_data_receipt(self.data_dir)
             self.runs_dir.mkdir(parents=True, exist_ok=True)
         except (OSError, ValueError) as exc:
@@ -587,8 +584,10 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         turn_origin = ((transition.get("turn_origin") if transition else None)
                        if (transition and transition.get("turn_origin") in ("user", "agent")) else origin)
         raw_reply_token = secrets.token_urlsafe(24) if origin == "agent" and transition is None else None
-        raw_add_dir = params.get("add_dir") or []
-        add_dir = [str(d) for d in raw_add_dir if isinstance(d, str) and d.strip()]
+        raw_add_dir = params.get("add_dir", [])
+        if not isinstance(raw_add_dir, list) or any(not isinstance(d, str) or not d.strip() for d in raw_add_dir):
+            raise ValueError("add_dir must be a list of non-empty directory paths.")
+        add_dir = list(raw_add_dir)
         mapping = wb_cfg.get("mapping") or {}
         timeout = params.get("timeout", mapping.get("worker_timeout_sec", 0))
         if type(timeout) is not int or timeout < 0:
@@ -793,25 +792,25 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 or preset_label
                 or ("只读探索" if eff.get("mode") == "read-only" else "代码实现")
             )
-            trusted_id = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
-            parent_session_id = (codex_catalog._clean_optional_str(params.get("conversation_id"))
-                                 or trusted_id or ("user-direct" if origin == "user" else "unscoped"))
-            scope_unknown = parent_session_id == "unscoped"
+            trusted_id = codex_scope._valid_conversation_id(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+            explicit_scope = codex_scope._valid_conversation_id(params.get("conversation_id"))
+            root_scope = codex_scope.root_scope_for_owner(self.data_dir, trusted_id) if origin == "agent" else None
+            # 归组和授权是两件事。续聊沿用原展示组；模型参数不能改变可信所有者。
+            parent_session_id = (group.get("parent_session_id") or root_scope or explicit_scope
+                                 or ("user-direct" if origin == "user" else "unscoped"))
             requested_scope_title = self._clean_scope_title(params.get("conversation_title"))
+            if (explicit_scope and explicit_scope != parent_session_id) or (root_scope and root_scope != trusted_id):
+                requested_scope_title = None
             workspace_title = initial_cwd.name
-            authoritative_title = None
-            if not scope_unknown and parent_session_id.casefold() not in {"default", "user-direct"}:
-                scope = self.record_active_scope(
-                    parent_session_id, requested_scope_title or workspace_title, resolve_remote_title=True,
-                    fallback_workspace=workspace_title,
-                )
-                authoritative_title = self._clean_scope_title(
-                    (scope or {}).get("authoritative_title")
-                    or self._cached_scope_titles(self.data_dir).get(parent_session_id)
-                )
-            parent_session_title = (
-                "未绑定会话" if scope_unknown else (authoritative_title or requested_scope_title or workspace_title)
-            )
+            parent_session_title = group.get("parent_session_title") or requested_scope_title or workspace_title
+            if parent_session_id == "unscoped":
+                parent_session_title = "未绑定会话"
+            elif not transition and codex_scope._valid_conversation_id(parent_session_id):
+                scope = self.record_active_scope(parent_session_id, requested_scope_title, resolve_remote_title=True,
+                                                 fallback_workspace=workspace_title)
+                parent_session_title = (self._clean_scope_title((scope or {}).get("conversation_title"))
+                                        or self._cached_scope_titles(self.data_dir).get(parent_session_id)
+                                        or parent_session_title)
             group_id = transition["group_id"] if transition else run_id
             parent_run_id = transition.get("parent_run_id") if transition else None
             turn_index = transition["turn_index"] if transition else 1
@@ -883,7 +882,7 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 turn_index=turn_index,
                 retry_of_run_id=retry_of,
                 cloned_from_run_id=cloned_from,
-                scope_unknown=scope_unknown,
+                scope_unknown=parent_session_id == "unscoped",
                 persist_fallback_reason=persist_reason,
                 codex_home_mode=home_mode,
                 runtime_codex_home=runtime_home,
@@ -1210,7 +1209,7 @@ class McpServer:
         except Exception as exc:
             return self._error(req_id, -32000, str(exc))
 
-    def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def _call_tool(self, name: str, arguments: dict[str, Any], *, trusted_ui: bool = False) -> dict[str, Any]:
         chome = codex_run.get_codex_home(self.manager.codex_home)
         ddir = self.manager.data_dir
 
@@ -1220,8 +1219,8 @@ class McpServer:
             title = codex_catalog._clean_optional_str(arguments.get("conversation_title"))
             sid: str | None = None
             if trusted_sid and trusted_sid.casefold() not in {"default", "unscoped", "user-direct"}:
-                sid = trusted_sid
-                if explicit_sid and explicit_sid != trusted_sid:
+                sid = codex_scope.root_scope_for_owner(ddir, trusted_sid)
+                if sid != trusted_sid or (explicit_sid and explicit_sid != trusted_sid):
                     title = None
             elif explicit_sid and explicit_sid.casefold() not in {"default", "unscoped", "user-direct"}:
                 sid = explicit_sid
@@ -1373,12 +1372,6 @@ class McpServer:
                         "active_runs": exc.active_runs, "max_concurrent_runs": exc.max_concurrent_runs,
                     }, text=f"Codex start rejected (capacity_exhausted): {exc}")
                 summary = {**self.manager._live_summary(state), **reply_credentials}
-            self.manager.record_active_scope(
-                summary.get("parent_session_id") or arguments.get("conversation_id"),
-                summary.get("parent_session_title") or arguments.get("conversation_title"),
-                resolve_remote_title=True,
-                fallback_workspace=self.manager._run_project_name(summary),
-            )
             self._add_start_metadata(summary)
             brief = format_start_brief(summary)
             return self._tool_ok(summary, text=brief)
@@ -1422,10 +1415,9 @@ class McpServer:
                 raise ValueError("'run_id' is required.")
             _, current = self.manager._cancel_target(run_id)
             token = arguments.get("reply_token")
-            if current.get("backend") == "broker":
-                _, group = self.manager._group_for_run(self.manager._read_groups(), run_id)
-                if not self.manager._reply_authorized(group, token):
-                    return self._tool_ok({"run_id": run_id, "ok": False, "reason_code": "session_scope_mismatch"})
+            _, group = self.manager._group_for_run(self.manager._read_groups(), run_id)
+            if not self.manager._reply_authorized(group, token):
+                return self._tool_ok({"run_id": run_id, "ok": False, "reason_code": "session_scope_mismatch"})
             reason = arguments.get("reason")
             if isinstance(reason, str) and isinstance(token, str) and token.strip():
                 reason = reason.replace(token.strip(), "<redacted>")
@@ -1452,36 +1444,48 @@ class McpServer:
             if tab not in ("subagents", "history", "stats", "models"):
                 tab = "subagents"
             requested_run_id = codex_catalog._clean_optional_str(arguments.get("run_id"))
-            scope_sid = codex_catalog._clean_optional_str(arguments.get("conversation_id"))
-            scope_title: str | None = None
+            scope_sid = codex_scope._valid_conversation_id(arguments.get("conversation_id"))
+            token = arguments.get("reply_token")
+            groups = self.manager._read_groups()
+            owner = None if trusted_ui else codex_scope._valid_conversation_id(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+            host_scope = codex_scope.root_scope_for_owner(ddir, owner)
+            scope_title = None
+
+            def allowed(run):
+                return trusted_ui or self.manager._status_access(run, groups, token) == "authorized"
+
             if requested_run_id:
                 try:
-                    focused_summary = self.manager._get_summary(requested_run_id)
+                    focused = self.manager._get_summary(requested_run_id, groups=groups)
                 except ValueError:
-                    focused_summary = None
-                if focused_summary:
-                    focused_pid = codex_catalog._clean_optional_str(focused_summary.get("parent_session_id"))
-                    if not scope_sid and focused_pid and focused_pid != "default":
-                        scope_sid = focused_pid
+                    focused = None
+                if focused and allowed(focused):
+                    focused_pid = codex_scope._valid_conversation_id(focused.get("parent_session_id"))
+                    scope_sid = scope_sid or focused_pid
                     if focused_pid == scope_sid:
-                        scope_title = codex_catalog._clean_optional_str(focused_summary.get("parent_session_title"))
-            if not scope_sid:
-                env_sid = codex_catalog._clean_optional_str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
-                if env_sid and env_sid != "default":
-                    scope_sid = env_sid
-
+                        scope_title = self.manager._clean_scope_title(focused.get("parent_session_title"))
+            if not trusted_ui and host_scope:
+                scope_sid = host_scope
             snapshot = self._scan_runs_snapshot(include_closed=False, scope_sid=scope_sid)
             all_unclosed = snapshot["all_unclosed"]
+            all_disk = snapshot["all_disk"]
+            visible = [r for r in all_unclosed if allowed(r)]
             runs = snapshot["runs"]
-            cached_titles = snapshot["cached_titles"]
+            if not trusted_ui:
+                runs = self.manager.redact_model_recovery(runs, reply_token=token, groups=groups, strict_projection=True)
+                all_disk = [r for r in all_disk if allowed(r)]
+            visible_scopes = {self.manager._run_parent_session_id(r) for r in visible}
+            if host_scope:
+                visible_scopes.add(host_scope)
+            cached_titles = {sid: title for sid, title in snapshot["cached_titles"].items()
+                             if trusted_ui or sid in visible_scopes}
             if scope_sid:
                 scope_title = cached_titles.get(scope_sid) or scope_title
-            if scope_sid and not scope_title and runs:
-                scope_title = codex_catalog._clean_optional_str(runs[0].get("parent_session_title"))
-            runs = self.manager.redact_model_recovery(runs, reply_token=arguments.get("reply_token"))
-            all_disk = snapshot["all_disk"]
+            if scope_sid and not scope_title:
+                scope_title = next((r.get("parent_session_title") for r in visible
+                                    if r.get("parent_session_id") == scope_sid), None)
             closed_24h = snapshot["closed_24h"]
-            selected = requested_run_id
+            selected = requested_run_id if any(r.get("run_id") == requested_run_id for r in runs) else None
             if not selected and runs:
                 selected = runs[0].get("run_id")
             wb_cfg = codex_catalog.load_workbench_config(ddir)
@@ -1489,7 +1493,8 @@ class McpServer:
             global_active = sum(1 for r in all_unclosed if r.get("status") == "running")
             other_sessions = sum(self.manager._run_parent_session_id(r) != scope_sid for r in all_unclosed) if scope_sid else 0
             session_meta = self._active_session_meta(
-                all_unclosed, scope_sid=scope_sid, scope_title=scope_title, cached_titles=cached_titles,
+                visible, scope_sid=scope_sid, scope_title=scope_title, cached_titles=cached_titles,
+                allowed_scopes=None if trusted_ui else visible_scopes,
             )
             scope_project = None
             if scope_sid:
@@ -1507,9 +1512,12 @@ class McpServer:
                 "view": "panel",
                 "tab": tab,
                 "runs": runs,
-                "attention_runs": self.manager.summarize_attention_runs(all_unclosed),
-                "groups": self.manager.group_summaries(runs, model_visible=True, reply_token=arguments.get("reply_token"),
-                                                       cached_titles=cached_titles),
+                "attention_runs": self.manager.summarize_attention_runs(visible),
+                "attention_count": sum(self.manager._attention_kind(r) is not None for r in all_unclosed),
+                "groups": self.manager.group_summaries(
+                    runs, model_visible=not trusted_ui, reply_token=token, cached_titles=cached_titles,
+                    groups=groups, snapshot_runs=all_disk if trusted_ui else None,
+                ),
                 "selected_run_id": selected,
                 "scope_session_id": scope_sid,
                 "scope_session_title": scope_title,
@@ -1960,8 +1968,14 @@ class McpServer:
         scope_sid: str | None = None,
         scope_title: str | None = None,
         cached_titles: Mapping[str, str] | None = None,
+        allowed_scopes: set[str] | None = None,
     ) -> dict[str, Any]:
         latest_sid, latest_title = self.manager.read_active_scope()
+        if allowed_scopes is not None:
+            if latest_sid not in allowed_scopes:
+                latest_sid = latest_title = None
+            if scope_sid not in allowed_scopes:
+                scope_sid = scope_title = None
         scope_meta = self.manager.read_active_scope_meta()
         latest_project = scope_meta["workspace"] if latest_sid and scope_meta["conversation_id"] == latest_sid else None
         latest_seq = scope_meta["seq"] if latest_sid and scope_meta["conversation_id"] == latest_sid else None
@@ -2083,7 +2097,8 @@ def main() -> int:
             except Exception:
                 pass
     args = parse_args()
-    data_dir = codex_run.get_plugin_data_dir(args.data_dir)
+    codex_scope.capture_host_environment()
+    data_dir = codex_storage.bound_data_dir(args.data_dir)
     manager = RunManager(data_dir=data_dir)
     manager._maybe_prune_expired()
     server = McpServer(manager=manager)

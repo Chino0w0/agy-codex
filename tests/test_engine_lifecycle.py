@@ -162,8 +162,11 @@ if "review" in args:'''), encoding="utf-8", newline="\n")
         broker.wait_for_events.assert_called_once()
 
     def test_completed_stop_never_claims_cancellation(self):
-        run = self._completed_runtime_run(mode="read-only")
-        reply = self._call_tool_raw(252, "stop_codex_task", {"run_id": run["run_id"]})["result"]
+        run = self._runtime_tool("start_codex_task", cwd=str(self.workdir), prompt="check", mode="read-only")
+        self.assertEqual(self.manager.wait_runs([run["run_id"]], timeout=10)["status"], "done")
+        reply = self._call_tool_raw(252, "stop_codex_task", {
+            "run_id": run["run_id"], "reply_token": run["reply_token"],
+        })["result"]
         self.assertEqual(reply["structuredContent"]["status"], "done")
         self.assertIn("already finished (status=done); no stop issued", reply["content"][0]["text"])
 
