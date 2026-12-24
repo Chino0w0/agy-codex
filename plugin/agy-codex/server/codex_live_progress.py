@@ -116,7 +116,7 @@ class LiveWorktreeFiles:
     """Reserve a sample in memory. Slow Git must never serialize concurrent status readers."""
 
     def __init__(self, data_dir: Path):
-        self.root = data_dir / 'worktrees'
+        self.root = (Path(data_dir) / 'worktrees').resolve()
         self._lock = threading.Lock()
         self._cache = {}
 

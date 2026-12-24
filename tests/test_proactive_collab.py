@@ -434,3 +434,44 @@ class TestProactiveCollab(McpServerTestBase):
                 peer.request('test/complete', {'status': 'interrupted'})
                 eventually(lambda: broker.get_run(rid)['status'] == 'cancelled')
                 self.manager.wait_runs([rid], timeout=5)
+
+    def test_live_worktree_files_accepts_unresolved_data_dir(self):
+        import codex_live_progress
+
+        self._init_review_repo()
+        wt = codex_run.create_isolated_worktree(self.workdir, 'unnorm-wt', '20261224-145500-unnorm',
+                                                data_dir=self.data_dir)
+        (Path(wt['path']) / 'touched.py').write_text('ok = True\n', encoding='utf-8', newline='\n')
+        unresolved = self.data_dir / '.' / '..' / self.data_dir.name
+        sampler = codex_live_progress.LiveWorktreeFiles(unresolved)
+        run = {
+            'run_id': '20261224-145500-unnorm', 'authorized': True, 'status': 'running',
+            'mode': 'write', 'cwd': wt['path'], 'worktree': wt,
+        }
+        sampler.attach(run, ())
+        self.assertEqual(run.get('live_touched_files'), ['touched.py'])
+
+    def test_unmirrored_broker_needs_guidance_rechecks_without_condition_sleep(self):
+        rid = '20261224-145501-remote'
+        with self.manager._locked_groups() as groups:
+            groups[rid] = {
+                'thread_group_id': rid, 'head_run_id': rid, 'parent_session_id': 'remote-owner',
+                'trusted_owner_session_id': 'remote-owner', 'origin': 'agent',
+                'status': 'running', 'closed': False, 'turns': [rid],
+            }
+            self.manager._write_groups(groups)
+        snapshots = iter([
+            {'run_id': rid, 'thread_group_id': rid, 'status': 'running', 'backend': 'broker',
+             'origin': 'agent', 'guidance_seq': 0, 'last_activity_at': time.time(), 'health': 'healthy'},
+            {'run_id': rid, 'thread_group_id': rid, 'status': 'running', 'backend': 'broker',
+             'origin': 'agent', 'guidance_seq': 1, 'last_activity_at': time.time(), 'health': 'loop_warning',
+             'health_reason': 'repeated failure'},
+        ])
+        with (mock.patch.dict(os.environ, {'ANTIGRAVITY_CONVERSATION_ID': 'remote-owner'}),
+              mock.patch.object(self.manager, '_get_summary', side_effect=lambda _: next(snapshots)),
+              mock.patch.object(self.manager, '_wait_control_page', return_value={'wake_reason': 'needs_guidance'}),
+              mock.patch.object(self.manager._any_done_cond, 'wait',
+                                side_effect=AssertionError('slept after broker needs_guidance'))):
+            result = self.manager.wait_runs([rid], timeout=5, model_visible=True)
+        self.assertEqual(result.get('wake_reason'), 'needs_guidance')
+        self.assertEqual(result.get('guidance_seq'), 1)

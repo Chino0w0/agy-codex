@@ -1491,7 +1491,8 @@ class TestSidecar(unittest.TestCase):
         code, panel = tool("open_codex_panel")
         self.assertEqual(code, 200)
         self.assertIs(panel["structuredContent"]["enabled"], False)
-        self.assertEqual(panel["structuredContent"]["server_version"], "1.8.3")
+        from codex_version import SERVER_VERSION
+        self.assertEqual(panel["structuredContent"]["server_version"], SERVER_VERSION)
         code, _, body = self._request("GET", "/api/snapshot", {"x-sidecar-token": TOKEN})
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(body)["server_version"], panel["structuredContent"]["server_version"])

@@ -11,7 +11,7 @@ export function modelCapacityMessage(result: unknown): string | null {
   const data = result as Partial<RunTransitionError> | undefined;
   if (data?.reason_code !== "model_capacity_exhausted") return null;
   const { model, active_for_model: active, model_limit: limit, active_run_ids: ids } = data;
-  const name = typeof model === "string" && model.trim() ? `模型 ${model.trim()}` : "该模型";
+  const name = typeof model === "string" && model.trim() ? `模型 ${model.trim()} ` : "该模型";
   const usage = Number.isSafeInteger(active) && active >= 0 && Number.isSafeInteger(limit) && limit > 0
     ? `（当前占用 ${active}/${limit}）` : "";
   const runs = Array.isArray(ids) ? ids.filter(id => typeof id === "string" && id.trim()) : [];
