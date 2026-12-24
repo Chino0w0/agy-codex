@@ -8,7 +8,7 @@
 | :--- | :---: | :---: | :--- |
 | `plugin.json` | 清单 | 是 | 插件元数据与单一版本源之一（发版需与 `server/`、`ui-src/` 版本号同步） |
 | `mcp_config.json` | 清单 | 是 | 注册 `codex` MCP Server；`install.py` 会把解释器与 `${PLUGIN_DATA}` 重写为本机绝对路径 |
-| `hooks.json` | 清单 | 是 | 注册 `SessionStart` / `PreToolUse` / `PreInvocation` 钩子；`install.py` 会重写为绑定 Python 路径 |
+| `hooks.json` | 清单 | 是 | 注册 `SessionStart` / `PreToolUse` / `PreInvocation` / `Stop` 钩子；`install.py` 会重写为绑定 Python 路径 |
 | `rules/AGENTS.md` | 规则桩 | 是 | 常驻路由规则（**严格 `< 560` 字符上限**，详见 `test_release_smoke_e2e.py` 门禁） |
 | `skills/*/SKILL.md` | 按需技能 | 是 | `codex-dispatch`、`codex-parallel-worktree`、`codex-second-opinion` 三套协作规范 |
 | `sidecars/workbench/sidecar.json` | Sidecar 清单 | 是（`sidecar-capsule` 布局） | 声明右侧常驻工作台启动命令（`server/sidecar_server.py`） |
@@ -19,7 +19,7 @@
 
 ## 修改插件时的硬性检查点
 
-发布 `v1.8.3` 时，README、CHANGELOG、文档、`plugin.json`、服务端版本与 UI 版本必须保持一致，并通过 `node plugin/agy-codex/ui-src/build.mjs --check`。
+发布 `v1.8.4` 时，README、CHANGELOG、文档、`plugin.json`、服务端版本与 UI 版本必须保持一致，并通过 `node plugin/agy-codex/ui-src/build.mjs --check`。
 
 1. **版本同步**：升级版本时必须同步 `plugin.json`、`server/codex_version.py`（MCP、Sidecar、Broker、app-server 与 OAuth 共用）、`ui-src/package.json`、`ui-src/version.ts`，并重跑 `npm run build`，同时运行 `node plugin/agy-codex/ui-src/build.mjs --check`。
 2. **禁止 `U+00B7`（Unicode 中点字符）**：前端源码、构建产物与工作台文案统一避免 Unicode 中点字符，以兼容 Windows 控制台与渲染契约。

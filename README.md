@@ -4,12 +4,12 @@
 
 # Agy Codex
 
-**Antigravity（Neon）× 本机 Codex CLI 双向实时协同开发插件（v1.8.3）**
+**Antigravity（Neon）× 本机 Codex CLI 双向实时协同开发插件（v1.8.4）**
 
 [简体中文](README.md) | [English](README.en.md) | [更新日志](CHANGELOG.md) | [架构与目录导航](docs/ARCHITECTURE.md) | [Agent 安装指南](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
-[![Release](https://img.shields.io/badge/Release-v1.8.3-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.3)
+[![Release](https://img.shields.io/badge/Release-v1.8.4-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.4)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
@@ -51,15 +51,12 @@ flowchart LR
 
 ---
 
-## v1.8.3 工作台与派发更新
+## v1.8.4 正式发布亮点（含 v1.8.3 核心升级）
 
-- **按模型设置并发上限**：打开「模型与配置」，展开「按模型设置并发上限」。例如，全局上限为 5 时，可将 `axon/gpt-6.3-astra` 限为 1。它运行时，其他模型可用余下的 4 个槽位。选「跟随全局」即可取消单独限制。
-- **等待与停止**：进度卡展示任务状态。主 Agent 可先推进独立工作，最终答复前须等待并验收每项任务。停止操作会核对会话和任务；若请求超时，工作台会提示停止尚未确认。
-- **断线与输入保护**：后台刷新会保留输入法组字、草稿和已展开的浮层。工作台会尝试重新连接，并在宿主未加载 MCP 时提示如何恢复。
-
-- **活动 Provider 网关同步与 Magpie 风格一键模型管理**：从活动 Provider 的 `/models` 同步可见模型，兼容 OpenAI、Magpie 与 LiteLLM；`model_catalog_json` 无损合并写入，使用跨进程锁、3 份 `.agy-sync.bak` 滚动备份与原子写，拒绝符号链接，绝不触碰 `config.toml` 或 `auth.json`。
-- **统一模型管理面板**：主列表只显示启用模型，支持前缀筛选胶囊、原生开关、一键隐藏/移除、串行写队列乐观更新、稳定排序、行内参数编辑与 `workbench_only` 备选。
-- **并发与交互稳定增强**：修复入口容量准入与失败回滚、Broker 临界区阻塞、Windows 后代进程清理、极速轮次 Token 回填、同会话遥测保留、PowerShell 编码回退、悬浮定位滚动与模型开关回弹等 8 项问题，并完成模型管理器模块化拆分。
+- **主 Agent 主动协同与微型实时进展脉搏（v1.8.4）**：派发后主 Agent 先核查上下游调用链、共享契约与回归用例而非立刻干等 120s；已授权运行中任务通过 `get_codex_task_status` / `wait_codex_task` 输出脱敏单行最新计划（`latest_commentary`）、最近三步（`recent_steps`）、报错与隔离写工作树改动清单（`live_touched_files`，最多 10 个路径、全锁外 5 秒节流采样），跨会话/未授权严格零暴露。
+- **`needs_guidance` 异常早唤醒与游标防热循环（v1.8.4）**：运行中任务首次触发 `loop_warning`、180 秒无输出 `stalled` 或连续 3 次非零 shell 命令退出时，`wait_codex_task` 立刻早唤醒返回 `wake_reason="needs_guidance"` 与 `guidance_seq`，支持盘中 `steer_codex_task` 秒纠偏并用 `after_guidance_seq` 续等不自旋。
+- **宿主 MCP 未拉起恢复引导与全状态回归（v1.8.4）**：工作台横幅、路由钩子与双语自检指南统一覆盖 `MCP_SERVER_STATUS_DISABLED_BY_ADMIN` 及全部 7 种未连接状态，未就绪时毫秒级回退原生子代理并清晰指引重启 Antigravity 恢复。
+- **按模型并发上限、输入法/交互保护与引擎全面加固（v1.8.3）**：支持「模型与配置 -> 按模型设置并发上限」（如全局 5、高价模型限 1，满槽原子拒绝 `model_capacity_exhausted` 并保留原线程与草稿）；后台刷新零打断中文 IME 组字、悬停浮层与滚动位置；二段停止确认与 `delivery_unknown` 强停保护；`Stop` 会话级防漏等提醒；Broker 空闲版本热交接、超时归因（`agent` / `user` / `timeout` / `system`）、私有 OAuth 过期重登与目录同步/Junction 隔离加固。
 
 ## 核心功能全景
 
@@ -100,8 +97,8 @@ flowchart LR
 
 | 层次 | 目录 / 模块 | 核心职责 |
 | :--- | :--- | :--- |
-| **宿主路由与作用域** | `server/routing_hook.py`、`codex_scope.py` | 处理 `SessionStart` / `PreToolUse` / `PreInvocation` 路由接管、`sidecar_ready` 提示与回环原生会话标题同步 |
-| **MCP 编排与状态机** | `server/mcp_server.py`、`mcp_schemas.py`、`run_state.py`、`run_execution.py`、`run_lifecycle.py`、`codex_briefs.py` | 严格暴露 10 个模型工具与 app-only 管理工具，编排状态模型、Broker/CLI 执行流、离线自愈对账、生命周期与只读 Diff 预览 |
+| **宿主路由与作用域** | `server/routing_hook.py`、`codex_scope.py` | 处理 `SessionStart` / `PreToolUse` / `PreInvocation` / `Stop` 路由接管、`sidecar_ready` 提示与回环原生会话标题同步 |
+| **MCP 编排与实时脉搏** | `server/mcp_server.py`、`mcp_schemas.py`、`run_state.py`、`run_execution.py`、`run_lifecycle.py`、`run_capacity.py`、`run_errors.py`、`cancel_reason.py`、`codex_pulse.py`、`codex_live_progress.py`、`codex_briefs.py`、`codex_version.py` | 严格暴露 10 个模型工具与 app-only 管理工具，编排并发准入、运行中脉搏与 `needs_guidance` 游标、Broker/CLI 执行流、离线自愈、取消归因与只读 Diff 预览 |
 | **常驻运行时 Broker** | `server/runtime_broker.py`、`broker_storage.py`、`broker_ipc.py`、`codex_app_server_client.py`、`codex_broker_telemetry.py` | OS-ACL 本机 IPC 常驻管理 `codex app-server --stdio` 进程池、盘中插话/提问、终态回写、临时无痕线程与全量步骤/Token 归一化 |
 | **CLI、进程、Git 与体检** | `server/codex_run.py`、`codex_process.py`、`codex_git.py`、`codex_doctor.py` | 命令拼装、跨平台进程树管理（Windows 无黑窗）、Git Worktree 隔离、图片安全校验与 `doctor` 体检 |
 | **目录、配置与私有存储** | `server/codex_catalog.py`、`codex_catalog_sync.py`、`codex_storage.py`、`codex_workbench_config.py`、`codex_oauth.py` | 模型发现、隔离白名单预设、数据目录与私有 `CODEX_HOME` 回执锁、隔离私有 OAuth 登录 |

@@ -2,11 +2,18 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
-## Unreleased
+## v1.8.4
 
-- After dispatch, the parent can check callers and prepare tests while Codex works. Authorized status and wait results summarize the latest plan, the last three steps and recent errors. Isolated write tasks also report up to ten changed paths.
-- `wait_codex_task` returns `needs_guidance` when a task starts looping, stalls or reaches three consecutive failed commands. Check the evidence, steer the active turn if supported, then pass the last handled `guidance_seq` per run in `after_guidance_seq` when resuming the wait.
-- The diagnostics guide explains when to restart Antigravity after `MCP_SERVER_STATUS_DISABLED_BY_ADMIN`. Regression tests cover both the workbench banner and the routing hook's fallback to native subagents.
+- **Active Parent Orchestration & Live Progress Pulse (`codex_pulse.py`, `codex_live_progress.py`, `codex_briefs.py`, `codex_broker_telemetry.py`, `run_execution.py`, `run_lifecycle.py`, `runtime_broker.py`)**:
+  - Updated dispatch, progress card, and wait-timeout briefs (`_start_progress_note`, `show_codex_progress`, `format_models_brief`, `wait_timed_out`) plus `SKILL.md` guides so the parent agent inspects callers, contracts, and tests while Codex runs instead of immediately blocking for 120s.
+  - Added bounded, redacted, single-line running progress pulses (`latest_commentary`, last 3 `recent_steps`, `recent_errors`, and `guidance_seq`) shared across both Broker and `exec` paths, strictly gated behind per-run `_reply_authorized` checks and stripped from unprojected/cross-session tools via `without_pulse`.
+  - Added lock-free, 5-second throttled `live_touched_files` sampling (up to 10 relative paths plus `(+N more)`, excluding sensitive paths and normalizing canonical worktree roots) strictly for authorized isolated-worktree write runs.
+- **Early Intervention (`needs_guidance`) & Cursor Anti-Hot-Loop (`runtime_broker.py`, `broker_ipc.py`, `run_lifecycle.py`, `mcp_schemas.py`)**:
+  - Added monotonic per-run `guidance_seq` edge notifications when an active run enters `loop_warning`, hits 180s `stalled`, or records three consecutive nonzero shell command exits (excluding MCP tool errors), waking `wait_codex_task` early with `wake_reason="needs_guidance"` and `guidance_run_ids`.
+  - Added `after_guidance_seq` per-run cursor support across MCP schemas, `RunManager`, and Broker IPC (with in-process `_guidance_delivered` fallback for legacy callers) to prevent 0-second repeat-wake hot loops while preserving priority for `question_pending` and `control_changed`.
+- **Unstarted Host MCP Recovery Guidance & Polish (`routing_hook.py`, `ui-src/main.ts`, `ui-src/controllers/run_actions.ts`, `README.md`, `README.en.md`)**:
+  - Documented `MCP_SERVER_STATUS_DISABLED_BY_ADMIN` startup recovery in bilingual diagnostics guides and added regression coverage across all seven known host MCP failure statuses in both the Sidecar banner and the routing hook's fail-open path.
+  - Normalized `LiveWorktreeFiles` worktree root resolution for non-canonical `data_dir` paths and fixed model-name spacing in the `model_capacity_exhausted` UI notice.
 
 ## v1.8.3
 

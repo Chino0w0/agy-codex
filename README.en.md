@@ -4,12 +4,12 @@
 
 # Agy Codex
 
-**Bidirectional Real-Time Collaboration Between Antigravity (Neon) and Local Codex CLI (v1.8.3)**
+**Bidirectional Real-Time Collaboration Between Antigravity (Neon) and Local Codex CLI (v1.8.4)**
 
 [简体中文](README.md) | [English](README.en.md) | [Changelog](CHANGELOG.md) | [Architecture Guide](docs/ARCHITECTURE.md) | [Agent Install Guide](docs/INSTALL_AGENT.md)
 
 [![Platform](https://img.shields.io/badge/Antigravity-2.0%20Plugin-0F766E?style=flat-square)](https://antigravity.google)
-[![Release](https://img.shields.io/badge/Release-v1.8.3-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.3)
+[![Release](https://img.shields.io/badge/Release-v1.8.4-0D9488?style=flat-square)](https://github.com/Chino0w0/agy-codex/releases/tag/v1.8.4)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
@@ -51,15 +51,12 @@ flowchart LR
 
 ---
 
-## v1.8.3 Workbench and dispatch updates
+## v1.8.4 Release Highlights (Includes v1.8.3 Hardening)
 
-- **Per-model concurrency**: Under Models & Config, expand the per-model limits section. For example, with a global limit of 5, limiting `axon/gpt-6.3-astra` to 1 leaves 4 slots for other models while it runs. Choose the global default to remove a cap.
-- **Tracking tasks**: The progress card displays status. The parent can continue independent work, then waits for and verifies each result before its final reply. Stop confirmation is tied to the selected task. A timeout leaves the stop unconfirmed.
-- **Reconnection and input**: Background refreshes preserve IME composition, drafts and open menus. The workbench retries dropped connections and explains how to recover when the host fails to start MCP.
-
-- **Active Provider sync and Magpie-style one-click model management**: sync visible models from the active Provider `/models` endpoint with OpenAI, Magpie, and LiteLLM compatibility; merge `model_catalog_json` losslessly with cross-process locking, three rotating `.agy-sync.bak` backups, atomic writes, symlink rejection, and no changes to `config.toml` or `auth.json`.
-- **Unified model manager**: show enabled models by default with prefix filter pills, native toggles, one-click hide/remove, serialized optimistic writes, deterministic sorting, inline parameter editing, and a `workbench_only` fallback.
-- **Concurrency and interaction hardening**: fixes admission and rollback races, Broker lock contention, Windows descendant cleanup, fast-turn usage backfill, same-session telemetry, PowerShell encoding fallback, hovercard scrolling, model-toggle rollback, and related UI modularization.
+- **Active Parent Orchestration & Live Progress Pulse (v1.8.4)**: Dispatch and wait-timeout briefs prompt the parent to trace callers, verify contracts, and prepare tests instead of immediately blocking for 120s. Authorized `get_codex_task_status` and `wait_codex_task` calls project bounded, redacted single-line `latest_commentary`, last 3 `recent_steps`, `recent_errors`, and lock-free 5s-throttled `live_touched_files` (up to 10 relative paths for isolated write worktrees), with strict zero exposure to unauthorized/cross-session callers.
+- **Early Intervention (`needs_guidance`) & Cursor Anti-Hot-Loop (v1.8.4)**: `wait_codex_task` wakes early with `wake_reason="needs_guidance"` and monotonic `guidance_seq` upon `loop_warning`, 180s `stalled`, or 3 consecutive nonzero shell command exits. Pass `after_guidance_seq` per run when resuming waits to eliminate repeat-wake hot loops while keeping `question_pending` and `control_changed` top priority.
+- **Unstarted Host MCP Recovery Copy (v1.8.4)**: Unified recovery messaging across the Sidecar banner, `routing_hook.py` fail-open path, and bilingual diagnostics docs for `MCP_SERVER_STATUS_DISABLED_BY_ADMIN` and all seven known host MCP failure statuses.
+- **Per-Model Concurrency Caps, IME/UI Protection & Engine Hardening (v1.8.3)**: Optional per-model concurrency caps under Models & Config (e.g., global 5 with cap 1 on expensive models, returning `model_capacity_exhausted` while preserving threads and drafts); IME composition, draft, and popover preservation across background polls; two-step stop confirmation with `delivery_unknown` force-stop guidance; session-scoped `Stop` guard; idle Broker hot handoff, cancel attribution, private OAuth re-login, and catalog/junction isolation.
 
 ## Feature Overview
 
@@ -99,8 +96,8 @@ Agy Codex runs on a zero-dependency Python 3.11+ standard-library backend and a 
 
 | Layer | Directory / Modules | Responsibility |
 | :--- | :--- | :--- |
-| **Host Routing & Scope** | `server/routing_hook.py`, `codex_scope.py` | Handles `SessionStart`, `PreToolUse`, and `PreInvocation` routing, `sidecar_ready` hints, and loopback `ConversationService` title sync |
-| **MCP Orchestration & State** | `server/mcp_server.py`, `mcp_schemas.py`, `run_state.py`, `run_execution.py`, `run_lifecycle.py`, `codex_briefs.py` | Exposes strictly 10 model-visible tools plus app-only workbench tools, managing state, Broker/CLI execution, offline self-heal, lifecycle mutations, and read-only diff previews |
+| **Host Routing & Scope** | `server/routing_hook.py`, `codex_scope.py` | Handles `SessionStart`, `PreToolUse`, `PreInvocation`, and `Stop` routing, `sidecar_ready` hints, and loopback `ConversationService` title sync |
+| **MCP Orchestration & Pulse** | `server/mcp_server.py`, `mcp_schemas.py`, `run_state.py`, `run_execution.py`, `run_lifecycle.py`, `run_capacity.py`, `run_errors.py`, `cancel_reason.py`, `codex_pulse.py`, `codex_live_progress.py`, `codex_briefs.py`, `codex_version.py` | Exposes strictly 10 model-visible tools plus app-only workbench tools, managing concurrency admission, live pulses & `needs_guidance` cursors, Broker/CLI execution, offline self-heal, cancel attribution, and read-only diff previews |
 | **Runtime Broker** | `server/runtime_broker.py`, `broker_storage.py`, `broker_ipc.py`, `codex_app_server_client.py`, `codex_broker_telemetry.py` | OS-ACL local IPC daemon managing `codex app-server --stdio` pools, live steering, pending questions, terminal writeback, ephemeral threads, and normalized telemetry |
 | **CLI, Process, Git & Doctor** | `server/codex_run.py`, `codex_process.py`, `codex_git.py`, `codex_doctor.py` | Command construction, verified process-tree management (Windows silent spawns), Git worktree isolation, image validation, and `doctor` diagnostics |
 | **Catalog, Config & Storage** | `server/codex_catalog.py`, `codex_catalog_sync.py`, `codex_storage.py`, `codex_workbench_config.py`, `codex_oauth.py` | Model discovery, isolated allowlist presets, receipt-backed private `CODEX_HOME` locks, and isolated private OAuth login |

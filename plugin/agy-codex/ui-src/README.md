@@ -27,7 +27,9 @@ node build.mjs --check  # 仅检查构建与 progress.html 体积预算，不落
 | :--- | :--- |
 | `main.ts` | 工作台主编排入口：全局监控/历史/统计状态、事件增量轮询与历史轮次按需缓存、防焦点劫持自动跟随、左侧定位条 Scroll Spy 与悬停延迟控制、Sidecar 一键热重载、`render()` 与 `bindInteractions()` |
 | `transport.ts` | Sidecar HTTP（`Bearer` / `sessionStorage` sid）与 MCP App 双传输层适配、外链打开、`createRefreshQueue`、文件 URI 构建 |
+| `polling.ts` | 工作台刷新间隔与轮询退避策略常量及调度辅助 |
 | `popover.ts` | Popover / Interest 悬停提示降级定位、`wireHelpTips`、标签栏横向溢出提示观察器 |
+| `tsconfig.json` | 前端 `tsc --noEmit` 严格静态类型检查配置 |
 | `styles.css` | 全部工作台响应式样式表（由 `build.mjs` 自动内联至 `assets/app.html`） |
 | `index.html` | 精简 HTML 骨架（含 `styles.css` 与 `bundle.js` 构建占位符） |
 | `types.ts` | 后端 API 载荷、运行快照、线程组、控制事件、Diff 预览与配置类型定义 |
