@@ -11,7 +11,8 @@ SCOPE_HOST = HARNESS.replace("export { app,", """
     export { refreshMonitorRuns, loadHistory, loadHistoryRunDetail, fetchHistoryLiveMetrics,
       fetchIncrementalEvents, canPollHistoryRun, ensureTurnEventsLoaded, ensureGroupOlderTurnsLoaded,
       revealMonitorRunScope, flushDeferredAutoFollow, computeMonitorSnapshotSig, turnEventsCache,
-      runsCacheByScope, diffPreviewByRunId, followupDrafts, composingInputs };
+      runsCacheByScope, diffPreviewByRunId, followupDrafts, composingInputs, renderBackground,
+      refreshStats, changeStatsRange, showToast };
     export function switchScope(sid) {
       scopeMode = 'session'; scopeSessionId = sid; manualScopeOverride = true;
       clearMonitorForScopeSwitch(); syncPollingTimers();
@@ -24,7 +25,9 @@ SCOPE_HOST = HARNESS.replace("export { app,", """
     export function state() { return { activeRunId, currentRun, monitorView, monitorTimeline, monitorGroupOpenOverrides,
       monitorExpandedCmdIds, latestSeq, panelRuns, scopeSessionId, manualScopeOverride, scopeMode, activeTab,
       historySelectedRunDetail, historyTimeline, historySavedScrollTop, historyGroupOpenOverrides, historyExpandedCmdIds,
-      historyLoadError, deferredRender, deferredAutoFollowSessionId, monitorSelectionPending, historyPayload }; }
+      historyLoadError, deferredRender, deferredAutoFollowSessionId, monitorSelectionPending, historyPayload,
+      scopeSwitching, scopeLoadError, historyQuery, historyFilter, historyMissingRunId, historyFilterRelaxedNotice,
+      historySelectedRunId, statsRange, statsPayload, statsLoadError, statsLoading, statsLoadingRange }; }
     export { app,""") + r"""
 const a = {...run, run_id:'a', parent_session_id:'A', thread_group_id:'g'};
 const b = {...run, run_id:'b', parent_session_id:'B', thread_group_id:'h'};
@@ -310,4 +313,244 @@ for (const conflicting of [{thread_group_id:'h'}, {parent_session_id:'B'}]) {
   assert.equal(ui.state().currentRun.thread_group_id,'g');
   assert.equal(ui.state().monitorTimeline.length,0);
 }
+""")
+
+    def test_explicit_scope_switch_auto_enters_only_single_running_thread(self) -> None:
+        self.run_js(r"""
+for (const [value, runs, expected] of [
+  ['B', [b, {...b, run_id:'b-prev', status:'done', turn_index:0}], 'b'],
+  ['B', [b, {...b, run_id:'b-other', thread_group_id:'other'}], null],
+  ['B', [{...b, status:'done'}], null],
+  ['B', [], null],
+  ['__all__', [a], null],
+]) {
+  const {ui,env,Element} = await boot(true,panelA);
+  const controls = new Element(), select = new Element();
+  select.value = value;
+  controls.querySelectorAll = selector => selector === '[data-scope-select]' ? [select] : [];
+  ui.bindInteractions(controls);
+  const list = waitForReply();
+  const selected = [];
+  env.reply = (name,args) => {
+    if (name === 'list_runs') {
+      assert.equal(args.parent_session_id, value === '__all__' ? undefined : value);
+      return list.promise;
+    }
+    selected.push(args.run_id);
+    return ok(runs.find(run => run.run_id === args.run_id));
+  };
+  select.dispatchEvent(new Event('change'));
+  await flush();
+  assert.equal(ui.state().scopeSwitching,true);
+  assert.equal(ui.state().activeRunId,null);
+  assert.deepEqual(selected,[]);
+  list.resolve(ok({...panelB, latest_session_id:'A', scope_session_id:value === '__all__' ? null : value, runs}));
+  await flush();
+  assert.equal(ui.state().scopeSwitching,false);
+  assert.equal(ui.state().activeRunId,expected);
+  assert.equal(ui.state().monitorView,expected ? 'detail' : 'overview');
+  assert.deepEqual(selected,expected ? [expected,'b-prev'] : []);
+  if (expected) {
+    const back = new Element(), scope = new Element();
+    scope.querySelectorAll = selector => selector === '[data-monitor-view=overview]' ? [back] : [];
+    ui.bindInteractions(scope);
+    back.click(); await ui.refreshMonitorRuns();
+    assert.equal(ui.state().monitorView,'overview');
+    assert.deepEqual(selected,[expected,'b-prev']);
+  }
+}
+const {ui,env} = await boot(true,panelA);
+env.reply = name => { assert.equal(name,'list_runs'); return ok(panelA); };
+await ui.refreshMonitorRuns();
+assert.equal(ui.state().monitorView,'overview');
+assert.equal(ui.state().activeRunId,null);
+""")
+
+    def test_other_explicit_scope_controls_share_one_shot_auto_enter(self) -> None:
+        self.run_js(r"""
+for (const selector of ['[data-resume-auto-follow]', '[data-toggle-scope]']) {
+  const {ui,env,Element} = await boot(true,{...panelA,latest_session_id:'B'});
+  if (selector === '[data-toggle-scope]') ui.revealMonitorRunScope(b);
+  const button = new Element(), controls = new Element();
+  controls.querySelectorAll = query => query === selector ? [button] : [];
+  ui.bindInteractions(controls);
+  env.reply = (name,args) => {
+    if (name === 'list_runs') {
+      assert.equal(args.parent_session_id,'B');
+      return ok(panelB);
+    }
+    assert.equal(args.run_id,'b'); return ok(b);
+  };
+  button.click(); await flush();
+  assert.equal(ui.state().currentRun?.run_id,'b');
+  assert.equal(ui.state().monitorView,'detail');
+}
+""")
+
+    def test_scope_error_releases_window_and_retry_does_not_replay_auto_enter(self) -> None:
+        self.run_js(r"""
+const {ui,env,Element} = await boot(true,panelA);
+const controls = new Element(), select = new Element(), retry = new Element();
+controls.querySelectorAll = selector => selector === '[data-scope-select]' ? [select] :
+  selector === '[data-retry-scope], #retry-scope-btn' ? [retry] : [];
+ui.bindInteractions(controls);
+select.value = 'B';
+env.reply = () => ok(panelA);
+select.dispatchEvent(new Event('change')); await flush();
+assert.equal(ui.state().scopeSwitching,false);
+assert.match(ui.state().scopeLoadError,/不匹配/);
+const list = waitForReply();
+env.reply = name => {assert.equal(name,'list_runs'); return list.promise;};
+retry.click(); await flush();
+assert.equal(ui.state().scopeSwitching,true);
+assert.equal(ui.state().scopeLoadError,null);
+list.resolve(ok(panelB)); await flush();
+assert.equal(ui.state().scopeSwitching,false);
+assert.equal(ui.state().scopeLoadError,null);
+assert.equal(ui.state().monitorView,'overview');
+assert.equal(ui.state().activeRunId,null);
+""")
+
+    def test_stats_discards_old_range_even_after_round_trip_and_keeps_matching_cache(self) -> None:
+        self.run_js(r"""
+const {ui,env} = await boot(true,panelA);
+const stats = (range, marker) => ({range, marker});
+env.reply = (name,args) => {assert.equal(name,'get_stats'); return ok(stats(args.range,'cached'));};
+await ui.refreshStats();
+const stale = waitForReply(), fresh = waitForReply();
+const ranges = [];
+env.reply = (name,args) => {
+  assert.equal(name,'get_stats');
+  ranges.push(args.range);
+  return ranges.length === 1 ? stale.promise : fresh.promise;
+};
+const active = ui.refreshStats(); await flush();
+ui.changeStatsRange('30d');
+assert.equal(ui.state().statsLoadingRange,'30d');
+ui.changeStatsRange('7d');
+stale.resolve(ok(stats('7d','obsolete'))); await active; await flush();
+assert.deepEqual(ranges,['7d','7d']);
+assert.equal(ui.state().statsPayload.marker,'cached');
+assert.equal(ui.state().statsLoadingRange,'7d');
+fresh.resolve(ok(stats('7d','new'))); await flush();
+assert.equal(ui.state().statsPayload.marker,'new');
+assert.equal(ui.state().statsLoading,false);
+assert.equal(ui.state().statsLoadingRange,null);
+env.reply = () => {throw new Error('same-range failure');};
+await ui.refreshStats();
+assert.equal(ui.state().statsPayload.marker,'new');
+assert.match(ui.state().statsLoadError,/same-range failure/);
+const foreign = waitForReply();
+env.reply = () => foreign.promise;
+ui.changeStatsRange('30d'); await flush();
+assert.equal(ui.state().statsLoadError,null);
+foreign.resolve(ok(stats('7d','wrong response range'))); await flush();
+assert.equal(ui.state().statsRange,'30d');
+assert.equal(ui.state().statsPayload.marker,'new');
+assert.match(ui.state().statsLoadError,/周期不匹配/);
+""")
+
+    def test_explicit_history_focus_relaxes_server_filter_and_never_opens_unrelated_run(self) -> None:
+        self.run_js(r"""
+for (const [filter,query,found] of [['pinned','',true],['all','old query',true],['pinned','old query',false],['all','',false]]) {
+  const {ui,env} = await boot(true,panelA);
+  ui.ctx.activeTab = 'history'; ui.ctx.historyFilter = filter; ui.setQuery(query);
+  const requests = [], details = [];
+  const history = runs => ({sessions:[{session_id:'A', title:'A', runs}]});
+  env.reply = (name,args) => {
+    if (name === 'get_history') {
+      requests.push(args);
+      return ok(history(found && args.filter === 'all' && !args.query ? [a,b] : [a]));
+    }
+    details.push(args.run_id);
+    return ok({...b,events:[]});
+  };
+  await ui.loadHistory('b');
+  const relaxed = filter !== 'all' || query !== '';
+  assert.deepEqual(requests, [{query,filter,limit:80}, ...(relaxed ? [{query:'',filter:'all',limit:80}] : [])]);
+  assert.equal(Boolean(ui.state().historyFilterRelaxedNotice),relaxed);
+  assert.equal(ui.state().historySelectedRunId,found ? 'b' : null);
+  assert.equal(ui.state().historyMissingRunId,found ? null : 'b');
+  assert.deepEqual(details,found ? ['b'] : []);
+  if (!found) {
+    await ui.loadHistory();
+    assert.equal(ui.state().historySelectedRunDetail,null);
+    assert.equal(ui.state().historyTimeline.length,0);
+    assert.deepEqual(details,[]);
+  }
+}
+""")
+
+    def test_history_relaxed_requery_discards_results_after_user_changes_filter(self) -> None:
+        self.run_js(r"""
+const {ui,env} = await boot(true,panelA);
+ui.ctx.historyFilter = 'pinned';
+const late = waitForReply();
+let lists = 0;
+env.reply = (name,args) => {
+  assert.equal(name,'get_history');
+  if (++lists === 1) return ok({sessions:[]});
+  assert.equal(args.filter,'all');
+  return late.promise;
+};
+const lookup = ui.loadHistory('b'); await flush();
+assert.equal(lists,2);
+ui.ctx.historyFilter = 'temporary';
+ui.ctx.historyMutationSeq++;
+late.resolve(ok({sessions:[{session_id:'B',runs:[b]}]})); await lookup;
+assert.equal(ui.state().historyFilter,'temporary');
+assert.equal(ui.state().historyPayload,null);
+assert.equal(ui.state().historySelectedRunId,null);
+assert.equal(ui.state().historyMissingRunId,null);
+""")
+
+    def test_detached_composer_does_not_block_render_or_auto_follow(self) -> None:
+        self.run_js(r"""
+const {ui,env} = await boot(true,panelA);
+env.reply = () => ok(a); await ui.selectRun('a');
+const input = {isConnected:true, matches:()=>true};
+ui.composingInputs.add(input);
+env.reply = name => name === 'list_runs' ? ok({...panelA,latest_session_id:'B'}) : ok(a);
+ui.app.ontoolresult(ok({...panelB,selected_run_id:'b'})); await flush();
+ui.renderBackground();
+assert.equal(ui.state().deferredRender,true);
+assert.equal(ui.state().deferredAutoFollowSessionId,'B');
+input.isConnected = false;
+ui.renderBackground();
+assert.equal(ui.composingInputs.size,0);
+assert.equal(ui.state().deferredRender,false);
+ui.composingInputs.add(input);
+env.reply = () => ok(panelB);
+ui.flushDeferredAutoFollow(); await flush();
+assert.equal(ui.state().scopeSessionId,'B');
+assert.equal(ui.state().monitorView,'overview');
+assert.equal(ui.composingInputs.size,0);
+""")
+
+    def test_action_toast_stays_visible_during_focus_or_hover(self) -> None:
+        self.run_js(r"""
+const {ui,document,clock,Element} = await boot(false);
+const bar = new Element(), action = new Element(), msg = new Element();
+const original = document.getElementById;
+const nodes = new Map([['toast-bar',bar], ['toast-action',action], ['toast-msg',msg]]);
+document.getElementById = id => nodes.get(id) ?? original(id);
+const hidden = new Set(['is-hidden']);
+bar.classList = {add:key=>hidden.add(key),remove:key=>hidden.delete(key),contains:key=>hidden.has(key)};
+bar.style = {removeProperty(){}};
+let hovered = false;
+action.matches = selector => selector === ':hover' && hovered;
+ui.showToast('持续显示','去历史对话',()=>{});
+document.activeElement = action;
+action.onfocus();
+await clock.advance(5000);
+assert.ok(!hidden.has('is-hidden'));
+hovered = true;
+document.activeElement = null;
+action.onblur();
+await clock.advance(5000);
+assert.ok(!hidden.has('is-hidden'));
+hovered = false;
+action.onmouseleave();
+await clock.advance(4199); assert.ok(!hidden.has('is-hidden'));
+await clock.advance(1); assert.ok(hidden.has('is-hidden'));
 """)

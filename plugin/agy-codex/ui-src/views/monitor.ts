@@ -38,6 +38,8 @@ export interface MonitorViewState {
   monitorView?: "overview" | "detail";
   activeDetailTab?: "activity" | "prompt" | "diff" | "control";
   scopeSwitching?: boolean;
+  scopeLoadError?: string | null;
+  includeOverviewSessionBar?: boolean;
   scopeOptionsHtml?: string;
   resumeAutoFollowBtnHtml?: string;
 }
@@ -128,7 +130,9 @@ export function renderNarrowAgentSwitcher(
   open: boolean,
   scope?: MonitorScopeInfo,
   retentionHours = 24,
+  scopeSwitching = false,
 ): string {
+  const disabled = scopeSwitching ? ` disabled aria-disabled="true"` : "";
   const activeGroup = groups.find((group) => group.runs.some((run) => run.run_id === activeRunId)) ?? groups[0];
   if (!activeGroup) {
     return `<div class="narrow-agent-switcher-bar is-standby">
@@ -178,7 +182,7 @@ export function renderNarrowAgentSwitcher(
         <span id="narrow-agent-options-label">${escapeHtml(scopeLabel)} (共 ${counts})</span>
         <div class="switcher-popover-actions">
           ${scopeActionBtn}
-          ${runningCount < groups.length ? `<button type="button" id="narrow-archive-finished" class="btn btn-sm">清空已完成</button>` : ""}
+          ${runningCount < groups.length ? `<button type="button" id="narrow-archive-finished" class="btn btn-sm"${disabled}>清空已完成</button>` : ""}
         </div>
       </div>
       <div id="narrow-agent-options" role="listbox" aria-labelledby="narrow-agent-options-label">
@@ -213,7 +217,7 @@ export function renderNarrowAgentSwitcher(
               </span>
               ${selected ? `<span class="switcher-selected-mark" aria-hidden="true">✓</span>` : ""}
             </button>
-            ${!isRunning ? `<button type="button" id="narrow-archive-${id}" class="icon-btn" data-close-run="${id}" aria-label="关闭标签 ${title}" title="关闭标签">${ICONS.closeX}</button>` : ""}
+            ${!isRunning ? `<button type="button" id="narrow-archive-${id}" class="icon-btn" data-close-run="${id}" aria-label="关闭标签 ${title}" title="关闭标签"${disabled}>${ICONS.closeX}</button>` : ""}
           </div>`;
         }).join("")}
       </div>
@@ -259,29 +263,50 @@ function overviewMetric(run: RunSnapshot): string {
   return [context, tokens].filter(Boolean).join(" | ");
 }
 
-export function renderMonitorOverview(
-  groups: ThreadGroupSummary[],
-  activeRunId: string | null,
-  scope?: MonitorScopeInfo,
-  scopeSwitching = false,
-  scopeOptionsHtml = "",
-  cliHint = "",
-  resumeAutoFollowBtnHtml = "",
-): string {
+interface OverviewSessionBarOptions {
+  scopeSwitching?: boolean;
+  scopeOptionsHtml?: string;
+  resumeAutoFollowBtnHtml?: string;
+}
+
+export function renderOverviewSessionBar(scope?: MonitorScopeInfo, options?: OverviewSessionBarOptions): string {
   const scopeAction = scope?.mode === "session" && (scope.otherSessionsRuns ?? 0) > 0
     ? `<button type="button" data-toggle-scope class="scope-pill-btn is-scoped" title="其他并行对话另有 ${scope.otherSessionsRuns} 个活跃任务，点击查看全部">+${scope.otherSessionsRuns} 其他</button>`
     : scope?.mode === "all" && scope?.sessionId
       ? `<button type="button" data-toggle-scope class="scope-pill-btn" title="切回仅看当前对话">仅本对话</button>`
       : "";
-  const sessionBar = `<div class="overview-session-bar${scopeSwitching ? " is-switching" : ""}">
+  const scopeOptionsHtml = options?.scopeOptionsHtml ?? renderScopeSelectOptions(scope);
+  return `<div class="overview-session-bar${options?.scopeSwitching ? " is-switching" : ""}">
     <label class="scope-bar-label" for="overview-scope-select">会话</label>
-    <select id="overview-scope-select" data-scope-select class="scope-select overview-scope-select" aria-label="切换监控会话">${scopeOptionsHtml}</select>
-    ${scopeAction}${resumeAutoFollowBtnHtml}${scopeSwitching ? `<span class="overview-sync-pill">同步中…</span>` : ""}
+    <select id="overview-scope-select" data-scope-select class="scope-select overview-scope-select" aria-label="切换 Antigravity 主对话">${scopeOptionsHtml}</select>
+    ${scopeAction}${options?.resumeAutoFollowBtnHtml ?? ""}${options?.scopeSwitching ? `<span class="overview-sync-pill" aria-live="polite">同步中...</span>` : ""}
   </div>`;
+}
+
+interface MonitorOverviewOptions extends OverviewSessionBarOptions {
+  scopeLoadError?: string | null;
+  includeSessionBar?: boolean;
+  cliHint?: string;
+}
+
+export function renderMonitorOverview(
+  groups: ThreadGroupSummary[],
+  activeRunId: string | null,
+  scope?: MonitorScopeInfo,
+  options?: MonitorOverviewOptions,
+): string {
+  const sessionBar = options?.includeSessionBar === true ? renderOverviewSessionBar(scope, options) : "";
+  const switching = options?.scopeSwitching === true;
+  const disabled = switching ? ` disabled aria-disabled="true"` : "";
+  const listAttrs = `class="overview-card-list fleet-rail${switching ? " is-switching" : ""}"${switching ? ` aria-busy="true"` : ""}`;
+  const scopeError = !switching && options?.scopeLoadError
+    ? `<div class="banner-warn overview-scope-error" role="alert"><span>刷新会话列表失败：${escapeHtml(options.scopeLoadError)}</span><button type="button" id="retry-scope-btn" data-retry-scope class="btn btn-primary btn-sm">重试刷新</button></div>`
+    : "";
+  const overviewStart = `${options?.cliHint ?? ""}<div class="monitor-overview" data-monitor-overview>${sessionBar}`;
   if (groups.length === 0) {
     const isolatedOther = Boolean(scope?.sessionId && scope.mode === "session" && scope.otherSessionsRuns > 0);
     const otherCount = scope?.otherSessionsRuns ?? 0;
-    return `${cliHint}<div class="monitor-overview" data-monitor-overview>${sessionBar}<div class="overview-card-list fleet-rail">
+    return `${overviewStart}<div ${listAttrs}>${scopeError}
       <div class="overview-card overview-empty-card">
         <span class="status-dot is-idle" aria-hidden="true"></span>
         <div class="overview-empty-copy">
@@ -308,17 +333,17 @@ export function renderMonitorOverview(
     const statusPhrase = overviewStatusPhrase(run);
     const metaParts = [project, model, statusPhrase && statusPhrase !== alert ? statusPhrase : "", metric].filter(Boolean).join(" | ");
     return `<article class="overview-card${selected ? " is-selected" : ""}" data-overview-card="${escapeHtml(run.run_id)}">
-      <button type="button" class="overview-card-main" data-open-detail-run="${escapeHtml(run.run_id)}" aria-label="打开任务 ${escapeHtml([project, title].filter(Boolean).join(" / "))}">
+      <button type="button" class="overview-card-main" data-open-detail-run="${escapeHtml(run.run_id)}" aria-label="打开任务 ${escapeHtml([project, title].filter(Boolean).join(" / "))}"${disabled}>
         <span class="${statusDotClass(running ? "running" : (isSchemaOnlyHandoffFallback(run) ? "blocked" : run.status))}" aria-hidden="true"></span>
         <span class="overview-card-title">${escapeHtml(title)}</span>
         ${renderTurnCountBadge(group)}
         ${renderRunDuration(run, "overview-card-duration")}<span class="overview-card-arrow" aria-hidden="true">›</span>
         <span class="overview-card-meta"><span class="overview-card-meta-text" title="${escapeHtml(metaParts)}">${escapeHtml(metaParts)}</span>${alert ? `<span class="badge badge-warn">${escapeHtml(alert)}</span>` : ""}</span>
       </button>
-      ${!running ? `<button type="button" class="icon-btn overview-card-close" data-close-run="${escapeHtml(run.run_id)}" aria-label="关闭标签 ${escapeHtml(title)}" title="关闭标签">${ICONS.closeX}</button>` : ""}
+      ${!running ? `<button type="button" class="icon-btn overview-card-close" data-close-run="${escapeHtml(run.run_id)}" aria-label="关闭标签 ${escapeHtml(title)}" title="关闭标签"${disabled}>${ICONS.closeX}</button>` : ""}
     </article>`;
   }).join("");
-  return `${cliHint}<div class="monitor-overview" data-monitor-overview>${sessionBar}<div class="overview-card-list fleet-rail" aria-label="子 Agent 任务总览">${cards}</div></div>`;
+  return `${overviewStart}<div ${listAttrs} aria-label="子 Agent 任务总览">${scopeError}${cards}</div></div>`;
 }
 
 export function renderMonitorView(st: MonitorViewState): string {
@@ -327,8 +352,16 @@ export function renderMonitorView(st: MonitorViewState): string {
     <span>${escapeHtml(onboarding.title)}</span>
     <button type="button" data-nav-tab="models" class="btn btn-sm">前往设置安装</button>
   </div>` : "";
+  const overviewOptions: MonitorOverviewOptions = {
+    scopeSwitching: st.scopeSwitching,
+    scopeOptionsHtml: st.scopeOptionsHtml,
+    resumeAutoFollowBtnHtml: st.resumeAutoFollowBtnHtml,
+    scopeLoadError: st.scopeLoadError,
+    includeSessionBar: st.includeOverviewSessionBar === true,
+    cliHint,
+  };
   if (st.monitorView !== "detail") {
-    return renderMonitorOverview(st.groups, st.activeRunId, st.scope, st.scopeSwitching, st.scopeOptionsHtml, cliHint, st.resumeAutoFollowBtnHtml ?? "");
+    return renderMonitorOverview(st.groups, st.activeRunId, st.scope, overviewOptions);
   }
   if (st.groups.length === 0) {
     const isolatedOther = Boolean(st.scope?.sessionId && st.scope.mode === "session" && st.scope.otherSessionsRuns > 0);
@@ -387,7 +420,7 @@ export function renderMonitorView(st: MonitorViewState): string {
   const session = st.scope?.mode === "session" ? st.scope.sessionId : null;
   if (!group || !targetRun || !belongsToTraceGroup(targetRun, group)
     || (session && (targetRun.parent_session_id || row?.parent_session_id || group.parent_session_id || "default") !== session)) {
-    return renderMonitorOverview(st.groups, null, st.scope, st.scopeSwitching, st.scopeOptionsHtml, cliHint, st.resumeAutoFollowBtnHtml);
+    return renderMonitorOverview(st.groups, null, st.scope, overviewOptions);
   }
 
   return `${cliHint}<div role="tabpanel" id="panel-${escapeHtml(targetRun.run_id)}" class="monitor-tabpanel">

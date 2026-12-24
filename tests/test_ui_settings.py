@@ -69,36 +69,188 @@ class TestUiSettings(unittest.TestCase):
 
     def test_model_limit_controls_and_case_insensitive_draft(self) -> None:
         self.run_js(r"""
-const {ctx,ctrl,calls} = setup();
+const {ctx,ctrl,calls,state} = setup();
 const baseline = ctx.workbenchData.workbench_config;
 baseline.mapping.max_concurrent_runs = 5;
 ctx.workbenchDraft = ctrl.cloneConfig(baseline);
-const [x,z] = modelLimitFields('a/x','a/z');
+let [x,z] = modelLimitFields('a/x','a/z');
 ctrl.syncDraftFromDom();
 assert.equal(ctrl.isWorkbenchDirty(),false); // 旧配置没有 limits，与空映射等价。
 baseline.limits = {model_concurrency_limits:{'A/X':2,'hidden/old':4}};
 ctx.workbenchDraft = ctrl.cloneConfig(baseline);
 ctx.workbenchData.models.push(row('A/X'),row('unsafe"<&/name'),row('hidden/new',{visibility:'hide'}));
-const html = api.renderModelsView({data:ctx.workbenchData,draft:ctx.workbenchDraft,isSidecarSurface:true,
-  update:{},searchQuery:'a/z',excludeOrchestratorModels:true});
-assert.equal((html.match(/data-model-limit=/g) ?? []).length,6);
-assert.match(html,/data-model-limit="A\/X"[^>]*>[^<]*<option value="">跟随全局 \(5\)<\/option><option value="1">1<\/option><option value="2" selected>/);
-assert.match(html,/data-model-limit="hidden\/old"/);
+const render = isSidecarSurface => api.renderModelsView({data:ctx.workbenchData,draft:ctx.workbenchDraft,
+  isSidecarSurface,modelManager:state,update:{},searchQuery:'a/x',excludeOrchestratorModels:true});
+assert.doesNotMatch(render(true),/id="(?:cfg-model-limits|model-manager-panel)"/);
+assert.match(render(true),/id="cfg-map-max-conc"/);
+assert.match(render(true),/class="catalog-row-meta"[^]*并发上限 2\/5[^]*data-open-model-manager="limited">调整并发/);
+state.open = true;
+const html = render(true);
+assert.doesNotMatch(html,/id="cfg-model-limits"/);
+assert.match(html,/id="model-manager-panel"[^]*data-model-limit="A\/X"[^>]*><option value="">跟随全局 \(5\)<\/option><option value="1">1<\/option><option value="2" selected>/);
 assert.match(html,/data-model-limit="unsafe&quot;&lt;&amp;\/name"/);
-assert.doesNotMatch(html,/data-model-limit="(?:a\/y|a\/orchestrator|hidden\/new|unsafe")/);
-assert.equal((html.match(/<option value="5">5<\/option>/g) ?? []).length,6);
+assert.match(html,/data-model-limit="a\/y"/);
+assert.match(html,/data-model-limit="hidden\/new"/);
 assert.doesNotMatch(html,/<option value="6">/);
-x.value='2'; ctrl.syncDraftFromDom(); assert.equal(ctrl.isWorkbenchDirty(),false);
+const fallback = render(false);
+assert.match(fallback,/id="cfg-model-limits"[^]*data-model-limit="A\/X"/);
+assert.match(fallback,/data-model-limit="hidden\/old"/);
+assert.doesNotMatch(fallback,/id="model-manager-panel"|data-open-model-manager|data-model-limit="(?:a\/y|a\/orchestrator|hidden\/new)"/);
+let alias;
+[x,alias,z] = modelLimitFields('a/x','A/X','a/z');
+x.value=alias.value='2'; ctrl.syncDraftFromDom(); assert.equal(ctrl.isWorkbenchDirty(),false);
 x.value='1'; z.value='5'; ctrl.syncDraftFromDom(); assert.equal(ctrl.isWorkbenchDirty(),true);
+assert.equal(alias.value,'1');
 assert.deepEqual(ctx.workbenchDraft.limits.model_concurrency_limits,{'A/X':1,'hidden/old':4,'a/z':5});
 assert.equal(baseline.limits.model_concurrency_limits['A/X'],2);
 x.value=''; z.value=''; ctrl.syncDraftFromDom();
 assert.deepEqual(ctx.workbenchDraft.limits.model_concurrency_limits,{'hidden/old':4});
+assert.equal(alias.value,'');
 x.value='2'; ctrl.syncDraftFromDom(); assert.equal(ctrl.isWorkbenchDirty(),false);
+assert.equal(api.hasDirtyModelLimits(baseline,{...baseline,limits:{model_concurrency_limits:{'HIDDEN/OLD':4,'a/x':2}}}),false);
 const [proto] = modelLimitFields('__proto__'); proto.value='3'; ctrl.syncDraftFromDom();
 assert.equal(Object.hasOwn(ctx.workbenchDraft.limits.model_concurrency_limits,'__proto__'),true);
 assert.equal(ctx.workbenchDraft.limits.model_concurrency_limits.__proto__,3);
 assert.equal(calls.length,0);
+""")
+
+    def test_limited_filter_orphans_and_save_close_preserve_hidden_limits(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,state,calls} = setup();
+ctx.workbenchData.providers[0].base_url = '';
+const saved = ctx.workbenchData.workbench_config;
+saved.mapping.max_concurrent_runs = 5;
+saved.limits = {model_concurrency_limits:{'A/X':2,'a/y':3,'orphan/OLD':4}};
+ctx.workbenchDraft = ctrl.cloneConfig(saved);
+ctrl.openModelManager('limited');
+assert.equal(state.filter,'limited');
+ctrl.setModelManagerFilter('invalid');
+assert.equal(state.filter,'limited');
+const panel = options => api.renderModelManagerPanel(ctx.workbenchData,ctx.workbenchDraft,state,true,options);
+assert.match(panel(),/全局并发上限 5 \| 已单独限额 3/);
+assert.match(panel(),/data-manager-filter="limited" aria-pressed="true">已设限 <span data-manager-limited-count>3/);
+assert.match(panel(),/id="manager-save-done-btn"[^>]* hidden/);
+assert.match(panel(),/id="close-model-manager-btn"[^>]*>完成/);
+assert.match(panel(),/data-model-limit="a\/x"/);
+assert.match(panel(),/data-model-limit="a\/y"/); // excluded but still limited
+assert.doesNotMatch(panel(),/data-model-limit="a\/z"/);
+const orphan = panel().split('data-manager-orphan-group')[1];
+assert.match(orphan,/仅保留限额记录[^]*已移出目录[^]*data-model-limit="orphan\/OLD"/);
+assert.doesNotMatch(orphan,/data-manager-(?:switch|edit-toggle|group-toggle)/);
+ctrl.setModelManagerFilter('on');
+assert.doesNotMatch(panel(),/data-manager-orphan-group/);
+ctrl.setModelManagerFilter('limited');
+ctrl.setModelManagerQuery('OrPhAn');
+assert.doesNotMatch(panel(),/data-model-limit="a\/x"|没有匹配的模型/);
+const [orphanField] = modelLimitFields('orphan/OLD');
+orphanField.value='5'; ctrl.syncDraftFromDom();
+assert.equal(ctx.workbenchDraft.limits.model_concurrency_limits['orphan/OLD'],5);
+orphanField.value=''; ctrl.syncDraftFromDom();
+assert.doesNotMatch(panel(),/data-manager-orphan-group/);
+assert.match(panel({configWritePending:true}),/id="manager-save-done-btn"[^>]* disabled>保存配置并完成/);
+assert.match(panel(),/id="manager-save-done-btn"[^>]*class="btn btn-primary btn-sm">保存配置并完成/);
+assert.match(panel(),/id="close-model-manager-btn"[^>]*>仅收起/);
+const request = ctrl.saveAndCloseModelManager();
+assert.deepEqual(calls.map(c=>c.name),['save_workbench_config']);
+assert.deepEqual(calls[0].args.limits,{model_concurrency_limits:{'A/X':2,'a/y':3}});
+assert.equal(state.open,true);
+calls[0].reply({saved:calls[0].args});
+assert.equal(await request,true);
+assert.equal(state.open,false);
+""")
+
+    def test_manager_save_conflict_reveals_limit_and_updates_ui_in_place(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,state,calls,toasts} = setup();
+const saved = ctx.workbenchData.workbench_config;
+saved.mapping.max_concurrent_runs=5;
+saved.limits={model_concurrency_limits:{'A/X':4}};
+ctx.workbenchDraft=ctrl.cloneConfig(saved);
+const [z] = modelLimitFields('a/z'); z.value='1';
+const summary={}, count={}, save={}, close={};
+const elements={'[data-manager-limit-summary]':summary,'[data-manager-limited-count]':count,
+  '#manager-save-done-btn':save,'#close-model-manager-btn':close};
+nodes.set('model-manager-panel',{querySelector:selector=>elements[selector]});
+nodes.set('cfg-def-model',{value:'a/default'});
+nodes.set('cfg-def-provider',{value:'A'});
+nodes.set('cfg-map-max-conc',{value:'2',reportValidity:()=>true});
+document.querySelector=()=>null;
+state.open=true; state.filter='all'; state.query='a/z';
+let renders=0, focus=0, scroll=[];
+ctx.renderBackground=()=>{};
+ctx.render=()=>{
+  renders++;
+  if (state.filter==='limited' && state.query==='') {
+    const [field] = modelLimitFields('a/x'); field.value='4';
+    field.scrollIntoView=options=>scroll.push(options);
+    field.focus=()=>focus++;
+  }
+};
+ctrl.syncDraftFromDom(); ctrl.updateDirtySaveBar();
+assert.equal(renders,0);
+assert.match(summary.innerHTML,/全局并发上限 2 \| 已单独限额 2 <span class="badge badge-warn">超限 1/);
+assert.equal(count.textContent,'2'); assert.equal(save.hidden,false); assert.equal(save.disabled,false);
+assert.equal(close.textContent,'仅收起');
+ctx.configWritePending=true; ctrl.updateDirtySaveBar(); assert.equal(save.disabled,true);
+ctx.configWritePending=false;
+assert.deepEqual(api.modelLimitStats(ctx.workbenchDraft),{max:2,count:2,overflowCount:1,firstInvalidSlug:'A/X'});
+assert.equal(await ctrl.saveAndCloseModelManager(),false);
+assert.equal(calls.length,0); assert.match(toasts.at(-1),/A\/X.*全局上限 2/);
+assert.equal(state.open,true); assert.equal(state.filter,'limited'); assert.equal(state.query,'');
+assert.equal(renders,1); assert.equal(focus,1); assert.deepEqual(scroll,[{block:'center'}]);
+const panel = api.renderModelManagerPanel(ctx.workbenchData,ctx.workbenchDraft,state,true);
+assert.match(panel,/manager-limit-label">并发上限 <span class="badge badge-warn">超限<\/span>/);
+assert.match(panel,/data-model-limit="a\/x"[^>]*aria-invalid="true"[^]*<option value="4" selected disabled>/);
+""")
+
+    def test_remote_limit_is_draft_only_and_inline_add_has_correct_label(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,state,calls} = setup();
+state.open=true; state.provider='A';
+state.preview={ok:true,provider:'A',remote_count:1,remote_models:[row('gw/new')]};
+ctrl.toggleManagerRowEdit('a/x'); ctrl.toggleManagerRowEdit('gw/new');
+const panel = () => api.renderModelManagerPanel(ctx.workbenchData,ctx.workbenchDraft,state,true);
+assert.match(panel(),/data-manager-save-params="a\/x"[^>]*>保存参数/);
+assert.match(panel(),/data-manager-save-params="gw\/new"[^>]*>添加并启用/);
+assert.match(panel(),/data-model-limit="gw\/new"/);
+const [limit] = modelLimitFields('gw/new'); limit.value='3'; ctrl.syncDraftFromDom();
+assert.deepEqual(ctx.workbenchDraft.limits.model_concurrency_limits,{'gw/new':3});
+assert.deepEqual(calls,[]);
+const add = ctrl.saveManagerRowParams('gw/new'); await flush();
+assert.equal(calls[0].name,'apply_catalog_sync');
+assert.equal(calls[0].args.add[0].slug,'gw/new'); assert(!('limits' in calls[0].args));
+calls[0].reply({ok:true,workbench:data()}); await add;
+assert.deepEqual(ctx.workbenchDraft.limits.model_concurrency_limits,{'gw/new':3});
+""")
+
+    def test_async_settings_renders_background_and_batch_renders_once_per_reply(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,calls} = setup();
+const paints=[];
+ctx.render=()=>paints.push('foreground');
+ctx.renderBackground=()=>paints.push(ctx.batchProbeProgress?.done ?? 'background');
+const load=ctrl.loadWorkbenchConfig(); calls[0].reply(data()); await load;
+assert.deepEqual(paints.splice(0),['background']);
+const sync=ctrl.syncProviderModels();
+assert.deepEqual(paints.splice(0),['foreground']);
+calls[1].reply({ok:true,provider:'A',remote_count:0,remote_models:[]}); await sync;
+assert.deepEqual(paints.splice(0),['background']);
+ctx.modelSearchQuery='x';
+const batch=ctrl.toggleBatchProbe();
+assert.deepEqual(paints.splice(0),['foreground']);
+assert.equal(calls[2].args.model,'a/x');
+calls[2].reply({fingerprint:'a/x',status:'verified',checked_at:11}); await flush();
+assert.deepEqual(paints.splice(0),[1]);
+assert.equal(calls[3].args.model,'b/x');
+calls[3].reply({fingerprint:'b/x',status:'verified',checked_at:11}); await batch;
+assert.deepEqual(paints.splice(0),[2,'background']);
+const write=ctrl.toggleModelEnabled('a/z',false); await flush();
+assert.deepEqual(paints.splice(0),['foreground']);
+calls[4].reply({ok:true,workbench:data()}); await write;
+assert.deepEqual(paints.splice(0),['background']);
+delete ctx.renderBackground;
+const fallback=ctrl.loadWorkbenchConfig(); calls[5].reply(data()); await fallback;
+assert.deepEqual(paints.splice(0),['foreground']);
 """)
 
     def test_model_limit_draft_survives_catalog_queue_refresh_and_save_failure(self) -> None:
@@ -129,11 +281,11 @@ const refused = ctrl.saveWorkbenchConfig(); await ctrl.saveWorkbenchConfig(); aw
 assert.equal(calls.length,4); assert.equal(calls[3].name,'save_workbench_config');
 assert.deepEqual(calls[3].args.limits,{model_concurrency_limits:{'a/x':1}});
 assert.deepEqual(calls[3].args.mapping,{max_concurrent_runs:5});
-calls[3].reject(Error('refused')); await refused;
+calls[3].reject(Error('refused')); assert.equal(await refused,false);
 assert.equal(ctrl.isWorkbenchDirty(),true); assert.equal(ctx.configWritePending,false);
 const saved = ctrl.saveWorkbenchConfig();
 const config = structuredClone(calls[4].args);
-calls[4].reply({saved:config}); await saved;
+calls[4].reply({saved:config}); assert.equal(await saved,true);
 assert.equal(ctrl.isWorkbenchDirty(),false);
 assert.deepEqual(ctx.workbenchDraft.limits,config.limits);
 const [clear] = modelLimitFields('A/X'); ctrl.syncDraftFromDom();

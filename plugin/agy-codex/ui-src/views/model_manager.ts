@@ -1,5 +1,6 @@
 import type { CatalogModel, CatalogSyncEffortPreset, CatalogSyncTarget, ModelManagerFilter, ModelManagerUiState, UnifiedModelRow, WorkbenchConfig, WorkbenchPayload } from "../types";
 import { escapeHtml, formatNumber } from "../utils";
+import { hasDirtyModelLimits, indexedModelLimits, isInvalidModelLimit, modelLimitStats, renderModelLimitOptions } from "./models";
 
 export function orchestratorLocked(model: Pick<CatalogModel, "slug" | "display_name" | "orchestrator_excluded">, guard: boolean): boolean {
   return guard && Boolean(model.orchestrator_excluded || /orchestrator/i.test(`${model.slug} ${model.display_name}`));
@@ -92,10 +93,12 @@ export function buildUnifiedManagerModels(data: WorkbenchPayload, draft: Workben
   });
 }
 
-export function visibleManagerRows(rows: UnifiedModelRow[], state: ModelManagerUiState): UnifiedModelRow[] {
+export function visibleManagerRows(rows: UnifiedModelRow[], state: ModelManagerUiState, limits?: ReturnType<typeof indexedModelLimits>): UnifiedModelRow[] {
   const query = state.query.trim().toLowerCase();
   return rows.filter((row) => {
-    if (state.filter !== "all" && state.filter !== `prefix:${managerPrefix(row.slug)}` && state.filter !== (row.enabled ? "on" : "off")) return false;
+    if (state.filter === "limited") {
+      if (!limits?.has(row.slug.trim().toLowerCase())) return false;
+    } else if (state.filter !== "all" && state.filter !== `prefix:${managerPrefix(row.slug)}` && state.filter !== (row.enabled ? "on" : "off")) return false;
     return !query || [row.slug, row.display_name, row.owned_by].some((field) => field?.toLowerCase().includes(query));
   });
 }
@@ -109,7 +112,21 @@ export function managerEffortChoices(row: UnifiedModelRow): string[] {
   return [...new Set(row.default_reasoning_level ? [...supported, row.default_reasoning_level] : supported)];
 }
 
-export function renderManagerRow(row: UnifiedModelRow, state: ModelManagerUiState): string {
+function renderManagerLimitRow(slug: string, limit: number | undefined, max: number): string {
+  const name = escapeHtml(slug);
+  const overflow = limit !== undefined && isInvalidModelLimit(limit, max);
+  return `<label class="manager-limit-row">
+    <span class="manager-limit-label">并发上限${overflow ? ' <span class="badge badge-warn">超限</span>' : ""}</span>
+    <select class="manager-limit-select" data-model-limit="${name}" data-max="${max}"
+      aria-label="${name} 并发上限" aria-invalid="${overflow}">${renderModelLimitOptions(limit, max)}</select>
+  </label>`;
+}
+
+export function renderManagerLimitSummary({ max, count, overflowCount }: ReturnType<typeof modelLimitStats>): string {
+  return `全局并发上限 ${max} | 已单独限额 ${count}${overflowCount > 0 ? ` <span class="badge badge-warn">超限 ${overflowCount}</span>` : ""}`;
+}
+
+export function renderManagerRow(row: UnifiedModelRow, state: ModelManagerUiState, limit?: number, max = 5): string {
   const slug = escapeHtml(row.slug);
   const pending = state.pendingSlugs.has(row.slug);
   const edit = state.editing.get(row.slug);
@@ -131,20 +148,34 @@ export function renderManagerRow(row: UnifiedModelRow, state: ModelManagerUiStat
       <button type="button" class="btn btn-sm" data-manager-edit-toggle="${slug}" aria-expanded="${Boolean(edit)}"${row.locked || pending ? " disabled" : ""}>参数</button>
       <input type="checkbox" switch role="switch" class="switch-sm" data-manager-switch="${slug}" aria-label="启用或隐藏 ${slug}"${row.enabled ? " checked" : ""}${row.locked || pending || protectedDefault ? " disabled" : ""}${protectedDefault ? ` title="${DEFAULT_MODEL_HIDE_HINT}"` : ""}>
     </div>
+    ${renderManagerLimitRow(row.slug, limit, max)}
     ${edit ? `<div class="manager-fields manager-inline-edit">
       <label>上下文<input id="manager-context-${inputKey}" type="number" min="1024" max="10000000" step="1" required list="catalog-sync-context-suggestions" data-manager-context="${slug}" value="${escapeHtml(edit.contextWindow)}"${pending ? " disabled" : ""}></label>
       <label>推理档位<select id="manager-effort-${inputKey}" data-manager-effort="${slug}"${pending ? " disabled" : ""}>
         <option value="keep"${edit.effort === "keep" ? " selected" : ""}>保持当前</option>
         ${syncEffortPresets.map((key) => `<option value="${key}"${edit.effort === key ? " selected" : ""}>${CATALOG_SYNC_EFFORTS[key].label}</option>`).join("")}
       </select></label>
-      <button type="button" class="btn btn-primary btn-sm" data-manager-save-params="${slug}"${pending ? " disabled" : ""}>保存参数</button>
+      <button type="button" class="btn btn-primary btn-sm" data-manager-save-params="${slug}"${pending ? " disabled" : ""}>${row.isNewRemote ? "添加并启用" : "保存参数"}</button>
     </div>` : ""}
   </div>`;
 }
 
-export function renderModelManagerPanel(data: WorkbenchPayload, draft: WorkbenchConfig, state: ModelManagerUiState, guard: boolean, writeBlocked = false): string {
+export function renderModelManagerPanel(
+  data: WorkbenchPayload,
+  draft: WorkbenchConfig,
+  state: ModelManagerUiState,
+  excludeOrchestratorModels: boolean,
+  options?: { savingConfig?: boolean; configWritePending?: boolean },
+): string {
   if (!state.open) return "";
-  const rows = buildUnifiedManagerModels(data, draft, state, guard);
+  const rows = buildUnifiedManagerModels(data, draft, state, excludeOrchestratorModels);
+  const stats = modelLimitStats(draft);
+  const limitsDirty = hasDirtyModelLimits(data.workbench_config, draft);
+  const draftLimits = indexedModelLimits(draft);
+  const knownKeys = new Set(rows.map((row) => row.slug.trim().toLowerCase()));
+  const query = state.query.trim().toLowerCase();
+  const orphanLimits = state.filter === "all" || state.filter === "limited"
+    ? [...draftLimits].filter(([key]) => !knownKeys.has(key) && key.includes(query)) : [];
   const groups = new Map<string, UnifiedModelRow[]>();
   const displayed = new Map<string, UnifiedModelRow[]>();
   for (const row of rows) {
@@ -152,13 +183,14 @@ export function renderModelManagerPanel(data: WorkbenchPayload, draft: Workbench
     if (!groups.has(prefix)) groups.set(prefix, []);
     groups.get(prefix)?.push(row);
   }
-  for (const row of visibleManagerRows(rows, state)) {
+  for (const row of visibleManagerRows(rows, state, draftLimits)) {
     const prefix = managerPrefix(row.slug);
     if (!displayed.has(prefix)) displayed.set(prefix, []);
     displayed.get(prefix)?.push(row);
   }
   const pills: Array<[ModelManagerFilter, string, number]> = [["all", "全部", rows.length],
-    ["on", "已启用", rows.filter((row) => row.enabled).length], ["off", "未启用", rows.filter((row) => !row.enabled).length]];
+    ["on", "已启用", rows.filter((row) => row.enabled).length], ["off", "未启用", rows.filter((row) => !row.enabled).length],
+    ["limited", "已设限", stats.count]];
   if (groups.size >= 2) for (const [prefix, group] of groups) pills.push([`prefix:${prefix}`, prefix, group.length]);
   const provider = catalogSyncProvider(data, draft);
   const preview = managerPreview(data, draft, state);
@@ -171,14 +203,17 @@ export function renderModelManagerPanel(data: WorkbenchPayload, draft: Workbench
   const reason = data.catalog_writable_reason ?? preview?.catalog_writable_reason ?? "当前目录不可写";
   const manualPending = state.pendingSlugs.has(state.manual.slug.trim());
   const managerPending = state.pendingSlugs.size > 0;
+  const writeBlocked = options?.configWritePending && !managerPending;
   return `<section id="model-manager-panel" aria-labelledby="model-manager-title"${writeBlocked ? " inert" : ""}>
     <div class="manager-header">
       <div><h3 id="model-manager-title">管理模型</h3>
         <div class="trace-muted" role="status">${loading ? "正在拉取网关..." : canRefresh && preview ? `网关已同步 (${preview.remote_count})${endpoint ? ` | <code>${escapeHtml(endpoint)}</code>` : ""}` : "仅本地目录"}</div>
+        <span class="manager-limit-summary" data-manager-limit-summary>${renderManagerLimitSummary(stats)}</span>
       </div>
       <div class="section-actions">
         <button type="button" class="btn btn-sm" id="sync-provider-models-btn"${!canRefresh || loading ? " disabled" : ""}${!canRefresh ? ` title="${NO_SYNC_GATEWAY}"` : ""}${loading ? ' aria-busy="true"' : ""}>刷新网关</button>
-        <button type="button" class="btn btn-primary btn-sm" id="close-model-manager-btn">完成</button>
+        <button type="button" id="manager-save-done-btn" class="btn btn-primary btn-sm"${limitsDirty ? "" : " hidden"}${options?.savingConfig || options?.configWritePending ? " disabled" : ""}>保存配置并完成</button>
+        <button type="button" id="close-model-manager-btn" class="btn btn-ghost btn-sm">${limitsDirty ? "仅收起" : "完成"}</button>
       </div>
     </div>
     ${canRefresh && state.provider === provider && state.error ? `<div class="banner-warn" role="alert">${escapeHtml(state.error)}</div>` : ""}
@@ -190,7 +225,7 @@ export function renderModelManagerPanel(data: WorkbenchPayload, draft: Workbench
     </fieldset>
     <input type="search" id="manager-search-input" aria-label="搜索管理模型" placeholder="搜索 slug、名称或归属" value="${escapeHtml(state.query)}">
     <div class="manager-filter-pills" role="group" aria-label="筛选模型">${pills.map(([key, label, count]) =>
-      `<button type="button" class="btn btn-sm" data-manager-filter="${escapeHtml(key)}" aria-pressed="${state.filter === key}"${key.startsWith("prefix:") ? ` title="${escapeHtml(label)}"` : ""}>${escapeHtml(label)} <span>${count}</span></button>`).join("")}</div>
+      `<button type="button" class="btn btn-sm" data-manager-filter="${escapeHtml(key)}" aria-pressed="${state.filter === key}"${key.startsWith("prefix:") ? ` title="${escapeHtml(label)}"` : ""}>${escapeHtml(label)} <span${key === "limited" ? " data-manager-limited-count" : ""}>${count}</span></button>`).join("")}</div>
     <details class="manager-add-box" id="manager-add-box">
       <summary>+ 手动添加自定义模型</summary>
       <div class="manager-fields manager-add-fields">
@@ -211,8 +246,15 @@ export function renderModelManagerPanel(data: WorkbenchPayload, draft: Workbench
             const label = action === "on" ? `全开可见 ${count} 项` : `全关可见 ${count} 项`;
             return `<button type="button" class="btn btn-sm" data-manager-group-toggle="${escapeHtml(prefix)}" data-manager-group-action="${action}"${count ? "" : " disabled"}>${label}</button>`;
           }).join("")}</div>
-        </div>${visible.map((row) => renderManagerRow(row, state)).join("")}
+        </div>${visible.map((row) => renderManagerRow(row, state, draftLimits.get(row.slug.trim().toLowerCase())?.[1], stats.max)).join("")}
       </section>`;
-    }).join("") || '<div class="empty-hint">没有匹配的模型。</div>'}</div>
+    }).join("")}${orphanLimits.length ? `<div class="manager-group manager-orphan-group" data-manager-orphan-group>
+      <div class="manager-group-head"><strong>仅保留限额记录</strong></div>
+      <div class="trace-muted">不在当前本地或网关目录中，可调整或改回跟随全局清除</div>
+      ${orphanLimits.map(([, [slug, limit]]) => `<div class="manager-row">
+        <div class="manager-row-info"><div class="manager-row-title"><code>${escapeHtml(slug)}</code> <span class="badge">已移出目录</span></div></div>
+        ${renderManagerLimitRow(slug, limit, stats.max)}
+      </div>`).join("")}
+    </div>` : ""}${displayed.size || orphanLimits.length ? "" : '<div class="empty-hint">没有匹配的模型。</div>'}</div>
   </section>`;
 }

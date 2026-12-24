@@ -68,6 +68,8 @@ export interface HistoryViewState {
   loading: boolean;
   loadError?: string | null;
   selectedRunId: string | null;
+  missingRunId?: string | null;
+  filterRelaxedNotice?: string | null;
   selectedRunDetail: RunSnapshot | null;
   inspecting: boolean;
   openSessionIds: Set<string>;
@@ -80,7 +82,8 @@ export function renderHistoryView(st: HistoryViewState): string {
   const sessions = visibleHistorySessions(st.payload, st.filter);
   const retentionHours = st.payload?.retention_hours ?? st.retentionHours;
   const groups = sessions.flatMap((session) => session.groups);
-  const selectedGroup = groups.find((group) => group.runs.some((run) => run.run_id === st.selectedRunId)) ?? groups[0];
+  const selectedGroup = groups.find((group) => group.runs.some((run) => run.run_id === st.selectedRunId))
+    ?? (st.missingRunId ? undefined : groups[0]);
   const selectedSummary = selectedGroup
     ? selectedGroup.runs.find((run) => run.run_id === st.selectedRunId) ?? groupHead(selectedGroup) : null;
   const selectedRun = st.selectedRunDetail?.run_id === selectedSummary?.run_id
@@ -121,6 +124,13 @@ export function renderHistoryView(st: HistoryViewState): string {
       </div>
     </div>
   </div>`;
+
+  const focusNotice = st.filterRelaxedNotice
+    ? `<div class="banner-info history-focus-notice" role="status">${escapeHtml(st.filterRelaxedNotice)}</div>`
+    : "";
+  const missingNotice = st.missingRunId
+    ? `<div class="banner-warn history-missing-notice" role="alert"><span>未在历史记录中找到目标任务（<code>${escapeHtml(st.missingRunId)}</code>），可能已被清理或不属于当前可追溯窗口。</span><button type="button" id="history-reset-focus-btn" class="btn btn-sm">查看全部历史</button></div>`
+    : "";
 
   let accordionHtml = "";
   if (st.loadError && !st.payload) {
@@ -230,10 +240,14 @@ export function renderHistoryView(st: HistoryViewState): string {
         compact: true,
         activeDetailTab: st.activeDetailTab ?? "activity",
       })}</div>`
-    : `<div class="empty-hint" style="padding:18px">点击左侧任意 Antigravity 会话下的子 Agent，查看它执行的具体任务和日志。</div>`;
+    : `<div class="empty-hint" style="padding:18px">${st.missingRunId
+        ? "未找到目标任务，暂无可显示的详情。"
+        : "点击左侧任意 Antigravity 会话下的子 Agent，查看它执行的具体任务和日志。"}</div>`;
 
   return `<div class="history-view${st.inspecting ? " is-inspecting" : ""}">
     ${toolbarHtml}
+    ${focusNotice}
+    ${missingNotice}
     <div class="history-master-detail">
       <div class="history-list-col">
         <section id="session-accordion" class="session-accordion custom-scroll" aria-label="按 Antigravity 大会话分组的 Codex 子 Agent 记录">

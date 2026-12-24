@@ -62,12 +62,12 @@
     .row { display: flex; align-items: center; gap: 7px; min-height: 31px; white-space: nowrap; }
     .row + .row { border-top: 1px solid var(--line); }
     .dot { flex: 0 0 7px; height: 7px; border-radius: 50%; background: var(--tint); }
-    .running { --tint: var(--agy-accent-strong); }
+    .running, .starting { --tint: var(--agy-accent-strong); }
     .done { --tint: var(--green); }
-    .attention, .blocked, .partial, .warning { --tint: var(--amber); }
+    .attention, .blocked, .partial, .warning, .interrupting { --tint: var(--amber); }
     .error { --tint: var(--red); }
     .cancelled { --tint: var(--muted); }
-    .running.dot { animation: breathe 1.6s ease-in-out infinite alternate; }
+    .running.dot, .starting.dot { animation: breathe 1.6s ease-in-out infinite alternate; }
     .task-title { flex: 0 1 auto; max-width: 50%; font-weight: 650; }
     .turn, .elapsed, .step { color: var(--muted); }
     .elapsed { font-variant-numeric: tabular-nums; }
@@ -83,7 +83,7 @@
       button { grid-area: 1 / 2; }
     }
     @media (prefers-reduced-motion: reduce) {
-      .running.dot { animation: none; }
+      .running.dot, .starting.dot { animation: none; }
       button { transition: none; }
     }
   </style>

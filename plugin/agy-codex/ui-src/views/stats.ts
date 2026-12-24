@@ -12,6 +12,7 @@ export interface StatsViewState {
   range: "today" | "7d" | "30d" | "all";
   stats: StatsPayload | null;
   loading: boolean;
+  loadingRange?: StatsPayload["range"] | null;
   loadError?: string | null;
   retentionHours: number;
 }
@@ -114,8 +115,10 @@ export function renderStatsView(st: StatsViewState): string {
     </div>
   </div>`;
 
-  if (!st.stats) {
-    if (st.loadError) {
+  const s = st.stats;
+  const statsMatchesRange = Boolean(s && s.range === st.range);
+  if (!statsMatchesRange || !s) {
+    if (st.loadError && !st.loading) {
       return `<div class="scroll-y custom-scroll">
         <div class="page-stack">
           ${headerHtml}
@@ -130,11 +133,13 @@ export function renderStatsView(st: StatsViewState): string {
     }
     return `<div class="scroll-y custom-scroll">
       ${headerHtml}
-      <div class="empty-hint">${st.loading ? "正在聚合联动统计数据..." : "暂无联动统计数据。"}</div>
+      <div class="empty-hint">正在加载统计数据...</div>
     </div>`;
   }
 
-  const s = st.stats;
+  const staleBanner = st.loadError
+    ? `<div class="banner-warn stats-stale-banner" role="alert"><span>刷新统计失败，当前展示为上次缓存数据：${escapeHtml(st.loadError)}</span><button type="button" id="retry-stats-btn" class="btn btn-primary btn-sm">重试刷新</button></div>`
+    : "";
   const ov = s.overview;
   const dispatchCount = ov.plugin_run_count ?? ov.total_items ?? 0;
   const isV2 = (s.stats_version ?? 0) >= 2;
@@ -237,6 +242,7 @@ export function renderStatsView(st: StatsViewState): string {
   return `<div class="scroll-y custom-scroll">
     <div class="page-stack">
       ${headerHtml}
+      ${staleBanner}
       ${warnHtml}
       ${kpiHtml}
       ${trendHtml}

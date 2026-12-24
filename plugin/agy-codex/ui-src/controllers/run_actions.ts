@@ -206,12 +206,14 @@ export function createRunActionsController(ctx: RunActionsContext) {
   }
 
   async function handleCloseRun(runId: string): Promise<void> {
+    if (ctx.scopeSwitching) return;
     const run = ctx.panelRuns.find((r) => r.run_id === runId);
     const scope = ctx.activeScopeParentSessionId();
     if (run && (!scope || run.parent_session_id === scope)) await closeRuns(run);
   }
 
   async function handleCloseAllFinished(): Promise<void> {
+    if (ctx.scopeSwitching) return;
     if (!ctx.getMonitorGroups().some((group) => !groupRunning(group))) {
       ctx.showToast("当前没有已完成的子 Agent 需要关闭");
       return;
@@ -652,11 +654,18 @@ export function createRunActionsController(ctx: RunActionsContext) {
       const latest = ctx.findActionRun(runId) ?? run;
       void submitFollowup(latest, saveDraft({ prompt: prompt.value }));
     });
+    const refreshAttachments = (focusSelector: "#followup-image-input" | "#followup-toggle-images") => {
+      if (ctx.requestFooterRefresh) {
+        ctx.requestFooterRefresh(focusSelector);
+      } else {
+        ctx.render();
+        if (focusSelector === "#followup-image-input") document.getElementById("followup-image-input")?.focus();
+      }
+    };
     form.querySelector<HTMLButtonElement>("#followup-toggle-images")?.addEventListener("click", () => {
       if (composing() || sending(runId) || !monitorTarget(runId)) return;
       const draft = saveDraft({ imagesOpen: !ctx.followupDrafts.get(key)?.imagesOpen });
-      ctx.render();
-      if (draft.imagesOpen) document.getElementById("followup-image-input")?.focus();
+      refreshAttachments(draft.imagesOpen ? "#followup-image-input" : "#followup-toggle-images");
     });
     const addImage = () => {
       if (composing() || sending(runId) || !monitorTarget(runId) || !imageInput?.value.trim()) return;
@@ -668,8 +677,7 @@ export function createRunActionsController(ctx: RunActionsContext) {
         const latest = ctx.findActionRun(runId) ?? run;
         setFeedback(runId, { runId: latest.run_id, error: ctx.errorText(err) });
       }
-      ctx.render();
-      document.getElementById("followup-image-input")?.focus();
+      refreshAttachments("#followup-image-input");
     };
     form.querySelector<HTMLButtonElement>("#followup-add-image")?.addEventListener("click", addImage);
     imageInput?.addEventListener("keydown", (event) => {
@@ -681,8 +689,7 @@ export function createRunActionsController(ctx: RunActionsContext) {
       button.addEventListener("click", () => {
         if (composing() || sending(runId) || !monitorTarget(runId)) return;
         saveDraft({ images: (ctx.followupDrafts.get(key)?.images ?? []).filter((_, index) => index !== Number(button.dataset.followupDelImage)) });
-        ctx.render();
-        document.getElementById("followup-image-input")?.focus();
+        refreshAttachments("#followup-image-input");
       });
     });
   }

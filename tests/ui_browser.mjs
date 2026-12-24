@@ -63,10 +63,11 @@ function buildUi() {
   const code = readFileSync("main.ts", "utf8") + `
     Object.assign(window.qa, {
       poll: fetchIncrementalEvents, list: refreshMonitorRuns, select: selectRun, theme: applyDocumentTheme,
+      toast: showToast,
       fullTrace: () => renderTraceView(currentRun, getMonitorTraceViewState(), { compact: false }),
       state: () => ({
         switching: scopeSwitching, active: activeRunId, current: currentRun?.run_id, pending: monitorSelectionPending,
-        runs: panelRuns.map(r => r.run_id), seq: panelRuns[0]?.latest_seq, model: currentRun?.model,
+        view: monitorView, runs: panelRuns.map(r => r.run_id), seq: panelRuns[0]?.latest_seq, model: currentRun?.model,
         draft: followupDrafts.get("thread-A")?.prompt ?? "",
       }),
     });`;
@@ -98,9 +99,10 @@ function installHost() {
     const { name, arguments: args } = JSON.parse(options.body);
     qa.calls.push({ name, ...args });
     const reply = data => Response.json({ structuredContent: data });
-    const scope = args.parent_session_id ?? "A";
-    const panel = { view: "panel", tab: "subagents", scope_session_id: scope, latest_session_id: "A",
-      active_sessions: sessions, total_unclosed_runs: 2, other_sessions_runs: 1, runs: [runs[scope]] };
+    const scope = name === "open_codex_panel" ? "A" : args.parent_session_id;
+    const panel = { view: "panel", tab: "subagents", scope_session_id: scope ?? null, latest_session_id: "A",
+      active_sessions: sessions, total_unclosed_runs: 2, other_sessions_runs: 1,
+      runs: scope ? qa.scopeRuns?.[scope] ?? [runs[scope]] : Object.values(runs) };
     switch (name) {
       case "open_codex_panel": return reply({ ...panel, selected_run_id: "A" });
       case "list_runs":
@@ -111,10 +113,13 @@ function installHost() {
         return reply({ ...runs[args.run_id], latest_seq: events.at(-1).seq,
           events: events.filter(e => e.seq > args.since_seq) });
       case "get_workbench_config": return reply(qa.workbench ?? {});
+      case "sync_provider_models":
+        if (!qa.limitTest) break;
+        return reply({ ok: true, provider: args.provider, remote_models: qa.remoteModels });
       case "apply_catalog_sync":
         if (!qa.limitTest) break;
         await new Promise(resolve => { qa.finishCatalog = resolve; });
-        qa.workbench.workbench_config.excluded_models = args.hide;
+        qa.workbench.workbench_config.excluded_models = args.hide ?? [];
         return reply({ ok: true, workbench: qa.workbench });
       case "save_workbench_config":
         if (!qa.limitTest) break;
@@ -417,18 +422,27 @@ async function checkNarrowStyles() {
 async function checkModelLimits() {
   await evaluate(`{
     qa.limitTest = true;
+    const model = slug => ({slug,display_name:slug,source:'catalog',supported_reasoning_levels:['medium']});
+    qa.remoteModels = [model('remote/new')];
     qa.workbench = {
-      models: ['fixture/expensive', 'fixture/fast'].map(slug => ({slug,display_name:slug,source:'catalog',supported_reasoning_levels:['medium']})),
-      providers:[], standard_efforts:['medium'], effective_defaults:{model:'fixture/expensive'}, max_concurrent_runs:5,
-      workbench_config:{defaults:{model:'fixture/expensive',config_mode:'isolated'},
+      models: ['fixture/expensive', 'fixture/fast'].map(model),
+      providers:[{id:'fixture', base_url:'https://fixture.invalid/v1'}], standard_efforts:['medium'],
+      effective_defaults:{model:'fixture/expensive',provider:'fixture'}, max_concurrent_runs:5,
+      workbench_config:{defaults:{model:'fixture/expensive',provider:'fixture',config_mode:'isolated'},
         mapping:{max_concurrent_runs:5,catalog_mode:'auto',effort_policy:'clamp_with_warning',context_window_policy:'same_model_only'},
-        presets:{},custom_models:[],excluded_models:[]},
+        limits:{model_concurrency_limits:{'retired/model':2}}, presets:{},custom_models:[],excluded_models:[]},
     };
     qa.saves = () => qa.calls.filter(c => c.name === 'save_workbench_config');
+    qa.catalogWrites = () => qa.calls.filter(c => c.name === 'apply_catalog_sync');
   }`);
   const first = '[data-model-limit="fixture/expensive"]', second = '[data-model-limit="fixture/fast"]';
-  const scroll = selector => evaluate(`q('${selector}').scrollIntoView({block:'center',behavior:'instant'})`);
-  // 用 CDP 发送原生按键，不能只改 select.value 或直接调用控制器。
+  const remote = '[data-model-limit="remote/new"]', orphan = '[data-model-limit="retired/model"]';
+  const save = '#manager-save-done-btn', manage = '#manage-models-btn';
+  const close = '#close-model-manager-btn', global = '#cfg-map-max-conc';
+  const filter = name => `[data-manager-filter="${name}"]`;
+  const scroll = selector => evaluate(`q(${JSON.stringify(selector)}).scrollIntoView({block:'center',behavior:'instant'})`);
+  const tap = async selector => { await scroll(selector); await click(selector); };
+  // 使用原生按键验证 input/change，而不是直接调用控制器。
   const choose = async (selector, key, windowsVirtualKeyCode, expected) => {
     await scroll(selector);
     await evaluate(`{
@@ -442,40 +456,74 @@ async function checkModelLimits() {
     assert.deepEqual(await evaluate(`[qa.trustedChange,q('${selector}').value]`),[true,expected]);
   };
   await click('.narrow-only-nav[data-nav-tab="models"]');
-  await until(`!!q('#cfg-model-limits')`);
-  await scroll('#cfg-model-limits > summary'); await click('#cfg-model-limits > summary');
-  assert(await evaluate(`q('${first}').checkVisibility() && q('${second}').checkVisibility() &&
-    q('${first}').closest('label').scrollWidth <= q('${first}').closest('label').clientWidth && q('.dirty-save-bar').hidden`));
+  await until(`!!q('${manage}')`);
+  assert.equal(await evaluate(`q('#cfg-model-limits')`),null);
+  await tap(manage); await until(`!!q('${remote}')`);
+  assert(await evaluate(`q('${first}').checkVisibility() && q('${orphan}').value === '2' &&
+    q('${first}').closest('label').scrollWidth <= q('${first}').closest('label').clientWidth &&
+    q('.dirty-save-bar').hidden && q('${save}').hidden`));
   await choose(first,'ArrowDown',40,'1');
-  await click('#discard-workbench-btn');
+  assert(await evaluate(`!q('${save}').hidden && !q('.dirty-save-bar').hidden && q('${close}').textContent === '仅收起'`));
+  const dirtyBarHit = await evaluate(`(() => {
+    qa.toast('这是一条非常长的配置提示'.repeat(40));
+    const button = q('#save-workbench-btn-sticky').getBoundingClientRect();
+    const toast = q('#toast-bar');
+    return { pointer:getComputedStyle(toast).pointerEvents, width:toast.getBoundingClientRect().width,
+      above:toast.getBoundingClientRect().bottom <= q('.dirty-save-bar').getBoundingClientRect().top,
+      hit:document.elementFromPoint(button.x+button.width/2,button.y+button.height/2)?.closest('button')?.id };
+  })()`);
+  assert.equal(dirtyBarHit.pointer,'none');
+  assert(dirtyBarHit.width <= 332 && dirtyBarHit.above);
+  assert.equal(dirtyBarHit.hit,'save-workbench-btn-sticky');
+  await tap('#discard-workbench-btn');
   await until(`q('.dirty-save-bar').hidden && q('${first}').value === ''`);
-  await choose(first,'ArrowDown',40,'1'); await choose(second,'End',35,'5');
-  await scroll('#cfg-map-max-conc'); await click('#cfg-map-max-conc');
-  await evaluate(`q('#cfg-map-max-conc').select()`);
+  await choose(first,'ArrowDown',40,'1');
+  await tap(filter('limited'));
+  assert(await evaluate(`q('${filter('limited')}').textContent.includes('已设限') && q('${first}') && !q('${second}') && q('${orphan}')`));
+  await tap(filter('all'));
+  await choose(second,'End',35,'5');
+  await choose(remote,'ArrowDown',40,'1');
+  assert.deepEqual(await evaluate('qa.catalogWrites()'),[]);
+  await tap(close);
+  assert(await evaluate(`!q('#model-manager-panel') && !q('.dirty-save-bar').hidden && qa.saves().length === 0`));
+  await tap(global);
+  await evaluate(`q('${global}').select()`);
   await cdp('Input.insertText',{text:'3'});
-  assert(await evaluate(`q('#cfg-map-max-conc').value === '3' && q('${second}').value === '5' &&
+  await tap(manage); await until(`!!q('${second}')`);
+  assert(await evaluate(`q('${global}').value === '3' && q('${second}').value === '5' &&
     q('${second}').getAttribute('aria-invalid') === 'true' && !q('${second} option[value="4"]')`));
-  await click('#save-workbench-btn-sticky');
-  await until(`q('#toast-msg').textContent.includes('全局上限 3') && qa.saves().length === 0`);
+  await tap(filter('prefix:remote'));
+  assert.equal(await evaluate(`q('${second}')`),null);
+  await tap(save);
+  await until(`q('#toast-msg').textContent.includes('全局上限 3') && qa.saves().length === 0 &&
+    document.activeElement === q('${second}') && q('${filter('limited')}').getAttribute('aria-pressed') === 'true'`);
+  // 降到有效限额后隐藏模型，仅启用筛选不显示它，但保存不得丢限额。
   await choose(second,'Home',36,'');
-  const hide = '[data-hide-model="fixture/fast"]';
-  await scroll(hide); await click(hide);
-  await until(`!!qa.finishCatalog && q('#save-workbench-btn-sticky').disabled`);
-  await click('#save-workbench-btn-sticky');
+  await choose(second,'ArrowDown',40,'1');
+  await choose(second,'ArrowDown',40,'2');
+  const hide = '[data-manager-switch="fixture/fast"]';
+  await tap(hide);
+  await until(`!!qa.finishCatalog && q('${save}').disabled && q('#save-workbench-btn-sticky').disabled`);
+  await tap(save);
   assert.equal(await evaluate('qa.saves().length'),0);
   await evaluate('qa.finishCatalog()');
-  await until(`!q('#save-workbench-btn-sticky').disabled && !q('${second}') && q('${first}').value === '1'`);
-  await click('#save-workbench-btn-sticky');
-  await until(`q('.dirty-save-bar').hidden && qa.saves().length === 1`);
+  await until(`!q('${save}').disabled && !q('${hide}').checked && q('${second}').value === '2'`);
+  await tap(filter('on'));
+  assert.equal(await evaluate(`q('${second}')`),null);
+  await tap(save);
+  await until(`!q('#model-manager-panel') && q('.dirty-save-bar').hidden && qa.saves().length === 1`);
   const saved = await evaluate('qa.saves()[0]');
   assert.equal(saved.mapping.max_concurrent_runs,3);
-  assert.deepEqual(saved.limits,{model_concurrency_limits:{'fixture/expensive':1}});
+  assert.deepEqual(saved.limits,{model_concurrency_limits:{'fixture/expensive':1,'fixture/fast':2,'remote/new':1,'retired/model':2}});
   assert.deepEqual(saved.excluded_models,['fixture/fast']);
-  await choose(first,'Home',36,'');
-  await click('#save-workbench-btn-sticky');
-  await until(`q('.dirty-save-bar').hidden && qa.saves().length === 2`);
-  assert.deepEqual(await evaluate('qa.saves()[1].limits'),{model_concurrency_limits:{}});
-  return { global:3, model:1, discarded:true, blockedDuringCatalog:true, cleared:true };
+  await tap(manage); await tap(filter('limited'));
+  assert(await evaluate(`q('${orphan}').closest('.manager-orphan-group').textContent.includes('仅保留限额记录')`));
+  await choose(orphan,'Home',36,'');
+  await tap(save);
+  await until(`!q('#model-manager-panel') && q('.dirty-save-bar').hidden && qa.saves().length === 2`);
+  assert.deepEqual(await evaluate('qa.saves()[1].limits'),{model_concurrency_limits:{'fixture/expensive':1,'fixture/fast':2,'remote/new':1}});
+  assert.equal(await evaluate('qa.catalogWrites().length'),1);
+  return { global:3, savedHidden:2, remote:1, blockedOverflow:true, clearedOrphan:true };
 }
 
 async function checkModelCapacity() {
@@ -706,6 +754,113 @@ async function checkCachedSwitch() {
   return { cached: "B", lateSelection: "A", cancellations: ["B"] };
 }
 
+async function checkFocusedScopeSwitch() {
+  // B 的旧缓存另有结束卡片，放行后的新列表才只有一个运行组。
+  await evaluate(`qa.scopeRuns = {
+    A:[{...qa.runs.A,status:'done'}, {...qa.runs.A,run_id:'A2',thread_group_id:'thread-A2',status:'done'}],
+    B:[qa.runs.B, {...qa.runs.B,run_id:'B2',thread_group_id:'thread-B2',status:'done'}],
+  }`);
+  await changeScope('B');
+  await until(`!qa.state().switching && !!q('[data-open-detail-run="B2"]:enabled')`);
+  const startChange = async id => evaluate(`{
+    const select = qa.focusedScope = q('#overview-scope-select');
+    select.focus();
+    if (document.activeElement !== select) throw new Error('Overview scope select did not receive focus');
+    // 无 pointerup：旧的 1500ms 按压锁会挡住这次响应的提交。
+    select.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}));
+    select.value = '${id}';
+    if (select.value !== '${id}') throw new Error('Missing target scope');
+    select.dispatchEvent(new Event('change', {bubbles:true}));
+  }`);
+  const noToast = `q('#toast-bar').classList.contains('is-hidden')`;
+  await startChange('A');
+  assert(await evaluate(`(async () => {
+    const end = performance.now()+600;
+    while (performance.now()<end) {
+      if (document.activeElement !== qa.focusedScope) return false;
+      if (q('[data-slot="body"] [data-open-detail-run="A2"]:enabled')) {
+        return qa.state().view === 'overview' && !q('[data-slot="body"] [data-scope-select]') &&
+          !q('.overview-session-bar.is-switching, .overview-sync-pill') && ${noToast};
+      }
+      await new Promise(resolve=>setTimeout(resolve,16));
+    }
+    return false;
+  })()`), 'Focused overview did not commit the new scope within 600ms');
+  await evaluate(`qa.scopeRuns.B = [qa.runs.B]; qa.blockScope = 'B'; qa.release = null;`);
+  await startChange('B');
+  await until(`!!qa.release`);
+  assert(await evaluate(`document.activeElement === qa.focusedScope && qa.state().switching &&
+    q('[data-slot="scope"] .overview-session-bar.is-switching .overview-sync-pill') &&
+    q('[data-slot="body"] [data-open-detail-run="B"]:disabled') &&
+    q('[data-slot="body"] .overview-card-close[data-close-run="B2"]:disabled') && q('#btn-archive-all:disabled') &&
+    q('#btn-archive-all').getAttribute('aria-disabled') === 'true' && !q('[data-open-detail-run="A2"]')`));
+  await evaluate(`{qa.blockScope = null; qa.release();}`);
+  await until(`qa.state().current === 'B' && !qa.state().switching && !qa.state().pending && !!q('#stop-run-btn')`);
+  assert(await evaluate(`!q('#btn-archive-all').disabled && ${noToast}`));
+  return { focusedOverview:true, cachedDisabled:true, autoEntered:'B' };
+}
+
+async function checkFollowupImageToggle() {
+  await click('#steer-prompt');
+  await cdp('Input.insertText',{text:'保留这段草稿'});
+  await refresh({status:'done',can_resume_next_turn:true,health:'healthy'});
+  assert(await evaluate(`document.activeElement === q('#followup-prompt') &&
+    q('#followup-prompt').value === '保留这段草稿' && q('#followup-prompt').selectionStart === q('#followup-prompt').value.length`));
+  await click('#followup-toggle-images');
+  assert(await evaluate(`q('#followup-image-input') && document.activeElement === q('#followup-image-input')`));
+  await cdp('Input.insertText',{text:'C:/fixtures/photo.png'});
+  await click('#followup-add-image');
+  assert(await evaluate(`q('.image-path-chips li').textContent.includes('photo.png') &&
+    document.activeElement === q('#followup-image-input') && q('#followup-image-input').value === ''`));
+  await click('[data-followup-del-image="0"]');
+  assert(await evaluate(`!q('.image-path-chips li') && document.activeElement === q('#followup-image-input')`));
+  await click('#followup-toggle-images');
+  assert(await evaluate(`!q('#followup-image-input') && document.activeElement === q('#followup-toggle-images') &&
+    q('#followup-prompt').value === '保留这段草稿'`));
+  return { expanded:true, added:true, removed:true, draftPreserved:true };
+}
+
+async function checkTraceBadgesAndNonStickyAlerts() {
+  await evaluate(`{
+    qa.events.push(...[0,1].map((code,i)=>({seq:2+i,kind:'command',item_id:'result-'+code,
+      command:'run '.repeat(180),display_command:'run '.repeat(180),status:'completed',exit_code:code,output:'synthetic'})));
+    qa.events.push({seq:4,kind:'file_change',item_id:'file',status:'completed',
+      changes:[{kind:'update',path:qa.runs.A.cwd+'/'+ 'long-directory/'.repeat(20)+'name.txt'}]});
+  }`);
+  await refresh({ control_seq:2, control_events:[
+    {seq:1,kind:'steer',actor:'user',disposition:'accepted',prompt_preview:'一段很长的控制记录'.repeat(45)},
+    {seq:2,kind:'steer',actor:'user',disposition:'accepted',prompt_preview:'第一行\\n第二行'},
+  ] });
+  const result = await evaluate(`(() => {
+    const pass = q('[data-toggle-cmd$="result-0"]'), fail = q('[data-toggle-cmd$="result-1"]');
+    const badge = fail?.querySelector('.exit-badge');
+    const file = q('.file-link-name');
+    const stop = q('#stop-run-btn');
+    qa.toast('这是一条长提示'.repeat(100), '去历史对话', () => {});
+    const buttonRect = stop.getBoundingClientRect(), toast = q('#toast-bar');
+    const hit = document.elementFromPoint(buttonRect.x+buttonRect.width/2,buttonRect.y+buttonRect.height/2);
+    return { passNoBadge:!!pass && !pass.querySelector('.exit-badge'),
+      failText:badge?.textContent, badgeHeight:badge?.getBoundingClientRect().height, whiteSpace:getComputedStyle(badge).whiteSpace,
+      alertPosition:getComputedStyle(q('.trace-alerts')).position,
+      fileClipped: file.scrollWidth > file.clientWidth && getComputedStyle(file).textOverflow === 'ellipsis',
+      aboveFooter:toast.getBoundingClientRect().bottom <= q('.trace-footer').getBoundingClientRect().top,
+      hit:hit?.closest('button')?.id, actionPointer:getComputedStyle(q('#toast-action')).pointerEvents };
+  })()`);
+  assert(result.passNoBadge && result.badgeHeight > 0 && result.badgeHeight < 28);
+  assert.match(result.failText,/实测退出码 1/);
+  assert.equal(result.whiteSpace,'nowrap');
+  assert.notEqual(result.alertPosition,'sticky');
+  assert(result.fileClipped && result.aboveFooter);
+  assert.equal(result.hit,'stop-run-btn');
+  assert.equal(result.actionPointer,'auto');
+  await click('[data-detail-tab="control"]');
+  const toggles = await evaluate(`Array.from(document.querySelectorAll('[data-control-overflow-toggle]'), button => button.hidden)`);
+  assert.deepEqual(toggles,[false,true]);
+  await click('[data-control-overflow-toggle]:not([hidden])');
+  assert(await evaluate(`q('[data-control-overflow-toggle][aria-expanded="true"]')?.checkVisibility()`));
+  return result;
+}
+
 try {
   await cdp("Page.enable");
   await cdp("Runtime.enable");
@@ -726,6 +881,9 @@ try {
   await test("rail keyboard", checkRailKeyboard, 360);
   await test("narrow styling and prefix filter", checkNarrowStyles, 360);
   await test("cached scope switch", checkCachedSwitch);
+  await test("focused scope switch", checkFocusedScopeSwitch);
+  await test("followup image toggle", checkFollowupImageToggle);
+  await test("trace badges, alerts and toast", checkTraceBadgesAndNonStickyAlerts, 360);
   await test("model limits edit, discard, lock and clear", checkModelLimits, 360);
   await test("model capacity followup and retry", checkModelCapacity);
 } finally {

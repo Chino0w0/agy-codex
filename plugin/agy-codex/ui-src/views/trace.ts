@@ -125,11 +125,11 @@ export function renderStepEvent(
     const id = keyPrefix ? `${keyPrefix}${rawId}` : rawId;
     const expanded = expandedCmdIds.has(id);
     const isRunning = isCommandInProgress(cmdEv);
-    const isFailed = typeof cmdEv.exit_code === "number" && cmdEv.exit_code !== 0;
+    const exitCode = cmdEv.exit_code;
+    const isFailed = Number.isInteger(exitCode) && exitCode !== 0;
     const cls = classifyCommand(cmdEv);
 
-    const exitCode = !isRunning && Number.isInteger(cmdEv.exit_code)
-      ? `<span class="exit-badge ${isFailed ? "exit-fail" : "exit-ok"}">实测退出码 ${cmdEv.exit_code}</span>` : "";
+    const exitBadge = isFailed ? `<span class="exit-badge exit-fail">实测退出码 ${exitCode}</span>` : "";
     const rowClass = `step-row${isFailed ? " is-failed" : ""}${isRunning ? " is-running" : ""}`;
     const leadIcon =
       cls.semantic === "read"
@@ -143,16 +143,14 @@ export function renderStepEvent(
       ? `<span class="status-dot is-running" aria-hidden="true"></span>`
       : "";
     const labelClass = `step-label${cls.isProseLabel ? " is-prose-label" : ""}`;
-    const outputBody = cmdEv.output
-      ? `$ ${cmdEv.command}\n\n${cmdEv.output}`
-      : `$ ${cmdEv.command}`;
+    const outputBody = `$ ${cmdEv.command}${exitCode === 0 ? "\n[实测退出码 0]" : ""}${cmdEv.output ? `\n\n${cmdEv.output}` : ""}`;
     const outputHtml = expanded
       ? `<pre class="step-output">${escapeHtml(outputBody)}</pre>`
       : "";
 
     return `<div class="step-item">
       <button type="button" class="${rowClass}" data-toggle-cmd="${escapeHtml(id)}" title="${escapeHtml(cmdEv.command)}">
-        ${leadIcon}${runningDot}<span class="${labelClass}">${escapeHtml(cls.label)}</span>${exitCode}
+        ${leadIcon}${runningDot}<span class="${labelClass}">${escapeHtml(cls.label)}</span>${exitBadge}
         ${expanded ? ICONS.chevronDown : ICONS.chevron}
       </button>
       ${outputHtml}
@@ -163,8 +161,8 @@ export function renderStepEvent(
     const fcEv = ev as FileChangeEvent;
     const chips = (fcEv.changes || [])
       .map((c) => {
-        const name = shortFileName(c.path, cwd);
-        return `<button type="button" class="file-link" data-open-file="${escapeHtml(c.path)}" title="在侧边栏打开 ${escapeHtml(c.path)}">${renderKindTag(c.kind)}<span>${escapeHtml(name)}</span></button>`;
+        const rel = escapeHtml(shortFileName(c.path, cwd));
+        return `<button type="button" class="file-link" data-open-file="${escapeHtml(c.path)}" title="${rel}">${renderKindTag(c.kind)}<span class="file-link-name">${rel}</span></button>`;
       })
       .join("");
     return `<div class="file-row">${chips}</div>`;
@@ -499,7 +497,11 @@ function renderControlEvents(run: RunSnapshot, st: TraceViewState): string {
     const tsHtml = tsText ? `<time class="control-event-time tabular-nums">${escapeHtml(tsText)}</time>` : "";
     const preview = event.prompt_preview || "";
     const expanded = st.expandedControlPreviewKeys.has(key);
-    const previewHtml = preview ? `<div class="control-event-preview-wrap"><div class="control-event-preview${expanded ? " is-expanded" : ""}">${escapeHtml(preview)}</div>${preview.length > 120 ? `<button type="button" class="link-btn control-preview-toggle" data-toggle-control-preview="${escapeHtml(key)}">${expanded ? "收起" : "展开"}</button>` : ""}</div>` : "";
+    const toggleHidden = !expanded && preview.length <= 48 && !preview.includes("\n");
+    const previewHtml = preview ? `<div class="control-event-preview-wrap">
+      <div class="control-event-preview${expanded ? " is-expanded" : ""}">${escapeHtml(preview)}</div>
+      <button type="button" class="link-btn control-preview-toggle" data-toggle-control-preview="${escapeHtml(key)}" data-control-overflow-toggle aria-expanded="${expanded}"${toggleHidden ? " hidden" : ""}>${expanded ? "收起" : "展开预览"}</button>
+    </div>` : "";
     return `<div class="control-event-item"><div class="control-event-meta">${tsHtml}<span class="badge badge-info">${escapeHtml(actor(event.actor))}</span><span>${escapeHtml(actions[event.kind] || event.kind)}</span><span class="badge ${cls(event.disposition)}">${disposition(event.disposition)}</span>${event.reason_code ? `<code>${escapeHtml(event.reason_code)}</code>` : ""}</div>${previewHtml}</div>`;
   }).join("");
   return `<section class="control-events" aria-label="轮内插话与控制记录"><div class="control-events-head"><span class="handoff-section-label">轮内插话与控制记录 (${events.length})</span><button type="button" class="link-btn" data-toggle-control-events="${escapeHtml(run.run_id)}">${collapsed ? "展开" : "收起"}</button></div>${body}</section>`;

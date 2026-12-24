@@ -91,6 +91,24 @@ export function createPopoverController(ctx: PopoverContext) {
       });
     }, { signal });
 
+    if (supportsNativePopover) {
+      document.addEventListener(
+        "beforetoggle",
+        (ev) => {
+          const pop = ev.target as HTMLElement | null;
+          if (!pop || !pop.id || (ev as ToggleEvent).newState !== "open") return;
+          const triggers = document.querySelectorAll<HTMLElement>(
+            `[popovertarget="${CSS.escape(pop.id)}"]`,
+          );
+          if (!triggers.length) return;
+          // 在进入顶层绘制前同步预定位，消除左上角 (0, 0) 首帧闪烁与点击命中漂移；toggle 事件再按实测尺寸微调。
+          triggers.forEach((btn) => btn.setAttribute("aria-expanded", "true"));
+          positionTipFallback(triggers[0], pop);
+        },
+        { capture: true, signal },
+      );
+    }
+
     document.addEventListener(
       "toggle",
       (ev) => {
@@ -123,7 +141,8 @@ export function createPopoverController(ctx: PopoverContext) {
     tip.style.inset = "auto";
     tip.style.maxWidth = `${maxW}px`;
     const measured = tip.getBoundingClientRect();
-    const tipW = measured.width > 0 ? Math.min(measured.width, maxW) : Math.min(280, maxW);
+    const defaultW = tip.matches?.(".trace-more-popover") ? 152 : 280;
+    const tipW = measured.width > 0 ? Math.min(measured.width, maxW) : Math.min(defaultW, maxW);
     const tipH = measured.height > 0 ? measured.height : 140;
     const alignRight = isAnchoredMenu && (rect.right >= vw / 2);
     const rawLeft = alignRight ? rect.right - tipW : rect.left;

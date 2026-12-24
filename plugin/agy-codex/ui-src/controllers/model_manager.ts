@@ -1,4 +1,5 @@
 import { buildUnifiedManagerModels, CATALOG_SYNC_EFFORTS, catalogSyncHasGateway, catalogSyncProvider, managerCanToggle, managerCatalogTarget, managerCatalogWritable, managerPrefix, visibleManagerRows } from "../views/model_manager";
+import { indexedModelLimits } from "../views/models";
 import type { WorkbenchRevisions } from "./settings";
 import type { CatalogSyncAddInput, CatalogSyncApplyInput, CatalogSyncApplyPayload, CatalogSyncEffortPreset, CatalogSyncPreviewInput, CatalogSyncPreviewPayload, CatalogSyncUpdateInput, ModelManagerFilter, ModelManagerParams, ModelManagerUiState, UnifiedModelRow, WorkbenchPayload } from "../types";
 
@@ -9,7 +10,7 @@ export interface ModelManagerControllerDeps {
   readWorkbenchRevisions: () => WorkbenchRevisions;
   applyWorkbenchSnapshot: (workbench: WorkbenchPayload, revisions: WorkbenchRevisions) => void;
   beginConfigWrite: () => boolean;
-  endConfigWrite: (refresh?: boolean) => void;
+  endConfigWrite: (refresh?: boolean, background?: boolean) => void;
 }
 
 export function validManagerContextWindow(raw: string | number): number | null {
@@ -52,8 +53,13 @@ function buildAddInputFromRow(row: UnifiedModelRow, overrides?: { contextWindow?
     supported_reasoning_levels: supported,
   };
 }
+function validManagerFilter(filter: ModelManagerFilter): boolean {
+  return filter === "all" || filter === "on" || filter === "off" || filter === "limited" || /^prefix:.+$/.test(filter);
+}
+
 export function createModelManagerController(deps: ModelManagerControllerDeps) {
   const { ctx, canUseSettings, syncDraftFromDom, applyWorkbenchSnapshot, beginConfigWrite, endConfigWrite } = deps;
+  const renderBg = () => (typeof ctx.renderBackground === "function" ? ctx.renderBackground() : ctx.render());
   const modelManager = createModelManagerState();
   let managerWriteQueue: Promise<void> = Promise.resolve();
   let managerSyncSeq = 0;
@@ -68,7 +74,7 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
     if (!ctx.isSidecarSurface || !ctx.workbenchData || !canUseSettings()) return;
     syncDraftFromDom();
     modelManager.open = true;
-    if (initialFilter) modelManager.filter = initialFilter;
+    if (initialFilter && validManagerFilter(initialFilter)) modelManager.filter = initialFilter;
     const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
     syncModelManagerProvider(provider, false);
     if (catalogSyncHasGateway(ctx.workbenchData, provider) && !modelManager.preview && !modelManager.loading) {
@@ -118,6 +124,8 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
   }
 
   function setModelManagerFilter(filter: ModelManagerFilter): void {
+    if (!validManagerFilter(filter)) return;
+    syncDraftFromDom();
     modelManager.filter = filter;
     ctx.render();
   }
@@ -178,7 +186,7 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
     } finally {
       if (current()) {
         modelManager.loading = false;
-        if (canUseSettings()) ctx.render();
+        if (canUseSettings()) renderBg();
       }
     }
   }
@@ -220,8 +228,8 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
         if (!modelManager.pendingSlugs.size) {
           const refresh = refreshOnDrain;
           refreshOnDrain = false;
-          endConfigWrite(refresh);
-        } else if (canUseSettings()) ctx.render();
+          endConfigWrite(refresh, true);
+        } else if (canUseSettings()) renderBg();
       }
     });
     managerWriteQueue = job.catch(() => {});
@@ -283,9 +291,10 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
     if (!ctx.workbenchData || !ctx.workbenchDraft) return Promise.resolve();
     // 搜索框已更新但防抖重绘尚未执行时，不能把刚清空筛选后尚未显示的行也写掉。
     const rendered = (document.getElementById("manager-search-input") as HTMLInputElement | null)?.defaultValue;
-    const visible = visibleManagerRows(currentManagerRows(), modelManager);
+    const limits = indexedModelLimits(ctx.workbenchDraft);
+    const visible = visibleManagerRows(currentManagerRows(), modelManager, limits);
     const shown = rendered !== undefined && rendered !== modelManager.query
-      ? visibleManagerRows(visible, { ...modelManager, query: rendered }) : visible;
+      ? visibleManagerRows(visible, { ...modelManager, query: rendered }, limits) : visible;
     const groupRows = shown.filter((row) => managerPrefix(row.slug) === prefix);
     const candidates = groupRows.filter((row) => managerCanToggle(row, modelManager, enabled));
     if (!candidates.length) return Promise.resolve();

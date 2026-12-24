@@ -194,13 +194,41 @@ export function indexedModelLimits(cfg: WorkbenchConfig) {
     [slug.trim().toLowerCase(), [slug.trim(), limit] as const] as const));
 }
 
+export function isInvalidModelLimit(limit: number, max: number): boolean {
+  return !Number.isSafeInteger(limit) || limit < 1 || limit > max;
+}
+
+export function modelLimitStats(cfg: WorkbenchConfig): { max: number; count: number; overflowCount: number; firstInvalidSlug: string | null } {
+  const max = cfg.mapping.max_concurrent_runs ?? 5;
+  const limits = indexedModelLimits(cfg);
+  let overflowCount = 0;
+  let firstInvalidSlug: string | null = null;
+  for (const [slug, limit] of limits.values()) {
+    if (!isInvalidModelLimit(limit, max)) continue;
+    overflowCount++;
+    firstInvalidSlug ??= slug;
+  }
+  return { max, count: limits.size, overflowCount, firstInvalidSlug };
+}
+
+export function hasDirtyModelLimits(saved: WorkbenchConfig | null | undefined, draft: WorkbenchConfig | null | undefined): boolean {
+  const normalize = (cfg: WorkbenchConfig | null | undefined) => cfg
+    ? [...indexedModelLimits(cfg)].map(([key, [, limit]]) => [key, limit] as const)
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    : [];
+  const before = normalize(saved);
+  const after = normalize(draft);
+  return before.length !== after.length || before.some(([key, limit], i) =>
+    key !== after[i][0] || !Object.is(limit, after[i][1]));
+}
+
 export function renderModelLimitOptions(limit: number | undefined, max: number): string {
   const options = [`<option value="">跟随全局 (${max})</option>`];
   for (let n = 1; n <= max; n++) {
     options.push(`<option value="${n}"${n === limit ? " selected" : ""}>${n}</option>`);
   }
   // 调低全局上限时保留原选择，不能悄悄把超限的模型重置为跟随全局。
-  if (limit != null && limit > max) {
+  if (limit !== undefined && isInvalidModelLimit(limit, max)) {
     const value = escapeHtml(String(limit));
     options.push(`<option value="${value}" selected disabled>${value}（超限）</option>`);
   }
@@ -224,7 +252,7 @@ function renderModelLimits(cfg: WorkbenchConfig, models: SelectChoice[]): string
         return `<label class="model-limit-row">
           <span><code>${label}</code>${visible.has(key) ? "" : ' <small class="trace-muted">不在可用列表</small>'}</span>
           <select id="cfg-model-limit-${escapeHtml(slug)}" data-model-limit="${escapeHtml(slug)}" data-max="${max}"
-            aria-label="${label} 并发上限" aria-invalid="${limit != null && limit > max}">${renderModelLimitOptions(limit, max)}</select>
+            aria-label="${label} 并发上限" aria-invalid="${limit !== undefined && isInvalidModelLimit(limit, max)}">${renderModelLimitOptions(limit, max)}</select>
         </label>`;
       }).join("")}
     </div>
@@ -425,7 +453,7 @@ export function renderModelsView(st: ModelsViewState): string {
 
         <div class="field">
           <label for="cfg-map-max-conc">全局最大并发槽位</label>
-          <input type="number" id="cfg-map-max-conc" min="1" max="20" step="1" required value="${cfg.mapping.max_concurrent_runs}" />
+          <input type="number" id="cfg-map-max-conc" min="1" max="20" step="1" required value="${cfg.mapping.max_concurrent_runs ?? 5}" />
         </div>
 
         <div class="field">
@@ -460,7 +488,7 @@ export function renderModelsView(st: ModelsViewState): string {
         <div class="trace-muted">默认保存在插件独立目录，不污染个人 Codex Desktop；详细说明见右侧问号。</div>
       </div>
 
-      ${renderModelLimits(cfg, modelChoices)}
+      ${st.isSidecarSurface ? "" : renderModelLimits(cfg, modelChoices)}
       <details class="advanced-cfg">
         <summary>高级映射与隔离策略</summary>
         <div class="advanced-cfg-body">
@@ -562,6 +590,8 @@ export function renderModelsView(st: ModelsViewState): string {
 
   // Models Catalog Card
   const manager = st.isSidecarSurface ? st.modelManager : undefined;
+  const draftLimits = indexedModelLimits(cfg);
+  const max = cfg.mapping.max_concurrent_runs ?? 5;
   const writeBlocked = st.configWritePending && !manager?.pendingSlugs.size;
   const activeModels = activeCatalogModels(d.models, cfg.excluded_models, st.excludeOrchestratorModels, st.searchQuery)
     .filter((model) => manager?.pendingEnabled.get(model.slug) !== false);
@@ -586,7 +616,9 @@ export function renderModelsView(st: ModelsViewState): string {
         ${st.isSidecarSurface ? `<button type="button" id="manage-models-btn" class="btn btn-sm${manager?.open ? " btn-primary" : ""}" aria-expanded="${Boolean(manager?.open)}">管理模型</button>` : ""}
       </div>
     </div>
-    ${manager ? renderModelManagerPanel(d, cfg, manager, st.excludeOrchestratorModels, writeBlocked) : ""}
+    ${manager ? renderModelManagerPanel(d, cfg, manager, st.excludeOrchestratorModels, {
+      savingConfig: st.saving, configWritePending: st.configWritePending,
+    }) : ""}
     <div class="catalog-list">
       ${
         activeModels.length === 0
@@ -594,6 +626,8 @@ export function renderModelsView(st: ModelsViewState): string {
           : activeModels
               .map((m) => {
                 const testing = st.probingModel === m.slug;
+                const limit = draftLimits.get(m.slug.trim().toLowerCase())?.[1];
+                const overflow = limit !== undefined && isInvalidModelLimit(limit, max);
                 const isDefault = defaultModel(d, cfg, m.slug);
                 const isDirectRestricted =
                   m.tool_mode === "direct" || m.supports_search_tool === false;
@@ -622,7 +656,10 @@ export function renderModelsView(st: ModelsViewState): string {
                       ${probeBadge(m)}
                       ${compatBadge}
                     </div>
-                    <div class="catalog-row-meta">${escapeHtml(metaParts.join(" | "))}</div>
+                    <div class="catalog-row-meta">${escapeHtml(metaParts.join(" | "))}
+                      ${limit === undefined ? "" : `<span class="badge${overflow ? " badge-warn" : ""}">并发上限 ${escapeHtml(String(limit))}/${max}${overflow ? " 超限" : ""}</span>
+                        ${st.isSidecarSurface ? '<button type="button" class="link-btn" data-open-model-manager="limited">调整并发</button>' : ""}`}
+                    </div>
                     ${m.probe?.status === "failed" && m.probe.error_summary ? `<div class="probe-error">${escapeHtml(m.probe.error_summary)}</div>` : ""}
                   </div>
                   <div class="catalog-row-actions">

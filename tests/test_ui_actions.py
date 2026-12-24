@@ -367,6 +367,63 @@ for (const stale of ['inactive','inline','valid']) {
 }
 """)
 
+    def test_close_actions_ignore_cached_scope_during_switch(self) -> None:
+        self.run_js(r"""
+const {ctx, actions, calls, views, toasts} = boot(done('a'));
+ctx.scopeSwitching = true;
+ctx.reply = () => ok({closed_ids:['a']});
+await actions.handleCloseRun('a');
+await actions.handleCloseAllFinished();
+assert.deepEqual(calls,[]);
+assert.deepEqual(views,[]);
+assert.deepEqual(toasts,[]);
+ctx.scopeSwitching = false;
+await actions.handleCloseRun('a');
+await actions.handleCloseAllFinished();
+assert.deepEqual(calls,[['close_run',{run_id:'a',parent_session_id:'parent-a'}],
+  ['close_run',{close_all_finished:true,parent_session_id:'parent-a'}]]);
+""")
+
+    def test_followup_image_controls_refresh_footer_and_keep_render_fallback(self) -> None:
+        self.run_js(r"""
+for (const withHook of [true, false]) {
+  const {ctx, actions, doc, views, calls} = boot(done('a'));
+  const input = Object.assign(new EventTarget(), {value:''});
+  const image = Object.assign(new EventTarget(), {value:'', focus() { views.push(['focus']); }});
+  const toggle = new EventTarget(), add = new EventTarget();
+  const remove = Object.assign(new EventTarget(), {dataset:{followupDelImage:'0'}});
+  const fields = {'[data-followup-input]':input, '#followup-image-input':image,
+    '#followup-toggle-images':toggle, '#followup-add-image':add};
+  const form = Object.assign(new EventTarget(), {dataset:{followupForm:'a'},
+    querySelector: selector => fields[selector] ?? null,
+    querySelectorAll: selector => selector === '[data-followup-del-image]' ? [remove] : [],
+  });
+  doc.getElementById = id => id === 'followup-image-input' ? image : null;
+  if (withHook) ctx.requestFooterRefresh = selector => views.push(['footer',selector]);
+  const getDraft = () => ctx.followupDrafts.get('thread-a');
+  const click = button => button.dispatchEvent(new Event('click'));
+  actions.bindFollowup({querySelector: () => form});
+  click(toggle);
+  assert.equal(getDraft().imagesOpen,true);
+  image.value = 'E:/first.png'; click(add);
+  assert.deepEqual(getDraft().images,['E:/first.png']);
+  assert.equal(image.value,'');
+  image.value = 'E:/second.png';
+  const enter = Object.assign(new Event('keydown',{cancelable:true}),{key:'Enter'});
+  image.dispatchEvent(enter);
+  assert.equal(enter.defaultPrevented,true);
+  assert.deepEqual(getDraft().images,['E:/first.png','E:/second.png']);
+  click(remove);
+  assert.deepEqual(getDraft().images,['E:/second.png']);
+  click(toggle);
+  assert.equal(getDraft().imagesOpen,false);
+  assert.equal(calls.length,0);
+  const expected = Array.from({length:4}, () => withHook ? [['footer','#followup-image-input']] : [['render'],['focus']]).flat();
+  expected.push(withHook ? ['footer','#followup-toggle-images'] : ['render']);
+  assert.deepEqual(views,expected);
+}
+""")
+
     def test_input_mount_ime_and_acknowledgement_respect_unsent_text(self) -> None:
         self.run_js(r"""
 for (const kind of ['steer','followup']) {

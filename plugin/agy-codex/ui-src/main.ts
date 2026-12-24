@@ -27,10 +27,10 @@ import type {
   WorkbenchConfig,
   WorkbenchPayload,
 } from "./types";
-import { buildThreadGroups, createClientRequestId, escapeHtml, formatDuration, formatSessionLabel, getRunShortTitle, groupHead, groupRunning, MAX_RUN_IMAGES, renderCodexToggleButton, runThreadId } from "./utils";
+import { buildThreadGroups, createClientRequestId, escapeHtml, formatDuration, getRunShortTitle, groupHead, groupRunning, MAX_RUN_IMAGES, renderCodexToggleButton, runThreadId } from "./utils";
 import { renderHistoryView, visibleHistorySessions, type HistoryFilter } from "./views/history";
 import { catalogSyncProvider, isBuiltinPreset, isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderModelsView, renderUpdateCard, updateBlockReason, updateComparisonWarning } from "./views/models";
-import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, renderScopeSelectOptions } from "./views/monitor";
+import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, renderOverviewSessionBar, renderScopeSelectOptions } from "./views/monitor";
 import { renderAttentionQueue, renderFleetRail } from "./views/fleet";
 import { renderStatsView } from "./views/stats";
 import { buildMainAgentCopyPrompt } from "./views/handoff_cards";
@@ -106,6 +106,10 @@ let activeRunId: string | null = null;
 let monitorView: "overview" | "detail" = "overview";
 let activeDetailTab: "activity" | "prompt" | "diff" | "control" = "activity";
 let scopeSwitching = false;
+let scopeLoadError: string | null = null;
+let pendingScopeAutoEnterMutationSeq: number | null = null;
+let pendingFooterForceRefresh = false;
+let pendingFooterFocusSelector: string | null = null;
 let currentRun: RunSnapshot | null = null;
 let inlineStartError: string | null = null;
 let monitorTimeline: TimelineEvent[] = [];
@@ -202,6 +206,8 @@ let historyLoading = false;
 let historySelectedRunId: string | null = null;
 let historySelectedRunDetail: RunSnapshot | null = null;
 let historyInspecting = false;
+let historyMissingRunId: string | null = null;
+let historyFilterRelaxedNotice: string | null = null;
 let openSessionIds = new Set<string>();
 const searchTimers = new Map<string, number>();
 let historyTimeline: TimelineEvent[] = [];
@@ -214,6 +220,8 @@ let historySavedScrollTop = 0;
 let statsRange: "today" | "7d" | "30d" | "all" = "7d";
 let statsPayload: StatsPayload | null = null;
 let statsLoading = false;
+let statsLoadingRange: StatsPayload["range"] | null = null;
+let statsRequestSeq = 0;
 let statsLoadError: string | null = null;
 
 // History error state
@@ -403,6 +411,18 @@ function canSendMessage(): boolean {
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
   return Boolean(caps && caps.message);
 }
+function updateToastBottomOffset(): void {
+  const bar = document.getElementById("toast-bar");
+  if (!bar) return;
+  let blockerHeight = 0;
+  for (const blocker of document.querySelectorAll<HTMLElement>(".trace-footer, .dirty-save-bar:not([hidden])")) {
+    if (!blocker.getClientRects().length || getComputedStyle(blocker).visibility === "hidden") continue;
+    blockerHeight = Math.max(blockerHeight, blocker.getBoundingClientRect().height);
+  }
+  if (blockerHeight > 0) bar.style.setProperty("--toast-bottom", `${Math.max(14, Math.ceil(blockerHeight) + 12)}px`);
+  else bar.style.removeProperty("--toast-bottom");
+}
+
 function showToast(msg: string, actionLabel?: string, actionCb?: () => void): void {
   if (!resourcesActive) return;
   const bar = document.getElementById("toast-bar");
@@ -410,12 +430,28 @@ function showToast(msg: string, actionLabel?: string, actionCb?: () => void): vo
   const actEl = document.getElementById("toast-action") as HTMLButtonElement | null;
   if (!bar || !msgEl || !actEl) return;
 
+  const pause = () => {
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
+    toastTimer = null;
+  };
+  const hide = () => {
+    pause();
+    bar.classList.add("is-hidden");
+  };
+  const resume = () => {
+    pause();
+    if (!resourcesActive || bar.classList.contains("is-hidden")) return;
+    if (actionLabel && actionCb && (document.activeElement === actEl || actEl.matches(":hover"))) return;
+    toastTimer = window.setTimeout(hide, 4200);
+  };
   msgEl.textContent = msg;
+  actEl.onfocus = actEl.onmouseenter = pause;
+  actEl.onblur = actEl.onmouseleave = resume;
   if (actionLabel && actionCb) {
     actEl.textContent = actionLabel;
     actEl.classList.remove("is-hidden");
     actEl.onclick = () => {
-      bar.classList.add("is-hidden");
+      hide();
       actionCb();
     };
   } else {
@@ -423,11 +459,8 @@ function showToast(msg: string, actionLabel?: string, actionCb?: () => void): vo
     actEl.onclick = null;
   }
   bar.classList.remove("is-hidden");
-  if (toastTimer !== null) window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => {
-    toastTimer = null;
-    bar.classList.add("is-hidden");
-  }, 4200);
+  updateToastBottomOffset();
+  resume();
 }
 
 // 每次替换监控目标都使上一代请求失效，即使后来又切回同一任务。
@@ -780,6 +813,7 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
     const prevActiveId = activeRunId;
     listBackoff.reset();
     scopeSwitching = false;
+    scopeLoadError = null;
     const oldGroupId = followedGroupId();
     checkVersionMismatch(data);
     const scopeAutoSwitched = applyRunListMetadata(data, configReadSeq);
@@ -790,6 +824,15 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
       return;
     }
     const groups = getMonitorGroups();
+    if (pendingScopeAutoEnterMutationSeq === listReadSeq) {
+      const shouldAutoEnter = scopeMode === "session" && monitorView === "overview" &&
+        activeTab === "subagents" && viewMode === "panel";
+      pendingScopeAutoEnterMutationSeq = null;
+      if (shouldAutoEnter && groups.length === 1 && groupRunning(groups[0])) {
+        await selectRun(groupHead(groups[0]).run_id, false, true);
+        return;
+      }
+    }
     const editing = monitorView === "detail" && hasActiveComposerInputOrDraft();
     const followedId = nextFollowedHead(groups, oldGroupId, editing);
 
@@ -839,6 +882,12 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
   } catch (err) {
     if (!current()) return;
     if (canPollMonitorList()) listBackoff.fail();
+    if (pendingScopeAutoEnterMutationSeq === listReadSeq) pendingScopeAutoEnterMutationSeq = null;
+    if (scopeSwitching) {
+      scopeSwitching = false;
+      scopeLoadError = errorText(err);
+      renderBackground();
+    }
     if (force) throw err;
   } finally {
     listInFlight = false;
@@ -850,6 +899,7 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
 }
 
 async function selectRun(runId: string, force = false, background = false): Promise<void> {
+  pendingScopeAutoEnterMutationSeq = null;
   if (!resourcesActive || !runId) return;
   const listRun = panelRuns.find((r) => r.run_id === runId) ?? null;
   if (viewMode === "panel" && (!listRun || !matchesMonitorScope(listRun))) return;
@@ -938,35 +988,60 @@ function historyReadGuard(reqQuery: string, reqFilter: HistoryFilter, mutation: 
   return () => resourcesActive && reqQuery === historyQuery && reqFilter === historyFilter && mutation === historyMutationSeq;
 }
 
+function clearHistoryFocusNotice(): void {
+  historyMissingRunId = null;
+  historyFilterRelaxedNotice = null;
+}
+
 async function loadHistory(focusRunId?: string): Promise<void> {
   if (!resourcesActive) return;
-  const reqQuery = historyQuery;
-  const reqFilter = historyFilter;
-  const current = historyReadGuard(reqQuery, reqFilter, historyMutationSeq);
+  let reqQuery = historyQuery;
+  let reqFilter = historyFilter;
+  const mutation = historyMutationSeq;
+  let current = historyReadGuard(reqQuery, reqFilter, mutation);
   const detailAtStart = historyDetailSeq;
-  historyLoading = true;
-  historyLoadError = null;
-  if (!historyPayload && activeTab === "history") renderBackground();
-  try {
+  const locate = (sessions: ReturnType<typeof visibleHistorySessions>, id: string | null | undefined) =>
+    id ? sessions.find((session) => session.runs.some((run) => run.run_id === id)) : undefined;
+  const fetchHistory = async () => {
     const res = await callTool("get_history", { query: reqQuery, filter: reqFilter, limit: 80 });
-    if (!current()) return;
     const data = res?.structuredContent as HistoryPayload | undefined;
     if (res?.isError || !Array.isArray(data?.sessions)) {
-      historyLoadError = extractToolErrorMessage(res, "历史对话接口返回空数据");
-      return;
+      throw new Error(extractToolErrorMessage(res, "历史对话接口返回空数据"));
+    }
+    return data;
+  };
+  let locatingAgain = false;
+  historyLoading = true;
+  historyLoadError = null;
+  if (focusRunId) clearHistoryFocusNotice();
+  if (!historyPayload && activeTab === "history") renderBackground();
+  try {
+    let data = await fetchHistory();
+    if (!current()) return;
+    let sessions = visibleHistorySessions(data, reqFilter);
+    // 列表请求在途时，用户随后点选的轮次优先于请求携带的焦点。
+    const focus = detailAtStart === historyDetailSeq ? focusRunId : undefined;
+    if (focus && !locate(sessions, focus) && (reqQuery.trim() !== "" || reqFilter !== "all")) {
+      historyQuery = reqQuery = "";
+      historyFilter = reqFilter = "all";
+      current = historyReadGuard(reqQuery, reqFilter, mutation);
+      locatingAgain = true;
+      historyFilterRelaxedNotice = "已自动放宽历史筛选条件以定位目标任务。";
+      data = await fetchHistory();
+      if (!current() || detailAtStart !== historyDetailSeq) return;
+      sessions = visibleHistorySessions(data, reqFilter);
     }
     historyPayload = data;
     if (typeof data.retention_hours === "number") retentionHours = data.retention_hours;
-    const sessions = visibleHistorySessions(data, reqFilter);
     if (openSessionIds.size === 0 && sessions.length > 0) openSessionIds.add(sessions[0].session_id);
-    // 列表请求在途时，用户随后点选的轮次优先于请求携带的焦点。
-    const focus = detailAtStart === historyDetailSeq ? focusRunId : undefined;
+    const owner = focus ? locate(sessions, focus) : undefined;
     if (focus) {
-      historyInspecting = true;
-      const owner = sessions.find((s) => s.runs.some((r) => r.run_id === focus));
+      historyMissingRunId = owner ? null : focus;
+      historyInspecting = Boolean(owner);
       if (owner) openSessionIds.add(owner.session_id);
     }
-    const target = sessions.flatMap((s) => s.runs).find((r) => r.run_id === (focus ?? historySelectedRunId))
+    const target = focus ? owner?.runs.find((r) => r.run_id === focus) : historyMissingRunId ? null :
+      locate(sessions, historySelectedRunId)?.runs.find((r) => r.run_id === historySelectedRunId)
       ?? (sessions[0]?.groups[0] ? groupHead(sessions[0].groups[0]) : null);
     if (target) await loadHistoryRunDetail(target.run_id, true);
     else {
@@ -976,7 +1051,7 @@ async function loadHistory(focusRunId?: string): Promise<void> {
       populateHistoryTimelineFromRun(null);
     }
   } catch (err) {
-    if (current()) historyLoadError = errorText(err);
+    if (current() && (!locatingAgain || detailAtStart === historyDetailSeq)) historyLoadError = errorText(err);
   } finally {
     historyLoading = false;
     if (current()) {
@@ -1039,27 +1114,42 @@ function refreshStats(queueIfBusy = false): Promise<void> {
 
 async function loadStats(): Promise<void> {
   if (!resourcesActive) return;
+  const reqSeq = ++statsRequestSeq;
+  const reqRange = statsRange;
+  const epoch = pollEpoch;
+  const current = () => resourcesActive && epoch === pollEpoch && reqSeq === statsRequestSeq && reqRange === statsRange;
+  statsLoadingRange = reqRange;
   statsLoading = true;
   statsLoadError = null;
-  if (!statsPayload && activeTab === "stats") {
-    render();
-  }
+  if (statsPayload?.range !== reqRange && activeTab === "stats") renderBackground();
   try {
-    const res = await callTool("get_stats", { scope: "antigravity", range: statsRange });
+    const res = await callTool("get_stats", { scope: "antigravity", range: reqRange });
+    if (!current()) return;
     const data = res?.structuredContent as StatsPayload | undefined;
-    if ((res as { isError?: boolean } | undefined)?.isError || !data) {
-      statsLoadError = extractToolErrorMessage(res, "统计接口返回空数据");
-    } else {
-      statsPayload = data;
+    if (res?.isError || !data || data.range !== reqRange) {
+      throw new Error(extractToolErrorMessage(res, "统计接口返回空数据或周期不匹配"));
     }
+    statsPayload = data;
   } catch (err) {
-    statsLoadError = err instanceof Error ? err.message : String(err);
+    if (current()) statsLoadError = errorText(err);
   } finally {
-    statsLoading = false;
-    if (activeTab === "stats" && viewMode === "panel") {
-      render();
+    if (current()) {
+      statsLoading = false;
+      statsLoadingRange = null;
+      if (activeTab === "stats" && viewMode === "panel") renderBackground();
     }
   }
+}
+
+function changeStatsRange(range: StatsPayload["range"]): void {
+  if (range === statsRange) return;
+  statsRequestSeq++;
+  statsRange = range;
+  statsLoadError = null;
+  statsLoading = true;
+  statsLoadingRange = range;
+  render();
+  void refreshStats(true);
 }
 function paintManualRefreshButton(): void {
   const button = document.querySelector<HTMLButtonElement>("#panel-refresh-btn");
@@ -1076,26 +1166,21 @@ async function handleManualRefresh(): Promise<void> {
   const minFeedback = new Promise<void>((resolve) => window.setTimeout(resolve, 260));
   const tab = activeTab;
   const failurePrefix = { subagents: "刷新活跃监控失败", history: "刷新历史对话失败", stats: "刷新统计面板失败", models: "刷新配置失败" }[tab];
-  let message: string;
+  let message: string | null = null;
   try {
     if (tab === "subagents") {
       await refreshMonitorRuns(true);
-      const groups = getMonitorGroups();
-      message = `已刷新活跃监控 (${groups.length} 个线程 | ${groups.filter(groupRunning).length} 运行中)`;
     } else if (tab === "history") {
       await refreshHistory(undefined, true);
       if (historyLoadError) throw new Error(historyLoadError);
-      message = `已刷新历史对话 (${historyPayload?.total_runs ?? 0} 条记录)`;
     } else if (tab === "stats") {
       await refreshStats(true);
       if (statsLoadError) throw new Error(statsLoadError);
-      message = `已刷新统计面板 (${statsPayload?.range ?? statsRange})`;
     } else {
       const [configResult, statusResult] = await Promise.allSettled([refreshWorkbenchConfig(true), refreshUpdateStatus()]);
       if (modelsLoadError) throw new Error(modelsLoadError);
       if (configResult.status === "rejected") throw configResult.reason;
       if (statusResult.status === "rejected") throw statusResult.reason;
-      message = `已刷新模型与配置 (${workbenchData?.visible_models_count ?? 0} 个可用模型)`;
     }
   } catch (err) {
     message = `${failurePrefix}: ${errorText(err)}`;
@@ -1104,7 +1189,7 @@ async function handleManualRefresh(): Promise<void> {
     manualRefreshing = false;
     paintManualRefreshButton();
   }
-  showToast(message);
+  if (message) showToast(message);
 }
 function revealMonitorRunScope(run: RunSnapshot): void {
   if (!matchesMonitorScope(run)) {
@@ -1153,6 +1238,7 @@ function findActionRun(runId: string): RunSnapshot | undefined {
 }
 const updateMarkup = new WeakMap<Element, string>();
 function switchTab(tab: PanelTab, focusHistoryRunId?: string): void {
+  pendingScopeAutoEnterMutationSeq = null;
   cancelStopConfirmation(false);
   if (activeTab === "models") {
     syncDraftFromDom();
@@ -1267,16 +1353,25 @@ function setNarrowPickerOpen(open: boolean, restoreFocus = false): void {
   }
 }
 
+function pruneComposingInputs(): void {
+  for (const input of composingInputs) {
+    if (input.isConnected === false) composingInputs.delete(input);
+  }
+}
+
 function isComposingInput(input: HTMLInputElement): boolean {
+  pruneComposingInputs();
   return composingInputs.has(input);
 }
 
 function isEditingDraft(): boolean {
+  pruneComposingInputs();
   return Boolean(document.activeElement?.matches?.(draftSelector)) ||
     Array.from(composingInputs).some((el) => el.matches(draftSelector));
 }
 
 function renderBackground(): void {
+  pruneComposingInputs();
   if (!resourcesActive) return;
   if (pointerPressed || composingInputs.size) {
     deferredRender = true;
@@ -1286,10 +1381,12 @@ function renderBackground(): void {
 }
 
 function flushAfterInteraction(): void {
+  pruneComposingInputs();
   if (deferredTimer !== null) return;
   // pointerup 之后先让浏览器把 click 派发给原节点，再合并重绘。
   deferredTimer = window.setTimeout(() => {
     deferredTimer = null;
+    pruneComposingInputs();
     if (!resourcesActive || pointerPressed || composingInputs.size) return;
     flushDeferredAutoFollow();
     if (deferredRender || deferredSlot) renderBackground();
@@ -1304,12 +1401,13 @@ function cacheMountedTraceSlots(shell: HTMLElement, slots?: TraceSlots): void {
 }
 
 // 焦点所在输入不要重建。发送锁及失败回执独立于草稿，在原节点应用。
-function syncFocusedFooter(el: HTMLElement, html: string): void {
+function syncFocusedFooter(el: HTMLElement, nextHtml: string): void {
   const template = document.createElement("template");
-  template.innerHTML = html;
+  template.innerHTML = nextHtml;
   for (const node of el.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input[id], button[id]")) {
     const next = template.content.getElementById(node.id);
     if (node instanceof HTMLInputElement) {
+      if (composingInputs.has(node)) continue;
       node.readOnly = !(next instanceof HTMLInputElement) || next.readOnly;
     } else {
       node.disabled = !(next instanceof HTMLButtonElement) || next.disabled;
@@ -1318,18 +1416,52 @@ function syncFocusedFooter(el: HTMLElement, html: string): void {
   }
 }
 
+function requestFooterRefresh(focusSelector?: string): void {
+  pendingFooterForceRefresh = true;
+  pendingFooterFocusSelector = focusSelector ?? null;
+  render();
+}
+
+function footerStructureSig(container: ParentNode): string {
+  return ["[data-steer-form]", "[data-followup-form]", "[data-pending-question-form]", "#followup-image-input",
+    ".trace-turn-ended-notice", ".live-steer-unavailable"].map((selector) => Number(Boolean(container.querySelector(selector))))
+    .concat(container.querySelectorAll(".image-path-chips li").length).join(":");
+}
+
+function finishFooterRefresh(): void {
+  updateToastBottomOffset();
+  if (!pendingFooterForceRefresh) return;
+  pruneComposingInputs();
+  const footer = document.querySelector('[data-trace-slot="footer"]');
+  if (footer && Array.from(composingInputs).some((input) => footer.contains(input))) return;
+  const selector = pendingFooterFocusSelector;
+  pendingFooterForceRefresh = false;
+  pendingFooterFocusSelector = null;
+  if (selector) footer?.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+}
+
 function patchMonitorTraceSlots(shell: HTMLElement, slots: TraceSlots): HTMLElement[] {
+  pruneComposingInputs();
   const patched: HTMLElement[] = [];
   for (const key of Object.keys(slots) as (keyof TraceSlots)[]) {
     const nextHtml = slots[key];
-    if (traceSlotHtmlCache.get(key) === nextHtml) continue;
+    if (traceSlotHtmlCache.get(key) === nextHtml && !(key === "footer" && pendingFooterForceRefresh)) continue;
     const el = shell.querySelector<HTMLElement>(`[data-trace-slot="${key}"]`);
     if (!el) continue;
-    if (key === "footer" && (el.contains(document.activeElement) || Array.from(composingInputs).some((input) => el.contains(input)))) {
-      deferredSlot = true;
-      traceSlotHtmlCache.delete(key);
-      syncFocusedFooter(el, nextHtml);
-      continue;
+    if (key === "footer") {
+      const template = document.createElement("template");
+      template.innerHTML = nextHtml;
+      const composing = Array.from(composingInputs).some((input) => el.contains(input));
+      const focused = document.activeElement;
+      if (composing || (!pendingFooterForceRefresh && el.contains(focused) && footerStructureSig(el) === footerStructureSig(template.content))) {
+        deferredSlot = true;
+        traceSlotHtmlCache.delete(key);
+        syncFocusedFooter(el, nextHtml);
+        continue;
+      }
+      if (focused?.id === "steer-prompt" && el.contains(focused) && template.content.querySelector("#followup-prompt")) {
+        pendingSteerToFollowupFocus = true;
+      }
     }
     const rail = key === "jumpRail" ? el.querySelector<HTMLElement>(".prompt-jump-rail") : null;
     if (rail && nextHtml) {
@@ -1355,7 +1487,19 @@ function isTimelineVisible(box: HTMLElement): boolean {
   return !box.closest("[data-detail-panel][hidden]");
 }
 
+function refreshControlPreviewToggles(shell: HTMLElement): void {
+  const panel = shell.querySelector<HTMLElement>('[data-detail-panel="control"]');
+  if (!panel || panel.hasAttribute("hidden")) return;
+  for (const button of panel.querySelectorAll<HTMLButtonElement>("[data-control-overflow-toggle]")) {
+    if (button.getAttribute("aria-expanded") === "true") continue;
+    const preview = button.previousElementSibling;
+    if (preview?.matches(".control-event-preview")) button.hidden = preview.scrollHeight <= preview.clientHeight + 1;
+  }
+}
+
 function refreshChatPreviewToggles(box: HTMLElement): void {
+  const shell = box.closest<HTMLElement>(".trace-shell");
+  if (shell) refreshControlPreviewToggles(shell);
   if (!isTimelineVisible(box)) return;
   for (const button of box.querySelectorAll<HTMLButtonElement>("[data-chat-overflow-toggle]")) {
     const text = button.previousElementSibling;
@@ -1440,7 +1584,10 @@ function render(): void {
       const input = document.querySelector<HTMLInputElement>("#followup-prompt");
       if (input && input.dataset.followupInput === activeRunId) {
         pendingSteerToFollowupFocus = false;
-        if (!document.activeElement || document.activeElement === document.body || followupFocus === "steer-prompt") input.focus({ preventScroll: true });
+        if (!document.activeElement || document.activeElement === document.body || followupFocus === "steer-prompt") {
+          input.focus({ preventScroll: true });
+          input.setSelectionRange(input.value.length, input.value.length);
+        }
       }
     }
   };
@@ -1461,6 +1608,7 @@ function render(): void {
     restoreUi();
     const box = document.getElementById("timeline-box");
     observeChatPreviews(box);
+    if (box) refreshChatPreviewToggles(box);
     if (!box || !isTimelineVisible(box)) return;
     if (!changed && activityWasVisible) {
       const shell = box.closest<HTMLElement>(".trace-shell");
@@ -1468,7 +1616,6 @@ function render(): void {
       if (savedAnchor) applyActiveJumpAnchorDom(shell, savedAnchor);
       return;
     }
-    refreshChatPreviewToggles(box);
     // A native event replacing its legacy receipt has the same rendered key.
     const nextTrace = box.closest<HTMLElement>('[data-trace-mode="monitor"]');
     const sameMonitor = Boolean(
@@ -1504,6 +1651,7 @@ function render(): void {
         ? `<div class="load-error-card" role="alert">${escapeHtml(inlineStartError)}</div>`
         : `<div class="empty-hint" style="padding:12px">等待 Codex Worker 启动...</div>`;
       finishTimelinePatch(true);
+      finishFooterRefresh();
       updateConnectionBanner();
       return;
     }
@@ -1525,6 +1673,7 @@ function render(): void {
       bindInteractions();
       finishTimelinePatch(true);
     }
+    finishFooterRefresh();
     updateConnectionBanner();
     return;
   }
@@ -1618,7 +1767,7 @@ function render(): void {
         ${updateDot}
       </button>
 
-      <button type="button" id="btn-archive-all" class="icon-btn" title="关闭所有已完成标签" aria-label="清空已完成标签">
+      <button type="button" id="btn-archive-all" class="icon-btn" title="关闭所有已完成标签" aria-label="清空已完成标签" aria-disabled="${scopeSwitching}"${scopeSwitching ? " disabled" : ""}>
         <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path d="M2.5 4.5h11M5.5 4.5V3h5v1.5M4.5 7l.6 6h5.8l.6-6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
@@ -1655,7 +1804,7 @@ function render(): void {
       groups, activeRunId, currentRun,
       traceState: { ...getMonitorTraceViewState(activeGroup?.thread_group_id), onTraceSlots },
       retentionHours, scope: scopeInfo, onboarding: workbenchData?.doctor?.onboarding,
-      monitorView, activeDetailTab, scopeSwitching, scopeOptionsHtml: scopeSelectOptionsHtml, resumeAutoFollowBtnHtml,
+      monitorView, activeDetailTab, scopeSwitching, scopeLoadError, includeOverviewSessionBar: false,
     });
   };
   let bodyHtml = "";
@@ -1667,6 +1816,8 @@ function render(): void {
     bodyHtml = renderHistoryView({
       query: historyQuery,
       filter: historyFilter,
+      missingRunId: historyMissingRunId,
+      filterRelaxedNotice: historyFilterRelaxedNotice,
       payload: historyPayload,
       loading: historyLoading,
       loadError: historyLoadError,
@@ -1681,8 +1832,9 @@ function render(): void {
   } else if (activeTab === "stats") {
     bodyHtml = renderStatsView({
       range: statsRange,
-      stats: statsPayload,
+      stats: statsPayload?.range === statsRange ? statsPayload : null,
       loading: statsLoading,
+      loadingRange: statsLoadingRange,
       loadError: statsLoadError,
       retentionHours,
     });
@@ -1718,7 +1870,10 @@ function render(): void {
     });
   }
 
-  const narrowSwitcherHtml = isMonitor && monitorView === "detail" ? renderNarrowAgentSwitcher(groups, activeRunId, narrowPickerOpen, scopeInfo, retentionHours) : "";
+  const overviewScopeBarHtml = isMonitor && monitorView !== "detail"
+    ? renderOverviewSessionBar(scopeInfo, { scopeSwitching, scopeOptionsHtml: scopeSelectOptionsHtml, resumeAutoFollowBtnHtml }) : "";
+  const narrowSwitcherHtml = isMonitor && monitorView === "detail"
+    ? renderNarrowAgentSwitcher(groups, activeRunId, narrowPickerOpen, scopeInfo, retentionHours, scopeSwitching) : "";
   if (!panelShellMounted || !root.querySelector("[data-slot=topbar]")) {
     root.innerHTML = `<div data-slot="topbar"></div><div id="version-mismatch-banner" class="version-mismatch-banner" role="status" hidden></div><div id="panel-update-region" data-slot="update"></div><div data-slot="scope"></div><div data-slot="paused"></div><div data-slot="wide-strip"></div><div class="panel-body" data-slot="body"></div>`;
     panelShellMounted = true;
@@ -1735,7 +1890,17 @@ function render(): void {
   const patchSlot = (name: string, html: string): boolean => {
     const slot = root.querySelector<HTMLElement>(`[data-slot="${name}"]`);
     if (!slot || slotHtmlCache.get(name) === html) return false;
-    if (isMonitor && wasFocused?.matches?.("[data-scope-select]") && slot.contains(wasFocused) && html.includes("data-scope-select")) {
+    if ((name === "scope" || name === "wide-strip") && isMonitor && wasFocused?.matches?.("[data-scope-select]") &&
+        slot.contains(wasFocused) && html.includes(`id="${wasFocused.id}"`)) {
+      const bar = name === "scope" ? slot.querySelector(".overview-session-bar") : null;
+      if (bar) {
+        bar.classList.toggle("is-switching", scopeSwitching);
+        const indicator = bar.querySelector(".overview-sync-pill");
+        if (scopeSwitching && !indicator) {
+          bar.insertAdjacentHTML("beforeend", '<span class="overview-sync-pill" aria-live="polite">同步中...</span>');
+        } else if (!scopeSwitching) indicator?.remove();
+      }
+      slotHtmlCache.delete(name);
       deferredSlot = true;
       return false;
     }
@@ -1746,7 +1911,7 @@ function render(): void {
   };
   patchSlot("topbar", topbarHtml);
   patchSlot("update", renderUpdateBanner());
-  patchSlot("scope", `${narrowScopeBarHtml}${narrowSwitcherHtml}`);
+  patchSlot("scope", `${overviewScopeBarHtml}${narrowScopeBarHtml}${narrowSwitcherHtml}`);
   patchSlot("paused", pausedBannerHtml);
   patchSlot("wide-strip", wideStripHtml);
 
@@ -1809,8 +1974,8 @@ function render(): void {
   }
   paintManualRefreshButton();
   document.querySelectorAll<HTMLInputElement | HTMLButtonElement>(
-    "[data-toggle-codex-master], #cfg-intercept-switch, #cfg-orch-switch, #save-workbench-btn-sticky, #discard-workbench-btn",
-  ).forEach((btn) => { btn.disabled = configWritePending; });
+    "[data-toggle-codex-master], #cfg-intercept-switch, #cfg-orch-switch, #save-workbench-btn-sticky, #discard-workbench-btn, #manager-save-done-btn",
+  ).forEach((btn) => { btn.disabled = configWritePending || (btn.id === "manager-save-done-btn" && savingConfig); });
 
   const newConfigRoot = configPatched ? root.querySelector<HTMLElement>(".config-view-root") : null;
   if (newConfigRoot) {
@@ -1862,6 +2027,7 @@ function render(): void {
   } else if (wideTabFocusId && patchedContainers.some((el) => el.querySelector("#wide-agent-tablist"))) {
     document.getElementById(wideTabFocusId)?.focus({ preventScroll: true });
   }
+  finishFooterRefresh();
 }
 
 function restoreTimelineScroll(box: HTMLElement, newMessage: boolean): void {
@@ -1924,12 +2090,14 @@ function bindInteractions(scope: ParentNode = document): void {
 
   qAll<HTMLElement>("[data-open-detail-run]").forEach((card) => {
     card.addEventListener("click", () => {
+      if (scopeSwitching || !card.isConnected) return;
       const id = card.getAttribute("data-open-detail-run");
       if (id) void selectRun(id);
     });
   });
   qAll<HTMLElement>("[data-monitor-view=overview]").forEach((button) => {
     button.addEventListener("click", () => {
+      pendingScopeAutoEnterMutationSeq = null;
       monitorView = "overview";
       activeDetailTab = "activity";
       syncPollingTimers();
@@ -2085,8 +2253,8 @@ function bindInteractions(scope: ParentNode = document): void {
   bindUpdateActions(scope);
 
   qAll<HTMLInputElement | HTMLButtonElement>(
-    "[data-toggle-codex-master], #cfg-intercept-switch, #cfg-orch-switch, #save-workbench-btn-sticky, #discard-workbench-btn",
-  ).forEach((btn) => { btn.disabled = configWritePending; });
+    "[data-toggle-codex-master], #cfg-intercept-switch, #cfg-orch-switch, #save-workbench-btn-sticky, #discard-workbench-btn, #manager-save-done-btn",
+  ).forEach((btn) => { btn.disabled = configWritePending || (btn.id === "manager-save-done-btn" && savingConfig); });
 
   qAll<HTMLElement>("[data-toggle-codex-master]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2117,6 +2285,30 @@ function bindInteractions(scope: ParentNode = document): void {
     switchTab("history");
   });
 
+  const refreshExplicitScope = () => {
+    clearMonitorForScopeSwitch();
+    const mutation = monitorRunMutationSeq;
+    if (scopeMode === "session") pendingScopeAutoEnterMutationSeq = mutation;
+    syncPollingTimers();
+    render();
+    void refreshMonitorRuns(true).catch((err) => {
+      if (resourcesActive && mutation === monitorRunMutationSeq) showToast(`切换会话过滤失败: ${errorText(err)}`);
+    });
+  };
+
+  qAll<HTMLElement>("[data-retry-scope], #retry-scope-btn").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (scopeSwitching) return;
+      scopeLoadError = null;
+      scopeSwitching = true;
+      const mutation = monitorRunMutationSeq;
+      render();
+      void refreshMonitorRuns(true).catch((err) => {
+        if (resourcesActive && mutation === monitorRunMutationSeq) showToast(`刷新会话列表失败: ${errorText(err)}`);
+      });
+    });
+  });
+
   qAll<HTMLElement>("[data-resume-auto-follow]").forEach((btn) => {
     btn.addEventListener("click", () => {
       manualScopeOverride = false;
@@ -2127,16 +2319,13 @@ function bindInteractions(scope: ParentNode = document): void {
       const meta = resolveSessionMeta(latestSessionId);
       scopeSessionTitle = meta.title;
       scopeSessionProject = meta.project;
-      clearMonitorForScopeSwitch();
-      syncPollingTimers();
-      render();
-      void refreshMonitorRuns(true);
-      showToast("已切回并恢复跟随当前主对话");
+      refreshExplicitScope();
     });
   });
 
   qAll<HTMLSelectElement>("[data-scope-select]").forEach((select) => {
     select.addEventListener("change", () => {
+      releasePointerPress();
       const value = select.value;
       if (!value || value === "__current__") return;
       deferredAutoFollowSessionId = null;
@@ -2151,15 +2340,7 @@ function bindInteractions(scope: ParentNode = document): void {
         scopeMode = "session";
         manualScopeOverride = value !== latestSessionId;
       }
-      clearMonitorForScopeSwitch();
-      syncPollingTimers();
-      render();
-      void refreshMonitorRuns(true).then(() => {
-        const label = scopeMode === "session"
-          ? `已切换至对话「${formatSessionLabel(scopeSessionTitle, scopeSessionProject, scopeSessionId)}」(${getMonitorGroups().length} 个线程)`
-          : `已切换为显示全部并行对话 (${getMonitorGroups().length} 个线程)`;
-        showToast(label);
-      }).catch((err) => showToast(`切换会话过滤失败: ${errorText(err)}`));
+      refreshExplicitScope();
     });
   });
 
@@ -2212,16 +2393,7 @@ function bindInteractions(scope: ParentNode = document): void {
         scopeMode = "session";
         manualScopeOverride = targetSid !== latestSessionId;
       }
-      clearMonitorForScopeSwitch();
-      syncPollingTimers();
-      render();
-      void refreshMonitorRuns(true).then(() => {
-        showToast(
-          scopeMode === "session"
-            ? `已按本对话隔离显示 (${getMonitorGroups().length} 个线程)`
-            : `已切换为显示全部并行对话 (${getMonitorGroups().length} 个线程)`,
-        );
-      }).catch((err) => showToast(`切换会话过滤失败: ${errorText(err)}`));
+      refreshExplicitScope();
     });
   });
 
@@ -2606,6 +2778,8 @@ function bindInteractions(scope: ParentNode = document): void {
     btn.addEventListener("click", () => {
       const f = btn.getAttribute("data-hfilter") as HistoryFilter | null;
       if (!f) return;
+      clearHistoryFocusNotice();
+      historyMutationSeq++;
       historyFilter = f;
       pendingDestroyRunId = null;
       render();
@@ -2619,9 +2793,19 @@ function bindInteractions(scope: ParentNode = document): void {
     btn.addEventListener("click", () => {
       const id = btn.getAttribute("data-hselect");
       if (!id) return;
+      clearHistoryFocusNotice();
       historyInspecting = true;
       void loadHistoryRunDetail(id);
     });
+  });
+
+  qId("history-reset-focus-btn")?.addEventListener("click", () => {
+    clearHistoryFocusNotice();
+    historyMutationSeq++;
+    historyFilter = "all";
+    historyQuery = "";
+    historyInspecting = false;
+    void refreshHistory(undefined, true);
   });
 
   qId("history-back-list")?.addEventListener("click", () => {
@@ -2670,10 +2854,7 @@ function bindInteractions(scope: ParentNode = document): void {
   qAll<HTMLElement>("[data-stats-range]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const rg = btn.getAttribute("data-stats-range") as StatsPayload["range"] | null;
-      if (rg) {
-        statsRange = rg;
-        void refreshStats(true);
-      }
+      if (rg) changeStatsRange(rg);
     });
   });
 
@@ -2711,10 +2892,14 @@ function bindInteractions(scope: ParentNode = document): void {
     if (configRoot) {
       wireHelpTips(configRoot);
       const updateDraft = (event: Event) => {
-        if ((event.target as Element | null)?.closest("#model-manager-panel")) return;
+        const target = event.target as Element | null;
+        const inManager = Boolean(target?.closest("#model-manager-panel"));
+        const isModelLimit = Boolean(target?.matches("[data-model-limit]"));
+        if (inManager && !isModelLimit) return;
         syncDraftFromDom();
         updateDirtySaveBar();
-        if (!workbenchData) return;
+        updateToastBottomOffset();
+        if (!workbenchData || isModelLimit) return;
         syncModelManagerProvider(catalogSyncProvider(workbenchData, workbenchDraft));
       };
       configRoot.addEventListener("input", updateDraft);
@@ -2769,6 +2954,9 @@ function bindInteractions(scope: ParentNode = document): void {
 
   const managerPanel = qId("model-manager-panel");
   if (managerPanel) {
+    managerPanel.querySelector("#manager-save-done-btn")?.addEventListener("click", () => {
+      void saveAndCloseModelManager();
+    });
     managerPanel.querySelector("#sync-provider-models-btn")?.addEventListener("click", () => void syncProviderModels());
     managerPanel.querySelector("#close-model-manager-btn")?.addEventListener("click", () => {
       closeModelManager();
@@ -2928,7 +3116,13 @@ function bindInteractions(scope: ParentNode = document): void {
 function scheduleSearch(field: HTMLInputElement): void {
   const id = field.id;
   if (!resourcesActive || !["model-search-input", "history-search-input", "manager-search-input"].includes(id)) return;
-  if (id === "history-search-input") historyQuery = field.value;
+  if (id === "history-search-input") {
+    if (historyQuery !== field.value) {
+      clearHistoryFocusNotice();
+      historyMutationSeq++;
+    }
+    historyQuery = field.value;
+  }
   else if (id === "manager-search-input") setModelManagerQuery(field.value);
   else {
     syncDraftFromDom();
@@ -3289,7 +3483,7 @@ function computeMonitorSnapshotSig(): string {
     .join(",");
   const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}:${g.pinned}:${g.total_tokens}:${groupRunning(g) ? "" : g.total_duration_sec}`).join(",");
   const sessSig = activeSessions.map((s) => `${s.session_id}:${s.group_count}:${s.running_count}:${s.project_name ?? ""}:${s.title}`).join(",");
-  return `${runsSig}|att=${attentionRuns.map((item) => `${item.run_id}:${item.kind}:${item.label}:${item.detail ?? ""}`).join(",")}|g=${groupSig}|sess=${sessSig}|ls=${latestSessionId ?? ""}:${latestSessionSeq ?? ""}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}:${scopeSwitching}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
+  return `${runsSig}|att=${attentionRuns.map((item) => `${item.run_id}:${item.kind}:${item.label}:${item.detail ?? ""}`).join(",")}|g=${groupSig}|sess=${sessSig}|ls=${latestSessionId ?? ""}:${latestSessionSeq ?? ""}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}:${scopeSwitching}:${scopeLoadError ?? ""}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
 }
 
 function preserveControlCursor(data: RunSnapshot, previous: RunSnapshot | null): RunSnapshot {
@@ -3395,6 +3589,8 @@ async function fetchHistoryLiveMetrics(): Promise<void> {
 function clearMonitorForScopeSwitch(): void {
   // 先撤销旧选择与在途详情，再展示目标范围的只读总览，缓存命中也不能复用旧操作目标。
   monitorRunMutationSeq++;
+  pendingScopeAutoEnterMutationSeq = null;
+  scopeLoadError = null;
   resetMonitorSelection(null, null);
   monitorView = "overview";
   narrowPickerOpen = false;
@@ -3499,6 +3695,7 @@ Object.defineProperties(controllerContext, {
   refreshHistory: { enumerable: true, get: () => refreshHistory },
   refreshMonitorRuns: { enumerable: true, get: () => refreshMonitorRuns },
   render: { enumerable: true, get: () => render },
+  requestFooterRefresh: { enumerable: true, get: () => requestFooterRefresh },
   resetMonitorSelection: { enumerable: true, get: () => resetMonitorSelection },
   resetRunTimeline: { enumerable: true, get: () => resetRunTimeline },
   offline: { enumerable: true, get: () => offline },
@@ -3508,6 +3705,7 @@ Object.defineProperties(controllerContext, {
   retentionHours: { enumerable: true, get: () => retentionHours, set: (value: any) => { retentionHours = value; } },
   retrySending: { enumerable: true, get: () => retrySending },
   revealMonitorRunScope: { enumerable: true, get: () => revealMonitorRunScope },
+  scopeSwitching: { enumerable: true, get: () => scopeSwitching },
   scopeMode: { enumerable: true, get: () => scopeMode, set: (value: any) => { scopeMode = value; } },
   selectRun: { enumerable: true, get: () => selectRun },
   settingsSession: { enumerable: true, get: () => settingsSession, set: (value: any) => { settingsSession = value; } },
@@ -3545,7 +3743,7 @@ const { cloneConfig, comparableWorkbenchConfig, isWorkbenchDirty, updateDirtySav
   applyConfigFlags, beginConfigWrite, endConfigWrite, toggleConfigFlag, refreshWorkbenchConfig,
   loadWorkbenchConfig, canUseSettings, stopCliInstallPolling, suspendSettingsWork, scheduleCliInstallPolling,
   acceptCliInstall, pollCliInstall, installCli, runDoctorCheck, probeModel, toggleBatchProbe,
-  handlePrivateOAuthAction, syncDraftFromDom, saveWorkbenchConfig, previewWorkbenchCommand,
+  handlePrivateOAuthAction, syncDraftFromDom, saveWorkbenchConfig, saveAndCloseModelManager, previewWorkbenchCommand,
   getModelManager, openModelManager, closeModelManager, toggleModelManager, syncModelManagerProvider,
   setModelManagerTarget, setModelManagerFilter, setModelManagerQuery, toggleManagerRowEdit,
   setManagerRowDraft, setManagerManualDraft, syncProviderModels, toggleModelEnabled, toggleManagerGroup,
@@ -3634,6 +3832,12 @@ function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
     queueMonitorRefresh();
     return;
   }
+  // 在途切换只接受明确标注为目标范围的列表，不能用重放的空壳结束禁用窗口。
+  if (replay && scopeSwitching && (!Array.isArray(sc.runs) || !("scope_session_id" in sc || sc.scope_mode === "all") ||
+      incomingScopeId !== previousSid || !rawRuns.every(matchesMonitorScope))) {
+    queueMonitorRefresh();
+    return;
+  }
   const autoScoped = !preserveManualScope && !incomingScopeId && Boolean(latestSessionId);
   const sid = preserveManualScope ? previousSid : incomingScopeId ?? latestSessionId;
   const scopeChanged = replay && previousSid !== sid;
@@ -3645,6 +3849,7 @@ function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
   if (scopeChanged) clearMonitorForScopeSwitch();
   else if (!replay) monitorRunMutationSeq++;
   scopeSwitching = false;
+  scopeLoadError = null;
   storeMonitorRuns(rawRuns, !autoScoped && Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined);
   if (Array.isArray(sc.attention_runs)) attentionRuns = sc.attention_runs as AttentionRunItem[];
   totalUnclosedRuns = Number(sc.total_unclosed_runs ?? rawRuns.length);
@@ -3787,6 +3992,11 @@ function cleanupUiResources(): void {
   interactionListeners?.abort();
   interactionListeners = null;
   composingInputs.clear();
+  pendingFooterForceRefresh = false;
+  pendingFooterFocusSelector = null;
+  pendingScopeAutoEnterMutationSeq = null;
+  statsLoading = false;
+  statsLoadingRange = null;
   deferredSlot = deferredRender = pointerPressed = pendingSteerToFollowupFocus = false;
   stopJump?.();
   cleanupRunActions();
@@ -3880,6 +4090,13 @@ function resumePolling(): void {
   handlePageWakeup();
 }
 
+function releasePointerPress(): void {
+  if (pointerTimer !== null) window.clearTimeout(pointerTimer);
+  pointerTimer = null;
+  pointerPressed = false;
+  flushAfterInteraction();
+}
+
 function bindGlobalInteractions(): void {
   if (interactionListeners) return;
   interactionListeners = new AbortController();
@@ -3912,17 +4129,13 @@ function bindGlobalInteractions(): void {
   window.addEventListener("pageshow", (event) => { if (event.persisted) resumePolling(); }, { signal });
   window.addEventListener("focus", handlePageWakeup, { signal });
 
-  const endPress = () => {
-    if (pointerTimer !== null) window.clearTimeout(pointerTimer);
-    pointerTimer = null;
-    pointerPressed = false;
-    flushAfterInteraction();
-  };
   document.addEventListener("pointerdown", (event) => {
-    pointerPressed = true;
-    if (pointerTimer !== null) window.clearTimeout(pointerTimer);
-    pointerTimer = window.setTimeout(endPress, 1500);
     const target = event.target as Element | null;
+    if (!target?.closest?.("select")) {
+      pointerPressed = true;
+      if (pointerTimer !== null) window.clearTimeout(pointerTimer);
+      pointerTimer = window.setTimeout(releasePointerPress, 1500);
+    }
     if (narrowPickerOpen && !target?.closest?.(".narrow-agent-switcher-bar")) setNarrowPickerOpen(false);
     if (!target?.closest?.("#stop-run-btn, #force-stop-broker-btn")) {
       const armed = getStopState(activeRunId);
@@ -3930,12 +4143,15 @@ function bindGlobalInteractions(): void {
       if (armed.stopConfirm || armed.forceStopConfirm) deferredRender = true;
     }
   }, { capture: true, signal });
-  for (const type of ["pointerup", "pointercancel"]) document.addEventListener(type, endPress, { capture: true, signal });
+  for (const type of ["pointerup", "pointercancel"]) document.addEventListener(type, releasePointerPress, { capture: true, signal });
   window.addEventListener("blur", () => {
-    endPress();
+    releasePointerPress();
     cancelStopConfirmation();
   }, { signal });
   window.addEventListener("resize", () => {
+    updateToastBottomOffset();
+    const shell = document.getElementById("timeline-box")?.closest<HTMLElement>(".trace-shell");
+    if (shell) refreshControlPreviewToggles(shell);
     if (activeTab === "history" && viewMode === "panel") syncPollingTimers();
   }, { signal });
   document.addEventListener("focusout", () => { if (deferredSlot) flushAfterInteraction(); }, { signal });

@@ -2,7 +2,8 @@
 import { PollBackoff } from "../polling";
 import { SidecarHttpError } from "../transport";
 import { createModelManagerController } from "./model_manager";
-import { activeCatalogModels, catalogSyncProvider, indexedModelLimits, renderModelLimitOptions } from "../views/models";
+import { renderManagerLimitSummary } from "../views/model_manager";
+import { activeCatalogModels, catalogSyncProvider, hasDirtyModelLimits, indexedModelLimits, isInvalidModelLimit, modelLimitStats, renderModelLimitOptions } from "../views/models";
 import type { CatalogModel, CliInstallStatus, CommandPreviewPayload, DoctorReport, ModelProbeState, PrivateOAuthState, ServerToolName, WorkbenchConfig, WorkbenchPayload } from "../types";
 
 export interface SettingsContext { [key: string]: any; }
@@ -18,6 +19,7 @@ export interface WorkbenchRevisions {
 }
 
 export function createSettingsController(ctx: SettingsContext) {
+  const renderBg = () => (typeof ctx.renderBackground === "function" ? ctx.renderBackground() : ctx.render());
   const cliBackoff = new PollBackoff(ctx.updateConnectionBanner);
   const maxRetries = 5;
 
@@ -128,6 +130,26 @@ export function createSettingsController(ctx: SettingsContext) {
   function updateDirtySaveBar(): void {
     const bar = document.querySelector<HTMLElement>(".dirty-save-bar");
     if (bar) bar.hidden = ctx.activeTab !== "models" || !isWorkbenchDirty();
+    syncModelManagerLimitUi();
+  }
+
+  function syncModelManagerLimitUi(): void {
+    const panel = document.getElementById("model-manager-panel");
+    if (!panel || !ctx.workbenchData || !ctx.workbenchDraft) return;
+    const stats = modelLimitStats(ctx.workbenchDraft);
+    const dirty = hasDirtyModelLimits(ctx.workbenchData.workbench_config, ctx.workbenchDraft);
+    const summary = panel.querySelector<HTMLElement>("[data-manager-limit-summary]");
+    const summaryHtml = renderManagerLimitSummary(stats);
+    if (summary && summary.innerHTML !== summaryHtml) summary.innerHTML = summaryHtml;
+    const count = panel.querySelector<HTMLElement>("[data-manager-limited-count]");
+    if (count) count.textContent = String(stats.count);
+    const save = panel.querySelector<HTMLButtonElement>("#manager-save-done-btn");
+    if (save) {
+      save.hidden = !dirty;
+      save.disabled = Boolean(ctx.savingConfig || ctx.configWritePending);
+    }
+    const close = panel.querySelector<HTMLButtonElement>("#close-model-manager-btn");
+    if (close) close.textContent = dirty ? "仅收起" : "完成";
   }
 
 
@@ -152,13 +174,14 @@ export function createSettingsController(ctx: SettingsContext) {
     return true;
   }
 
-  function endConfigWrite(refresh = false): void {
+  function endConfigWrite(refresh = false, background = false): void {
     ctx.configWritePending = false;
     ctx.configMutationSeq++;
     const retry = refresh || refreshAfterWrite;
     refreshAfterWrite = false;
     if (!ctx.resourcesActive) return;
-    ctx.render();
+    if (background) renderBg();
+    else ctx.render();
     if (retry) void refreshWorkbenchConfig(true);
   }
 
@@ -183,7 +206,7 @@ export function createSettingsController(ctx: SettingsContext) {
       ctx.showToast(`切换失败: ${String(err)}`);
     } finally {
       if (ctx.activeTab === "models") syncDraftFromDom();
-      endConfigWrite();
+      endConfigWrite(false, true);
     }
   }
 
@@ -231,7 +254,7 @@ export function createSettingsController(ctx: SettingsContext) {
       ctx.modelsLoading = false;
       scheduleCliInstallPolling();
       if (ctx.resourcesActive && ctx.viewMode === "panel" && (ctx.activeTab === "models" || (ctx.activeTab === "subagents" &&
-          JSON.stringify(previousOnboarding) !== JSON.stringify(ctx.workbenchData?.doctor?.onboarding)))) ctx.render();
+          JSON.stringify(previousOnboarding) !== JSON.stringify(ctx.workbenchData?.doctor?.onboarding)))) renderBg();
     }
   }
 
@@ -301,7 +324,7 @@ export function createSettingsController(ctx: SettingsContext) {
     } finally {
       ctx.cliStatusRequestPending = false;
       if (retry) scheduleCliInstallPolling();
-      if (canUseSettings()) ctx.render();
+      if (canUseSettings()) renderBg();
     }
   }
 
@@ -327,7 +350,7 @@ export function createSettingsController(ctx: SettingsContext) {
     } finally {
       ctx.cliStarting = false;
       scheduleCliInstallPolling();
-      if (canUseSettings() || (ctx.resourcesActive && ctx.activeTab === "subagents")) ctx.render();
+      if (canUseSettings() || (ctx.resourcesActive && ctx.activeTab === "subagents")) renderBg();
     }
   }
 
@@ -350,14 +373,15 @@ export function createSettingsController(ctx: SettingsContext) {
       ctx.showToast(`环境体检失败：${ctx.errorText(err)}`);
     } finally {
       ctx.doctorBusy = false;
-      if (ctx.resourcesActive && (ctx.activeTab === "models" || ctx.activeTab === "subagents")) ctx.render();
+      if (ctx.resourcesActive && (ctx.activeTab === "models" || ctx.activeTab === "subagents")) renderBg();
     }
   }
 
-  async function probeModel(model: CatalogModel): Promise<void> {
+  async function probeModel(model: CatalogModel, suppressFinallyRender = false): Promise<void> {
     const configReadSeq = ctx.configMutationSeq;
     ctx.probingModel = model.slug;
-    ctx.render();
+    // A batch renders its start once and combines each reply with its progress update.
+    if (!suppressFinallyRender) ctx.render();
     try {
       const res = await ctx.callTool("probe_model_connectivity", {
         model: model.slug, timeout: 25,
@@ -380,7 +404,7 @@ export function createSettingsController(ctx: SettingsContext) {
       ctx.showToast(`${model.slug} 测试失败：${ctx.errorText(err)}`);
     } finally {
       ctx.probingModel = null;
-      if (canUseSettings()) ctx.render();
+      if (!suppressFinallyRender && canUseSettings()) renderBg();
     }
   }
 
@@ -402,18 +426,19 @@ export function createSettingsController(ctx: SettingsContext) {
     const batch = new AbortController();
     ctx.batchProbeAbort = batch;
     ctx.batchProbeProgress = { done: 0, total: queue.length, stopping: false };
+    ctx.render();
     try {
       for (const model of queue) {
         if (batch.signal.aborted || !canUseSettings()) break;
         if (ctx.workbenchDraft?.excluded_models.includes(model.slug)) continue;
-        await probeModel(model);
+        await probeModel(model, true);
         ctx.batchProbeProgress.done++;
-        if (canUseSettings()) ctx.render();
+        if (canUseSettings()) renderBg();
       }
     } finally {
       ctx.batchProbeAbort = null;
       ctx.batchProbeProgress = null;
-      if (canUseSettings()) ctx.render();
+      if (canUseSettings()) renderBg();
     }
   }
 
@@ -492,19 +517,39 @@ export function createSettingsController(ctx: SettingsContext) {
     if (fields.length) {
       const draft: WorkbenchConfig = ctx.workbenchDraft;
       const limits = indexedModelLimits(draft);
-      const max = draft.mapping.max_concurrent_runs;
+      const max = draft.mapping.max_concurrent_runs ?? 5;
+      // 比较编辑前的值，避免同一 slug 的大小写别名用旧选择覆盖刚编辑的值。
+      const edits = new Map<string, readonly [string, number | undefined]>();
       for (const field of fields) {
         const slug = field.dataset.modelLimit?.trim();
         if (!slug) continue;
         const key = slug.toLowerCase();
-        const value = field.value === "" ? undefined : Number(field.value);
-        if (value == null) limits.delete(key);
-        else limits.set(key, [limits.get(key)?.[0] ?? slug, value]);
+        const original = limits.get(key);
+        if (field.value !== String(original?.[1] ?? "")) {
+          edits.set(key, [original?.[0] ?? slug, field.value === "" ? undefined : Number(field.value)]);
+        }
+      }
+      for (const [key, [slug, value]] of edits) {
+        if (value === undefined) limits.delete(key);
+        else limits.set(key, [slug, value]);
+      }
+      for (const field of fields) {
+        const slug = field.dataset.modelLimit?.trim();
+        if (!slug) continue;
+        const value = limits.get(slug.toLowerCase())?.[1];
+        const invalid = value !== undefined && isInvalidModelLimit(value, max);
+        const invalidAttr = String(invalid);
+        const wasInvalid = field.getAttribute("aria-invalid") === "true";
         // 只改选项，不重绘整个配置页，避免打断全局槽位的连续输入。
-        if (Number(field.dataset.max) !== max || field.getAttribute("aria-invalid") === "true") {
+        if (Number(field.dataset.max) !== max || wasInvalid !== invalid || field.value !== String(value ?? "")) {
           field.innerHTML = renderModelLimitOptions(value, max);
           field.dataset.max = String(max);
-          field.setAttribute("aria-invalid", String(value != null && value > max));
+          field.value = String(value ?? "");
+        }
+        if (field.getAttribute("aria-invalid") !== invalidAttr) field.setAttribute("aria-invalid", invalidAttr);
+        const label = field.parentElement?.querySelector(".manager-limit-label");
+        if (label && Boolean(label.querySelector(".badge-warn")) !== invalid) {
+          label.innerHTML = invalid ? '并发上限 <span class="badge badge-warn">超限</span>' : "并发上限";
         }
       }
       draft.limits = { ...draft.limits, model_concurrency_limits: Object.fromEntries(limits.values()) };
@@ -545,30 +590,30 @@ export function createSettingsController(ctx: SettingsContext) {
       ctx.showToast("私有登录操作失败，请重试。");
     } finally {
       ctx.privateOAuthBusy = false;
-      if (canUseSettings()) ctx.render();
+      if (canUseSettings()) renderBg();
     }
   }
 
-  async function saveWorkbenchConfig(): Promise<void> {
+  async function saveWorkbenchConfig(): Promise<boolean> {
     const globalLimit = document.getElementById("cfg-map-max-conc") as HTMLInputElement | null;
-    if (globalLimit && !globalLimit.reportValidity()) return;
-    if (!ctx.workbenchDraft || !beginConfigWrite()) return;
+    if (globalLimit && !globalLimit.reportValidity()) return false;
+    if (!ctx.workbenchDraft || !beginConfigWrite()) return false;
     const revisions = readWorkbenchRevisions();
-    ctx.savingConfig = true;
     ctx.configStatusMsg = null;
     ctx.configErrorMsg = null;
-    ctx.render();
     try {
       const draft: WorkbenchConfig = ctx.workbenchDraft;
       const limits = draft.limits?.model_concurrency_limits ?? {};
-      const max = draft.mapping.max_concurrent_runs;
+      const max = draft.mapping.max_concurrent_runs ?? 5;
       const entries = Object.entries(limits);
       if (entries.length > 128) throw new Error("最多可为 128 个模型单独设置并发上限");
       for (const [slug, limit] of entries) {
-        if (!Number.isSafeInteger(limit) || limit < 1 || limit > max) {
+        if (isInvalidModelLimit(limit, max)) {
           throw new Error(`${slug} 的并发上限须为 1 到全局上限 ${max} 之间的整数，或选择跟随全局`);
         }
       }
+      ctx.savingConfig = true;
+      ctx.render();
       const res = await ctx.callTool("save_workbench_config", {
         defaults: draft.defaults,
         mapping: draft.mapping,
@@ -580,17 +625,49 @@ export function createSettingsController(ctx: SettingsContext) {
       });
       const data = res?.structuredContent as (WorkbenchPayload & { saved?: WorkbenchConfig }) | undefined;
       if (res?.isError || !data?.saved) throw new Error(ctx.extractToolErrorMessage(res, "服务端未确认配置已保存"));
-      if (!ctx.resourcesActive) return;
+      if (!ctx.resourcesActive) return false;
       mergeWorkbenchPayload({ ...ctx.workbenchData, ...data, workbench_config: data.workbench_config ?? data.saved }, revisions, false);
       ctx.configStatusMsg = "配置已保存并立即生效";
       ctx.showToast(ctx.configStatusMsg);
+      return true;
     } catch (err) {
       ctx.configErrorMsg = ctx.errorText(err);
       ctx.showToast(`保存配置失败: ${ctx.configErrorMsg}`);
+      return false;
     } finally {
       ctx.savingConfig = false;
-      endConfigWrite();
+      endConfigWrite(false, true);
     }
+  }
+
+  function focusFirstInvalidModelLimit(): boolean {
+    if (!ctx.workbenchDraft) return false;
+    const { firstInvalidSlug } = modelLimitStats(ctx.workbenchDraft);
+    if (firstInvalidSlug === null) return false;
+    const key = firstInvalidSlug.trim().toLowerCase();
+    const find = () => Array.from(document.querySelectorAll<HTMLSelectElement>("[data-model-limit]"))
+      .find((field) => field.dataset.modelLimit?.trim().toLowerCase() === key);
+    let field = find();
+    const state = modelManagerController.getModelManager();
+    if (!field && state.open) {
+      state.query = "";
+      state.filter = "limited";
+      ctx.render();
+      field = find();
+    }
+    if (!field) return false;
+    field.scrollIntoView?.({ block: "center" });
+    field.focus?.();
+    return true;
+  }
+
+  async function saveAndCloseModelManager(): Promise<boolean> {
+    if (await saveWorkbenchConfig()) {
+      modelManagerController.closeModelManager();
+      return true;
+    }
+    focusFirstInvalidModelLimit();
+    return false;
   }
 
   async function previewWorkbenchCommand(): Promise<void> {
@@ -621,7 +698,7 @@ export function createSettingsController(ctx: SettingsContext) {
     } finally {
       if (seq === ctx.previewRequestSeq) {
         ctx.previewLoading = false;
-        if (ctx.activeTab === "models") ctx.render();
+        if (ctx.activeTab === "models") renderBg();
       }
     }
   }
@@ -636,6 +713,7 @@ export function createSettingsController(ctx: SettingsContext) {
     comparableWorkbenchConfig,
     currentConfigFlags,
     endConfigWrite,
+    focusFirstInvalidModelLimit,
     handlePrivateOAuthAction,
     installCli,
     isWorkbenchDirty,
@@ -645,11 +723,13 @@ export function createSettingsController(ctx: SettingsContext) {
     probeModel,
     refreshWorkbenchConfig,
     runDoctorCheck,
+    saveAndCloseModelManager,
     saveWorkbenchConfig,
     scheduleCliInstallPolling,
     stopCliInstallPolling,
     suspendSettingsWork,
     syncDraftFromDom,
+    syncModelManagerLimitUi,
     toggleBatchProbe,
     toggleConfigFlag,
     updateDirtySaveBar,

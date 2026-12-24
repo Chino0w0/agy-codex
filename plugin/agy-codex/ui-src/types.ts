@@ -829,7 +829,7 @@ export interface CatalogSyncApplyPayload {
   error?: string | null;
 }
 
-export type ModelManagerFilter = "all" | "on" | "off" | `prefix:${string}`;
+export type ModelManagerFilter = "all" | "on" | "off" | "limited" | `prefix:${string}`;
 
 export interface UnifiedModelRow extends CatalogModel {
   enabled: boolean;

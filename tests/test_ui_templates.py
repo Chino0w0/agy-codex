@@ -14,6 +14,8 @@ const result = await build({
   stdin: { resolveDir: process.cwd(), contents: `
     export * from "./views/trace";
     export * from "./views/monitor";
+    export * from "./views/stats";
+    export * from "./views/history";
     export * from "./views/handoff_cards";
     export * from "./views/fleet";
     export * from "./utils";
@@ -104,6 +106,124 @@ const alerts = ["question_pending", "error", "blocked", "unexpected"].map((kind,
 assert.match(ui.renderAttentionQueue(alerts, null), /data-jump-attention-run="question_pending"/);
 assert.match(ui.renderAttentionQueue(alerts, "s"), /data-jump-attention-run="error"/);
 assert.match(ui.renderAttentionQueue(alerts, "s", "error"), /data-jump-attention-run="blocked"/);
+""")
+
+    def test_overview_session_bar_and_cached_scope_controls(self) -> None:
+        self.check_js(r"""
+const scope = { mode: "session", sessionId: "s", sessionTitle: "主对话", sessions: [] };
+const bar = ui.renderOverviewSessionBar(scope, {
+  scopeSwitching: true, scopeOptionsHtml: '<option value="s">主对话</option>',
+  resumeAutoFollowBtnHtml: '<button data-resume-auto-follow>跟随</button>',
+});
+assert.match(bar, /class="overview-session-bar is-switching"/);
+assert.match(bar, /for="overview-scope-select">会话/);
+assert.match(bar, /id="overview-scope-select" data-scope-select[^>]*aria-label="切换 Antigravity 主对话"/);
+assert.match(bar, /主对话<\/option>/);
+assert.match(bar, /data-resume-auto-follow/);
+assert.match(bar, /aria-live="polite">同步中\.\.\./);
+const groups = [{ ...group, runs: [{ ...run, status: "done" }] }];
+const overview = options => ui.renderMonitorOverview(groups, "r", scope, options);
+assert.doesNotMatch(overview(), /data-scope-select|disabled|close-all-finished-btn/);
+assert.match(overview({ includeSessionBar: true }), /data-scope-select/);
+const switching = overview({ scopeSwitching: true, scopeLoadError: "previous error" });
+assert.match(switching, /class="overview-card-list[^"]* is-switching" aria-busy="true"/);
+for (const selector of ["data-open-detail-run", "data-close-run"]) {
+  assert.match(switching, new RegExp(`<button[^>]*${selector}="r"[^>]* disabled aria-disabled="true"`));
+}
+assert.doesNotMatch(switching, /previous error|retry-scope-btn/);
+const narrow = ui.renderNarrowAgentSwitcher(groups, "r", true, scope, 24, true);
+assert.match(narrow, /id="narrow-archive-finished"[^>]* disabled aria-disabled="true"/);
+assert.match(narrow, /data-close-run="r"[^>]* disabled aria-disabled="true"/);
+assert.doesNotMatch(ui.renderNarrowAgentSwitcher(groups, "r", true, scope), /disabled/);
+for (const rows of [groups, []]) {
+  const failure = ui.renderMonitorView({ groups: rows, activeRunId: "r", currentRun: null,
+    traceState: state, scope, includeOverviewSessionBar: true, scopeLoadError: "<offline>" });
+  assert.match(failure, /data-scope-select/);
+  assert.match(failure, /overview-scope-error" role="alert"/);
+  assert.match(failure, /刷新会话列表失败：&lt;offline&gt;/);
+  assert.match(failure, /id="retry-scope-btn" data-retry-scope/);
+}
+""")
+
+    def test_command_exit_badges_and_file_link_label(self) -> None:
+        self.check_js(r"""
+const command = { kind: "command", item_id: "cmd", command: "test", status: "completed", exit_code: 0 };
+const collapsed = ui.renderStepEvent(command, 0, ".", new Set());
+assert.match(collapsed, /class="step-row"/);
+assert.doesNotMatch(collapsed, /exit-ok|实测退出码 0|step-output/);
+const expanded = ui.renderStepEvent(command, 0, ".", new Set(["cmd"]));
+assert.doesNotMatch(expanded, /exit-ok/);
+assert.match(expanded, /<pre class="step-output">[^<]*\[实测退出码 0\]/);
+assert.match(ui.renderStepEvent({ ...command, exit_code: 1 }, 0, ".", new Set()),
+  /class="exit-badge exit-fail">实测退出码 1<\/span>/);
+const files = ui.renderStepEvent({ kind: "file_change", changes: [{ path: 'E:/repo/src/a<&.ts', kind: "add" }] },
+  0, "E:/repo", new Set());
+assert.match(files, /class="file-link" data-open-file="E:\/repo\/src\/a&lt;&amp;\.ts" title="src\/a&lt;&amp;\.ts"/);
+assert.match(files, /<span class="kind-add">\+<\/span><span class="file-link-name">src\/a&lt;&amp;\.ts<\/span>/);
+""")
+
+    def test_control_preview_toggle_visibility_and_label(self) -> None:
+        self.check_js(r"""
+const view = (preview, expanded = false) => slots({ control_events: [
+  { seq: 1, actor: "user", kind: "steer", disposition: "accepted", prompt_preview: preview },
+] }, { expandedControlPreviewKeys: new Set(expanded ? ["r:1"] : []) }).tabControl;
+const toggle = html => html.match(/<button[^>]*data-control-overflow-toggle[^>]*>[^<]*<\/button>/)?.[0];
+assert.equal(toggle(view("")), undefined);
+for (const preview of ["短预览", "短".repeat(48)]) {
+  assert.match(toggle(view(preview)), /data-toggle-control-preview="r:1"[^>]* hidden>展开预览/);
+}
+for (const preview of ["长".repeat(49), "第一行\n第二行"]) {
+  const html = view(preview);
+  assert.match(toggle(html), /data-toggle-control-preview="r:1"[^>]*>展开预览/);
+  assert.doesNotMatch(toggle(html), /hidden/);
+  assert.doesNotMatch(html, /展开全文/);
+}
+const expanded = view("短预览", true);
+assert.match(expanded, /class="control-event-preview is-expanded"/);
+assert.match(toggle(expanded), /aria-expanded="true">收起/);
+assert.doesNotMatch(toggle(expanded), /hidden/);
+""")
+
+    def test_stats_range_matching_and_stale_retry(self) -> None:
+        self.check_js(r"""
+const stats = { range: "7d", overview: { total_items: 4321, done_count: 6, error_count: 1 }, daily: [] };
+const st = { range: "30d", stats, loading: true, loadingRange: "30d", loadError: "<timeout>" };
+const loading = ui.renderStatsView(st);
+assert.match(loading, /正在加载统计数据/);
+assert.doesNotMatch(loading, /4321|stats-kpi-grid|retry-stats-btn/);
+const error = ui.renderStatsView({ ...st, loading: false });
+assert.match(error, /加载统计数据失败: &lt;timeout&gt;/);
+assert.match(error, /id="retry-stats-btn"/);
+assert.doesNotMatch(error, /4321|stats-stale-banner/);
+const stale = ui.renderStatsView({ ...st, range: "7d", loading: false });
+assert.match(stale, /stats-stale-banner" role="alert"/);
+assert.match(stale, /刷新统计失败，当前展示为上次缓存数据：&lt;timeout&gt;/);
+assert.match(stale, /id="retry-stats-btn"[^>]*>重试刷新/);
+assert.match(stale, /4321 次/);
+assert.ok(stale.indexOf("stats-header") < stale.indexOf("stats-stale-banner"));
+assert.ok(stale.indexOf("stats-stale-banner") < stale.indexOf("stats-kpi-grid"));
+assert.doesNotMatch(ui.renderStatsView({ ...st, range: "7d", loadError: null }), /stats-stale-banner/);
+""")
+
+    def test_history_focus_notices_without_unrelated_details(self) -> None:
+        self.check_js(r"""
+const st = {
+  payload: { sessions: [{ session_id: "s", title: "会话", runs: [run] }], total_runs: 1 },
+  query: "", filter: "all", selectedRunId: null, openSessionIds: new Set(["s"]), traceState: state,
+};
+assert.match(ui.renderHistoryView(st), /class="history-detail-trace"/);
+const relaxed = ui.renderHistoryView({ ...st, selectedRunId: "r", filterRelaxedNotice: "已放宽 <筛选>" });
+assert.match(relaxed, /class="banner-info history-focus-notice" role="status">已放宽 &lt;筛选&gt;/);
+assert.match(relaxed, /class="history-detail-trace"/);
+for (const selectedRunId of [null, "missing"]) {
+  const missing = ui.renderHistoryView({ ...st, selectedRunId, missingRunId: "<missing>", selectedRunDetail: run });
+  assert.match(missing, /class="banner-warn history-missing-notice" role="alert"/);
+  assert.match(missing, /未在历史记录中找到目标任务（<code>&lt;missing&gt;<\/code>）/);
+  assert.match(missing, /id="history-reset-focus-btn"[^>]*>查看全部历史/);
+  assert.match(missing, /未找到目标任务，暂无可显示的详情/);
+  assert.match(missing, /data-hselect="r"/);
+  assert.doesNotMatch(missing, /class="history-detail-trace"/);
+}
 """)
 
     def test_unknown_snapshot_and_review_without_line_number(self) -> None:
@@ -257,6 +377,15 @@ assert.equal(observers[1].disconnected, false);
 ui.cleanupPopoverResources();
 assert.equal(observers[1].disconnected, true);
 """)
+
+
+class ProgressTemplateTests(unittest.TestCase):
+    def test_transitional_status_tints_and_motion_preference(self) -> None:
+        source = (UI / "progress.html").read_text(encoding="utf-8")
+        self.assertRegex(source, r"\.running, \.starting \{ --tint: var\(--agy-accent-strong\);")
+        self.assertRegex(source, r"\.warning, \.interrupting \{ --tint: var\(--amber\);")
+        self.assertRegex(source, r"\.running\.dot, \.starting\.dot \{ animation: breathe")
+        self.assertRegex(source, r"\.running\.dot, \.starting\.dot \{ animation: none;")
 
 
 if __name__ == "__main__":
