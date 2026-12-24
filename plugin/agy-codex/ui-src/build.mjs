@@ -5,6 +5,15 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const checkOnly = process.argv.includes("--check");
+const readSource = name => fs.readFileSync(path.join(here, name), "utf8").replace(/\r\n?/g, "\n");
+if (checkOnly) {
+  const uiVersion = readSource("version.ts").match(/export\s+const\s+UI_VERSION\s*=\s*["']([^"']+)["']/)?.[1];
+  for (const file of ["package.json", "../plugin.json"]) {
+    if (!uiVersion || JSON.parse(readSource(file)).version !== uiVersion) {
+      throw new Error(`Version mismatch between version.ts and ${file}`);
+    }
+  }
+}
 // The bundle is a browser ESM, not a Node program. Keep implicit host names explicit.
 const globals = new Set(`
   AbortController Array ArrayBuffer BigInt Boolean CSS Date Element Error Event EventTarget HTMLButtonElement
@@ -69,16 +78,20 @@ for (const [entry, templateName, outputName] of [
     write: false,
   });
 
-  const template = fs.readFileSync(path.join(here, templateName), "utf8");
+  const template = readSource(templateName);
+  const script = result.outputFiles[0].text.replace(/<\/(script)/gi, "<\\/$1");
+  // HTML 解析先于 JS 解析。不能盲改注释起始符，否则会破坏 Unicode 正则。
+  if (/<\/script/i.test(script) || script.includes("<!--")) throw new Error(`Unsafe inline script in ${entry}`);
   let bundledHtml = template.replace(
     '<script type="module" src="./bundle.js"></script>',
     () => `<script type="module">
-${result.outputFiles[0].text}
+${script}
 </script>`,
   );
   if (bundledHtml === template) throw new Error(`Missing bundle placeholder in ${templateName}`);
   if (templateName === "index.html") {
-    const css = fs.readFileSync(path.join(here, "styles.css"), "utf8");
+    const css = readSource("styles.css");
+    if (/<\/style/i.test(css)) throw new Error("Unsafe inline stylesheet");
     const beforeCss = bundledHtml;
     bundledHtml = bundledHtml.replace(
       '<link rel="stylesheet" href="./styles.css" />',
@@ -91,14 +104,18 @@ ${css}
 
   const bytes = Buffer.byteLength(bundledHtml, "utf8");
   if (entry === "progress.ts") {
-    const sourceBytes = fs.statSync(path.join(here, entry)).size + Buffer.byteLength(template, "utf8");
+    const sourceBytes = Buffer.byteLength(readSource(entry), "utf8") + Buffer.byteLength(template, "utf8");
     if (bytes >= 380 * 1024 || sourceBytes >= 20 * 1024) {
       throw new Error(`Progress card exceeds its size budget (${bytes} bundled, ${sourceBytes} source bytes)`);
     }
   }
 
   const outHtmlPath = path.resolve(here, "../assets", outputName);
-  if (!checkOnly) {
+  if (checkOnly) {
+    if (!fs.readFileSync(outHtmlPath).equals(Buffer.from(bundledHtml, "utf8"))) {
+      throw new Error(`Stale UI asset: ${outputName}. Run npm run build.`);
+    }
+  } else {
     fs.mkdirSync(path.dirname(outHtmlPath), { recursive: true });
     fs.writeFileSync(outHtmlPath, bundledHtml, "utf8");
   }

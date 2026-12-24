@@ -33,14 +33,15 @@ import { catalogSyncProvider, isBuiltinPreset, isUpdateRunning, MCP_REFRESH_GUID
 import { renderMonitorTablist, renderMonitorView, renderNarrowAgentSwitcher, renderScopeSelectOptions } from "./views/monitor";
 import { renderAttentionQueue, renderFleetRail } from "./views/fleet";
 import { renderStatsView } from "./views/stats";
-import { canFollowup, canRetry, renderTraceSlots, renderTraceView, type FollowupDraft, type TraceSlots, type TraceViewState, type TransitionFeedback } from "./views/trace";
+import { buildMainAgentCopyPrompt } from "./views/handoff_cards";
+import { belongsToTraceGroup, orderedThreadTurns, canFollowup, canRetry, renderTraceSlots, renderTraceView, type FollowupDraft, type TraceSlots, type TraceViewState, type TransitionFeedback } from "./views/trace";
 import { UI_VERSION } from "./version";
 import { PollBackoff } from "./polling";
 import { createWorkbenchTransport, createRefreshQueue } from "./transport";
 import { createPopoverController, cleanupPopoverResources } from "./popover";
 import { createUpdaterController } from "./controllers/updater";
 import { createRunActionsController } from "./controllers/run_actions";
-import { createSettingsController } from "./controllers/settings";
+import { createSettingsController, type ConfigFlags } from "./controllers/settings";
 
 const isSidecarSurface = document.querySelector('meta[name="agy-codex-surface"]')?.getAttribute("content") === "sidecar";
 const app = new App({ name: "Agy Codex", version: UI_VERSION }, {}, { autoResize: false });
@@ -77,12 +78,22 @@ let scopeSessionProject: string | null = null;
 let scopeMode: "session" | "all" = "all";
 let manualScopeOverride = false;
 let deferredAutoFollowSessionId: string | null = null;
-const runsCacheByScope = new Map<string, { runs: RunSnapshot[]; groups?: ThreadGroupSummary[] }>();
-const turnEndedWhileComposing = new Map<string, number>();
+// 只淘汰可重新读取的数据，不淘汰未发送的草稿或写请求幂等键。
+class BoundedMap<K, V> extends Map<K, V> {
+  constructor(private readonly limit: number) { super(); }
+  override set(key: K, value: V): this {
+    this.delete(key);
+    super.set(key, value);
+    if (this.size > this.limit) this.delete(this.keys().next().value!);
+    return this;
+  }
+}
+const runsCacheByScope = new BoundedMap<string, { runs: RunSnapshot[]; groups?: ThreadGroupSummary[] }>(12);
+const turnEndedWhileComposing = new BoundedMap<string, number>(120);
 let pendingSteerToFollowupFocus = false;
 let panelScopeInitialized = false;
 let attentionRuns: AttentionRunItem[] = [];
-const diffPreviewByRunId = new Map<string, { loading: boolean; error: string | null; payload: DiffPreviewPayload | null; expanded: boolean }>();
+const diffPreviewByRunId = new BoundedMap<string, { loading: boolean; error: string | null; payload: DiffPreviewPayload | null; expanded: boolean }>(24);
 let closed24hCount = 0;
 let newArchiveBadge = false;
 let maxConcurrentRuns = 5;
@@ -111,11 +122,11 @@ const followupDrafts = new Map<string, FollowupDraft>();
 const pendingRetryRequestIds = new Map<string, string>();
 const pendingFollowupRequestIds = new Map<string, { sig: string; requestId: string }>();
 const pendingSteerRequestIds = new Map<string, { sig: string; requestId: string; expectedControlSeq: number }>();
-let retrySending = false;
+const retrySending = new Set<string>();
 let pendingWriteRetryRunId: string | null = null;
 let transitionFeedback: TransitionFeedback | null = null;
-let followupSending = false;
-let steerSending = false;
+const followupSending = new Set<string>();
+const steerSending = new Set<string>();
 let monitorUserPinnedToBottom = true;
 let monitorSavedScrollTop = 0;
 let latestSeq = 0;
@@ -133,11 +144,11 @@ let mountedCliHintHtml = "";
 let chatPreviewObserver: ResizeObserver | null = null;
 let observedChatBox: HTMLElement | null = null;
 const MAX_CACHED_TURNS = 120;
-const turnEventsCache = new Map<string, TimelineEvent[]>();
-const turnDetailCache = new Map<string, RunSnapshot>();
+const turnEventsCache = new BoundedMap<string, TimelineEvent[]>(MAX_CACHED_TURNS);
+const turnDetailCache = new BoundedMap<string, RunSnapshot>(MAX_CACHED_TURNS);
 const turnEventsLoading = new Set<string>();
-const detailInspectTurnIdByGroup = new Map<string, string>();
-const activeJumpAnchorByGroup = new Map<string, string>();
+const detailInspectTurnIdByGroup = new BoundedMap<string, string>(MAX_CACHED_TURNS);
+const activeJumpAnchorByGroup = new BoundedMap<string, string>(MAX_CACHED_TURNS);
 const promptRailDismissCancelers = new WeakMap<HTMLElement, () => void>();
 let historyActiveDetailTab: "activity" | "prompt" | "diff" | "control" = "activity";
 let scrollSpyRafId: number | null = null;
@@ -171,7 +182,16 @@ let pollEpoch = 0;
 const listBackoff = new PollBackoff(updateConnectionBanner);
 const eventBackoff = new PollBackoff(updateConnectionBanner);
 const historyBackoff = new PollBackoff(updateConnectionBanner);
-const cancellingRuns = new Set<string>();
+const composingInputs = new Set<HTMLInputElement>();
+const draftSelector = "[data-steer-input], [data-followup-input], [data-followup-image-input], [data-question-input]";
+let interactionListeners: AbortController | null = null;
+let pointerPressed = false;
+let pointerTimer: number | null = null;
+let deferredRender = false;
+let deferredTimer: number | null = null;
+let deferredSlot = false;
+let jumpBox: HTMLElement | null = null;
+let stopJump: (() => void) | null = null;
 
 // History tab state (strictly isolated from Monitor!)
 let historyQuery = "";
@@ -182,7 +202,7 @@ let historySelectedRunId: string | null = null;
 let historySelectedRunDetail: RunSnapshot | null = null;
 let historyInspecting = false;
 let openSessionIds = new Set<string>();
-let historySearchTimer: number | null = null;
+const searchTimers = new Map<string, number>();
 let historyTimeline: TimelineEvent[] = [];
 let historyTimelineRunId: string | null = null;
 let historyExpandedCmdIds = new Set<string>();
@@ -294,15 +314,15 @@ function updateVersionBanner(): void {
   if (isSidecarSurface && host?.ready === false) {
     const status = host.status;
     if (status === "MCP_SERVER_STATUS_DISABLED_BY_ADMIN") {
-      hostMessage = `Antigravity 宿主当前禁用了 agy-codex MCP（${status}），自动派发与左侧全局入口暂不可用；请在设置/插件 -> MCP 核查策略或账号，当前仍可在工作台查看历史与直连对话。`;
+      hostMessage = `agy-codex MCP 未成功拉起或当前已被禁用（${status}），自动派发暂不可用。若未主动禁用该 MCP，请重启 Antigravity 重新加载；当前仍可在工作台查看历史与直连对话。`;
     } else {
-      hostMessage = `Antigravity 宿主当前未连接 agy-codex MCP（${status}），自动派发与左侧全局入口暂不可用；当前仍可在工作台查看历史与直连对话。`;
+      hostMessage = `agy-codex MCP 当前未连接（${status}），自动派发暂不可用；请刷新 MCP 或重启 Antigravity，当前仍可在工作台查看历史与直连对话。`;
     }
   }
   const messages = [hostMessage, versionMessage].filter(Boolean);
   const message = messages.join(" ");
   banner.hidden = !message;
-  const showReloadBtn = Boolean(isSidecarSurface && sidecarProcessOutdated && !sidecarReloadMessage);
+  const showReloadBtn = Boolean(isSidecarSurface && (sidecarProcessOutdated || sidecarReloadMessage));
   const nextHtml = message
     ? `<span class="version-mismatch-copy">${escapeHtml(message)}</span>${showReloadBtn ? `<button type="button" id="reload-sidecar-btn" class="btn btn-sm btn-primary"${sidecarReloadBusy ? " disabled" : ""}>${sidecarReloadBusy ? "正在重载工作台..." : "立即重载工作台"}</button>` : ""}`
     : "";
@@ -321,6 +341,12 @@ async function reloadSidecar(): Promise<void> {
   sidecarReloadMessage = null;
   updateVersionBanner();
   try {
+    const previous = await transportController.readSidecarInstance(2000, reload.signal);
+    if (!active()) return;
+    if (!previous) {
+      sidecarReloadMessage = "无法确认当前工作台实例，请重试或重新打开工作台。";
+      return;
+    }
     const result = await callTool("restart_sidecar", {});
     if (!active()) return;
     if (result?.isError || result?.structuredContent?.ok !== true) {
@@ -330,7 +356,7 @@ async function reloadSidecar(): Promise<void> {
     await new Promise((resolve) => window.setTimeout(resolve, 1200));
     const deadline = Date.now() + 8000;
     while (active() && Date.now() < deadline) {
-      const healthy = await transportController.probeSidecarHealth(Math.min(2000, deadline - Date.now()), reload.signal);
+      const healthy = await transportController.probeSidecarHealth(Math.min(2000, deadline - Date.now()), reload.signal, previous);
       // 401 已由传输层清理资源并显示重新打开提示，不能继续探测或覆盖提示。
       if (!active() || transportController.isAuthLost()) return;
       if (healthy) { window.location.reload(); return; }
@@ -419,72 +445,73 @@ function resolveSessionMeta(sid: string | null): { title: string | null; project
   return { title, project };
 }
 
-function touchBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_CACHED_TURNS): void {
-  if (map.has(key)) map.delete(key);
-  map.set(key, value);
-  while (map.size > limit) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
+function withoutEvents(run: RunSnapshot): RunSnapshot {
+  const { events, ...snapshot } = run;
+  return snapshot;
 }
 
 function cacheTurnSnapshot(run: RunSnapshot | null | undefined, events?: TimelineEvent[] | null): void {
   if (!run?.run_id) return;
-  touchBoundedMap(turnDetailCache, run.run_id, run);
-  const rawEvents = Array.isArray(events) ? events : Array.isArray(run.events) ? run.events : null;
-  if (rawEvents) {
-    const filtered = rawEvents.filter((ev) => ev.kind !== "session" && ev.kind !== "turn_done");
-    touchBoundedMap(turnEventsCache, run.run_id, filtered);
+  turnDetailCache.set(run.run_id, withoutEvents(run));
+  const rawEvents = events ?? run.events;
+  if (Array.isArray(rawEvents)) {
+    turnEventsCache.set(run.run_id, rawEvents.filter((ev) => ev.kind !== "session" && ev.kind !== "turn_done"));
+  }
+}
+
+// 新选择取代未发出的预取；所有历史/监控补载共享两个连接，显式展开优先。
+let olderTurnQueue: string[] = [];
+let olderTurnQueueMutation = 0;
+function pumpOlderTurns(): void {
+  if (!resourcesActive || olderTurnQueueMutation !== monitorRunMutationSeq) return;
+  while (olderTurnQueue.length && turnEventsLoading.size < 2) {
+    void ensureTurnEventsLoaded(olderTurnQueue.shift()!);
   }
 }
 
 async function ensureTurnEventsLoaded(runId: string): Promise<void> {
   if (!resourcesActive || !runId || turnEventsCache.has(runId) || turnEventsLoading.has(runId)) return;
+  const mutation = monitorRunMutationSeq;
+  const epoch = pollEpoch;
+  const current = () => resourcesActive && epoch === pollEpoch && mutation === monitorRunMutationSeq;
+  if (turnEventsLoading.size >= 2) {
+    if (olderTurnQueueMutation !== mutation) olderTurnQueue = [];
+    olderTurnQueueMutation = mutation;
+    if (!olderTurnQueue.includes(runId)) olderTurnQueue.unshift(runId);
+    return;
+  }
   turnEventsLoading.add(runId);
   try {
     const res = await callTool("get_run_events", { run_id: runId, since_seq: 0 });
     const data = res?.structuredContent as RunSnapshot | undefined;
-    if (!res?.isError && data?.run_id === runId) {
-      const filtered = Array.isArray(data.events)
-        ? data.events.filter((ev) => ev.kind !== "session" && ev.kind !== "turn_done")
-        : [];
-      if (data.status !== "running") {
-        cacheTurnSnapshot(data, filtered);
-      } else {
-        touchBoundedMap(turnDetailCache, runId, data);
-      }
-      const idx = panelRuns.findIndex((r) => r.run_id === runId);
-      if (idx >= 0) panelRuns[idx] = { ...panelRuns[idx], ...data };
-    } else {
-      touchBoundedMap(turnEventsCache, runId, []);
-    }
+    if (!current() || res?.isError || data?.run_id !== runId || !Array.isArray(data.events)) return;
+    const idx = panelRuns.findIndex((r) => r.run_id === runId);
+    if (idx >= 0 && !matchesMonitorOwner(data, panelRuns[idx])) return;
+    const events: TimelineEvent[] = [];
+    mergeTimelineEvents(events, new Map(), data.events);
+    const summary = mergeRunSummary(data, panelRuns[idx]);
+    if (data.status !== "running") cacheTurnSnapshot(summary, events);
+    else turnDetailCache.set(runId, summary);
+    if (idx >= 0) panelRuns[idx] = summary;
   } catch {
-    // Allow explicit retry on subsequent expand if network errored.
+    // 失败或返回其他轮次都不写空缓存，允许下次展开重试。
   } finally {
     turnEventsLoading.delete(runId);
-    if (resourcesActive && (viewMode === "inline" || activeTab === "subagents" || activeTab === "history")) {
-      render();
+    pumpOlderTurns();
+    if (current() && (viewMode === "inline" || activeTab === "subagents" || activeTab === "history")) {
+      renderBackground();
     }
   }
 }
 
 function ensureGroupOlderTurnsLoaded(group: ThreadGroupSummary | null | undefined, excludeRunId: string | null): void {
-  if (!group || group.runs.length <= 1) return;
-  const candidates = [...group.runs]
-    .filter(
-      (r) =>
-        r.run_id !== excludeRunId &&
-        !r.expired &&
-        r.status !== "running" &&
-        !turnEventsCache.has(r.run_id) &&
-        !turnEventsLoading.has(r.run_id),
-    )
+  olderTurnQueueMutation = monitorRunMutationSeq;
+  olderTurnQueue = (group?.runs ?? [])
+    .filter((r) => r.run_id !== excludeRunId && !r.expired && r.status !== "running" &&
+      !turnEventsCache.has(r.run_id) && !turnEventsLoading.has(r.run_id))
     .sort((a, b) => (b.turn_index ?? 0) - (a.turn_index ?? 0))
-    .slice(0, 8);
-  for (const turn of candidates) {
-    void ensureTurnEventsLoaded(turn.run_id);
-  }
+    .slice(0, 8).map((r) => r.run_id);
+  pumpOlderTurns();
 }
 
 function applyActiveJumpAnchorDom(shell: HTMLElement | null, anchorId: string | null): void {
@@ -537,33 +564,48 @@ function activeScopeCacheKey(): string {
 }
 
 function hasActiveComposerInputOrDraft(): boolean {
-  const active = document.activeElement;
-  if (active instanceof HTMLElement) {
-    if (active.matches("[data-steer-input], [data-followup-input], [data-question-input], #followup-image-input, [data-steer-form], [data-followup-form], [data-question-form]")) {
-      return true;
-    }
-    if (active.closest("[data-steer-form], [data-followup-form], [data-question-form]")) {
-      return true;
-    }
-  }
-  const activeRun = currentRun ?? (activeRunId ? panelRuns.find((run) => run.run_id === activeRunId) ?? null : null);
-  const key = activeRun ? runThreadId(activeRun) : null;
-  const draft = key ? followupDrafts.get(key) : null;
-  return Boolean(draft && (draft.prompt.trim() || draft.images.length > 0));
+  if (isEditingDraft()) return true;
+  const activeRun = currentRun ?? panelRuns.find((run) => run.run_id === activeRunId);
+  const draft = activeRun && followupDrafts.get(runThreadId(activeRun));
+  return Boolean(draft && (draft.prompt.trim() || draft.images.length || draft.imageInput?.trim()));
+}
+
+let deferredHeadFromId: string | null = null;
+function followedGroupId(): string | undefined {
+  if (!activeRunId || monitorView !== "detail") return;
+  return getMonitorGroups().find((group) => group.head_run_id === activeRunId ||
+    (deferredHeadFromId === activeRunId && group.runs.some((r) => r.run_id === activeRunId)))?.thread_group_id;
+}
+
+function nextFollowedHead(groups: ThreadGroupSummary[], groupId: string | undefined, editing: boolean): string | null {
+  const group = groupId && groups.find((g) => g.thread_group_id === groupId);
+  const head = group ? groupHead(group).run_id : null;
+  const changed = head && head !== activeRunId ? head : null;
+  deferredHeadFromId = changed && editing ? activeRunId : null;
+  return editing ? null : changed;
 }
 
 function flushDeferredAutoFollow(): void {
-  if (manualScopeOverride || !deferredAutoFollowSessionId || hasActiveComposerInputOrDraft()) return;
+  if (!resourcesActive || viewMode !== "panel" || hasActiveComposerInputOrDraft()) return;
   const target = deferredAutoFollowSessionId;
   deferredAutoFollowSessionId = null;
-  if (latestSessionId !== target || (scopeMode === "session" && scopeSessionId === target)) return;
-  scopeSessionId = target;
-  const meta = resolveSessionMeta(target);
-  scopeSessionTitle = meta.title;
-  scopeSessionProject = meta.project;
-  scopeMode = "session";
-  clearMonitorForScopeSwitch();
-  void refreshMonitorRuns(true);
+  if (!manualScopeOverride && target && target === latestSessionId && target !== activeScopeParentSessionId()) {
+    const meta = resolveSessionMeta(target);
+    scopeSessionId = target;
+    scopeSessionTitle = meta.title;
+    scopeSessionProject = meta.project;
+    scopeMode = "session";
+    clearMonitorForScopeSwitch();
+    syncPollingTimers();
+    renderBackground();
+    queueMonitorRefresh();
+  } else if (deferredHeadFromId && activeRunId === deferredHeadFromId && activeTab === "subagents") {
+    const group = getMonitorGroups().find((g) => g.runs.some((r) => r.run_id === activeRunId));
+    deferredHeadFromId = null;
+    if (group && monitorView === "detail" && groupHead(group).run_id !== activeRunId) {
+      void selectRun(groupHead(group).run_id, false, true);
+    }
+  }
 }
 
 function clearTurnEndedNotice(key: string): void { turnEndedWhileComposing.delete(key); }
@@ -578,6 +620,43 @@ function noteTurnEnded(previous: RunSnapshot | null | undefined, next: RunSnapsh
     turnEndedWhileComposing.set(key, previous.turn_index ?? 1);
     if (focused && (document.activeElement as HTMLElement).id === "steer-prompt") pendingSteerToFollowupFocus = true;
   }
+}
+
+function matchesMonitorScope(run: RunSnapshot): boolean {
+  const sid = activeScopeParentSessionId();
+  return !sid || (run.parent_session_id?.trim() || "default") === sid;
+}
+
+function matchesMonitorOwner(run: RunSnapshot, row: RunSnapshot | null): boolean {
+  // “全部会话”也要核实详情来源，避免同一条目被冲突的会话或线程元数据重新归组。
+  return matchesMonitorScope(run) && Boolean(row && run.run_id === row.run_id &&
+    (!row.parent_session_id || !run.parent_session_id || row.parent_session_id === run.parent_session_id) &&
+    (!row.thread_group_id || !run.thread_group_id || row.thread_group_id === run.thread_group_id));
+}
+
+function mergeRunSummary(fresh: RunSnapshot, previous?: RunSnapshot | null): RunSnapshot {
+  const summary = withoutEvents(fresh);
+  if (!previous || previous.run_id !== fresh.run_id) return summary;
+  // 在途列表可能早于终态增量；列表摘要也不一定携带事件和控制游标。
+  if (previous.status !== "running" && summary.status === "running") return withoutEvents(previous);
+  if (Number.isFinite(previous.latest_seq)) {
+    summary.latest_seq = Math.max(previous.latest_seq!, Number.isFinite(summary.latest_seq) ? summary.latest_seq! : 0);
+  }
+  return preserveControlCursor(summary, previous);
+}
+
+function storeMonitorRuns(runs: RunSnapshot[], groups?: ThreadGroupSummary[]): void {
+  const previous = new Map(panelRuns.map((r) => [r.run_id, r]));
+  if (currentRun && currentRun.run_id === activeRunId) {
+    previous.set(currentRun.run_id, mergeRunSummary(currentRun, previous.get(currentRun.run_id)));
+  }
+  panelRuns = runs.filter(matchesMonitorScope).map((r) => mergeRunSummary(r, previous.get(r.run_id)));
+  const heads = new Map(panelRuns.map((r) => [r.run_id, r]));
+  monitorServerGroups = groups?.map((group) => {
+    const head = heads.get(group.head_run_id);
+    return head && group.status === "running" && head.status !== "running" ? { ...group, status: head.status } : group;
+  });
+  runsCacheByScope.set(activeScopeCacheKey(), { runs: panelRuns, groups: monitorServerGroups });
 }
 
 function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configReadSeq?: number): boolean {
@@ -638,16 +717,14 @@ function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configRea
     if (meta.title) scopeSessionTitle = meta.title;
     scopeSessionProject = meta.project;
   }
-  if (Array.isArray(data.attention_runs)) attentionRuns = data.attention_runs;
+  if ("attention_runs" in data && Array.isArray(data.attention_runs)) attentionRuns = data.attention_runs;
   if (Array.isArray(data.runs)) {
-    panelRuns = data.runs;
-    monitorServerGroups = data.groups;
-    runsCacheByScope.set(activeScopeCacheKey(), { runs: data.runs, groups: data.groups });
+    storeMonitorRuns(data.runs, data.groups);
   }
-  if (typeof data.active_runs === "number") {
+  if (Array.isArray(data.runs)) {
+    activeRunsCount = panelRuns.filter((r) => r.status === "running").length;
+  } else if (typeof data.active_runs === "number") {
     activeRunsCount = data.active_runs;
-  } else if (Array.isArray(data.runs)) {
-    activeRunsCount = data.runs.filter((r) => r.status === "running").length;
   }
   if (typeof data.global_active_runs !== "number" && scopeMode === "all") {
     globalActiveRuns = activeRunsCount;
@@ -663,6 +740,13 @@ function applyRunListMetadata(data: ListRunsPayload | CloseRunPayload, configRea
   return false;
 }
 
+function queueMonitorRefresh(): void {
+  // 终态或切范围后不能丢掉最后一次对账；后台刷新不强制重载当前详情。
+  void monitorRefresh.run(() => loadMonitorRuns(false), "queue").catch((err) => {
+    if (resourcesActive) showToast(`刷新活跃监控失败: ${errorText(err)}`);
+  });
+}
+
 function refreshMonitorRuns(force = false): Promise<void> {
   return monitorRefresh.run(() => loadMonitorRuns(force), force ? "queue" : "skip");
 }
@@ -673,11 +757,11 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
   stopPanelRefresh();
   listInFlight = true;
   const configReadSeq = configMutationSeq;
+  const listReadSeq = monitorRunMutationSeq;
+  const parentSid = activeScopeParentSessionId();
+  const current = () => resourcesActive && epoch === pollEpoch && viewMode === "panel" &&
+    listReadSeq === monitorRunMutationSeq && parentSid === activeScopeParentSessionId();
   try {
-    const prevSig = computeMonitorSnapshotSig();
-    const prevActiveId = activeRunId;
-    const listReadSeq = monitorRunMutationSeq;
-    const parentSid = activeScopeParentSessionId();
     const res = await callTool("list_runs", {
       status: "all",
       limit: 40,
@@ -685,30 +769,33 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
       ...(parentSid ? { parent_session_id: parentSid } : {}),
     });
     const data = res?.structuredContent as ListRunsPayload | undefined;
-    if (!resourcesActive || epoch !== pollEpoch || viewMode !== "panel") return;
+    if (!current()) return;
     if (res?.isError || !Array.isArray(data?.runs)) {
       throw new Error(extractToolErrorMessage(res, "任务列表接口返回空数据"));
     }
-    // 列表请求期间如果发生续接、归档或范围切换，不覆盖较新的本地状态。
-    if (listReadSeq !== monitorRunMutationSeq || parentSid !== activeScopeParentSessionId()) return;
+    if (("scope_session_id" in data && (data.scope_session_id || undefined) !== parentSid) ||
+        !data.runs.every(matchesMonitorScope)) throw new Error("任务列表与当前会话不匹配");
+    const prevSig = computeMonitorSnapshotSig();
+    const prevActiveId = activeRunId;
     listBackoff.reset();
     scopeSwitching = false;
-    const oldHeadGroup = getMonitorGroups().find((group) => group.head_run_id === activeRunId);
+    const oldGroupId = followedGroupId();
     checkVersionMismatch(data);
     const scopeAutoSwitched = applyRunListMetadata(data, configReadSeq);
     if (scopeAutoSwitched) {
       syncPollingTimers();
-      render();
-      void refreshMonitorRuns(true);
+      renderBackground();
+      queueMonitorRefresh();
       return;
     }
     const groups = getMonitorGroups();
-    const nextHeadGroup = oldHeadGroup && groups.find((group) => group.thread_group_id === oldHeadGroup.thread_group_id);
-    const followedId = nextHeadGroup && oldHeadGroup && nextHeadGroup.head_run_id !== oldHeadGroup.head_run_id
-      ? nextHeadGroup.head_run_id : null;
+    const editing = monitorView === "detail" && hasActiveComposerInputOrDraft();
+    const followedId = nextFollowedHead(groups, oldGroupId, editing);
 
     let focusedChanged = false;
-    if (panelRuns.length === 0) {
+    if (panelRuns.length === 0 || (editing && !panelRuns.some((r) => r.run_id === activeRunId))) {
+      // 所选任务已离开列表时不把未完成的输入转给另一项任务。
+      monitorView = "overview";
       if (activeRunId !== null || currentRun !== null || monitorTimeline.length > 0) {
         focusedChanged = true;
       }
@@ -717,13 +804,13 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
     } else if (monitorView === "detail" && (followedId || !activeRunId || !panelRuns.some((r) => r.run_id === activeRunId))) {
       const nextId = followedId || groupHead(groups[0]).run_id;
       if (force || activeTab === "subagents") {
-        await selectRun(nextId, force);
+        await selectRun(nextId, force, true);
         return;
       }
       resetMonitorSelection(nextId, panelRuns.find((run) => run.run_id === nextId) ?? null);
       focusedChanged = true;
     } else if (monitorView === "detail" && force && activeRunId) {
-      await selectRun(activeRunId, true);
+      await selectRun(activeRunId, true, true);
       return;
     } else if (monitorView === "detail" && activeRunId && currentRun?.run_id === activeRunId && !monitorSelectionPending && activeTab === "subagents") {
       const fresh = panelRuns.find((r) => r.run_id === activeRunId);
@@ -737,7 +824,7 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
             runRecoverySignature(merged) !== runRecoverySignature(previous);
         } else if (fresh.status !== previous.status || runRecoverySignature(merged) !== runRecoverySignature(previous)) {
           noteTurnEnded(previous, fresh);
-          await selectRun(activeRunId, true);
+          await selectRun(activeRunId, true, true);
           return;
         }
       }
@@ -746,10 +833,10 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
     const nextSig = computeMonitorSnapshotSig();
     const sigChanged = nextSig !== prevSig || activeRunId !== prevActiveId || focusedChanged;
     if ((force || sigChanged) && viewMode === "panel" && activeTab === "subagents") {
-      render();
+      renderBackground();
     }
   } catch (err) {
-    if (!resourcesActive || epoch !== pollEpoch || viewMode !== "panel") return;
+    if (!current()) return;
     if (canPollMonitorList()) listBackoff.fail();
     if (force) throw err;
   } finally {
@@ -761,9 +848,10 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
   }
 }
 
-async function selectRun(runId: string, force = false): Promise<void> {
+async function selectRun(runId: string, force = false, background = false): Promise<void> {
   if (!resourcesActive || !runId) return;
   const listRun = panelRuns.find((r) => r.run_id === runId) ?? null;
+  if (viewMode === "panel" && (!listRun || !matchesMonitorScope(listRun))) return;
   if (viewMode === "panel" && activeTab === "subagents") {
     const prevThread = currentRun ? runThreadId(currentRun) : null;
     const nextThread = listRun ? runThreadId(listRun) : null;
@@ -776,48 +864,41 @@ async function selectRun(runId: string, force = false): Promise<void> {
   try {
     monitorSelectionPending = true;
     syncPollingTimers();
-    if (viewMode === "inline" || activeTab === "subagents") render();
+    if ((!background || !keepVisibleTrace) && (viewMode === "inline" || activeTab === "subagents")) {
+      if (background) renderBackground();
+      else render();
+    }
     const res = await callTool("get_run_events", { run_id: runId, since_seq: 0 });
-    if (force && (res?.isError || (res?.structuredContent as RunSnapshot | undefined)?.run_id !== runId)) {
+    if (!resourcesActive || token !== selectRunSeq || activeRunId !== runId) return;
+    const data = res?.structuredContent as RunSnapshot | undefined;
+    if (res?.isError || data?.run_id !== runId || (viewMode === "panel" && !matchesMonitorOwner(data, listRun))) {
       throw new Error(extractToolErrorMessage(res, "任务事件接口返回空数据"));
     }
-    if (token !== selectRunSeq || activeRunId !== runId) return;
-    const data = res?.structuredContent as RunSnapshot | undefined;
-    if (!res?.isError && data?.run_id === runId) {
+    if (data.status !== "running" || currentRun?.status === "running") {
       eventBackoff.reset();
       const previous = keepVisibleTrace ? currentRun : listRun;
       const snapshot = preserveControlCursor(data, previous);
       noteTurnEnded(previous, snapshot);
-      const mergedRun = { ...previous, ...snapshot };
+      const mergedRun = { ...previous, ...snapshot, latest_seq: eventCursor(snapshot) };
       resetRunTimeline(mergedRun, keepVisibleTrace);
       if (mergedRun.status !== "running") {
         cacheTurnSnapshot(mergedRun, monitorTimeline);
       } else {
-        touchBoundedMap(turnDetailCache, runId, mergedRun);
+        turnDetailCache.set(runId, withoutEvents(mergedRun));
       }
       const idx = panelRuns.findIndex((r) => r.run_id === runId);
-      if (idx >= 0) panelRuns[idx] = { ...panelRuns[idx], ...snapshot };
+      if (idx >= 0) panelRuns[idx] = mergeRunSummary({ ...panelRuns[idx], ...currentRun! }, panelRuns[idx]);
       const ownerGroup = getMonitorGroups().find((g) => g.runs.some((r) => r.run_id === runId));
       ensureGroupOlderTurnsLoaded(ownerGroup, runId);
     }
   } catch (err) {
-    if (force) throw err;
+    if (force && resourcesActive && token === selectRunSeq && activeRunId === runId) throw err;
     // 保留列表摘要；下一次轮询从 0 重新取日志。
   } finally {
     if (token === selectRunSeq && activeRunId === runId) {
       monitorSelectionPending = false;
       syncPollingTimers();
-      if (viewMode === "inline" || activeTab === "subagents") {
-        render();
-        if (pendingSteerToFollowupFocus) {
-          pendingSteerToFollowupFocus = false;
-          setTimeout(() => {
-            const field = document.getElementById("followup-prompt") as HTMLInputElement | null;
-            field?.focus({ preventScroll: true });
-            field?.setSelectionRange(field.value.length, field.value.length);
-          }, 0);
-        }
-      }
+      if (viewMode === "inline" || activeTab === "subagents") renderBackground();
     }
   }
 }
@@ -831,143 +912,123 @@ function applyArchiveResult(data: CloseRunPayload, closedIds: string[]): boolean
   if (panelRuns.length === 0) narrowPickerOpen = false;
   return switched;
 }
+
+const historyItemIndexById = new Map<string, number>();
 function populateHistoryTimelineFromRun(run: RunSnapshot | null): void {
-  historyTimelineRunId = run?.run_id ?? null;
-  historyTimeline = Array.isArray(run?.events)
-    ? run.events.filter((e) => e.kind !== "session" && e.kind !== "turn_done")
-    : [];
-  historyExpandedCmdIds = new Set();
-  for (const ev of historyTimeline) {
-    if (
-      ev.kind === "command" &&
-      typeof ev.item_id === "string" &&
-      typeof ev.exit_code === "number" &&
-      ev.exit_code !== 0
-    ) {
-      historyExpandedCmdIds.add(ev.item_id);
-    }
+  const sameRun = run && historyTimelineRunId === run.run_id;
+  if (!sameRun) {
+    historyTimelineRunId = run?.run_id ?? null;
+    historyTimeline = [];
+    historyItemIndexById.clear();
+    historyExpandedCmdIds = new Set();
+    historyGroupOpenOverrides = new Map();
+    historySavedScrollTop = 0;
   }
-  historyGroupOpenOverrides = new Map();
-  historySavedScrollTop = 0;
+  if (Array.isArray(run?.events) && (!sameRun || eventCursor(run) > 0)) {
+    mergeTimelineEvents(historyTimeline, historyItemIndexById, run.events, sameRun ? undefined : historyExpandedCmdIds);
+  }
 }
+
 function refreshHistory(focusRunId?: string, queueIfBusy = false): Promise<void> {
   return historyRefresh.run(() => loadHistory(focusRunId), queueIfBusy ? "queue" : "skip");
 }
 
+function historyReadGuard(reqQuery: string, reqFilter: HistoryFilter, mutation: number) {
+  return () => resourcesActive && reqQuery === historyQuery && reqFilter === historyFilter && mutation === historyMutationSeq;
+}
+
 async function loadHistory(focusRunId?: string): Promise<void> {
   if (!resourcesActive) return;
-  const mutation = historyMutationSeq;
+  const reqQuery = historyQuery;
+  const reqFilter = historyFilter;
+  const current = historyReadGuard(reqQuery, reqFilter, historyMutationSeq);
+  const detailAtStart = historyDetailSeq;
   historyLoading = true;
   historyLoadError = null;
-  if (!historyPayload && activeTab === "history") {
-    render();
-  }
+  if (!historyPayload && activeTab === "history") renderBackground();
   try {
-    const res = await callTool("get_history", {
-      query: historyQuery,
-      filter: historyFilter,
-      limit: 80,
-    });
-    if (!resourcesActive || mutation !== historyMutationSeq) return;
+    const res = await callTool("get_history", { query: reqQuery, filter: reqFilter, limit: 80 });
+    if (!current()) return;
     const data = res?.structuredContent as HistoryPayload | undefined;
-    if ((res as { isError?: boolean } | undefined)?.isError || !data) {
+    if (res?.isError || !Array.isArray(data?.sessions)) {
       historyLoadError = extractToolErrorMessage(res, "历史对话接口返回空数据");
-    } else {
-      historyPayload = data;
-      if (typeof data.retention_hours === "number") {
-        retentionHours = data.retention_hours;
-      }
-      const sessions = visibleHistorySessions(data, historyFilter);
-      if (openSessionIds.size === 0 && sessions.length > 0) {
-        openSessionIds.add(sessions[0].session_id);
-      }
-      if (focusRunId) {
-        historySelectedRunId = focusRunId;
-        historyInspecting = true;
-        const owner = sessions.find((s) => (s.runs || []).some((r) => r.run_id === focusRunId));
-        if (owner) openSessionIds.add(owner.session_id);
-      }
-      const flatRuns = sessions.flatMap((s) => s.runs || []);
-      if (!historySelectedRunId || !flatRuns.some((r) => r.run_id === historySelectedRunId)) {
-        historySelectedRunId = sessions[0]?.groups[0] ? groupHead(sessions[0].groups[0]).run_id : null;
-      }
-      if (historySelectedRunId) {
-        const target = flatRuns.find((r) => r.run_id === historySelectedRunId) || null;
-        if (target && !target.expired) {
-          await loadHistoryRunDetail(target.run_id);
-          return;
-        }
-        historySelectedRunDetail = target;
-        populateHistoryTimelineFromRun(null);
-      } else {
-        historySelectedRunDetail = null;
-        populateHistoryTimelineFromRun(null);
-      }
+      return;
+    }
+    historyPayload = data;
+    if (typeof data.retention_hours === "number") retentionHours = data.retention_hours;
+    const sessions = visibleHistorySessions(data, reqFilter);
+    if (openSessionIds.size === 0 && sessions.length > 0) openSessionIds.add(sessions[0].session_id);
+    // 列表请求在途时，用户随后点选的轮次优先于请求携带的焦点。
+    const focus = detailAtStart === historyDetailSeq ? focusRunId : undefined;
+    if (focus) {
+      historyInspecting = true;
+      const owner = sessions.find((s) => s.runs.some((r) => r.run_id === focus));
+      if (owner) openSessionIds.add(owner.session_id);
+    }
+    const target = sessions.flatMap((s) => s.runs).find((r) => r.run_id === (focus ?? historySelectedRunId))
+      ?? (sessions[0]?.groups[0] ? groupHead(sessions[0].groups[0]) : null);
+    if (target) await loadHistoryRunDetail(target.run_id, true);
+    else {
+      historyDetailSeq++;
+      historySelectedRunId = null;
+      historySelectedRunDetail = null;
+      populateHistoryTimelineFromRun(null);
     }
   } catch (err) {
-    historyLoadError = err instanceof Error ? err.message : String(err);
+    if (current()) historyLoadError = errorText(err);
   } finally {
     historyLoading = false;
-    syncPollingTimers();
-    if (activeTab === "history" && viewMode === "panel") {
-      render();
+    if (current()) {
+      if (activeTab === "history" && viewMode === "panel") renderBackground();
+      syncPollingTimers();
     }
   }
 }
 
-async function loadHistoryRunDetail(runId: string): Promise<void> {
+async function loadHistoryRunDetail(runId: string, background = false): Promise<void> {
+  if (!resourcesActive) return;
   const detailToken = ++historyDetailSeq;
-  const prevHistoryGroup = historySelectedRunDetail ? runThreadId(historySelectedRunDetail) : null;
+  const valid = historyReadGuard(historyQuery, historyFilter, historyMutationSeq);
+  const current = () => valid() && detailToken === historyDetailSeq && historySelectedRunId === runId;
+  const sessions = visibleHistorySessions(historyPayload, historyFilter);
+  const summaryRun = sessions.flatMap((s) => s.runs).find((r) => r.run_id === runId) ?? null;
   if (historySelectedRunId !== runId) {
     pendingWriteRetryRunId = null;
     pendingDestroyRunId = null;
+    if (summaryRun && historySelectedRunDetail && runThreadId(summaryRun) !== runThreadId(historySelectedRunDetail)) {
+      historyActiveDetailTab = "activity";
+    }
   }
   historySelectedRunId = runId;
-  const flatRuns = visibleHistorySessions(historyPayload, historyFilter).flatMap((s) => s.runs);
-  const summaryRun = flatRuns.find((r) => r.run_id === runId) || null;
-  if (summaryRun && prevHistoryGroup && runThreadId(summaryRun) !== prevHistoryGroup) {
-    historyActiveDetailTab = "activity";
-  }
-  if (historyTimelineRunId !== runId) {
+  if (historyTimelineRunId !== runId || summaryRun?.expired) {
     historySelectedRunDetail = summaryRun;
     populateHistoryTimelineFromRun(null);
   }
-  if (summaryRun?.expired) {
-    historySelectedRunDetail = summaryRun;
-    populateHistoryTimelineFromRun(null);
-    if (activeTab === "history" && viewMode === "panel") {
-      render();
-    }
-    return;
-  }
-  if (activeTab === "history" && viewMode === "panel") render();
+  if (!background && activeTab === "history" && viewMode === "panel") render();
+  if (summaryRun?.expired) return;
   try {
     const res = await callTool("get_run_events", { run_id: runId, since_seq: 0 });
-    if (detailToken !== historyDetailSeq || historySelectedRunId !== runId) return;
-    const detail = res?.structuredContent as RunSnapshot | undefined;
-    if (!res?.isError && detail?.run_id === runId) {
-      historyBackoff.reset();
-      historySelectedRunDetail = { ...summaryRun, ...detail };
-      populateHistoryTimelineFromRun(historySelectedRunDetail);
-      if (historySelectedRunDetail.status !== "running") {
-        cacheTurnSnapshot(historySelectedRunDetail, historyTimeline);
-      }
-    } else {
-      historySelectedRunDetail = summaryRun;
-      populateHistoryTimelineFromRun(summaryRun);
+    if (!current()) return;
+    const data = res?.structuredContent as RunSnapshot | undefined;
+    if (res?.isError || data?.run_id !== runId || !Array.isArray(data.events)) {
+      throw new Error(extractToolErrorMessage(res, "历史事件接口返回无效数据"));
     }
-    const historyGroup = visibleHistorySessions(historyPayload, historyFilter)
-      .flatMap((s) => s.groups)
-      .find((g) => g.runs.some((r) => r.run_id === runId));
-    ensureGroupOlderTurnsLoaded(historyGroup, runId);
-  } catch {
-    if (detailToken !== historyDetailSeq || historySelectedRunId !== runId) return;
-    historySelectedRunDetail = summaryRun;
-    populateHistoryTimelineFromRun(summaryRun);
-  }
-  if (activeTab === "history" && viewMode === "panel") {
-    syncPollingTimers();
-    render();
+    historyBackoff.reset();
+    historyLoadError = null;
+    const previous = historySelectedRunDetail;
+    const detail = mergeRunSummary({ ...summaryRun, ...data, latest_seq: eventCursor(data) }, previous);
+    historySelectedRunDetail = { ...previous, ...detail };
+    populateHistoryTimelineFromRun(data);
+    if (detail.status !== "running") cacheTurnSnapshot(historySelectedRunDetail, historyTimeline);
+    const group = sessions.flatMap((s) => s.groups).find((g) => g.runs.some((r) => r.run_id === runId));
+    ensureGroupOlderTurnsLoaded(group, runId);
+  } catch (err) {
+    if (current()) historyLoadError = errorText(err);
+  } finally {
+    if (!background && current() && activeTab === "history" && viewMode === "panel") {
+      renderBackground();
+      syncPollingTimers();
+    }
   }
 }
 
@@ -1045,8 +1106,10 @@ async function handleManualRefresh(): Promise<void> {
   showToast(message);
 }
 function revealMonitorRunScope(run: RunSnapshot): void {
-  if (activeScopeParentSessionId() && activeScopeParentSessionId() !== run.parent_session_id) {
+  if (!matchesMonitorScope(run)) {
     scopeMode = "all";
+    manualScopeOverride = true;
+    deferredAutoFollowSessionId = null;
   }
 }
 
@@ -1089,6 +1152,7 @@ function findActionRun(runId: string): RunSnapshot | undefined {
 }
 const updateMarkup = new WeakMap<Element, string>();
 function switchTab(tab: PanelTab, focusHistoryRunId?: string): void {
+  cancelStopConfirmation(false);
   if (activeTab === "models") {
     syncDraftFromDom();
     if (tab !== "models") suspendSettingsWork();
@@ -1128,14 +1192,17 @@ function getMonitorTraceViewState(groupId?: string | null): TraceViewState {
     controlEventsCollapsedIds,
     expandedControlPreviewKeys,
     followupDrafts,
-    retrySending,
+    isSidecarSurface,
+    ...getStopState(activeRunId),
+    retrySending: retrySending.has(activeRunId ?? ""),
     pendingWriteRetryRunId,
     pendingDestroyRunId,
     destroyFromList,
     lifecycleBusy,
-    transitionFeedback,
-    followupSending,
-    steerSending,
+    getTransitionFeedback,
+    transitionFeedback: getTransitionFeedback(activeRunId),
+    followupSending: followupSending.has(activeRunId ?? ""),
+    steerSending: steerSending.has(activeRunId ?? ""),
     userPinnedToBottom: monitorUserPinnedToBottom,
     canSendMessage: canSendMessage(),
     retentionHours,
@@ -1163,12 +1230,14 @@ function getHistoryTraceViewState(groupId?: string | null): TraceViewState {
     controlEventsCollapsedIds,
     expandedControlPreviewKeys,
     followupDrafts,
-    retrySending,
+    isSidecarSurface,
+    ...getStopState(historySelectedRunId),
+    retrySending: retrySending.has(historySelectedRunId ?? ""),
     pendingWriteRetryRunId,
     pendingDestroyRunId,
     destroyFromList,
     lifecycleBusy,
-    transitionFeedback,
+    transitionFeedback: getTransitionFeedback(historySelectedRunId),
     followupSending: false,
     steerSending: false,
     userPinnedToBottom: false,
@@ -1186,8 +1255,8 @@ function getHistoryTraceViewState(groupId?: string | null): TraceViewState {
 function setNarrowPickerOpen(open: boolean, restoreFocus = false): void {
   const picker = document.getElementById("narrow-agent-picker-btn");
   const popover = document.getElementById("narrow-agent-popover");
-  if (!picker || !popover) return;
   narrowPickerOpen = open;
+  if (!picker || !popover) return;
   picker.setAttribute("aria-expanded", String(open));
   popover.hidden = !open;
   if (open) {
@@ -1197,14 +1266,55 @@ function setNarrowPickerOpen(open: boolean, restoreFocus = false): void {
   }
 }
 
-function cacheMountedTraceSlots(shell: HTMLElement): void {
+function isComposingInput(input: HTMLInputElement): boolean {
+  return composingInputs.has(input);
+}
+
+function isEditingDraft(): boolean {
+  return Boolean(document.activeElement?.matches?.(draftSelector)) ||
+    Array.from(composingInputs).some((el) => el.matches(draftSelector));
+}
+
+function renderBackground(): void {
+  if (!resourcesActive) return;
+  if (pointerPressed || composingInputs.size) {
+    deferredRender = true;
+    return;
+  }
+  render();
+}
+
+function flushAfterInteraction(): void {
+  if (deferredTimer !== null) return;
+  // pointerup 之后先让浏览器把 click 派发给原节点，再合并重绘。
+  deferredTimer = window.setTimeout(() => {
+    deferredTimer = null;
+    if (!resourcesActive || pointerPressed || composingInputs.size) return;
+    flushDeferredAutoFollow();
+    if (deferredRender || deferredSlot) renderBackground();
+  }, 0);
+}
+
+function cacheMountedTraceSlots(shell: HTMLElement, slots?: TraceSlots): void {
   traceSlotHtmlCache.clear();
   mountedTraceRunId = shell.dataset.traceRun ?? null;
   mountedTraceGroupId = shell.dataset.traceGroup ?? null;
-  shell.querySelectorAll<HTMLElement>("[data-trace-slot]").forEach((el) => {
-    const key = el.dataset.traceSlot;
-    if (key) traceSlotHtmlCache.set(key, el.innerHTML);
-  });
+  if (slots) for (const [key, value] of Object.entries(slots)) traceSlotHtmlCache.set(key, value);
+}
+
+// 焦点所在输入不要重建。发送锁及失败回执独立于草稿，在原节点应用。
+function syncFocusedFooter(el: HTMLElement, html: string): void {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  for (const node of el.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input[id], button[id]")) {
+    const next = template.content.getElementById(node.id);
+    if (node instanceof HTMLInputElement) {
+      node.readOnly = !(next instanceof HTMLInputElement) || next.readOnly;
+    } else {
+      node.disabled = !(next instanceof HTMLButtonElement) || next.disabled;
+      if (next && !next.childElementCount) node.textContent = next.textContent;
+    }
+  }
 }
 
 function patchMonitorTraceSlots(shell: HTMLElement, slots: TraceSlots): HTMLElement[] {
@@ -1214,7 +1324,20 @@ function patchMonitorTraceSlots(shell: HTMLElement, slots: TraceSlots): HTMLElem
     if (traceSlotHtmlCache.get(key) === nextHtml) continue;
     const el = shell.querySelector<HTMLElement>(`[data-trace-slot="${key}"]`);
     if (!el) continue;
-    el.innerHTML = nextHtml;
+    if (key === "footer" && (el.contains(document.activeElement) || Array.from(composingInputs).some((input) => el.contains(input)))) {
+      deferredSlot = true;
+      traceSlotHtmlCache.delete(key);
+      syncFocusedFooter(el, nextHtml);
+      continue;
+    }
+    const rail = key === "jumpRail" ? el.querySelector<HTMLElement>(".prompt-jump-rail") : null;
+    if (rail && nextHtml) {
+      const template = document.createElement("template");
+      template.innerHTML = nextHtml;
+      const next = template.content.querySelector(".prompt-jump-rail");
+      if (next) rail.replaceChildren(...next.childNodes);
+      else el.innerHTML = nextHtml;
+    } else el.innerHTML = nextHtml;
     traceSlotHtmlCache.set(key, nextHtml);
     patched.push(el);
   }
@@ -1255,7 +1378,16 @@ function render(): void {
   const root = document.getElementById("root");
   if (!root) return;
 
+  deferredSlot = deferredRender = false;
+  let mountedSlots: TraceSlots | undefined;
+  const onTraceSlots = (slots: TraceSlots) => { mountedSlots = slots; };
   const wasFocused = document.activeElement as HTMLElement | null;
+  const overviewScroll = root.querySelector<HTMLElement>(".overview-card-list")?.scrollTop;
+  const openPopovers = Array.from(root.querySelectorAll<HTMLElement>("[popover][id]"))
+    .filter(el => typeof el.showPopover === "function" && el.matches(":popover-open")).map(el => el.id);
+  const railOpen = Boolean(root.querySelector(".prompt-jump-rail.is-open"));
+  const historySearch = wasFocused instanceof HTMLInputElement && wasFocused.id === "history-search-input"
+    ? [wasFocused.selectionStart, wasFocused.selectionEnd] : null;
   const configRoot = root.querySelector<HTMLElement>(".config-view-root");
   const configScroll = configRoot?.scrollTop ?? 0;
   const detailKeys = (pane: HTMLElement | null) => Array.from(pane?.querySelectorAll<HTMLDetailsElement>("details") ?? []);
@@ -1272,7 +1404,7 @@ function render(): void {
   const configSelection = configFocus && wasFocused instanceof HTMLInputElement
     ? [wasFocused.selectionStart, wasFocused.selectionEnd] : null;
   const turnStripFocus = wasFocused?.closest(".turn-strip") instanceof HTMLElement;
-  const followupFocus = wasFocused?.closest("[data-followup-form], [data-steer-form]") ? wasFocused.id : "";
+  const followupFocus = wasFocused instanceof HTMLInputElement && wasFocused.matches(draftSelector) ? wasFocused.id : "";
   const followupSelection = followupFocus && wasFocused instanceof HTMLInputElement
     ? [wasFocused.selectionStart, wasFocused.selectionEnd] : null;
   const switcherFocusId = wasFocused?.closest(".narrow-agent-switcher-bar") ? wasFocused.id : "";
@@ -1287,6 +1419,30 @@ function render(): void {
     next.querySelectorAll<HTMLDetailsElement>("[data-live-preview]").forEach((detail) => { detail.open = openPreviews.has(detail.dataset.livePreview); });
   };
   const activityWasVisible = Boolean(existingBox && isTimelineVisible(existingBox));
+  const viewTop = activityWasVisible ? existingBox!.getBoundingClientRect().top : 0;
+  const anchor = activityWasVisible ? Array.from(existingBox!.querySelectorAll<HTMLElement>("[data-prompt-anchor], [data-trace-turn]"))
+    .find(el => el.getBoundingClientRect().bottom > viewTop) : null;
+  const anchorOffset = anchor ? anchor.getBoundingClientRect().top - viewTop : 0;
+  const restoreUi = () => {
+    disconnectAllTablistObservers();
+    const list = root.querySelector<HTMLElement>(".overview-card-list");
+    if (list && overviewScroll !== undefined) list.scrollTop = overviewScroll;
+    const next = root.querySelector<HTMLElement>(".trace-shell");
+    if (railOpen && trace && next?.dataset.traceGroup === trace.dataset.traceGroup && next?.dataset.traceMode === trace.dataset.traceMode) {
+      next?.querySelector(".prompt-jump-rail")?.classList.add("is-open");
+    }
+    if (!document.activeElement?.matches?.("select")) for (const id of openPopovers) {
+      const el = document.getElementById(id);
+      if (el?.isConnected && el.hasAttribute("popover") && !el.matches(":popover-open")) el.showPopover();
+    }
+    if (pendingSteerToFollowupFocus) {
+      const input = document.querySelector<HTMLInputElement>("#followup-prompt");
+      if (input && input.dataset.followupInput === activeRunId) {
+        pendingSteerToFollowupFocus = false;
+        if (!document.activeElement || document.activeElement === document.body || followupFocus === "steer-prompt") input.focus({ preventScroll: true });
+      }
+    }
+  };
   const currentMonitorId = trace?.dataset.traceMode === "monitor" ? trace.dataset.traceRun : undefined;
   const currentMonitorGroup = trace?.dataset.traceMode === "monitor" ? trace.dataset.traceGroup : undefined;
   const previousMessages = new Set(Array.from(existingBox?.querySelectorAll<HTMLElement>("[data-chat-message]") ?? [], (el) => el.dataset.chatMessage));
@@ -1301,6 +1457,7 @@ function render(): void {
     }
   }
   const finishTimelinePatch = (changed: boolean) => {
+    restoreUi();
     const box = document.getElementById("timeline-box");
     observeChatPreviews(box);
     if (!box || !isTimelineVisible(box)) return;
@@ -1321,11 +1478,20 @@ function render(): void {
       Array.from(box.querySelectorAll<HTMLElement>("[data-chat-message]")).some((el) => !previousMessages.has(el.dataset.chatMessage)) ||
       Array.from(box.querySelectorAll<HTMLElement>("[data-trace-turn]")).some((el) => !previousTurnBlocks.has(el.dataset.traceTurn))
     );
+    if (jumpBox === box) return;
+    const history = box.closest<HTMLElement>('[data-trace-mode="history"]');
+    if (anchor && ((sameMonitor && !monitorUserPinnedToBottom) || (history && history.dataset.traceRun === trace?.dataset.traceRun))) {
+      const found = Array.from(box.querySelectorAll<HTMLElement>("[data-prompt-anchor], [data-trace-turn]"))
+        .find(el => anchor.id ? el.id === anchor.id : el.dataset.traceTurn === anchor.dataset.traceTurn);
+      if (found) {
+        box.scrollTop += found.getBoundingClientRect().top - box.getBoundingClientRect().top - anchorOffset;
+        if (history) historySavedScrollTop = box.scrollTop;
+        else monitorSavedScrollTop = box.scrollTop;
+      }
+    }
     restoreTimelineScroll(box, newMessage);
     syncPromptRailScrollSpy(box);
   };
-
-  disconnectAllTablistObservers();
 
   root.className = viewMode === "panel" ? "app is-panel" : "app is-inline";
 
@@ -1338,7 +1504,7 @@ function render(): void {
       updateConnectionBanner();
       return;
     }
-    const state = getMonitorTraceViewState();
+    const state = { ...getMonitorTraceViewState(), onTraceSlots };
     const opts = { inline: true, compact: true, activeDetailTab };
     if (!wasPanel && trace && currentMonitorId === currentRun.run_id && mountedTraceRunId === currentRun.run_id) {
       const patched = patchMonitorTraceSlots(trace, renderTraceSlots(currentRun, state, opts));
@@ -1350,7 +1516,7 @@ function render(): void {
     } else {
       root.innerHTML = renderTraceView(currentRun, state, opts);
       const shell = root.querySelector<HTMLElement>(".trace-shell-compact");
-      if (shell) cacheMountedTraceSlots(shell);
+      if (shell) cacheMountedTraceSlots(shell, mountedSlots);
       restorePreviews();
       paintLiveTimers();
       bindInteractions();
@@ -1479,26 +1645,18 @@ function render(): void {
       </div>`
     : "";
 
-  let bodyHtml = "";
-  if (activeTab === "subagents") {
-    const fleetHtml = monitorView === "overview" ? renderAttentionQueue(attentionRuns, scopeSessionId, activeRunId) : "";
-    const activeGroup = groups.find((g) => g.runs.some((r) => r.run_id === activeRunId)) ?? groups[0];
-    bodyHtml = renderMonitorView({
-      groups,
-      activeRunId,
-      currentRun,
-      traceState: getMonitorTraceViewState(activeGroup?.thread_group_id),
-      retentionHours,
-      scope: scopeInfo,
-      onboarding: workbenchData?.doctor?.onboarding,
-      monitorView,
-      activeDetailTab,
-      scopeSwitching,
-      scopeOptionsHtml: scopeSelectOptionsHtml,
-      resumeAutoFollowBtnHtml,
+  const activeGroup = groups.find((g) => g.runs.some((r) => r.run_id === activeRunId));
+  const monitorBody = () => {
+    const fleetHtml = monitorView === "overview" ? renderAttentionQueue(attentionRuns, scopeMode === "session" ? scopeSessionId : null, null) : "";
+    return fleetHtml + renderMonitorView({
+      groups, activeRunId, currentRun,
+      traceState: { ...getMonitorTraceViewState(activeGroup?.thread_group_id), onTraceSlots },
+      retentionHours, scope: scopeInfo, onboarding: workbenchData?.doctor?.onboarding,
+      monitorView, activeDetailTab, scopeSwitching, scopeOptionsHtml: scopeSelectOptionsHtml, resumeAutoFollowBtnHtml,
     });
-    bodyHtml = fleetHtml + bodyHtml;
-  } else if (activeTab === "history") {
+  };
+  let bodyHtml = "";
+  if (activeTab === "history") {
     const historySessions = visibleHistorySessions(historyPayload, historyFilter);
     const historyGroup = historySessions
       .flatMap((s) => s.groups)
@@ -1525,8 +1683,9 @@ function render(): void {
       loadError: statsLoadError,
       retentionHours,
     });
-  } else {
+  } else if (activeTab === "models") {
     bodyHtml = renderModelsView({
+      isSidecarSurface,
       data: workbenchData,
       draft: workbenchDraft,
       modelManager: getModelManager(),
@@ -1573,6 +1732,10 @@ function render(): void {
   const patchSlot = (name: string, html: string): boolean => {
     const slot = root.querySelector<HTMLElement>(`[data-slot="${name}"]`);
     if (!slot || slotHtmlCache.get(name) === html) return false;
+    if (isMonitor && wasFocused?.matches?.("[data-scope-select]") && slot.contains(wasFocused) && html.includes("data-scope-select")) {
+      deferredSlot = true;
+      return false;
+    }
     slot.innerHTML = html;
     slotHtmlCache.set(name, html);
     patchedContainers.push(slot);
@@ -1587,29 +1750,21 @@ function render(): void {
   // Fast sub-slot incremental patching inside Detail view: never disturb untouched headers, popovers, inputs, or tabs.
   let usedSubSlotPatch = false;
   const bodySlot = root.querySelector<HTMLElement>('[data-slot="body"]');
-  if (bodySlot && activeTab === "subagents" && monitorView === "detail" && groups.length > 0) {
-    const activeGroup = groups.find((g) => g.runs.some((r) => r.run_id === activeRunId)) ?? groups[0];
-    const targetRun = currentRun && currentRun.run_id === activeRunId
-      ? currentRun
-      : activeGroup.runs.find((r) => r.run_id === activeRunId) ?? groupHead(activeGroup);
+  if (bodySlot && isMonitor && monitorView === "detail" && activeGroup) {
+    const row = activeGroup.runs.find(r => r.run_id === activeRunId);
+    const targetRun = currentRun && currentRun.run_id === activeRunId ? currentRun : row;
     const onboarding = workbenchData?.doctor?.onboarding;
     const cliHintHtml = onboarding && onboarding.status !== "ready" ? onboarding.title : "";
     const existingShell = bodySlot.querySelector<HTMLElement>(".trace-shell-compact");
     const targetGroupId = activeGroup.thread_group_id || (targetRun ? runThreadId(targetRun) : "");
     if (
-      targetRun &&
-      existingShell &&
-      (existingShell.dataset.traceRun === targetRun.run_id ||
-        (Boolean(targetGroupId) &&
-          existingShell.dataset.traceGroup === targetGroupId &&
-          mountedTraceGroupId === targetGroupId)) &&
+      targetRun && belongsToTraceGroup(targetRun, activeGroup) &&
+      (scopeMode !== "session" || !scopeSessionId || (targetRun.parent_session_id || row?.parent_session_id || activeGroup.parent_session_id || "default") === scopeSessionId) &&
+      existingShell?.dataset.traceMode === "monitor" && existingShell.dataset.traceRun === targetRun.run_id &&
+      existingShell.dataset.traceGroup === targetGroupId && mountedTraceGroupId === targetGroupId &&
       mountedCliHintHtml === cliHintHtml
     ) {
       usedSubSlotPatch = true;
-      if (existingShell.dataset.traceRun !== targetRun.run_id) {
-        existingShell.dataset.traceRun = targetRun.run_id;
-        mountedTraceRunId = targetRun.run_id;
-      }
       const slots = renderTraceSlots(targetRun, getMonitorTraceViewState(targetGroupId), {
         readOnly: false,
         group: activeGroup,
@@ -1623,7 +1778,7 @@ function render(): void {
     }
   }
   if (!usedSubSlotPatch) {
-    const bodyChanged = patchSlot("body", bodyHtml);
+    const bodyChanged = patchSlot("body", isMonitor ? monitorBody() : bodyHtml);
     if (bodyChanged) {
       timelinePatched = true;
       configPatched = activeTab === "models";
@@ -1631,7 +1786,7 @@ function render(): void {
       traceSlotHtmlCache.clear();
       const shell = bodySlot?.querySelector<HTMLElement>(".trace-shell-compact");
       if (shell && activeTab === "subagents" && monitorView === "detail") {
-        cacheMountedTraceSlots(shell);
+        cacheMountedTraceSlots(shell, mountedSlots);
         const onboarding = workbenchData?.doctor?.onboarding;
         mountedCliHintHtml = onboarding && onboarding.status !== "ready" ? onboarding.title : "";
       } else {
@@ -1678,6 +1833,11 @@ function render(): void {
   }
   const newSessionList = sessionListPatched ? document.getElementById("session-accordion") : null;
   if (newSessionList) newSessionList.scrollTop = sessionListScroll;
+  if (historySearch && sessionListPatched) {
+    const field = document.querySelector<HTMLInputElement>("#history-search-input");
+    field?.focus({ preventScroll: true });
+    if (field && historySearch[0] != null && historySearch[1] != null) field.setSelectionRange(historySearch[0], historySearch[1]);
+  }
   finishTimelinePatch(timelinePatched);
   if (narrowPickerOpen) {
     const popover = document.getElementById("narrow-agent-popover");
@@ -1835,11 +1995,22 @@ function bindInteractions(scope: ParentNode = document): void {
     btn.addEventListener("click", () => {
       const anchorId = btn.getAttribute("data-jump-anchor");
       if (!anchorId) return;
-      const shell = btn.closest<HTMLElement>(".trace-shell") ?? document.querySelector<HTMLElement>(".trace-shell");
+      btn.blur();
+      if (btn.hasAttribute("data-jump-pending")) {
+        if (activeTab === "history") historyActiveDetailTab = "activity";
+        else activeDetailTab = "activity";
+        render();
+      }
+      const shell = document.querySelector<HTMLElement>(".trace-shell");
       const box = shell?.querySelector<HTMLElement>("#timeline-box") ?? document.getElementById("timeline-box");
       const target = box ? document.getElementById(anchorId) : null;
       if (!box || !target || !box.contains(target)) return;
+      stopJump?.();
       const seq = ++jumpScrollSeq;
+      const { traceRun, traceGroup, traceMode } = shell!.dataset;
+      const stillHere = () => seq === jumpScrollSeq && box.isConnected && shell?.dataset.traceRun === traceRun &&
+        shell.dataset.traceGroup === traceGroup && shell.dataset.traceMode === traceMode && document.getElementById("timeline-box") === box;
+      jumpBox = box;
       monitorUserPinnedToBottom = false;
       const prefersReducedMotion =
         typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -1863,7 +2034,7 @@ function bindInteractions(scope: ParentNode = document): void {
 
       let highlightApplied = false;
       const applyHighlight = () => {
-        if (seq !== jumpScrollSeq || highlightApplied) return;
+        if (!stillHere() || !target.isConnected || highlightApplied) return;
         highlightApplied = true;
         box.querySelectorAll<HTMLElement>(".is-jump-highlight").forEach((el) => el.classList.remove("is-jump-highlight"));
         target.classList.add("is-jump-highlight");
@@ -1874,7 +2045,7 @@ function bindInteractions(scope: ParentNode = document): void {
         }, 1100);
       };
       const saveScrollState = () => {
-        if (seq !== jumpScrollSeq) return;
+        if (!stillHere()) return;
         if (viewMode === "panel" && activeTab === "history") {
           historySavedScrollTop = box.scrollTop;
         } else {
@@ -1882,16 +2053,21 @@ function bindInteractions(scope: ParentNode = document): void {
         }
         updateJumpButtonVisibility(box);
       };
+      const cancel = () => {
+        window.clearTimeout(timer);
+        box.removeEventListener("scrollend", settleJump);
+        if (stopJump === cancel) { stopJump = null; jumpBox = null; }
+      };
       const settleJump = () => {
+        if (stopJump !== cancel) return;
+        cancel();
         applyHighlight();
         saveScrollState();
       };
-      if (scrollResult instanceof Promise) {
-        void scrollResult.then(settleJump, settleJump);
-      } else {
-        queueMicrotask(applyHighlight);
-      }
-      window.setTimeout(settleJump, prefersReducedMotion ? 0 : 280);
+      stopJump = cancel;
+      const timer = window.setTimeout(settleJump, prefersReducedMotion ? 0 : 280);
+      box.addEventListener("scrollend", settleJump, { once: true });
+      if (scrollResult instanceof Promise) void scrollResult.then(settleJump, settleJump);
     });
   });
 
@@ -2000,7 +2176,11 @@ function bindInteractions(scope: ParentNode = document): void {
         clearMonitorForScopeSwitch();
         syncPollingTimers();
         render();
-        void refreshMonitorRuns(true).then(() => (id ? selectRun(id) : undefined));
+        const mutation = monitorRunMutationSeq;
+        void refreshMonitorRuns(true).then(() => {
+          if (resourcesActive && mutation === monitorRunMutationSeq && scopeMode === "session" && sid === scopeSessionId &&
+              id && activeTab === "subagents" && panelRuns.some(run => run.run_id === id && matchesMonitorScope(run))) return selectRun(id);
+        }).catch((err) => { if (resourcesActive && mutation === monitorRunMutationSeq) showToast(`跳转待处理任务失败: ${errorText(err)}`); });
       } else if (id) {
         void selectRun(id).catch(() => refreshMonitorRuns(true));
       }
@@ -2299,38 +2479,23 @@ function bindInteractions(scope: ParentNode = document): void {
     });
   });
 
-  const stopBtn = qId<HTMLButtonElement>("stop-run-btn");
-  const paintStopButton = (btn: HTMLButtonElement) => {
-    const busy = cancellingRuns.has(btn.dataset.stopRun || "");
-    btn.disabled = busy;
-    btn.textContent = busy ? "正在停止..." : "停止";
-  };
-  if (stopBtn) paintStopButton(stopBtn);
-  stopBtn?.addEventListener("click", async () => {
-    const id = stopBtn.getAttribute("data-stop-run") || activeRunId;
-    if (!id || cancellingRuns.has(id)) return;
-    cancellingRuns.add(id);
-    paintStopButton(stopBtn);
-    try {
-      const res = await callTool("cancel_run", { run_id: id });
-      if (res?.isError) throw new Error(extractToolErrorMessage(res, "停止任务失败"));
-      if (activeRunId === id) await fetchIncrementalEvents();
-      showToast("已发送停止信号");
-    } catch {
-      showToast("未确认停止结果，请先刷新任务状态。");
-    } finally {
-      cancellingRuns.delete(id);
-      const current = document.querySelector<HTMLButtonElement>("#stop-run-btn");
-      if (current?.dataset.stopRun === id) paintStopButton(current);
-    }
-  });
+  for (const id of ["stop-run-btn", "force-stop-broker-btn", "refresh-stop-btn"]) {
+    const button = qId<HTMLButtonElement>(id);
+    button?.addEventListener("click", () => {
+      const runId = button.dataset.stopRun;
+      if (!runId || runId !== activeRunId || !button.isConnected) return;
+      if (id === "stop-run-btn") void handleStopRun(runId);
+      else if (id === "force-stop-broker-btn") void handleForceStopBroker(runId);
+      else void handleManualRefresh();
+    });
+  }
 
   qId("send-review-msg-btn")?.addEventListener("click", async () => {
     if (!currentRun) return;
     const resObj =
       currentRun.result && typeof currentRun.result === "object" ? currentRun.result : null;
     const files = (resObj?.kind !== "review" && Array.isArray(resObj?.changed_files)
-      ? resObj.changed_files.filter((file) => typeof file === "string").join(", ") : "") || "无变更文件";
+      ? resObj.changed_files.filter((file) => typeof file === "string").join(", ") : "") || "模型未报告变更";
     const wt = currentRun.worktree?.branch ? `，分支 ${currentRun.worktree.branch}` : "";
     const rawAnswer = typeof currentRun.result === "string" ? currentRun.result : resObj?.summary;
     const reply = rawAnswer ? `Codex 回复${rawAnswer.length > 4000 ? "（节选）" : ""}: ${rawAnswer.slice(0, 4000)}` : "";
@@ -2422,25 +2587,11 @@ function bindInteractions(scope: ParentNode = document): void {
   });
 
   // History view interactions
-  const histSearch = qId<HTMLInputElement>("history-search-input");
-  if (histSearch) {
-    histSearch.addEventListener("input", () => {
-      if (!resourcesActive) return;
-      const pos = histSearch.selectionStart ?? histSearch.value.length;
-      historyQuery = histSearch.value;
-      if (historySearchTimer !== null) window.clearTimeout(historySearchTimer);
-      historySearchTimer = window.setTimeout(() => {
-        historySearchTimer = null;
-        void refreshHistory(undefined, true).then(() => {
-          const again = document.getElementById("history-search-input") as HTMLInputElement | null;
-          if (again) {
-            again.focus();
-            if (again.selectionStart !== null) again.setSelectionRange(pos, pos);
-          }
-        });
-      }, 220);
+  qAll<HTMLInputElement>("#history-search-input, #manager-search-input, #model-search-input").forEach((field) => {
+    field.addEventListener("input", event => {
+      if (!(event as InputEvent).isComposing && !isComposingInput(field)) scheduleSearch(field);
     });
-  }
+  });
 
   qAll<HTMLElement>("[data-hfilter]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2468,6 +2619,7 @@ function bindInteractions(scope: ParentNode = document): void {
     historyInspecting = false;
     pendingDestroyRunId = null;
     render();
+    syncPollingTimers();
   });
 
   const accRoot = qId("session-accordion");
@@ -2517,12 +2669,27 @@ function bindInteractions(scope: ParentNode = document): void {
   });
 
   // Copy buttons
-  qAll<HTMLElement>("[data-copy]").forEach((btn) => {
+  qAll<HTMLElement>('[data-copy], [data-copy-action="main-agent"]').forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const txt = btn.getAttribute("data-copy") || "";
+      let txt = btn.getAttribute("data-copy") || "";
+      if (btn.dataset.copyAction === "main-agent") {
+        const kind = btn.dataset.copyKind;
+        const history = activeTab === "history" && viewMode === "panel";
+        const active = history ? historySelectedRunDetail : currentRun;
+        const shell = btn.closest<HTMLElement>(".trace-shell");
+        if (!active || shell?.dataset.traceRun !== active.run_id || !btn.isConnected ||
+            (kind !== "troubleshoot" && kind !== "merge" && kind !== "question")) return;
+        const groups = history ? visibleHistorySessions(historyPayload, historyFilter).flatMap(s => s.groups) : getMonitorGroups();
+        const group = groups.find(g => g.thread_group_id === shell.dataset.traceGroup && belongsToTraceGroup(active, g));
+        const state = history ? getHistoryTraceViewState() : getMonitorTraceViewState();
+        const run = orderedThreadTurns(active, group, state).find(r => r.run_id === btn.dataset.copyRun);
+        if (!run || (group && !belongsToTraceGroup(run, group))) return;
+        txt = buildMainAgentCopyPrompt(run, kind);
+        if (!txt) return;
+      }
       try {
         await navigator.clipboard.writeText(txt);
-        showToast(`已复制: ${txt.length > 48 ? `${txt.slice(0, 48)}...` : txt}`);
+        showToast("已复制到剪贴板");
       } catch {
         showToast("无法访问剪贴板，请选中文本手动复制。");
       }
@@ -2603,17 +2770,6 @@ function bindInteractions(scope: ParentNode = document): void {
         if (input.checked) setModelManagerTarget(input.value);
       });
     });
-    managerPanel.querySelector<HTMLInputElement>("#manager-search-input")?.addEventListener("input", (ev) => {
-      const inp = ev.target as HTMLInputElement;
-      const pos = inp.selectionStart ?? inp.value.length;
-      setModelManagerQuery(inp.value);
-      render();
-      const el = document.getElementById("manager-search-input") as HTMLInputElement | null;
-      if (el) {
-        el.focus({ preventScroll: true });
-        if (el.selectionStart !== null) el.setSelectionRange(pos, pos);
-      }
-    });
     managerPanel.querySelectorAll<HTMLButtonElement>("[data-manager-filter]").forEach((button) => {
       button.addEventListener("click", () => {
         const filter = button.dataset.managerFilter as ModelManagerFilter | undefined;
@@ -2687,6 +2843,7 @@ function bindInteractions(scope: ParentNode = document): void {
     if (!workbenchData || configWritePending) return;
     workbenchDraft = cloneConfig(workbenchData.workbench_config);
     Object.assign(workbenchDraft, currentConfigFlags());
+    syncModelManagerProvider(catalogSyncProvider(workbenchData, workbenchDraft));
     configStatusMsg = configErrorMsg = previewError = null;
     previewRequestSeq++;
     previewLoading = false;
@@ -2709,7 +2866,7 @@ function bindInteractions(scope: ParentNode = document): void {
       const row = input.closest(".preset-row");
       row?.classList.toggle("is-disabled-preset", !input.checked);
       if (Object.prototype.hasOwnProperty.call(workbenchDraft.presets, key)) {
-        row?.querySelectorAll<HTMLSelectElement>("[data-preset-field]").forEach((field) => { field.disabled = !input.checked; });
+        row?.querySelectorAll<HTMLSelectElement>("[data-preset-field]").forEach((field) => { field.disabled = !input.checked || (key === "adversarial-review" && field.dataset.presetField === "mode"); });
       }
       updateDirtySaveBar();
     });
@@ -2755,18 +2912,24 @@ function bindInteractions(scope: ParentNode = document): void {
     });
   });
 
-  qId<HTMLInputElement>("model-search-input")?.addEventListener("input", (ev) => {
+}
+
+function scheduleSearch(field: HTMLInputElement): void {
+  const id = field.id;
+  if (!resourcesActive || !["model-search-input", "history-search-input", "manager-search-input"].includes(id)) return;
+  if (id === "history-search-input") historyQuery = field.value;
+  else if (id === "manager-search-input") setModelManagerQuery(field.value);
+  else {
     syncDraftFromDom();
-    const inp = ev.target as HTMLInputElement;
-    const pos = inp.selectionStart ?? inp.value.length;
-    modelSearchQuery = inp.value;
-    render();
-    const el = document.getElementById("model-search-input") as HTMLInputElement | null;
-    if (el) {
-      el.focus();
-      if (el.selectionStart !== null) el.setSelectionRange(pos, pos);
-    }
-  });
+    modelSearchQuery = field.value;
+  }
+  window.clearTimeout(searchTimers.get(id));
+  searchTimers.set(id, window.setTimeout(() => {
+    searchTimers.delete(id);
+    if (!resourcesActive || !document.getElementById(id)) return;
+    if (id === "history-search-input") void refreshHistory(undefined, true);
+    else renderBackground();
+  }, 200));
 }
 
 function updateLocalTiming(run: RunSnapshot): void {
@@ -2802,30 +2965,52 @@ function resetMonitorTimelineState(preserveExpansion = false): void {
   }
 }
 
-function applyIncomingEvents(events: TimelineEvent[], autoExpandFailures = true): void {
-  for (const ev of events) {
-    if (ev.kind === "session" || ev.kind === "turn_done") continue;
-    const itemId = "item_id" in ev && typeof ev.item_id === "string" && ev.item_id ? ev.item_id : null;
-    if (itemId && monitorItemIndexById.has(itemId)) {
-      const idx = monitorItemIndexById.get(itemId)!;
-      monitorTimeline[idx] = ev;
-      if (autoExpandFailures && ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
-        monitorExpandedCmdIds.add(itemId);
-      }
-    } else {
-      const idx = monitorTimeline.length;
-      monitorTimeline.push(ev);
-      if (itemId) {
-        monitorItemIndexById.set(itemId, idx);
-        if (autoExpandFailures && ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
-          monitorExpandedCmdIds.add(itemId);
-        }
-      }
+function eventCursor(run: RunSnapshot): number {
+  let cursor = Number.isFinite(run.latest_seq) ? Math.max(0, run.latest_seq!) : 0;
+  if (Array.isArray(run.events)) {
+    for (const event of run.events) {
+      if (Number.isFinite(event.seq)) cursor = Math.max(cursor, event.seq!);
     }
   }
+  return cursor;
 }
+
+function mergeTimelineEvents(
+  timeline: TimelineEvent[], index: Map<string, number>, events: TimelineEvent[], expanded?: Set<string>,
+): boolean {
+  let changed = false;
+  for (const ev of events) {
+    if (ev.kind === "session" || ev.kind === "turn_done") continue;
+    // 同一个 broker 条目的开始、输出和完成是更新，而非三条不同的命令。
+    const itemId = "item_id" in ev && typeof ev.item_id === "string" ? ev.item_id : "";
+    const key = itemId ? `item:${ev.kind}:${itemId}` : Number.isFinite(ev.seq) ? `seq:${ev.seq}` : null;
+    const idx = key ? index.get(key) : undefined;
+    if (idx !== undefined) {
+      const previous = timeline[idx];
+      if ((previous.seq ?? 0) > (ev.seq ?? 0) ||
+          (previous.seq === ev.seq && JSON.stringify(previous) === JSON.stringify(ev))) continue;
+      timeline[idx] = ev;
+    } else {
+      if (key) index.set(key, timeline.length);
+      timeline.push(ev);
+    }
+    if (itemId && ev.kind === "command" && typeof ev.exit_code === "number" && ev.exit_code !== 0) {
+      expanded?.add(itemId);
+    }
+    changed = true;
+  }
+  return changed;
+}
+
+function applyIncomingEvents(events: TimelineEvent[], autoExpandFailures = true): boolean {
+  return mergeTimelineEvents(monitorTimeline, monitorItemIndexById, events, autoExpandFailures ? monitorExpandedCmdIds : undefined);
+}
+
 function resetMonitorSelection(runId: string | null, summary: RunSnapshot | null): number {
   const token = ++selectRunSeq;
+  cancelStopConfirmation(false);
+  deferredHeadFromId = null;
+  pendingSteerToFollowupFocus = false;
   if (activeRunId !== runId) {
     eventBackoff.reset();
     pendingWriteRetryRunId = null;
@@ -2842,15 +3027,19 @@ function resetMonitorSelection(runId: string | null, summary: RunSnapshot | null
 
 function resetRunTimeline(run: RunSnapshot, preserveExpansion = false): void {
   const keepExpansion = preserveExpansion && monitorTimelineLoadedRunId === run.run_id;
-  currentRun = run;
+  const cursor = eventCursor(run);
+  currentRun = { ...withoutEvents(run), latest_seq: keepExpansion ? Math.max(latestSeq, cursor) : cursor };
   activeRunId = run.run_id;
-  resetMonitorTimelineState(keepExpansion);
-  monitorTimelineLoadedRunId = run.run_id;
-  updateLocalTiming(run);
-  if (Array.isArray(run.events)) {
-    applyIncomingEvents(run.events, !keepExpansion);
-    latestSeq = typeof run.latest_seq === "number" ? run.latest_seq : latestSeq;
+  // 没有游标的首帧无法去重，等待 since_seq=0 的完整日志。迟到的全量快照不得抹掉更新的日志。
+  if (!keepExpansion || (cursor >= latestSeq && Array.isArray(run.events))) {
+    resetMonitorTimelineState(keepExpansion);
+    monitorTimelineLoadedRunId = run.run_id;
+    if (cursor && Array.isArray(run.events)) {
+      applyIncomingEvents(run.events, !keepExpansion);
+      latestSeq = cursor;
+    }
   }
+  updateLocalTiming(run);
 }
 
 // 断线状态独立于版本提示；只更新顶部节点，避免打断输入或清空已有轨迹。
@@ -2938,22 +3127,30 @@ function stopPanelRefresh(): void {
 function canPollHistoryRun(): boolean {
   return pollingEnabled() && viewMode === "panel" && activeTab === "history" &&
     !historyLoading && historySelectedRunDetail?.status === "running" &&
-    historyTimelineRunId === historySelectedRunId;
+    historySelectedRunDetail.run_id === historySelectedRunId && historyTimelineRunId === historySelectedRunId &&
+    (historyInspecting || Boolean(document.querySelector<HTMLElement>(".history-detail-col")?.getClientRects?.().length));
 }
 
 function paintLiveTimers(): void {
   const nowSec = Date.now() / 1000;
-  document.querySelectorAll<HTMLElement>(".overview-card-duration[data-live-started-at]").forEach((el) => {
+  document.querySelectorAll<HTMLElement>("[data-live-started-at]").forEach((el) => {
     const started = Number(el.dataset.liveStartedAt);
     if (Number.isFinite(started) && started > 0) {
       el.textContent = formatDuration(Math.max(0, nowSec - started));
     }
   });
-  document.querySelectorAll<HTMLElement>("#trace-rail-elapsed, #trace-phase-elapsed").forEach((el) => {
+  document.querySelectorAll<HTMLElement>("[data-started-at]:not(#metric-elapsed-timer)").forEach((el) => {
     const started = Number(el.dataset.startedAt);
     if (Number.isFinite(started) && started > 0) {
       el.textContent = formatDuration(Math.max(0, nowSec - started));
     }
+  });
+  document.querySelectorAll<HTMLElement>("[data-timeout-at], [data-question-deadline]").forEach(el => {
+    const question = el.dataset.questionDeadline !== undefined;
+    const at = Number(question ? el.dataset.questionDeadline : el.dataset.timeoutAt);
+    if (!Number.isFinite(at) || at <= 0) return;
+    el.textContent = question && at <= nowSec ? "已到时限，待核实" :
+      `${question ? "剩余" : "超时剩余"} ${formatDuration(Math.max(0, at - nowSec))}`;
   });
   const metric = document.querySelector<HTMLElement>("#metric-elapsed-timer");
   if (metric) {
@@ -3030,7 +3227,7 @@ function syncPollingTimers(): void {
 }
 
 function runAlertSignature(run: RunSnapshot | null): string {
-  return JSON.stringify([run?.health, run?.health_reason, run?.in_flight_command, run?.recent_errors, run?.live_phase]);
+  return JSON.stringify([run?.health, run?.in_flight_command, run?.recent_errors, run?.live_phase]);
 }
 
 function runMetricSignature(run: RunSnapshot | null): string {
@@ -3078,9 +3275,9 @@ function computeMonitorSnapshotSig(): string {
       return `${r.run_id}:${r.status}:${r.closed ? 1 : 0}:${r.tokens_used ?? 0}:${seqOrBucket}:${runAlertSignature(r)}:${runMetricSignature(r)}:${runRecoverySignature(r)}`;
     })
     .join(",");
-  const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}:${g.pinned}:${g.total_tokens}:${g.total_duration_sec}`).join(",");
+  const groupSig = getMonitorGroups().map((g) => `${g.thread_group_id}:${g.head_run_id}:${g.turn_count}:${g.pinned}:${g.total_tokens}:${groupRunning(g) ? "" : g.total_duration_sec}`).join(",");
   const sessSig = activeSessions.map((s) => `${s.session_id}:${s.group_count}:${s.running_count}:${s.project_name ?? ""}:${s.title}`).join(",");
-  return `${runsSig}|att=${attentionRuns.map((item) => `${item.run_id}:${item.kind}:${item.updated_at ?? 0}`).join(",")}|g=${groupSig}|sess=${sessSig}|ls=${latestSessionId ?? ""}:${latestSessionSeq ?? ""}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
+  return `${runsSig}|att=${attentionRuns.map((item) => `${item.run_id}:${item.kind}:${item.label}:${item.detail ?? ""}`).join(",")}|g=${groupSig}|sess=${sessSig}|ls=${latestSessionId ?? ""}:${latestSessionSeq ?? ""}|a=${activeRunsCount}|ga=${globalActiveRuns}|tu=${totalUnclosedRuns}|os=${otherSessionsRuns}|sm=${scopeMode}:${scopeSwitching}|sid=${scopeSessionId ?? ""}|c=${closed24hCount}|m=${maxConcurrentRuns}|en=${codexEnabled ? 1 : 0}|eo=${excludeOrchestratorModels ? 1 : 0}|rh=${retentionHours}|act=${activeRunId ?? ""}`;
 }
 
 function preserveControlCursor(data: RunSnapshot, previous: RunSnapshot | null): RunSnapshot {
@@ -3096,6 +3293,33 @@ function preserveControlCursor(data: RunSnapshot, previous: RunSnapshot | null):
   return data;
 }
 
+function traceSnapshotSignature(run: RunSnapshot | null): string {
+  return JSON.stringify([run?.status, run?.tokens_used, run?.error, run?.result, run?.title,
+    runAlertSignature(run), runMetricSignature(run), runRecoverySignature(run), runNativeResultSignature(run)]);
+}
+
+function mergeMonitorEvents(incoming: RunSnapshot): boolean {
+  const previous = currentRun;
+  const cursor = Array.isArray(incoming.events) ? eventCursor(incoming) : latestSeq;
+  const firstLoad = monitorTimelineLoadedRunId !== incoming.run_id;
+  const next = { ...previous, ...mergeRunSummary(incoming, previous), latest_seq: Math.max(latestSeq, cursor) };
+  const changed = firstLoad || traceSnapshotSignature(next) !== traceSnapshotSignature(previous);
+  noteTurnEnded(previous, next);
+  currentRun = next;
+  monitorTimelineLoadedRunId = next.run_id;
+  updateLocalTiming(next);
+  const advanced = cursor > latestSeq;
+  latestSeq = next.latest_seq;
+  const newEvents = advanced && Array.isArray(incoming.events) && applyIncomingEvents(incoming.events);
+  const idx = panelRuns.findIndex((r) => r.run_id === next.run_id);
+  if (idx >= 0) panelRuns[idx] = mergeRunSummary({ ...panelRuns[idx], ...next }, panelRuns[idx]);
+  if (next.status !== "running") {
+    cacheTurnSnapshot(next, monitorTimeline);
+    if (viewMode === "panel" && previous?.status === "running") queueMonitorRefresh();
+  }
+  return changed || newEvents;
+}
+
 async function fetchIncrementalEvents(): Promise<void> {
   if (!activeRunId || pollInFlight || !canPollActiveRun()) return;
   const targetRunId = activeRunId;
@@ -3107,55 +3331,11 @@ async function fetchIncrementalEvents(): Promise<void> {
     const res = await callTool("get_run_events", { run_id: targetRunId, since_seq: latestSeq });
     const incoming = res?.structuredContent as RunSnapshot | undefined;
     if (!current()) return;
-    if (res?.isError || incoming?.run_id !== targetRunId) throw new Error("任务事件接口返回无效数据");
+    if (res?.isError || incoming?.run_id !== targetRunId || (viewMode === "panel" && !matchesMonitorOwner(incoming, currentRun))) {
+      throw new Error("任务事件接口返回无效数据");
+    }
     eventBackoff.reset();
-    const data = preserveControlCursor(incoming, currentRun);
-
-    const idx = panelRuns.findIndex((r) => r.run_id === targetRunId);
-    if (idx >= 0) {
-      panelRuns[idx] = { ...panelRuns[idx], ...data };
-    }
-    const previousRun = currentRun;
-    const prevStatus = currentRun?.status;
-    const prevTokens = currentRun?.tokens_used ?? null;
-    const prevError = currentRun?.error ?? null;
-    const prevAlerts = runAlertSignature(currentRun);
-    const prevMetrics = runMetricSignature(currentRun);
-    const prevRecovery = runRecoverySignature(currentRun);
-    const prevNativeResult = runNativeResultSignature(currentRun);
-    const prevSeq = latestSeq;
-    const incomingEvents = Array.isArray(data.events) ? data.events : [];
-    const firstTimelineLoad = monitorTimelineLoadedRunId !== targetRunId;
-
-    noteTurnEnded(previousRun, data);
-    currentRun = { ...currentRun, ...data };
-    monitorTimelineLoadedRunId = targetRunId;
-    updateLocalTiming(data);
-    if (incomingEvents.length > 0) applyIncomingEvents(incomingEvents);
-    if (typeof data.latest_seq === "number") latestSeq = Math.max(latestSeq, data.latest_seq);
-
-    const changed =
-      firstTimelineLoad ||
-      incomingEvents.length > 0 ||
-      data.status !== prevStatus ||
-      (data.tokens_used ?? null) !== prevTokens ||
-      (data.error ?? null) !== prevError ||
-      runAlertSignature(data) !== prevAlerts ||
-      runMetricSignature(data) !== prevMetrics ||
-      runRecoverySignature(currentRun) !== prevRecovery ||
-      runNativeResultSignature(currentRun) !== prevNativeResult ||
-      latestSeq !== prevSeq;
-
-    if (data.status !== "running") {
-      cacheTurnSnapshot(currentRun, monitorTimeline);
-    }
-    if (data.status !== "running" && viewMode === "panel" && prevStatus === "running") {
-      void refreshMonitorRuns();
-    }
-    if (changed && (viewMode === "inline" || activeTab === "subagents")) {
-      render();
-      if (pendingSteerToFollowupFocus) { pendingSteerToFollowupFocus = false; setTimeout(() => { const field = document.getElementById("followup-prompt") as HTMLInputElement | null; field?.focus({ preventScroll: true }); field?.setSelectionRange(field.value.length, field.value.length); }, 0); }
-    }
+    if (mergeMonitorEvents(incoming)) renderBackground();
   } catch {
     if (current()) eventBackoff.fail();
   } finally {
@@ -3170,28 +3350,28 @@ async function fetchHistoryLiveMetrics(): Promise<void> {
   if (!canPollHistoryRun() || historyMetricPollInFlight || !previous) return;
   const sequence = historyDetailSeq;
   const epoch = pollEpoch;
-  const current = () => epoch === pollEpoch && historyDetailSeq === sequence && canPollHistoryRun();
+  const valid = historyReadGuard(historyQuery, historyFilter, historyMutationSeq);
+  const current = () => valid() && epoch === pollEpoch && historyDetailSeq === sequence &&
+    previous.run_id === historySelectedRunId && canPollHistoryRun();
   historyMetricPollInFlight = true;
   try {
-    const res = await callTool("get_run_events", { run_id: previous.run_id, since_seq: previous.latest_seq ?? 0 });
+    const since = previous.latest_seq ?? 0;
+    const res = await callTool("get_run_events", { run_id: previous.run_id, since_seq: since });
     const data = res?.structuredContent as RunSnapshot | undefined;
     if (!current()) return;
     if (res?.isError || data?.run_id !== previous.run_id) throw new Error("历史事件接口返回无效数据");
     historyBackoff.reset();
-    historySelectedRunDetail = { ...previous, ...data };
-    const getItemId = (event: TimelineEvent) => "item_id" in event && typeof event.item_id === "string" ? event.item_id : "";
-    const byItem = new Map(historyTimeline.map((event, index) => [getItemId(event), index] as const));
-    for (const event of data.events ?? []) {
-      if (event.kind === "session" || event.kind === "turn_done") continue;
-      const id = getItemId(event);
-      const index = id ? byItem.get(id) : undefined;
-      if (index === undefined) {
-        if (id) byItem.set(id, historyTimeline.length);
-        historyTimeline.push(event);
-      } else historyTimeline[index] = event;
+    const base = historySelectedRunDetail!;
+    const cursor = eventCursor(data);
+    const next = { ...base, ...mergeRunSummary(data, base), latest_seq: Math.max(base.latest_seq ?? 0, cursor) };
+    historySelectedRunDetail = next;
+    const changed = cursor > since && Array.isArray(data.events) &&
+      mergeTimelineEvents(historyTimeline, historyItemIndexById, data.events, historyExpandedCmdIds);
+    if (next.status !== "running") {
+      cacheTurnSnapshot(next, historyTimeline);
+      void refreshHistory(undefined, true);
     }
-    if (data.status !== "running") void refreshHistory(historyInspecting ? previous.run_id : undefined, true);
-    render();
+    if (changed || traceSnapshotSignature(next) !== traceSnapshotSignature(base)) renderBackground();
   } catch {
     if (current()) historyBackoff.fail();
   } finally {
@@ -3201,11 +3381,16 @@ async function fetchHistoryLiveMetrics(): Promise<void> {
 }
 
 function clearMonitorForScopeSwitch(): void {
-  narrowPickerOpen = false;
+  // 先撤销旧选择与在途详情，再展示目标范围的只读总览，缓存命中也不能复用旧操作目标。
   monitorRunMutationSeq++;
+  resetMonitorSelection(null, null);
+  monitorView = "overview";
+  narrowPickerOpen = false;
   const cached = runsCacheByScope.get(activeScopeCacheKey());
-  if (cached) { panelRuns = cached.runs; monitorServerGroups = cached.groups; }
-  // Stale-while-revalidate: keep the visible list and detail while the new scope resolves.
+  panelRuns = cached?.runs.filter(matchesMonitorScope) ?? [];
+  monitorServerGroups = cached?.groups;
+  activeRunsCount = panelRuns.filter((r) => r.status === "running").length;
+  otherSessionsRuns = scopeMode === "all" ? 0 : Math.max(0, totalUnclosedRuns - panelRuns.length);
   scopeSwitching = true;
 }
 
@@ -3225,6 +3410,10 @@ const extractToolErrorMessage = transportController.extractToolErrorMessage;
 const { openExternalUrl, openFileInAuxPane } = transportController;
 const controllerContext: Record<string, any> = {};
 Object.defineProperties(controllerContext, {
+  slotHtmlCache: { enumerable: true, get: () => slotHtmlCache },
+  isSidecarSurface: { enumerable: true, get: () => isSidecarSurface },
+  isComposingInput: { enumerable: true, get: () => isComposingInput },
+  renderBackground: { enumerable: true, get: () => renderBackground },
   activeRunId: { enumerable: true, get: () => activeRunId, set: (value: any) => { activeRunId = value; } },
   activeRunsCount: { enumerable: true, get: () => activeRunsCount, set: (value: any) => { activeRunsCount = value; } },
   activeScopeParentSessionId: { enumerable: true, get: () => activeScopeParentSessionId },
@@ -3259,7 +3448,7 @@ Object.defineProperties(controllerContext, {
   flushDeferredAutoFollow: { enumerable: true, get: () => flushDeferredAutoFollow },
   focusTransitionRun: { enumerable: true, get: () => focusTransitionRun },
   followupDrafts: { enumerable: true, get: () => followupDrafts },
-  followupSending: { enumerable: true, get: () => followupSending, set: (value: any) => { followupSending = value; } },
+  followupSending: { enumerable: true, get: () => followupSending },
   getMonitorGroups: { enumerable: true, get: () => getMonitorGroups },
   globalActiveRuns: { enumerable: true, get: () => globalActiveRuns, set: (value: any) => { globalActiveRuns = value; } },
   historyDetailSeq: { enumerable: true, get: () => historyDetailSeq, set: (value: any) => { historyDetailSeq = value; } },
@@ -3305,13 +3494,13 @@ Object.defineProperties(controllerContext, {
   updateConnectionBanner: { enumerable: true, get: () => updateConnectionBanner },
   resourcesActive: { enumerable: true, get: () => resourcesActive, set: (value: any) => { resourcesActive = value; } },
   retentionHours: { enumerable: true, get: () => retentionHours, set: (value: any) => { retentionHours = value; } },
-  retrySending: { enumerable: true, get: () => retrySending, set: (value: any) => { retrySending = value; } },
+  retrySending: { enumerable: true, get: () => retrySending },
   revealMonitorRunScope: { enumerable: true, get: () => revealMonitorRunScope },
   scopeMode: { enumerable: true, get: () => scopeMode, set: (value: any) => { scopeMode = value; } },
   selectRun: { enumerable: true, get: () => selectRun },
   settingsSession: { enumerable: true, get: () => settingsSession, set: (value: any) => { settingsSession = value; } },
   showToast: { enumerable: true, get: () => showToast },
-  steerSending: { enumerable: true, get: () => steerSending, set: (value: any) => { steerSending = value; } },
+  steerSending: { enumerable: true, get: () => steerSending },
   switchTab: { enumerable: true, get: () => switchTab },
   syncPollingTimers: { enumerable: true, get: () => syncPollingTimers },
   transitionFeedback: { enumerable: true, get: () => transitionFeedback, set: (value: any) => { transitionFeedback = value; } },
@@ -3338,6 +3527,7 @@ const runActionsController = createRunActionsController(controllerContext);
 const settingsController = createSettingsController(controllerContext);
 const updaterController = createUpdaterController(controllerContext);
 const { handleCloseRun, handleCloseAllFinished, handleReopenRun, addRunImage, mutateRunLifecycle,
+  getStopState, handleStopRun, handleForceStopBroker, cancelStopConfirmation, cleanupRunActions, getTransitionFeedback,
   bindRunLifecycle, submitSteer, submitFollowup, submitRetry, bindSteer, bindFollowup } = runActionsController;
 const { cloneConfig, comparableWorkbenchConfig, isWorkbenchDirty, updateDirtySaveBar, currentConfigFlags,
   applyConfigFlags, beginConfigWrite, endConfigWrite, toggleConfigFlag, refreshWorkbenchConfig,
@@ -3356,6 +3546,7 @@ const { setupPopoverAndInterestSupport, positionTipFallback, wireHelpTips, disco
 
 function activateUiResources(): void {
   resourcesActive = true;
+  bindGlobalInteractions();
   if (appConnected && !disconnectSizeObserver) disconnectSizeObserver = app.setupSizeChangedNotifications();
 }
 
@@ -3390,141 +3581,96 @@ app.ontoolinput = ({ arguments: args }) => {
 };
 
 function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
+  const replay = panelScopeInitialized && viewMode === "panel";
+  const editing = replay && hasActiveComposerInputOrDraft();
+  const preserveManualScope = replay && (manualScopeOverride || editing);
+  const before = replay ? computeMonitorSnapshotSig() : "";
+  const oldGroupId = replay ? followedGroupId() : undefined;
   activateUiResources();
-  suspendSettingsWork();
   checkVersionMismatch(sc);
-  viewMode = "panel";
-  narrowPickerOpen = false;
-  activeTab =
-    sc.tab === "history" || sc.tab === "stats" || sc.tab === "models" || sc.tab === "subagents"
-      ? sc.tab
-      : "subagents";
-  monitorRunMutationSeq++;
-  const prevLatestId = latestSessionId;
-  const prevLatestSeq = latestSessionSeq;
-  activeSessions = Array.isArray(sc.active_sessions) ? (sc.active_sessions as ActiveSessionSummary[]) : [];
-  latestSessionId = typeof sc.latest_session_id === "string" && sc.latest_session_id.trim()
-    ? sc.latest_session_id.trim() : null;
-  latestSessionTitle = typeof sc.latest_session_title === "string" && sc.latest_session_title.trim()
-    ? sc.latest_session_title.trim() : null;
-  latestSessionProject = typeof sc.latest_session_project === "string" && sc.latest_session_project.trim()
-    ? sc.latest_session_project.trim() : null;
-  latestSessionSeq = typeof sc.latest_session_seq === "number" && Number.isFinite(sc.latest_session_seq)
-    ? sc.latest_session_seq : null;
-  const rawRuns = Array.isArray(sc.runs) ? (sc.runs as RunSnapshot[]) : [];
-  const incomingScopeId = typeof sc.scope_session_id === "string" && sc.scope_session_id.trim()
-    ? sc.scope_session_id.trim() : null;
-  const incomingScopeTitle = typeof sc.scope_session_title === "string" && sc.scope_session_title.trim()
-    ? sc.scope_session_title.trim() : null;
-  const incomingScopeProject = typeof sc.scope_session_project === "string" && sc.scope_session_project.trim()
-    ? sc.scope_session_project.trim() : null;
-  if (Array.isArray(sc.attention_runs)) {
-    attentionRuns = sc.attention_runs as AttentionRunItem[];
-  }
-  const activeComposingGuard = panelScopeInitialized && !manualScopeOverride && hasActiveComposerInputOrDraft();
-  if (activeComposingGuard && latestSessionId && (scopeMode !== "session" || scopeSessionId !== latestSessionId)) {
-    deferredAutoFollowSessionId = latestSessionId;
-  }
-  const preserveManualScope = panelScopeInitialized && (manualScopeOverride || activeComposingGuard);
-  if (!panelScopeInitialized) {
-    monitorView = typeof sc.selected_run_id === "string" && Boolean(sc.selected_run_id) ? "detail" : "overview";
+  if (!replay) {
+    suspendSettingsWork();
+    viewMode = "panel";
+    narrowPickerOpen = false;
+    activeTab = sc.tab === "history" || sc.tab === "stats" || sc.tab === "models" ? sc.tab : "subagents";
     activeDetailTab = "activity";
+    panelScopeInitialized = true;
+    manualScopeOverride = false;
+    deferredAutoFollowSessionId = null;
   }
-  panelScopeInitialized = true;
-  const autoScoped = Boolean(!preserveManualScope && !incomingScopeId && latestSessionId);
-  if (preserveManualScope) {
-    if (scopeMode === "session" && scopeSessionId) {
-      const meta = resolveSessionMeta(scopeSessionId);
-      scopeSessionTitle = meta.title ?? scopeSessionTitle;
-      scopeSessionProject = meta.project;
-      panelRuns = rawRuns.filter((r) => String(r.parent_session_id || "") === scopeSessionId);
-      monitorServerGroups = undefined;
-    } else {
-      scopeMode = "all";
-      panelRuns = rawRuns;
-      monitorServerGroups = Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined;
-    }
-  } else if (incomingScopeId) {
-    scopeSessionId = incomingScopeId;
-    const meta = resolveSessionMeta(incomingScopeId);
-    scopeSessionTitle = incomingScopeTitle ?? meta.title ?? null;
-    scopeSessionProject = incomingScopeProject ?? meta.project;
-    scopeMode = sc.scope_mode !== "all" ? "session" : "all";
-    manualScopeOverride = false;
-    panelRuns = rawRuns;
-    monitorServerGroups = Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined;
-  } else if (autoScoped) {
-    scopeSessionId = latestSessionId;
-    const meta = resolveSessionMeta(latestSessionId);
-    scopeSessionTitle = meta.title;
-    scopeSessionProject = meta.project;
-    scopeMode = "session";
-    manualScopeOverride = false;
-    panelRuns = rawRuns.filter((r) => String(r.parent_session_id || "") === latestSessionId);
-    monitorServerGroups = undefined;
-  } else {
-    scopeSessionId = null;
-    scopeSessionTitle = null;
-    scopeSessionProject = null;
-    scopeMode = "all";
-    manualScopeOverride = false;
-    panelRuns = rawRuns;
-    monitorServerGroups = Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined;
+  const text = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : null;
+  const rawRuns = Array.isArray(sc.runs) ? (sc.runs as RunSnapshot[]) : [];
+  const incomingScopeId = sc.scope_mode === "all" ? null : text(sc.scope_session_id);
+  const incomingSeq = typeof sc.latest_session_seq === "number" && Number.isFinite(sc.latest_session_seq)
+    ? sc.latest_session_seq : null;
+  if (replay && incomingSeq != null && latestSessionSeq != null && incomingSeq < latestSessionSeq) {
+    queueMonitorRefresh();
+    return;
   }
-  const locallyFiltered = preserveManualScope && scopeMode === "session" && Boolean(scopeSessionId);
+  if (Array.isArray(sc.active_sessions)) activeSessions = sc.active_sessions as ActiveSessionSummary[];
+  if (!replay || "latest_session_id" in sc) {
+    latestSessionId = text(sc.latest_session_id);
+    latestSessionTitle = text(sc.latest_session_title);
+    latestSessionProject = text(sc.latest_session_project);
+    latestSessionSeq = incomingSeq;
+  }
+  const previousSid = activeScopeParentSessionId() ?? null;
+  if (editing && !manualScopeOverride && latestSessionId !== previousSid) deferredAutoFollowSessionId = latestSessionId;
+  // 全部与单会话互不等价。不能把另一范围的截断列表当成本地空结果，也不能让重放打断草稿。
+  if (preserveManualScope && (incomingScopeId !== previousSid || !rawRuns.every(matchesMonitorScope) ||
+      (activeRunId && !rawRuns.some((run) => run.run_id === activeRunId)))) {
+    queueMonitorRefresh();
+    return;
+  }
+  const autoScoped = !preserveManualScope && !incomingScopeId && Boolean(latestSessionId);
+  const sid = preserveManualScope ? previousSid : incomingScopeId ?? latestSessionId;
+  const scopeChanged = replay && previousSid !== sid;
+  const meta = resolveSessionMeta(sid);
+  scopeSessionId = sid;
+  scopeSessionTitle = text(sc.scope_session_title) ?? meta.title;
+  scopeSessionProject = text(sc.scope_session_project) ?? meta.project;
+  scopeMode = sid ? "session" : "all";
+  if (scopeChanged) clearMonitorForScopeSwitch();
+  else if (!replay) monitorRunMutationSeq++;
+  scopeSwitching = false;
+  storeMonitorRuns(rawRuns, !autoScoped && Array.isArray(sc.groups) ? sc.groups as ThreadGroupSummary[] : undefined);
+  if (Array.isArray(sc.attention_runs)) attentionRuns = sc.attention_runs as AttentionRunItem[];
   totalUnclosedRuns = Number(sc.total_unclosed_runs ?? rawRuns.length);
-  activeRunsCount = autoScoped || locallyFiltered
-    ? panelRuns.filter((r) => r.status === "running").length
-    : Number(sc.active_runs ?? panelRuns.filter((r) => r.status === "running").length);
+  activeRunsCount = panelRuns.filter((r) => r.status === "running").length;
   globalActiveRuns = Number(sc.global_active_runs ?? activeRunsCount);
-  otherSessionsRuns = autoScoped || locallyFiltered
-    ? Math.max(0, totalUnclosedRuns - panelRuns.length)
-    : Number(sc.other_sessions_runs ?? 0);
+  otherSessionsRuns = autoScoped ? Math.max(0, totalUnclosedRuns - panelRuns.length) : Number(sc.other_sessions_runs ?? 0);
   closed24hCount = Number(sc.closed_24h_count ?? closed24hCount);
   maxConcurrentRuns = Number(sc.max_concurrent_runs ?? 5);
   if (!configWritePending) applyConfigFlags(sc as ConfigFlags);
   if (typeof sc.retention_hours === "number") retentionHours = sc.retention_hours;
 
-  const preservedRunId =
-    preserveManualScope && activeRunId && panelRuns.some((r) => r.run_id === activeRunId)
-      ? activeRunId
-      : null;
-  const rawExplicitSelectedId = typeof sc.selected_run_id === "string" && sc.selected_run_id ? sc.selected_run_id : null;
-  const explicitSelectedId = rawExplicitSelectedId && (
-    !(autoScoped || locallyFiltered) || panelRuns.some((r) => r.run_id === rawExplicitSelectedId)
-  ) ? rawExplicitSelectedId : null;
-  const fallbackHeadId = getMonitorGroups()[0]?.head_run_id ?? null;
-  if (explicitSelectedId) {
-    monitorView = "detail";
-  } else if ((autoScoped || locallyFiltered) && !preservedRunId && !fallbackHeadId) {
-    monitorView = "overview";
+  const keepSelection = replay && !scopeChanged;
+  const followedId = keepSelection ? nextFollowedHead(getMonitorGroups(), oldGroupId, editing) : null;
+  const requested = keepSelection ? followedId ?? activeRunId : text(sc.selected_run_id);
+  const target = panelRuns.find((r) => r.run_id === requested) ?? null;
+  if (!keepSelection || !target) {
+    monitorView = target ? "detail" : "overview";
+    if ((!target || activeTab !== "subagents") && (!keepSelection || activeRunId || currentRun)) {
+      resetMonitorSelection(target?.run_id ?? null, target);
+    }
   }
-  const targetId = preservedRunId ?? explicitSelectedId ?? (monitorView === "detail" ? fallbackHeadId : null);
-  resetMonitorSelection(targetId, panelRuns.find((r) => r.run_id === targetId) ?? null);
-  if (activeTab === "history") {
-    newArchiveBadge = false;
-    syncPollingTimers();
-    render();
-    void refreshHistory(undefined, true);
-  } else if (activeTab === "stats") {
-    syncPollingTimers();
-    render();
-    void refreshStats(true);
-  } else if (activeTab === "models") {
-    syncPollingTimers();
-    render();
-    void refreshWorkbenchConfig();
+  if (activeTab === "subagents" && target && monitorView === "detail" &&
+      (!keepSelection || followedId || (!monitorSelectionPending && currentRun?.status !== target.status))) {
+    void selectRun(target.run_id, false, replay);
   } else {
-    if (targetId) {
-      void selectRun(targetId);
-    } else {
-      syncPollingTimers();
+    if (keepSelection && target && currentRun?.run_id === target.run_id) {
+      currentRun = { ...currentRun, ...target, prompt: currentRun.prompt ?? target.prompt };
+    }
+    if (!replay) {
+      if (activeTab === "history") newArchiveBadge = false;
       render();
-    }
-    if (autoScoped || locallyFiltered) {
-      void refreshMonitorRuns(true);
-    }
+      if (activeTab === "history") void refreshHistory(undefined, true);
+      else if (activeTab === "stats") void refreshStats(true);
+      else if (activeTab === "models") void refreshWorkbenchConfig();
+    } else if (before !== computeMonitorSnapshotSig()) renderBackground();
+    syncPollingTimers();
   }
+  if (autoScoped) queueMonitorRefresh();
   if (!updateInitialized) {
     updateInitialized = true;
     const lifecycle = updateLifecycleSeq;
@@ -3548,20 +3694,28 @@ function applyToolResult(sc: Record<string, unknown>): void {
     applyPanelPayload(sc);
     return;
   }
-
-  if (typeof sc.run_id === "string") {
-    activateUiResources();
-    viewMode = "inline";
-    suspendSettingsWork();
-    stopUpdatePolling();
-    narrowPickerOpen = false;
-    stopPanelRefresh();
-    const run = sc as unknown as RunSnapshot;
-    resetMonitorSelection(run.run_id, run);
-    if (Array.isArray(run.events)) resetRunTimeline(run);
-    syncPollingTimers();
-    render();
+  if (typeof sc.run_id !== "string" || !sc.run_id) return;
+  const run = sc as unknown as RunSnapshot;
+  const reconnecting = !resourcesActive;
+  activateUiResources();
+  if (viewMode === "inline" && activeRunId === run.run_id && currentRun?.run_id === run.run_id) {
+    // 宿主可重放最初的全量结果。复用已合并的条目、控制游标和折叠态，完全相同的重放不碰 DOM。
+    const stale = run.status === "running" && eventCursor(run) < latestSeq &&
+      (run.control_seq ?? 0) <= (currentRun.control_seq ?? 0);
+    const changed = !stale && mergeMonitorEvents(run);
+    if (reconnecting || changed) renderBackground();
+    if (reconnecting || changed || pollTimer === null) syncPollingTimers();
+    return;
   }
+  viewMode = "inline";
+  suspendSettingsWork();
+  stopUpdatePolling();
+  narrowPickerOpen = false;
+  stopPanelRefresh();
+  resetMonitorSelection(run.run_id, withoutEvents(run));
+  if (Array.isArray(run.events)) resetRunTimeline(run);
+  syncPollingTimers();
+  render();
 }
 
 function cleanupUiResources(): void {
@@ -3602,10 +3756,21 @@ function cleanupUiResources(): void {
   for (const queue of [monitorRefresh, historyRefresh, statsRefresh, configRefresh]) queue.cancelPending();
   stopPolling();
   stopPanelRefresh();
-  for (const timer of [historySearchTimer, toastTimer]) {
+  for (const timer of [...searchTimers.values(), pointerTimer, deferredTimer, toastTimer]) {
     if (timer !== null) window.clearTimeout(timer);
   }
-  historySearchTimer = toastTimer = null;
+  searchTimers.clear();
+  pointerTimer = deferredTimer = toastTimer = null;
+  interactionListeners?.abort();
+  interactionListeners = null;
+  composingInputs.clear();
+  deferredSlot = deferredRender = pointerPressed = pendingSteerToFollowupFocus = false;
+  stopJump?.();
+  cleanupRunActions();
+  for (const cache of [openSessionIds, monitorExpandedCmdIds, monitorGroupOpenOverrides, traceExpandedOverrides,
+    promptExpandedIds, provenanceExpandedIds, controlEventsCollapsedIds, expandedControlPreviewKeys,
+    historyExpandedCmdIds, historyGroupOpenOverrides, diffPreviewByRunId, runsCacheByScope,
+    turnEventsCache, turnDetailCache, activeJumpAnchorByGroup, detailInspectTurnIdByGroup]) cache.clear();
   cleanupPopoverResources();
   observeChatPreviews(null);
   disconnectSizeObserver?.();
@@ -3692,46 +3857,99 @@ function resumePolling(): void {
   handlePageWakeup();
 }
 
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) pausePolling();
-  else resumePolling();
-});
+function bindGlobalInteractions(): void {
+  if (interactionListeners) return;
+  interactionListeners = new AbortController();
+  const { signal } = interactionListeners;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) pausePolling();
+    else resumePolling();
+  }, { signal });
 
-window.addEventListener("offline", () => {
-  offline = true;
-  // 已取消的 iframe 没有活跃轮询，网络变化不能让重新连接按钮失效。
-  if (!resourcesActive) return;
-  pollEpoch++;
-  updateStatusSeq++;
-  updateStatusRequest = null;
-  sidecarReload?.abort();
-  pausePolling();
-  updateConnectionBanner();
-});
-window.addEventListener("online", () => {
-  if (offline) {
-    offline = false;
-    resetPollBackoff();
+  window.addEventListener("offline", () => {
+    offline = true;
+    // 已取消的 iframe 没有活跃轮询，网络变化不能让重新连接按钮失效。
+    if (!resourcesActive) return;
+    pollEpoch++;
+    updateStatusSeq++;
+    updateStatusRequest = null;
+    sidecarReload?.abort();
+    pausePolling();
     updateConnectionBanner();
-    resumePolling();
-  } else handlePageWakeup();
-});
-window.addEventListener("pagehide", pausePolling);
-window.addEventListener("pageshow", (event) => { if (event.persisted) resumePolling(); });
-window.addEventListener("focus", handlePageWakeup);
+  }, { signal });
+  window.addEventListener("online", () => {
+    if (offline) {
+      offline = false;
+      resetPollBackoff();
+      updateConnectionBanner();
+      resumePolling();
+    } else handlePageWakeup();
+  }, { signal });
+  window.addEventListener("pagehide", pausePolling, { signal });
+  window.addEventListener("pageshow", (event) => { if (event.persisted) resumePolling(); }, { signal });
+  window.addEventListener("focus", handlePageWakeup, { signal });
 
-document.addEventListener("pointerdown", (event) => {
-  if (narrowPickerOpen && !(event.target as Element | null)?.closest?.(".narrow-agent-switcher-bar")) {
-    setNarrowPickerOpen(false);
+  const endPress = () => {
+    if (pointerTimer !== null) window.clearTimeout(pointerTimer);
+    pointerTimer = null;
+    pointerPressed = false;
+    flushAfterInteraction();
+  };
+  document.addEventListener("pointerdown", (event) => {
+    pointerPressed = true;
+    if (pointerTimer !== null) window.clearTimeout(pointerTimer);
+    pointerTimer = window.setTimeout(endPress, 1500);
+    const target = event.target as Element | null;
+    if (narrowPickerOpen && !target?.closest?.(".narrow-agent-switcher-bar")) setNarrowPickerOpen(false);
+    if (!target?.closest?.("#stop-run-btn, #force-stop-broker-btn")) {
+      const armed = getStopState(activeRunId);
+      cancelStopConfirmation(false);
+      if (armed.stopConfirm || armed.forceStopConfirm) deferredRender = true;
+    }
+  }, { capture: true, signal });
+  for (const type of ["pointerup", "pointercancel"]) document.addEventListener(type, endPress, { capture: true, signal });
+  window.addEventListener("blur", () => {
+    endPress();
+    cancelStopConfirmation();
+  }, { signal });
+  window.addEventListener("resize", () => {
+    if (activeTab === "history" && viewMode === "panel") syncPollingTimers();
+  }, { signal });
+  document.addEventListener("focusout", () => { if (deferredSlot) flushAfterInteraction(); }, { signal });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+    cancelStopConfirmation();
+    if (narrowPickerOpen) {
+      event.preventDefault();
+      setNarrowPickerOpen(false, true);
+    }
+  }, { signal });
+  for (const type of ["compositionstart", "compositionupdate"]) {
+    document.addEventListener(type, event => {
+      if (event.target instanceof HTMLInputElement) composingInputs.add(event.target);
+    }, { capture: true, signal });
   }
-});
-document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
-  if (narrowPickerOpen) {
-    event.preventDefault();
-    setNarrowPickerOpen(false, true);
-  }
-});
+  document.addEventListener("compositionend", event => {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+    // 同一事件轮次的最终 input 可能晚于 compositionend。按原 run 归档，不能写给新选中的会话。
+    const id = input.dataset.steerInput || input.dataset.followupInput || input.dataset.followupImageInput;
+    const run = id ? findActionRun(id) : null;
+    queueMicrotask(() => {
+      if (signal.aborted) return;
+      composingInputs.delete(input);
+      if (run && run.run_id === id) {
+        const key = runThreadId(run);
+        const draft = followupDrafts.get(key) ?? { prompt: "", images: [] };
+        const field = input.dataset.followupImageInput ? "imageInput" : "prompt";
+        followupDrafts.set(key, { ...draft, [field]: input.value });
+      } else if (input.isConnected) scheduleSearch(input);
+      flushAfterInteraction();
+    });
+  }, { capture: true, signal });
+}
+
+bindGlobalInteractions();
 
 async function init(): Promise<void> {
   try {

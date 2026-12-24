@@ -1,12 +1,15 @@
-import { buildUnifiedManagerModels, CATALOG_SYNC_EFFORTS, catalogSyncHasGateway, catalogSyncProvider, managerCanToggle, managerCatalogTarget, managerCatalogWritable, managerPrefix } from "../views/model_manager";
+import { buildUnifiedManagerModels, CATALOG_SYNC_EFFORTS, catalogSyncHasGateway, catalogSyncProvider, managerCanToggle, managerCatalogTarget, managerCatalogWritable, managerPrefix, visibleManagerRows } from "../views/model_manager";
+import type { WorkbenchRevisions } from "./settings";
 import type { CatalogSyncAddInput, CatalogSyncApplyInput, CatalogSyncApplyPayload, CatalogSyncEffortPreset, CatalogSyncPreviewInput, CatalogSyncPreviewPayload, CatalogSyncUpdateInput, ModelManagerFilter, ModelManagerParams, ModelManagerUiState, UnifiedModelRow, WorkbenchPayload } from "../types";
 
 export interface ModelManagerControllerDeps {
   ctx: { [key: string]: any };
   canUseSettings: () => boolean;
   syncDraftFromDom: () => void;
-  applyWorkbenchSnapshot: (workbench: WorkbenchPayload) => void;
-  refreshWorkbenchConfig: (force?: boolean) => Promise<void>;
+  readWorkbenchRevisions: () => WorkbenchRevisions;
+  applyWorkbenchSnapshot: (workbench: WorkbenchPayload, revisions: WorkbenchRevisions) => void;
+  beginConfigWrite: () => boolean;
+  endConfigWrite: (refresh?: boolean) => void;
 }
 
 export function validManagerContextWindow(raw: string | number): number | null {
@@ -50,12 +53,11 @@ function buildAddInputFromRow(row: UnifiedModelRow, overrides?: { contextWindow?
   };
 }
 export function createModelManagerController(deps: ModelManagerControllerDeps) {
-  const { ctx, canUseSettings, syncDraftFromDom, applyWorkbenchSnapshot, refreshWorkbenchConfig } = deps;
+  const { ctx, canUseSettings, syncDraftFromDom, applyWorkbenchSnapshot, beginConfigWrite, endConfigWrite } = deps;
   const modelManager = createModelManagerState();
   let managerWriteQueue: Promise<void> = Promise.resolve();
   let managerSyncSeq = 0;
-  let managerOpSeq = 0;
-  const slugOpTokens = new Map<string, number>();
+  let refreshOnDrain = false;
 
   function currentManagerRows(): UnifiedModelRow[] {
     if (!ctx.workbenchData || !ctx.workbenchDraft) return [];
@@ -63,19 +65,16 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
   }
 
   function openModelManager(initialFilter?: ModelManagerFilter): void {
-    if (!ctx.workbenchData) return;
-    if (ctx.activeTab === "models") syncDraftFromDom();
+    if (!ctx.isSidecarSurface || !ctx.workbenchData || !canUseSettings()) return;
+    syncDraftFromDom();
     modelManager.open = true;
     if (initialFilter) modelManager.filter = initialFilter;
     const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
-    if (modelManager.provider !== provider) {
-      modelManager.provider = provider;
-      modelManager.preview = null;
-      modelManager.error = null;
-    }
-    ctx.render();
+    syncModelManagerProvider(provider, false);
     if (catalogSyncHasGateway(ctx.workbenchData, provider) && !modelManager.preview && !modelManager.loading) {
       void syncProviderModels();
+    } else {
+      ctx.render();
     }
   }
 
@@ -90,7 +89,7 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
     else openModelManager();
   }
 
-  function syncModelManagerProvider(provider: string): void {
+  function syncModelManagerProvider(provider: string, refresh = true): void {
     if (!ctx.workbenchData) return;
     if (modelManager.provider === provider) return;
     modelManager.provider = provider;
@@ -98,7 +97,7 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
     modelManager.error = null;
     modelManager.loading = false;
     managerSyncSeq++;
-    if (modelManager.open) {
+    if (refresh && modelManager.open && canUseSettings()) {
       if (catalogSyncHasGateway(ctx.workbenchData, provider)) {
         void syncProviderModels();
       } else {
@@ -112,7 +111,7 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
     if (target === "workbench_only") {
       modelManager.target = "workbench_only";
       ctx.render();
-    } else if (target === "codex_catalog" && managerCatalogWritable(ctx.workbenchData, modelManager)) {
+    } else if (target === "codex_catalog" && managerCatalogWritable(ctx.workbenchData, modelManager, ctx.workbenchDraft)) {
       modelManager.target = "codex_catalog";
       ctx.render();
     }
@@ -151,31 +150,33 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
   }
 
   async function syncProviderModels(): Promise<void> {
-    if (!canUseSettings() || !ctx.workbenchData) return;
-    syncDraftFromDom();
+    if (!ctx.isSidecarSurface || !canUseSettings() || !ctx.workbenchData) return;
+    // 放弃草稿时旧控件尚未重绘，不能从 DOM 反读刚放弃的 Provider。
     const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
+    syncModelManagerProvider(provider, false);
     if (!catalogSyncHasGateway(ctx.workbenchData, provider)) return;
     const seq = ++managerSyncSeq;
-    modelManager.provider = provider;
+    const current = () => seq === managerSyncSeq && modelManager.provider === provider;
     modelManager.loading = true;
     modelManager.error = null;
     ctx.render();
     try {
       const params: CatalogSyncPreviewInput = { provider };
       const res = await ctx.callTool("sync_provider_models", params);
-      if (seq !== managerSyncSeq || !ctx.resourcesActive) return;
+      if (!current() || !ctx.resourcesActive) return;
       const preview = res?.structuredContent as CatalogSyncPreviewPayload | undefined;
       if (res?.isError || !preview?.ok) {
         throw new Error(preview?.error || ctx.extractToolErrorMessage(res, "未收到网关模型列表"));
       }
+      if (preview.provider !== provider) throw new Error("返回的网关模型列表与当前 Provider 不匹配");
       modelManager.preview = preview;
       modelManager.error = null;
     } catch (err) {
-      if (seq !== managerSyncSeq || !ctx.resourcesActive) return;
+      if (!current() || !ctx.resourcesActive) return;
       modelManager.error = ctx.errorText(err);
       ctx.showToast(`拉取网关模型失败：${modelManager.error}`);
     } finally {
-      if (seq === managerSyncSeq) {
+      if (current()) {
         modelManager.loading = false;
         if (canUseSettings()) ctx.render();
       }
@@ -188,43 +189,39 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
     action: () => Promise<{ payload: CatalogSyncApplyPayload; toast: string }>,
     onSuccess?: () => void,
   ): Promise<void> {
-    const token = ++managerOpSeq;
+    if (!ctx.isSidecarSurface || !canUseSettings() || !slugs.length || slugs.some((slug) => modelManager.pendingSlugs.has(slug))) {
+      return Promise.resolve();
+    }
+    // 从入队到最后一项完成共用配置写锁；不同模型的连点仍按原顺序串行处理。
+    if (!modelManager.pendingSlugs.size && !beginConfigWrite()) return Promise.resolve();
     for (const slug of slugs) {
       modelManager.pendingSlugs.add(slug);
-      slugOpTokens.set(slug, token);
-      if (optimisticEnabled.has(slug)) {
-        modelManager.pendingEnabled.set(slug, optimisticEnabled.get(slug)!);
-      }
+      if (optimisticEnabled.has(slug)) modelManager.pendingEnabled.set(slug, optimisticEnabled.get(slug)!);
     }
-    if (canUseSettings()) ctx.render();
+    ctx.render();
 
     const job = managerWriteQueue.then(async () => {
-      if (!ctx.resourcesActive) return;
-      ctx.configMutationSeq++;
-      let refreshAfter = false;
       try {
+        if (!ctx.resourcesActive) return;
+        const revisions = deps.readWorkbenchRevisions();
         const { payload, toast } = await action();
         if (!ctx.resourcesActive) return;
-        if (payload.workbench) {
-          applyWorkbenchSnapshot(payload.workbench);
-        } else {
-          refreshAfter = true;
-        }
+        if (payload.workbench) applyWorkbenchSnapshot(payload.workbench, revisions);
+        else refreshOnDrain = true;
         onSuccess?.();
         ctx.showToast(toast);
       } catch (err) {
         if (ctx.resourcesActive) ctx.showToast(`操作失败：${ctx.errorText(err)}`);
       } finally {
-        ctx.configMutationSeq++;
         for (const slug of slugs) {
-          if (slugOpTokens.get(slug) === token) {
-            slugOpTokens.delete(slug);
-            modelManager.pendingSlugs.delete(slug);
-            modelManager.pendingEnabled.delete(slug);
-          }
+          modelManager.pendingSlugs.delete(slug);
+          modelManager.pendingEnabled.delete(slug);
         }
-        if (canUseSettings()) ctx.render();
-        if (refreshAfter) void refreshWorkbenchConfig(true);
+        if (!modelManager.pendingSlugs.size) {
+          const refresh = refreshOnDrain;
+          refreshOnDrain = false;
+          endConfigWrite(refresh);
+        } else if (canUseSettings()) ctx.render();
       }
     });
     managerWriteQueue = job.catch(() => {});
@@ -251,7 +248,7 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
     }
     if (row.enabled === enabled) return Promise.resolve();
 
-    const target = managerCatalogTarget(ctx.workbenchData, modelManager);
+    const target = managerCatalogTarget(ctx.workbenchData, modelManager, ctx.workbenchDraft);
     const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
     const params: CatalogSyncApplyInput = { target, provider, add: [], unhide: [], hide: [] };
     let toast = "";
@@ -284,11 +281,16 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
 
   function toggleManagerGroup(prefix: string, enabled: boolean): Promise<void> {
     if (!ctx.workbenchData || !ctx.workbenchDraft) return Promise.resolve();
-    const groupRows = currentManagerRows().filter((row) => managerPrefix(row.slug) === prefix);
+    // 搜索框已更新但防抖重绘尚未执行时，不能把刚清空筛选后尚未显示的行也写掉。
+    const rendered = (document.getElementById("manager-search-input") as HTMLInputElement | null)?.defaultValue;
+    const visible = visibleManagerRows(currentManagerRows(), modelManager);
+    const shown = rendered !== undefined && rendered !== modelManager.query
+      ? visibleManagerRows(visible, { ...modelManager, query: rendered }) : visible;
+    const groupRows = shown.filter((row) => managerPrefix(row.slug) === prefix);
     const candidates = groupRows.filter((row) => managerCanToggle(row, modelManager, enabled));
     if (!candidates.length) return Promise.resolve();
 
-    const target = managerCatalogTarget(ctx.workbenchData, modelManager);
+    const target = managerCatalogTarget(ctx.workbenchData, modelManager, ctx.workbenchDraft);
     const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
     const add: CatalogSyncAddInput[] = [];
     const unhide: string[] = [];
@@ -337,7 +339,7 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
       draft.effort === "standard" || draft.effort === "extended" || draft.effort === "full"
         ? draft.effort
         : undefined;
-    const target = managerCatalogTarget(ctx.workbenchData, modelManager);
+    const target = managerCatalogTarget(ctx.workbenchData, modelManager, ctx.workbenchDraft);
     const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
 
     const optimistic = new Map<string, boolean>();
@@ -381,7 +383,7 @@ export function createModelManagerController(deps: ModelManagerControllerDeps) {
     }
     if (modelManager.pendingSlugs.has(slug)) return Promise.resolve();
 
-    const target = managerCatalogTarget(ctx.workbenchData, modelManager);
+    const target = managerCatalogTarget(ctx.workbenchData, modelManager, ctx.workbenchDraft);
     const provider = catalogSyncProvider(ctx.workbenchData, ctx.workbenchDraft);
     const effortPreset = modelManager.manual.effort;
     const params: CatalogSyncApplyInput = {

@@ -3,6 +3,13 @@ import type { App } from "@modelcontextprotocol/ext-apps";
 import type { ServerToolName } from "./types";
 import { z } from "zod";
 
+// 与 run_state._SIDECAR_PRIVATE_TOOLS 对齐；重载也只存在于 Sidecar HTTP 通道。
+const SIDECAR_ONLY = new Set<string>([
+  "steer_run", "force_stop_broker", "sync_provider_models", "apply_catalog_sync", "restart_sidecar",
+  "start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth",
+]);
+export const SIDECAR_REQUIRED = "请在 Antigravity 中点击「打开 Agy Codex」胶囊，打开 Sidecar 工作台后操作。";
+
 const SID_STORAGE_KEY = "agy_codex_sidecar_sid";
 const SID_PATTERN = /^[a-f0-9]{64}$/;
 // 控制请求可能等待 65s IPC，启动新轮次最长 110s。超时并不代表写操作未送达。
@@ -59,7 +66,16 @@ export function createWorkbenchTransport(ctx: TransportContext) {
         clearTimeout(timer);
       }
     },
-  } : { callTool(name: ServerToolName | "open_codex_panel", args: Record<string, unknown>) { return ctx.app.callServerTool({ name, arguments: args }); } };
+  } : {
+    async callTool(name: ServerToolName | "open_codex_panel", args: Record<string, unknown>) {
+      // 已知不支持的能力没有发出 RPC，应按明确拒绝展示，而不是报告投递未知。
+      if (SIDECAR_ONLY.has(name)) return {
+        isError: true, content: [{ type: "text", text: SIDECAR_REQUIRED }],
+        structuredContent: { ok: false, reason_code: "sidecar_required", error: SIDECAR_REQUIRED },
+      };
+      return ctx.app.callServerTool({ name, arguments: args });
+    },
+  };
 
   function loadSidecarSid(): string | null {
     const fromHash = /^#sid=([a-f0-9]{64})$/.exec(location.hash)?.[1];
@@ -76,26 +92,45 @@ export function createWorkbenchTransport(ctx: TransportContext) {
     } catch { return sidecarSid; }
   }
 
-  async function probeSidecarHealth(timeoutMs: number, signal: AbortSignal): Promise<boolean> {
-    if (signal.aborted || sidecarAuthLost) return false;
+  async function readSidecarInstance(timeoutMs: number, signal: AbortSignal, checkHealth = false): Promise<string | null> {
+    if (!ctx.isSidecarSurface || timeoutMs <= 0 || signal.aborted || sidecarAuthLost) return null;
     const controller = new AbortController();
     const abort = () => controller.abort();
     const timer = window.setTimeout(abort, timeoutMs);
     signal.addEventListener("abort", abort, { once: true });
-    try {
-      const response = await fetch("/healthz", {
-        cache: "no-store", credentials: "omit", signal: controller.signal,
-        headers: sidecarSid ? { Authorization: `Bearer ${sidecarSid}` } : {},
-      });
-      if (controller.signal.aborted) return false;
+    const options: RequestInit = { cache: "no-store", credentials: "omit", signal: controller.signal };
+    const headers: Record<string, string> = sidecarSid ? { Authorization: `Bearer ${sidecarSid}` } : {};
+    const accepted = (response: Response) => {
+      if (controller.signal.aborted || sidecarAuthLost) return false;
       if (response.status === 401) handleSidecarAuthLoss();
       return response.ok && !sidecarAuthLost;
+    };
+    try {
+      // 旧进程退出前仍能返回 200。共用一个超时预算，额外确认进程身份，不重放写操作。
+      if (checkHealth && !accepted(await fetch("/healthz", { ...options, headers }))) return null;
+      const response = await fetch("/api/tool", {
+        ...options, method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "get_update_status", arguments: {} }),
+      });
+      if (!accepted(response)) return null;
+      const result = await response.json();
+      const status = result?.structuredContent;
+      if (controller.signal.aborted || sidecarAuthLost || result?.isError || typeof status?.instance_id !== "string") return null;
+      if (checkHealth && ((status.disk_version && status.server_version !== status.disk_version) ||
+          (status.disk_commit && status.server_commit?.toLowerCase() !== status.disk_commit.toLowerCase()))) return null;
+      return status.instance_id.trim() || null;
     } catch {
-      return false; // 进程切换期间允许短暂拒绝连接，调用方负责总时限。
+      return null; // 进程切换期间允许短暂拒绝连接，调用方负责总时限。
     } finally {
       window.clearTimeout(timer);
       signal.removeEventListener("abort", abort);
     }
+  }
+
+  async function probeSidecarHealth(timeoutMs: number, signal: AbortSignal, previous: string): Promise<boolean> {
+    if (!previous) return false;
+    const current = await readSidecarInstance(timeoutMs, signal, true);
+    return Boolean(current && current !== previous && !signal.aborted && !sidecarAuthLost);
   }
 
   function handleSidecarAuthLoss(): void {
@@ -113,7 +148,7 @@ export function createWorkbenchTransport(ctx: TransportContext) {
   }
 
   return {
-    callTool: transport.callTool, loadSidecarSid, handleSidecarAuthLoss, probeSidecarHealth, openExternalUrl,
+    callTool: transport.callTool, loadSidecarSid, handleSidecarAuthLoss, readSidecarInstance, probeSidecarHealth, openExternalUrl,
     isAuthLost: () => sidecarAuthLost,
     createRefreshQueue, errorText, extractToolErrorMessage, buildFileUri, openFileInAuxPane: (filePath: string) => openFileInAuxPane(ctx, filePath),
   };

@@ -85,11 +85,17 @@ class TestMcpServerAndRunner(McpServerTestBase):
         self.assertEqual(tools["open_codex_panel"]["_meta"]["ui"]["resourceUri"], mcp_server.APP_URI)
         panel_meta = tools["open_codex_panel"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]
         self.assertEqual({e["type"] for e in panel_meta}, {"aux_pane", "global"})
+        aux = next(entry for entry in panel_meta if entry["type"] == "aux_pane")
+        self.assertTrue(aux["hideFloatingComposer"])
+        self.assertNotIn("hideFloatingComposer", next(e for e in panel_meta if e["type"] == "global"))
+        manifest = Path(mcp_server.__file__).resolve().parents[1] / "sidecars/workbench/sidecar.json"
+        self.assertIs(json.loads(manifest.read_text(encoding="utf-8"))["agent_permissions"]["allows_user_interactions"], False)
 
         res_read = self.server.handle_request(
             {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": mcp_server.APP_URI}}
         )
         self.assertEqual(res_read["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app")
+        self.assertEqual(res_read["result"]["contents"][0]["_meta"], {"ui": {"prefersBorder": False}})
 
     def test_user_direct_can_start_and_resume_while_disabled(self) -> None:
         self._call_tool_raw(4, "toggle_codex_enabled", {"enabled": False})
@@ -1390,6 +1396,10 @@ class TestMcpServerAndRunner(McpServerTestBase):
             response = self.server.handle_request({"jsonrpc": "2.0", "id": 255, "method": "resources/read",
                                                   "params": {"uri": mcp_server.PROGRESS_URI}})
         self.assertIn("Progress", response["result"]["contents"][0]["text"])
+        self.assertEqual(
+            response["result"]["contents"][0]["_meta"],
+            {"ui": {"prefersBorder": False}, "com.google.antigravity/ui": {"scrollable": False}},
+        )
         for ready in (False, True):
             with mock.patch.object(mcp_server.codex_catalog, "check_sidecar_ready", return_value={"ready": ready}) as check:
                 result = self._call_tool_raw(256, "show_codex_progress", {"run_ids": [run["run_id"]]})["result"]

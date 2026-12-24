@@ -319,6 +319,53 @@ class TestUpdater(unittest.TestCase):
                 self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["status"], "failed")
                 self.assertFalse(lock.exists())
 
+    def test_previous_completion_does_not_hide_next_release(self) -> None:
+        path = self.data / "update-state.json"
+        record = {"status": "completed", "target_version": "1.5.0", "restart_required": True,
+                  "completed_by": "previous", "instance_id": "stale", "pid": 123, "unknown_field": "internal"}
+        self.write_json(path, record)
+        fetch = self.fetcher({self.latest_url: (200, {"tag_name": "v1.6.0"})})
+        check = updater.check_for_updates(self.plugin, self.data, fetcher=fetch)
+        self.assertTrue(check["update_available"])
+        self.write_json(self.data / "update-check.json", {**check, "unknown_field": "internal"})
+        status = updater.get_update_status(self.plugin, self.data)
+        self.assertEqual(status["status"], "idle")
+        self.assertFalse(status["restart_required"])
+        self.assertTrue(status["check"]["update_available"])
+        self.assertNotIn("unknown_field", status["check"])
+        self.assertRegex(status["instance_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(status["instance_id"], updater.get_update_status(self.plugin, self.data)["instance_id"])
+        self.assertFalse({"pid", "completed_by", "unknown_field"}.intersection(status))
+        self.assertEqual(json.loads(path.read_bytes()), record)
+        # 切换到另一份安装后，旧检查也不应继续报告仍有更新。
+        self.write_json(self.plugin / "plugin.json", {**self.metadata, "version": "1.6.0"})
+        changed = updater.get_update_status(self.plugin, self.data)
+        self.assertIsNone(changed["check"])
+        self.assertFalse(changed["restart_required"])
+
+    def test_main_restart_is_scoped_to_running_commit_not_only_version(self) -> None:
+        self.write_json(self.receipt, {"product": "agy-codex", "commitSha": self.commit})
+        state = {"status": "completed", "target_version": "1.5.0", "target_commit": self.commit,
+                 "restart_required": True, "completed_by": "other", "channel": "main"}
+        self.write_json(self.data / "update-state.json", state)
+        next_sha = "c" * 40
+        fetch = self.fetcher({self.commit_url: (200, {"sha": next_sha}),
+                              self.manifest_url.replace(self.commit, next_sha): (200, self.metadata)})
+        check = updater.check_for_updates(self.plugin, self.data, channel="main", fetcher=fetch)
+        self.assertTrue(check["update_available"])
+        with mock.patch.multiple(updater, _RUNNING_ROOT=self.plugin, _RUNNING_VERSION="1.5.0", _RUNNING_COMMIT="a" * 40):
+            old = updater.get_update_status(self.plugin, self.data)
+            self.assertTrue(old["restart_required"])
+            self.assertEqual(old["status"], "completed")
+            self.assertEqual(old["check"]["remote_commit"], next_sha)
+            self.assertNotIn("completed_by", old)
+            with mock.patch.object(updater, "_RUNNING_COMMIT", self.commit.upper()):
+                current = updater.get_update_status(self.plugin, self.data)
+                self.assertEqual(current["status"], "idle")
+                self.assertFalse(current["restart_required"])
+                self.assertTrue(current["check"]["update_available"])
+            self.assertTrue(updater.get_update_status(self.plugin, self.data)["restart_required"])
+
     def test_async_update_has_only_one_active_owner(self) -> None:
         entered, ready = threading.Event(), threading.Event()
 
@@ -381,6 +428,11 @@ class TestUpdater(unittest.TestCase):
         self.assertTrue(updater.read_local_install_info(self.plugin)["can_self_update"])
         state = json.loads((self.data / "update-state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["status"], "completed")
+        self.assertEqual(state["completed_by"], result["instance_id"])
+        with mock.patch.object(updater, "_INSTANCE_ID", "reloaded"):
+            reloaded = updater.get_update_status(self.plugin, self.data)
+            self.assertEqual(reloaded["instance_id"], "reloaded")
+            self.assertFalse(reloaded["restart_required"])
         self.assertFalse(result["check"]["update_available"])
         self.assertTrue((codex_home / "worker.config.toml").is_file())
         self.assertFalse((self.data / "update.lock").exists())

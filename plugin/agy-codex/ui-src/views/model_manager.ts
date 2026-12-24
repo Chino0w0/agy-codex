@@ -35,12 +35,17 @@ export function redactedSyncEndpoint(endpoint?: string | null): string {
   } catch { return ""; }
 }
 
-export function managerCatalogWritable(data: WorkbenchPayload, state?: ModelManagerUiState): boolean {
-  return data.catalog_writable ?? state?.preview?.catalog_writable ?? false;
+function managerPreview(data: WorkbenchPayload, draft: WorkbenchConfig, state?: ModelManagerUiState) {
+  const provider = catalogSyncProvider(data, draft);
+  return state?.provider === provider && state.preview?.provider === provider ? state.preview : null;
 }
 
-export function managerCatalogTarget(data: WorkbenchPayload, state: ModelManagerUiState): CatalogSyncTarget {
-  return managerCatalogWritable(data, state) && state.target !== "workbench_only" ? "codex_catalog" : "workbench_only";
+export function managerCatalogWritable(data: WorkbenchPayload, state?: ModelManagerUiState, draft = data.workbench_config): boolean {
+  return data.catalog_writable ?? managerPreview(data, draft, state)?.catalog_writable ?? false;
+}
+
+export function managerCatalogTarget(data: WorkbenchPayload, state: ModelManagerUiState, draft = data.workbench_config): CatalogSyncTarget {
+  return managerCatalogWritable(data, state, draft) && state.target !== "workbench_only" ? "codex_catalog" : "workbench_only";
 }
 
 export function managerPrefix(slug: string): string {
@@ -51,7 +56,7 @@ export function managerPrefix(slug: string): string {
 export function buildUnifiedManagerModels(data: WorkbenchPayload, draft: WorkbenchConfig, state: ModelManagerUiState, guard = draft.exclude_orchestrator_models ?? data.exclude_orchestrator_models ?? true): UnifiedModelRow[] {
   const rows = new Map<string, UnifiedModelRow>();
   const excluded = new Set(draft.excluded_models);
-  const preview = catalogSyncProvider(data, draft) === state.provider ? state.preview : null;
+  const preview = managerPreview(data, draft, state);
   const remote = new Map((preview?.remote_models ?? preview?.added ?? []).map((model) => [model.slug, model]));
   const hiddenCatalogSlugs = new Set(
     (data.hidden_models ?? []).filter((model) => model.source !== "custom").map((model) => model.slug),
@@ -84,6 +89,14 @@ export function buildUnifiedManagerModels(data: WorkbenchPayload, draft: Workben
       return pa.localeCompare(pb);
     }
     return Number(b.isDefault) - Number(a.isDefault) || a.slug.localeCompare(b.slug);
+  });
+}
+
+export function visibleManagerRows(rows: UnifiedModelRow[], state: ModelManagerUiState): UnifiedModelRow[] {
+  const query = state.query.trim().toLowerCase();
+  return rows.filter((row) => {
+    if (state.filter !== "all" && state.filter !== `prefix:${managerPrefix(row.slug)}` && state.filter !== (row.enabled ? "on" : "off")) return false;
+    return !query || [row.slug, row.display_name, row.owned_by].some((field) => field?.toLowerCase().includes(query));
   });
 }
 
@@ -129,44 +142,46 @@ export function renderManagerRow(row: UnifiedModelRow, state: ModelManagerUiStat
   </div>`;
 }
 
-export function renderModelManagerPanel(data: WorkbenchPayload, draft: WorkbenchConfig, state: ModelManagerUiState, guard: boolean): string {
+export function renderModelManagerPanel(data: WorkbenchPayload, draft: WorkbenchConfig, state: ModelManagerUiState, guard: boolean, writeBlocked = false): string {
   if (!state.open) return "";
   const rows = buildUnifiedManagerModels(data, draft, state, guard);
   const groups = new Map<string, UnifiedModelRow[]>();
   const displayed = new Map<string, UnifiedModelRow[]>();
-  const query = state.query.trim().toLowerCase();
   for (const row of rows) {
     const prefix = managerPrefix(row.slug);
     if (!groups.has(prefix)) groups.set(prefix, []);
     groups.get(prefix)?.push(row);
-    if (state.filter !== "all" && state.filter !== `prefix:${prefix}` && state.filter !== (row.enabled ? "on" : "off")) continue;
-    if (query && ![row.slug, row.display_name, row.owned_by].some((field) => field?.toLowerCase().includes(query))) continue;
+  }
+  for (const row of visibleManagerRows(rows, state)) {
+    const prefix = managerPrefix(row.slug);
     if (!displayed.has(prefix)) displayed.set(prefix, []);
     displayed.get(prefix)?.push(row);
   }
   const pills: Array<[ModelManagerFilter, string, number]> = [["all", "全部", rows.length],
     ["on", "已启用", rows.filter((row) => row.enabled).length], ["off", "未启用", rows.filter((row) => !row.enabled).length]];
   if (groups.size >= 2) for (const [prefix, group] of groups) pills.push([`prefix:${prefix}`, prefix, group.length]);
-  const canRefresh = catalogSyncHasGateway(data, catalogSyncProvider(data, draft));
-  const loading = canRefresh && state.loading;
-  const endpoint = redactedSyncEndpoint(state.preview?.endpoint);
-  const writable = managerCatalogWritable(data, state);
-  const target = managerCatalogTarget(data, state);
-  const filename = data.catalog_filename ?? state.preview?.catalog_filename;
-  const reason = data.catalog_writable_reason ?? state.preview?.catalog_writable_reason ?? "当前目录不可写";
+  const provider = catalogSyncProvider(data, draft);
+  const preview = managerPreview(data, draft, state);
+  const canRefresh = catalogSyncHasGateway(data, provider);
+  const loading = canRefresh && state.provider === provider && state.loading;
+  const endpoint = redactedSyncEndpoint(preview?.endpoint);
+  const writable = managerCatalogWritable(data, state, draft);
+  const target = managerCatalogTarget(data, state, draft);
+  const filename = data.catalog_filename ?? preview?.catalog_filename;
+  const reason = data.catalog_writable_reason ?? preview?.catalog_writable_reason ?? "当前目录不可写";
   const manualPending = state.pendingSlugs.has(state.manual.slug.trim());
   const managerPending = state.pendingSlugs.size > 0;
-  return `<section id="model-manager-panel" aria-labelledby="model-manager-title">
+  return `<section id="model-manager-panel" aria-labelledby="model-manager-title"${writeBlocked ? " inert" : ""}>
     <div class="manager-header">
       <div><h3 id="model-manager-title">管理模型</h3>
-        <div class="trace-muted" role="status">${loading ? "正在拉取网关..." : canRefresh && state.preview ? `网关已同步 (${state.preview.remote_count})${endpoint ? ` | <code>${escapeHtml(endpoint)}</code>` : ""}` : "仅本地目录"}</div>
+        <div class="trace-muted" role="status">${loading ? "正在拉取网关..." : canRefresh && preview ? `网关已同步 (${preview.remote_count})${endpoint ? ` | <code>${escapeHtml(endpoint)}</code>` : ""}` : "仅本地目录"}</div>
       </div>
       <div class="section-actions">
         <button type="button" class="btn btn-sm" id="sync-provider-models-btn"${!canRefresh || loading ? " disabled" : ""}${!canRefresh ? ` title="${NO_SYNC_GATEWAY}"` : ""}${loading ? ' aria-busy="true"' : ""}>刷新网关</button>
         <button type="button" class="btn btn-primary btn-sm" id="close-model-manager-btn">完成</button>
       </div>
     </div>
-    ${canRefresh && state.error ? `<div class="banner-warn" role="alert">${escapeHtml(state.error)}</div>` : ""}
+    ${canRefresh && state.provider === provider && state.error ? `<div class="banner-warn" role="alert">${escapeHtml(state.error)}</div>` : ""}
     <fieldset class="model-manager-targets">
       <legend>同步目标</legend>
       <label><input type="radio" name="catalog-sync-target" value="codex_catalog"${target === "codex_catalog" ? " checked" : ""}${writable && !managerPending ? "" : " disabled"} aria-describedby="model-manager-target-note"><span>同步到 Codex 目录（推荐）
@@ -191,7 +206,11 @@ export function renderModelManagerPanel(data: WorkbenchPayload, draft: Workbench
       const group = groups.get(prefix) ?? [];
       return `<section class="manager-group">
         <div class="manager-group-head"><strong>${escapeHtml(prefix)} <span class="trace-muted">${group.filter((row) => row.enabled).length}/${group.length}</span></strong>
-          <div class="section-actions">${(["on", "off"] as const).map((action) => `<button type="button" class="btn btn-sm" data-manager-group-toggle="${escapeHtml(prefix)}" data-manager-group-action="${action}"${group.some((row) => managerCanToggle(row, state, action === "on")) ? "" : " disabled"}>${action === "on" ? "全开" : "全关"}</button>`).join("")}</div>
+          <div class="section-actions">${(["on", "off"] as const).map((action) => {
+            const count = visible.filter((row) => managerCanToggle(row, state, action === "on")).length;
+            const label = action === "on" ? `全开可见 ${count} 项` : `全关可见 ${count} 项`;
+            return `<button type="button" class="btn btn-sm" data-manager-group-toggle="${escapeHtml(prefix)}" data-manager-group-action="${action}"${count ? "" : " disabled"}>${label}</button>`;
+          }).join("")}</div>
         </div>${visible.map((row) => renderManagerRow(row, state)).join("")}
       </section>`;
     }).join("") || '<div class="empty-hint">没有匹配的模型。</div>'}</div>

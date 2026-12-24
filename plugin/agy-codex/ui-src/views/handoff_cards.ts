@@ -40,24 +40,28 @@ function collectResultText(run: RunSnapshot): string {
   return [result.summary, ...(result.risks ?? [])].filter(Boolean).join("\n");
 }
 
+export function decisionItems(run: RunSnapshot): string[] {
+  if (run.status !== "blocked" && run.status !== "partial") return [];
+  const text = collectResultText(run);
+  if (!/(?:conflict|decision_needed|待裁决|裁决|冲突)/i.test(text)) return [];
+  const items = text.split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^\d+[.)、：:]|^[-*]\s/.test(line));
+  return items.length ? items : [text];
+}
+
 export function renderDecisionCard(
   run: RunSnapshot,
   opts: { readOnly?: boolean } = {},
 ): string {
-  if (run.status !== "blocked" && run.status !== "partial") return "";
-  const text = collectResultText(run);
-  if (!/(?:conflict|decision_needed|待裁决|裁决|冲突)/i.test(text)) return "";
-
-  const items = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => /^\d+[.)、：:]|^[-*]\s/.test(line));
-  const rows = (items.length ? items : [text])
-    .map((item) => `<li>${escapeHtml(item.replace(/^[-*]\s*/, ""))}</li>`)
+  const items = decisionItems(run);
+  if (!items.length) return "";
+  const rows = items
+    .map((item) => `<li>${escapeHtml(item.replace(/^(?:\d+[.)、：:]|[-*])\s*/, ""))}</li>`)
     .join("");
   const canFollowup = run.can_resume_next_turn !== false && run.persist !== false;
 
-  return `<section class="decision-card" aria-label="待裁决清单">
+  return `<section class="decision-card" id="decision-${escapeHtml(run.run_id)}" tabindex="-1" aria-label="待裁决清单">
     <div class="decision-card-head">
       <strong>待裁决清单</strong>
       <span class="badge badge-warn">${escapeHtml(run.status === "blocked" ? "待拍板" : "部分完成")}</span>
@@ -69,11 +73,23 @@ export function renderDecisionCard(
   </section>`;
 }
 
+type MainAgentCopyKind = "merge" | "troubleshoot" | "question";
+
+export function renderMainAgentCopyButton(run: RunSnapshot, kind: MainAgentCopyKind, label: string): string {
+  return `<button type="button" class="btn btn-sm" data-copy-action="main-agent" data-copy-run="${escapeHtml(run.run_id)}" data-copy-kind="${kind}">${escapeHtml(label)}</button>`;
+}
+
 export function buildMainAgentCopyPrompt(
   run: RunSnapshot,
-  kind: "merge" | "troubleshoot",
+  kind: MainAgentCopyKind,
 ): string {
   const title = run.title || run.prompt_preview || run.run_id;
+  if (kind === "question") {
+    const pending = run.pending_question;
+    if (!pending) return "";
+    const question = pending.question?.trim() || pending.prompt?.trim() || pending.header?.trim() || "请查看待答问题";
+    return `子 Agent 任务「${title}」（run_id=${run.run_id}，question_id=${pending.question_id}）正在等待回答：${question}。请核对问题和选项并通过提问应答通道处理，普通插话不能替代回答。`;
+  }
   if (kind === "merge") {
     const branch = run.worktree?.branch || "目标分支";
     const cleanup = run.worktree?.cleanup_command
@@ -159,15 +175,13 @@ export function renderDiffPreviewPanel(
   const hasWorktree = Boolean(run.worktree?.branch);
   if (!hasDiffArtifact && !hasWorktree) return "";
 
-  const mergePrompt = buildMainAgentCopyPrompt(run, "merge");
-  const troubleshootPrompt = buildMainAgentCopyPrompt(run, "troubleshoot");
   const payload = state.payload;
 
   let bodyHtml = "";
   if (state.loading) {
     bodyHtml = `<div class="trace-muted">正在读取 Diff...</div>`;
   } else if (state.error) {
-    bodyHtml = `<div class="banner-warn">${escapeHtml(state.error)} <button type="button" class="btn btn-sm" data-copy="${escapeHtml(troubleshootPrompt)}">复制报错回主对话</button></div>`;
+    bodyHtml = `<div class="banner-warn">${escapeHtml(state.error)} ${renderMainAgentCopyButton(run, "troubleshoot", "复制报错回主对话")}</div>`;
   } else if (state.expanded && payload) {
     if (!payload.available || !payload.diff.trim()) {
       bodyHtml = `<div class="trace-muted">当前任务未生成独立 Diff 补丁。</div>`;
@@ -182,7 +196,7 @@ export function renderDiffPreviewPanel(
         ? `<button type="button" class="btn btn-sm" data-toggle-diff-preview="${escapeHtml(run.run_id)}">${state.expanded ? "收起 Diff" : "查看代码 Diff"}</button>`
         : ""}
       ${hasWorktree
-        ? `<button type="button" class="btn btn-sm" data-copy="${escapeHtml(mergePrompt)}">复制验收/合并指令</button>`
+        ? renderMainAgentCopyButton(run, "merge", "复制验收/合并指令")
         : ""}
       ${run.worktree?.cleanup_command
         ? `<button type="button" class="btn btn-sm" data-copy="${escapeHtml(run.worktree.cleanup_command)}">复制清理命令</button>`

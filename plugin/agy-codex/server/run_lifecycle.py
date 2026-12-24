@@ -561,19 +561,6 @@ class RunLifecycleMixin:
         return cls._project_name_from_path(run.get("cwd"), reject_worktree_dir=True)
 
     @staticmethod
-    def _is_schema_only_handoff_fallback(run: dict[str, Any]) -> bool:
-        return (
-            run.get("status") == "error"
-            and run.get("result") is None
-            and run.get("exit_code") in (0, None)
-            and run.get("handoff_failure_reason") in (
-                "missing_structured_handoff", "incomplete_structured_handoff",
-                "malformed_structured_handoff", "invalid_structured_handoff",
-            )
-            and bool(str(run.get("last_agent_message") or run.get("diagnostic_output") or "").strip())
-        )
-
-    @staticmethod
     def _activity_sort_key(run: Mapping[str, Any]) -> tuple[float, float, str]:
         # 心跳只更新 updated_at，不代表有新的任务活动。
         def timestamp(value: Any) -> float:
@@ -584,9 +571,9 @@ class RunLifecycleMixin:
 
     @classmethod
     def _attention_kind(cls, run: dict[str, Any]) -> str | None:
-        if run.get("pending_question"):
+        if run.get("pending_question") or run.get("has_pending_question") is True:
             return "question_pending"
-        if run.get("status") == "error" and not cls._is_schema_only_handoff_fallback(run):
+        if run.get("status") == "error":
             return "error"
         if run.get("status") == "blocked":
             return "blocked"
@@ -3016,14 +3003,15 @@ class RunLifecycleMixin:
         groups = self._read_groups()
         items = []
         seen = set()
+        active = {"starting", "running", "interrupting"}
         for run_id in requested:
             group_id, group = self._group_for_run(groups, run_id)
             group_id = group_id or run_id
             if group_id in seen:
                 continue
             head_id = group["head_run_id"] if group else run_id
-            run = self._summary_if_present(head_id)
-            if not run or run.get("status") not in _ISSUE_STATUSES | {"running", "done"}:
+            run = self._summary_if_present(head_id, groups=groups)
+            if not run or run.get("status") not in _ISSUE_STATUSES | active | {"done"}:
                 continue
             if scope and self._run_parent_session_id(run) not in (scope, "unscoped"):
                 continue
@@ -3031,6 +3019,7 @@ class RunLifecycleMixin:
                 continue
             seen.add(group_id)
             items.append({
+                "attention_kind": self._attention_kind(run),
                 "run_id": head_id, "head_run_id": head_id, "thread_group_id": group_id,
                 "turn_index": int(run.get("turn_index") or 1), "turn_count": len(group["turns"]) if group else 1,
                 "title": run.get("title") or head_id, "role": run.get("role") or "",
@@ -3039,9 +3028,9 @@ class RunLifecycleMixin:
                 "latest_step": run.get("in_flight_command") or None, "model": run.get("model"),
             })
         return {"conversation_id": scope, "requested_run_ids": requested, "items": items,
-                "running_count": sum(item["status"] == "running" for item in items),
+                "running_count": sum(item["status"] in active for item in items),
                 "done_count": sum(item["status"] == "done" for item in items),
-                "attention_count": sum(item["status"] in _ISSUE_STATUSES or item["health"] != "healthy" for item in items),
+                "attention_count": sum(item["status"] in _ISSUE_STATUSES or item["attention_kind"] is not None for item in items),
                 "sidecar_ready": codex_catalog.check_sidecar_ready(self.data_dir, pid_alive_fn=codex_run.is_pid_alive)["ready"],
                 "updated_at": time.time()}
 

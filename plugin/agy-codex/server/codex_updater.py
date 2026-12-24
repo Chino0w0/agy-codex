@@ -26,6 +26,8 @@ from typing import Any, Callable, Iterator
 
 from codex_catalog import ensure_data_receipt, read_install_receipt
 
+# 只公开独立随机的进程标识，用于区分重载前后的服务；不复用认证信息或 PID。
+_INSTANCE_ID = uuid.uuid4().hex
 DEFAULT_REPO = "Chino0w0/agy-codex"
 DEFAULT_CHECK_TTL_SEC = 12 * 3600
 FAILED_CHECK_BACKOFF_SEC = 300
@@ -37,6 +39,12 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset({
 })
 
 _CHECK_FILE = "update-check.json"
+_PUBLIC_CHECK_FIELDS = (
+    "ok", "repo", "channel", "requested_channel", "current_version", "current_commit", "remote_version",
+    "remote_commit", "remote_short_commit", "latest_id", "update_available", "comparable", "comparison_reason",
+    "dismissed_version", "is_dismissed", "release_url", "notes", "published_at", "checked_at", "from_cache",
+    "can_self_update", "self_update_blocked_reason", "error",
+)
 _STATE_FILE = "update-state.json"
 _LOCK_FILE = "update.lock"
 _FAILURE_KEYS = ("last_failed_check_at", "last_error")
@@ -148,6 +156,12 @@ def read_local_install_info(plugin_root: Path) -> dict[str, Any]:
         "can_self_update": reason is None,
         "self_update_blocked_reason": reason,
     }
+
+
+# 安装器会原地更换磁盘文件，启动时的版本不能在查询更新状态时重新读取。
+_RUNNING_ROOT = Path(__file__).resolve().parents[1]
+_RUNNING_VERSION = _read_json(_RUNNING_ROOT / "plugin.json").get("version")
+_RUNNING_COMMIT = read_install_receipt(_RUNNING_ROOT).get("commitSha")
 
 
 def parse_github_repo(plugin_meta: dict[str, Any]) -> str:
@@ -630,17 +644,44 @@ def _read_state_and_recover(data_dir: Path) -> tuple[dict[str, Any], bool]:
     return state, live
 
 
+def _same_build(version: Any, commit: Any, target_version: Any, target_commit: Any) -> bool:
+    if not isinstance(version, str) or not isinstance(target_version, str):
+        return False
+    try:
+        return compare_versions(version, target_version) == 0 and (
+            not target_commit or str(commit or "").lower() == str(target_commit).lower()
+        )
+    except ValueError:
+        return False
+
+
 def _status_payload(plugin_root: Path, data_dir: Path, state: dict[str, Any]) -> dict[str, Any]:
     local = read_local_install_info(plugin_root)
-    return {
+    version, commit = local["current_version"], local["current_commit"]
+    check = _read_json(data_dir / _CHECK_FILE)
+    # 旧检查基于另一份本地安装时不能冒充最新结果（尤其是同版本不同 main 提交）。
+    if check and (check.get("current_version"), check.get("current_commit")) != (version, commit):
+        check = {}
+    if state.get("status") == "completed":
+        target = state.get("target_version"), state.get("target_commit")
+        on_disk = _same_build(version, commit, *target)
+        running = (_RUNNING_VERSION, _RUNNING_COMMIT) if plugin_root.resolve() == _RUNNING_ROOT else (version, commit)
+        applied = state.get("completed_by") != _INSTANCE_ID and _same_build(*running, *target)
+        # 状态文件由多进程共享，不能因本实例已生效而抹掉其他旧进程的重载提示。
+        if not on_disk or applied:
+            state = {}
+    fields = {
         "status": "idle", "phase_label": _PHASE_MESSAGES["idle"], "target_version": None,
         "target_commit": None, "channel": "auto", "started_at": None, "updated_at": None,
         "completed_at": None, "restart_required": False, "message": _PHASE_MESSAGES["idle"], "error": None,
-        **state,
+    }
+    return {
+        **{name: state.get(name, default) for name, default in fields.items()},
         **{name: local[name] for name in (
             "current_version", "current_commit", "can_self_update", "self_update_blocked_reason",
         )},
-        "check": _read_json(data_dir / _CHECK_FILE) or None,
+        "instance_id": _INSTANCE_ID,
+        "check": {key: check[key] for key in _PUBLIC_CHECK_FIELDS if key in check} or None,
     }
 
 
@@ -788,7 +829,7 @@ def start_plugin_update(
                     })
             label = version if version.startswith(("v", "V")) else f"v{version}"
             advance(
-                "completed", completed_at=time.time(), restart_required=True,
+                "completed", completed_at=time.time(), completed_by=_INSTANCE_ID, restart_required=True,
                 message=f"已同步至 {label}，请在 Antigravity 设置 -> MCP Servers 中刷新 agy-codex 或重启客户端生效",
             )
         except Exception as exc:

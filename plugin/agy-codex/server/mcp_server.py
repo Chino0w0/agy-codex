@@ -1132,7 +1132,10 @@ class McpServer:
                             "uri": uri,
                             "mimeType": "text/html;profile=mcp-app",
                             "text": load_app_html() if uri == APP_URI else load_progress_html(),
-                            "_meta": {"ui": {"prefersBorder": False}},
+                            "_meta": {
+                                "ui": {"prefersBorder": False},
+                                **({"com.google.antigravity/ui": {"scrollable": False}} if uri == PROGRESS_URI else {}),
+                            },
                         }
                     ]
                 }

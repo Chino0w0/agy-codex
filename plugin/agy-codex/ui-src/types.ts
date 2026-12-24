@@ -73,7 +73,7 @@ export interface UsageInfo {
 }
 
 export interface HandoffResult {
-  kind?: never;
+  kind?: "handoff";
   status?: string;
   summary?: string;
   changed_files?: string[];
@@ -174,6 +174,7 @@ export interface PendingQuestionOption {
 
 export interface PendingQuestion {
   question_id: string;
+  deadline_at?: number;
   turn_id?: string | null;
   header?: string | null;
   question?: string | null;
@@ -311,9 +312,14 @@ export interface RunTransitionError {
   error: string;
 }
 
-export type SteerRunReceipt =
+export type SteerRunReceipt = {
+  control_events?: ControlEvent[];
+} & (
   | { ok: true; disposition: "accepted"; run_id: string; turn_id: string; request_id: string; control_seq: number; actor: "user"; reason_code: null }
-  | { ok: false; disposition: "rejected" | "unknown"; reason_code: "turn_already_completed" | "stale_head" | "control_conflict" | "delivery_unknown" | "steer_unavailable"; control_seq?: number; control_events?: ControlEvent[]; error?: string };
+  | { ok: false; disposition: "rejected" | "unknown"; run_id?: string; turn_id?: string; request_id?: string;
+      reason_code: "turn_already_completed" | "stale_head" | "control_conflict" | "delivery_unknown" | "steer_unavailable" | "sidecar_required";
+      control_seq?: number; error?: string }
+);
 
 export type RetryRunPayload = (RunSnapshot & { ok: true; reason_code?: null; error?: null }) | RunTransitionError;
 export type SendFollowupPayload =
@@ -434,6 +440,7 @@ export interface ListRunsPayload extends RuntimeVersion, PrivatePersistence {
 
 export interface CloseRunPayload {
   closed_ids?: string[];
+  attention_runs?: AttentionRunItem[];
   runs?: RunSnapshot[];
   scope_session_id?: string | null;
   active_sessions?: ActiveSessionSummary[];
@@ -924,6 +931,7 @@ export type ServerToolName =
   | "close_run"
   | "reopen_run"
   | "cancel_run"
+  | "force_stop_broker"
   | "send_followup"
   | "steer_run"
   | "start_private_oauth_login"

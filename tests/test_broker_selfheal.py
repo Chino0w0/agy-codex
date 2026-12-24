@@ -697,7 +697,7 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
         self.assertIn("标准执行通道", persisted["steer_unavailable_reason"])
         self.assertNotIn("通道已断开", persisted["steer_unavailable_reason"])
 
-        # Schema-only missing_structured_handoff (exit_code=0 + reply) must not raise urgent 执行失败 attention alarms.
+        # 退出码为零不等于结构化交接成功；后端错误不可被自然语言正文抹平。
         attention = mcp_server.RunManager.summarize_attention_runs([
             {
                 "run_id": "r-schema-ok", "status": "error", "exit_code": 0, "result": None,
@@ -709,7 +709,8 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
                 "error": "real crash",
             },
         ])
-        self.assertEqual([item["run_id"] for item in attention], ["r-real-err"])
+        self.assertCountEqual([item["run_id"] for item in attention], ["r-real-err", "r-schema-ok"])
+        self.assertEqual([item["kind"] for item in attention], ["error", "error"])
 
 
 if __name__ == "__main__":

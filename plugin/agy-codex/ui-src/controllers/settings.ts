@@ -2,20 +2,72 @@
 import { PollBackoff } from "../polling";
 import { SidecarHttpError } from "../transport";
 import { createModelManagerController } from "./model_manager";
-import { activeCatalogModels, isBuiltinPreset } from "../views/models";
+import { activeCatalogModels, catalogSyncProvider } from "../views/models";
 import type { CatalogModel, CliInstallStatus, CommandPreviewPayload, DoctorReport, ModelProbeState, PrivateOAuthState, ServerToolName, WorkbenchConfig, WorkbenchPayload } from "../types";
 
 export interface SettingsContext { [key: string]: any; }
 export { createModelManagerState, validManagerContextWindow } from "./model_manager";
 
-type ConfigFlags = Pick<WorkbenchConfig, "enabled" | "intercept_native_subagents" | "exclude_orchestrator_models">;
+export type ConfigFlags = Pick<WorkbenchConfig, "enabled" | "intercept_native_subagents" | "exclude_orchestrator_models">;
+
+export interface WorkbenchRevisions {
+  install: number;
+  doctor: number;
+  oauth: number;
+  probe: number;
+}
 
 export function createSettingsController(ctx: SettingsContext) {
   const cliBackoff = new PollBackoff(ctx.updateConnectionBanner);
   const maxRetries = 5;
 
-  function applyWorkbenchSnapshot(workbench: WorkbenchPayload): void {
+  let doctorRevision = 0;
+  let probeRevision = 0;
+  const probeRevisions = new WeakMap<ModelProbeState, number>();
+  let refreshAfterWrite = false;
+
+  function readWorkbenchRevisions(): WorkbenchRevisions {
+    return { install: ctx.cliInstallRevision, doctor: doctorRevision, oauth: ctx.privateOAuthRevision, probe: probeRevision };
+  }
+
+  function applyWorkbenchSnapshot(workbench: WorkbenchPayload, revisions: WorkbenchRevisions): void {
+    if (ctx.activeTab === "models") syncDraftFromDom();
     const keepDraft = isWorkbenchDirty();
+    mergeWorkbenchPayload(workbench, revisions, keepDraft);
+  }
+
+  function mergeWorkbenchPayload(data: WorkbenchPayload, revisions: WorkbenchRevisions, keepDraft: boolean): void {
+    const previous = ctx.workbenchData as WorkbenchPayload | null;
+    const workbench = { ...data };
+    // 配置快照与探测、体检、安装和登录分别返回，不能按整包到达顺序覆盖。
+    const staleInstall = revisions.install !== ctx.cliInstallRevision || ctx.cliStarting;
+    if (staleInstall) {
+      workbench.cli_install = ctx.cliInstall ?? previous?.cli_install;
+    } else if (data.cli_install) {
+      ctx.cliInstall = data.cli_install;
+      cliBackoff.reset();
+    }
+    if ((staleInstall || revisions.doctor !== doctorRevision) && previous?.doctor) workbench.doctor = previous.doctor;
+    if (revisions.oauth !== ctx.privateOAuthRevision && previous) {
+      workbench.private_oauth = previous.private_oauth;
+      workbench.workbench_config = { ...data.workbench_config, private_oauth: previous.private_oauth };
+    }
+    if (previous) {
+      const probes = new Map<string, ModelProbeState>();
+      for (const row of [...(previous.hidden_models ?? []), ...previous.models]) {
+        if (row.probe) probes.set(row.slug, row.probe);
+      }
+      const mergeProbe = (model: CatalogModel) => {
+        const cached = probes.get(model.slug);
+        if (!cached || cached.fingerprint !== model.probe?.fingerprint) return model;
+        const before = cached.checked_at ?? 0;
+        const after = model.probe.checked_at ?? 0;
+        const newerProbe = (probeRevisions.get(cached) ?? 0) > revisions.probe;
+        return before > after || (before === after && newerProbe) ? { ...model, probe: cached } : model;
+      };
+      workbench.models = data.models.map(mergeProbe);
+      if (data.hidden_models) workbench.hidden_models = data.hidden_models.map(mergeProbe);
+    }
     const saved = cloneConfig(workbench.workbench_config);
     ctx.workbenchData = workbench;
     if (keepDraft && ctx.workbenchDraft) {
@@ -26,15 +78,12 @@ export function createSettingsController(ctx: SettingsContext) {
     }
     ctx.maxConcurrentRuns = workbench.max_concurrent_runs || ctx.maxConcurrentRuns;
     if (typeof workbench.retention_hours === "number") ctx.retentionHours = workbench.retention_hours;
-    applyConfigFlags(workbench);
+    applyConfigFlags({ ...saved, ...workbench });
+    modelManagerController.syncModelManagerProvider(catalogSyncProvider(workbench, ctx.workbenchDraft));
   }
 
   const modelManagerController = createModelManagerController({
-    ctx,
-    canUseSettings,
-    syncDraftFromDom,
-    applyWorkbenchSnapshot,
-    refreshWorkbenchConfig: (force = false) => refreshWorkbenchConfig(force),
+    ctx, canUseSettings, syncDraftFromDom, readWorkbenchRevisions, applyWorkbenchSnapshot, beginConfigWrite, endConfigWrite,
   });
 
   function cloneConfig(cfg: WorkbenchConfig): WorkbenchConfig {
@@ -101,11 +150,14 @@ export function createSettingsController(ctx: SettingsContext) {
     return true;
   }
 
-  function endConfigWrite(): void {
+  function endConfigWrite(refresh = false): void {
     ctx.configWritePending = false;
-    // 写入过程中启动的读取也可能观察到旧数据。
     ctx.configMutationSeq++;
+    const retry = refresh || refreshAfterWrite;
+    refreshAfterWrite = false;
+    if (!ctx.resourcesActive) return;
     ctx.render();
+    if (retry) void refreshWorkbenchConfig(true);
   }
 
   async function toggleConfigFlag(
@@ -139,10 +191,13 @@ export function createSettingsController(ctx: SettingsContext) {
 
   async function loadWorkbenchConfig(): Promise<void> {
     if (!ctx.resourcesActive || ctx.offline) return;
+    if (ctx.configWritePending) {
+      refreshAfterWrite = true;
+      return;
+    }
     const epoch = ctx.pollEpoch;
     const configReadSeq = ctx.configMutationSeq;
-    const installReadRevision = ctx.cliInstallRevision;
-    const oauthReadRevision = ctx.privateOAuthRevision;
+    const revisions = readWorkbenchRevisions();
     const previousOnboarding = ctx.workbenchData?.doctor?.onboarding;
     ctx.modelsLoading = true;
     ctx.modelsLoadError = null;
@@ -151,43 +206,29 @@ export function createSettingsController(ctx: SettingsContext) {
     }
     try {
       const res = await ctx.callTool("get_workbench_config", { include_hidden: false });
-      if (epoch !== ctx.pollEpoch) return;
+      if (epoch !== ctx.pollEpoch || !ctx.resourcesActive) return;
+      const freshConfig = configReadSeq === ctx.configMutationSeq && !ctx.configWritePending;
+      if (!freshConfig) {
+        // 只补读一次；不能在写队列尚未排空时反复请求旧配置。
+        if (ctx.configWritePending) refreshAfterWrite = true;
+        else void refreshWorkbenchConfig(true);
+        return;
+      }
       const data = res?.structuredContent as WorkbenchPayload | undefined;
-      if ((res as { isError?: boolean } | undefined)?.isError || !data || !data.workbench_config) {
+      if (res?.isError || !data?.workbench_config) {
         ctx.modelsLoadError = ctx.extractToolErrorMessage(res, "配置服务返回空数据");
       } else {
-        if (!ctx.resourcesActive) return;
         ctx.checkVersionMismatch(data);
-        const freshConfig = configReadSeq === ctx.configMutationSeq && !ctx.configWritePending;
-        if (freshConfig || !ctx.workbenchData) {
-          if (ctx.activeTab === "models") syncDraftFromDom();
-          const keepDraft = isWorkbenchDirty();
-          if (installReadRevision !== ctx.cliInstallRevision && ctx.workbenchData?.doctor) data.doctor = ctx.workbenchData.doctor;
-          if (installReadRevision === ctx.cliInstallRevision && !ctx.cliStarting && data.cli_install) {
-            ctx.cliInstall = data.cli_install;
-            cliBackoff.reset();
-          }
-          data.models = data.models.map((model) => {
-            const cached = ctx.workbenchData?.models.find((current) => current.slug === model.slug)?.probe;
-            return cached && cached.fingerprint === model.probe?.fingerprint && (cached.checked_at ?? 0) > (model.probe.checked_at ?? 0)
-              ? { ...model, probe: cached } : model;
-          });
-          if (oauthReadRevision !== ctx.privateOAuthRevision && ctx.workbenchData) data.private_oauth = ctx.workbenchData.private_oauth;
-          ctx.workbenchData = data;
-          if (!keepDraft) ctx.workbenchDraft = cloneConfig(data.workbench_config);
-        }
-        if (freshConfig) {
-          ctx.maxConcurrentRuns = data.max_concurrent_runs || ctx.maxConcurrentRuns;
-          if (typeof data.retention_hours === "number") ctx.retentionHours = data.retention_hours;
-        }
-        applyConfigFlags(freshConfig ? data : {});
+        applyWorkbenchSnapshot(data, revisions);
       }
     } catch (err) {
-      if (epoch === ctx.pollEpoch) ctx.modelsLoadError = err instanceof Error ? err.message : String(err);
+      if (epoch === ctx.pollEpoch && ctx.resourcesActive && configReadSeq === ctx.configMutationSeq) {
+        ctx.modelsLoadError = err instanceof Error ? err.message : String(err);
+      }
     } finally {
       ctx.modelsLoading = false;
       scheduleCliInstallPolling();
-      if (ctx.viewMode === "panel" && (ctx.activeTab === "models" || (ctx.activeTab === "subagents" &&
+      if (ctx.resourcesActive && ctx.viewMode === "panel" && (ctx.activeTab === "models" || (ctx.activeTab === "subagents" &&
           JSON.stringify(previousOnboarding) !== JSON.stringify(ctx.workbenchData?.doctor?.onboarding)))) ctx.render();
     }
   }
@@ -297,7 +338,10 @@ export function createSettingsController(ctx: SettingsContext) {
       if (!ctx.resourcesActive) return;
       const doctor = res?.structuredContent as DoctorReport | undefined;
       if (res?.isError || !doctor?.checks) throw new Error(ctx.extractToolErrorMessage(res, "未收到环境体检结果"));
-      if (ctx.workbenchData) ctx.workbenchData.doctor = doctor;
+      if (ctx.workbenchData) {
+        doctorRevision++;
+        ctx.workbenchData.doctor = doctor;
+      }
       ctx.showToast(doctor.onboarding?.title ?? "已完成环境体检");
       await refreshWorkbenchConfig(true);
     } catch (err) {
@@ -320,10 +364,14 @@ export function createSettingsController(ctx: SettingsContext) {
       if (res?.isError || (result?.status !== "verified" && result?.status !== "failed")) {
         throw new Error(ctx.extractToolErrorMessage(res, "未收到有效探测结果"));
       }
-      if (!ctx.resourcesActive || configReadSeq !== ctx.configMutationSeq) return;
+      if (!ctx.resourcesActive) return;
       const row = ctx.workbenchData?.models.find((item) => item.slug === model.slug);
-      if (row && (!row.probe || row.probe.fingerprint === result.fingerprint)) row.probe = result;
-      else if (row) void refreshWorkbenchConfig(true);
+      if (row && (row.probe ? row.probe.fingerprint === result.fingerprint : configReadSeq === ctx.configMutationSeq)) {
+        if ((row.probe?.checked_at ?? 0) <= (result.checked_at ?? 0)) {
+          probeRevisions.set(result, ++probeRevision);
+          row.probe = result;
+        }
+      } else if (row) void refreshWorkbenchConfig(true);
     } catch (err) {
       // An interrupted request must not cause the rest of the queued probes to fire.
       ctx.batchProbeAbort?.abort();
@@ -446,14 +494,14 @@ export function createSettingsController(ctx: SettingsContext) {
       if (field === "model") ctx.workbenchDraft.presets[pname].model = v || null;
       else if (field === "provider") ctx.workbenchDraft.presets[pname].provider = v || null;
       else if (field === "effort") ctx.workbenchDraft.presets[pname].effort = v || null;
-      else if (field === "mode" && (v === "write" || v === "read-only")) {
+      else if (field === "mode" && pname !== "adversarial-review" && (v === "write" || v === "read-only")) {
         ctx.workbenchDraft.presets[pname].mode = v;
       }
     });
   }
 
   async function handlePrivateOAuthAction(action: string): Promise<void> {
-    if (!canUseSettings() || ctx.privateOAuthBusy || !ctx.workbenchData || !["start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth"].includes(action)) return;
+    if (!ctx.isSidecarSurface || !canUseSettings() || ctx.privateOAuthBusy || !ctx.workbenchData || !["start_private_oauth_login", "get_private_oauth_status", "cancel_private_oauth_login", "logout_private_oauth"].includes(action)) return;
     ctx.privateOAuthBusy = true;
     ctx.render();
     try {
@@ -479,6 +527,7 @@ export function createSettingsController(ctx: SettingsContext) {
 
   async function saveWorkbenchConfig(): Promise<void> {
     if (!ctx.workbenchDraft || !beginConfigWrite()) return;
+    const revisions = readWorkbenchRevisions();
     ctx.savingConfig = true;
     ctx.configStatusMsg = null;
     ctx.configErrorMsg = null;
@@ -494,11 +543,8 @@ export function createSettingsController(ctx: SettingsContext) {
       });
       const data = res?.structuredContent as (WorkbenchPayload & { saved?: WorkbenchConfig }) | undefined;
       if (res?.isError || !data?.saved) throw new Error(ctx.extractToolErrorMessage(res, "服务端未确认配置已保存"));
-      ctx.workbenchData = { ...ctx.workbenchData, ...data, workbench_config: data.workbench_config ?? data.saved };
-      ctx.workbenchDraft = cloneConfig(data.saved);
-      ctx.maxConcurrentRuns = data.max_concurrent_runs || ctx.maxConcurrentRuns;
-      if (typeof data.retention_hours === "number") ctx.retentionHours = data.retention_hours;
-      applyConfigFlags({ ...data.saved, ...data });
+      if (!ctx.resourcesActive) return;
+      mergeWorkbenchPayload({ ...ctx.workbenchData, ...data, workbench_config: data.workbench_config ?? data.saved }, revisions, false);
       ctx.configStatusMsg = "配置已保存并立即生效";
       ctx.showToast(ctx.configStatusMsg);
     } catch (err) {

@@ -1,4 +1,5 @@
 import type { CatalogModel, CliInstallStatus, CommandPreviewPayload, DoctorReport, ModelManagerUiState, UpdateCheckPayload, UpdateStatusPayload, WorkbenchConfig, WorkbenchPayload } from "../types";
+import { SIDECAR_REQUIRED } from "../transport";
 import { escapeHtml, formatNumber, formatTimestamp, renderCodexToggleButton, renderHelpTip } from "../utils";
 import { DEFAULT_MODEL_HIDE_HINT, defaultModel, orchestratorLocked, renderModelManagerPanel } from "./model_manager";
 export { CATALOG_SYNC_EFFORTS, DEFAULT_MODEL_HIDE_HINT, NO_SYNC_GATEWAY, buildUnifiedManagerModels, catalogSyncHasGateway, catalogSyncProvider, managerCanToggle, managerCatalogTarget, managerCatalogWritable, managerEffortChoices, managerPrefix, redactedSyncEndpoint, renderManagerRow, renderModelManagerPanel } from "./model_manager";
@@ -27,12 +28,31 @@ export function isUpdateRunning(status: UpdateStatusPayload | null): boolean {
     status?.status === "verifying" || status?.status === "installing";
 }
 
+// 状态文件记录的是一次安装，不是永久禁用更新的开关。main 同版本还须匹配提交。
+export function updatePresentation(st: PluginUpdateViewState) {
+  const { status, check } = st;
+  const version = (value?: string | null) => value?.trim().replace(/^v/i, "").split("+")[0];
+  const matches = (v?: string | null, c?: string | null, target?: string | null, sha?: string | null) =>
+    Boolean(target && version(v) === version(target) && (!sha || c?.toLowerCase() === sha.toLowerCase()));
+  const runningVersion = status?.server_version ?? st.pluginVersion ?? check?.current_version ?? status?.current_version;
+  const runningCommit = status?.server_version ? status.server_commit : st.pluginCommit ?? check?.current_commit ?? status?.current_commit;
+  const diskVersion = status?.disk_version ?? status?.current_version ?? check?.current_version;
+  const diskCommit = status?.disk_version ? status.disk_commit : status?.current_commit ?? check?.current_commit;
+  const targetInstalled = !diskVersion || matches(diskVersion, diskCommit, status?.target_version, status?.target_commit);
+  const applied = matches(runningVersion, runningCommit, status?.target_version, status?.target_commit);
+  const restartRequired = Boolean(status?.restart_required && status.target_version && targetInstalled && !applied);
+  const latestInstalled = matches(diskVersion, diskCommit, check?.remote_version, check?.remote_commit);
+  const pendingLatest = restartRequired && matches(status?.target_version, status?.target_commit, check?.remote_version, check?.remote_commit);
+  const available = Boolean(check?.update_available && !latestInstalled && !pendingLatest);
+  return { available, restartRequired };
+}
+
 export function updateBlockReason(st: PluginUpdateViewState): string | null {
   if (st.status?.can_self_update === false || st.check?.can_self_update === false) {
     return st.status?.self_update_blocked_reason || st.check?.self_update_blocked_reason || "当前安装方式不支持在线更新";
   }
   if (!st.status && !st.check) return "等待获取在线更新状态";
-  if (st.status?.restart_required) return "请先刷新 MCP 服务以应用已安装的更新";
+  if (updatePresentation(st).restartRequired) return "请先刷新 MCP 服务以应用已安装的更新";
   return null;
 }
 
@@ -64,7 +84,7 @@ function githubReleaseUrl(value?: string | null): string | null {
 export function renderUpdateCard(st: PluginUpdateViewState, autoCheckUpdates?: boolean): string {
   const { check, status, checking, starting } = st;
   const busy = starting || isUpdateRunning(status);
-  const available = Boolean(check?.update_available && status?.status !== "completed");
+  const { available, restartRequired } = updatePresentation(st);
   const checked = check?.ok && check.comparable !== false;
   const blocked = available ? updateBlockReason(st) : null;
   const version = versionLabel(status?.current_version || check?.current_version || st.pluginVersion);
@@ -72,9 +92,9 @@ export function renderUpdateCard(st: PluginUpdateViewState, autoCheckUpdates?: b
   const repo = (check?.repo || "Chino0w0/agy-codex").replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "");
   const releaseUrl = githubReleaseUrl(check?.channel === "release" ? check.release_url : null)
     ?? ( /^[\w.-]+\/[\w.-]+$/.test(repo) ? `https://github.com/${repo}/releases` : "https://github.com/Chino0w0/agy-codex/releases");
-  const badge = available && check ? `发现新版 ${remoteUpdateLabel(check)}` : checked ? "已是最新" : check?.comparable === false ? "版本不可比较" : "未检查更新";
+  const badge = available && check ? `发现新版 ${remoteUpdateLabel(check)}` : restartRequired ? "已安装，待重载" : checked ? "已是最新" : check?.comparable === false ? "版本不可比较" : "未检查更新";
   const problem = st.error || check?.error || (status?.status === "failed" ? status.error || status.phase_label : null) || updateComparisonWarning(check);
-  const feedback = busy ? (starting ? "正在启动更新…" : status?.phase_label) : status?.restart_required ? MCP_REFRESH_GUIDANCE : problem;
+  const feedback = busy ? (starting ? "正在启动更新…" : status?.phase_label) : problem || (restartRequired ? MCP_REFRESH_GUIDANCE : null);
   return `<section id="plugin-update-card" class="section-card s-card about-strip" aria-label="关于与更新">
     <div class="about-line">
       <div class="about-identity"><strong>Agy Codex ${escapeHtml(version)}</strong>${commit ? ` <code>${escapeHtml(commit)}</code>` : ""}
@@ -130,6 +150,8 @@ function renderCliCard(doctor: DoctorReport | undefined, install: CliInstallStat
 }
 
 export interface ModelsViewState {
+  isSidecarSurface: boolean;
+  configWritePending: boolean;
   data: WorkbenchPayload | null;
   modelManager?: ModelManagerUiState;
   draft: WorkbenchConfig | null;
@@ -493,7 +515,8 @@ export function renderModelsView(st: ModelsViewState): string {
   </div>`;
 
   // Models Catalog Card
-  const manager = st.modelManager;
+  const manager = st.isSidecarSurface ? st.modelManager : undefined;
+  const writeBlocked = st.configWritePending && !manager?.pendingSlugs.size;
   const activeModels = activeCatalogModels(d.models, cfg.excluded_models, st.excludeOrchestratorModels, st.searchQuery)
     .filter((model) => manager?.pendingEnabled.get(model.slug) !== false);
   const excludedSet = new Set(cfg.excluded_models);
@@ -514,10 +537,10 @@ export function renderModelsView(st: ModelsViewState): string {
       <div class="catalog-tools">
         <input type="search" id="model-search-input" value="${escapeHtml(st.searchQuery)}" placeholder="搜索模型名称…" aria-label="搜索模型" />
         <button type="button" id="batch-probe-btn" class="btn btn-sm"${st.batchProgress?.stopping || (!st.batchProgress && (st.probingModel || !activeModels.length)) ? " disabled" : ""}>${st.batchProgress ? `${st.batchProgress.stopping ? "正在停止" : "停止测试"} (${st.batchProgress.done}/${st.batchProgress.total})` : "批量测试"}</button>
-        <button type="button" id="manage-models-btn" class="btn btn-sm${manager?.open ? " btn-primary" : ""}" aria-expanded="${Boolean(manager?.open)}">管理模型</button>
+        ${st.isSidecarSurface ? `<button type="button" id="manage-models-btn" class="btn btn-sm${manager?.open ? " btn-primary" : ""}" aria-expanded="${Boolean(manager?.open)}">管理模型</button>` : ""}
       </div>
     </div>
-    ${manager ? renderModelManagerPanel(d, cfg, manager, st.excludeOrchestratorModels) : ""}
+    ${manager ? renderModelManagerPanel(d, cfg, manager, st.excludeOrchestratorModels, writeBlocked) : ""}
     <div class="catalog-list">
       ${
         activeModels.length === 0
@@ -559,13 +582,13 @@ export function renderModelsView(st: ModelsViewState): string {
                   <div class="catalog-row-actions">
                     <button type="button" class="btn btn-sm" data-probe-model="${escapeHtml(m.slug)}"${st.batchProgress || st.probingModel || st.saving ? " disabled" : ""}${testing ? ' aria-busy="true"' : ""}>${testing ? '<span class="probe-spinner" aria-hidden="true"></span>测试中' : "测试"}</button>
                     <button type="button" class="btn btn-sm" data-pick-default-model="${escapeHtml(m.slug)}"${isDefault ? " disabled" : ""}>${isDefault ? "当前默认" : "设为默认"}</button>
-                    <button type="button" class="btn btn-sm" data-hide-model="${escapeHtml(m.slug)}"${isDefault ? ` disabled title="${DEFAULT_MODEL_HIDE_HINT}"` : manager?.pendingSlugs.has(m.slug) ? " disabled" : ""}>${m.source === "custom" ? "移除" : "隐藏"}</button>
+                    ${st.isSidecarSurface ? `<button type="button" class="btn btn-sm" data-hide-model="${escapeHtml(m.slug)}"${isDefault ? ` disabled title="${DEFAULT_MODEL_HIDE_HINT}"` : writeBlocked || manager?.pendingSlugs.has(m.slug) ? " disabled" : ""}>${m.source === "custom" ? "移除" : "隐藏"}</button>` : ""}
                   </div>
                 </div>`;
               })
               .join("")
       }
-      ${hiddenSlugs.size && !manager?.open ? `<div class="catalog-hidden-note trace-muted">另有 ${hiddenSlugs.size} 个模型未启用 <button type="button" class="link-btn" data-open-model-manager="off">在管理模型中查看</button></div>` : ""}
+      ${st.isSidecarSurface && hiddenSlugs.size && !manager?.open ? `<div class="catalog-hidden-note trace-muted">另有 ${hiddenSlugs.size} 个模型未启用 <button type="button" class="link-btn" data-open-model-manager="off">在管理模型中查看</button></div>` : ""}
     </div>
   </div>`;
 
@@ -656,7 +679,8 @@ export function renderModelsView(st: ModelsViewState): string {
   return `<div class="scroll-y custom-scroll config-view-root"${st.saving ? " inert" : ""}>
     <div class="page-stack">
       ${cliCard}
-      ${renderPrivateOAuthCard(d, st.privateOAuthBusy)}
+      ${st.isSidecarSurface ? renderPrivateOAuthCard(d, st.privateOAuthBusy)
+        : `<div class="trace-muted" role="note">当前面板不支持管理模型目录或操作私有登录。${SIDECAR_REQUIRED}</div>`}
       ${feedbackHtml}
       ${switchCardHtml}
       ${defaultsCardHtml}

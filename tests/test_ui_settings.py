@@ -1,0 +1,252 @@
+"""Bundle the settings controllers in memory and drive out-of-order responses offline."""
+
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+
+UI = Path(__file__).resolve().parents[1] / "plugin" / "agy-codex" / "ui-src"
+NODE = shutil.which("node")
+HARNESS = r"""
+import assert from 'node:assert/strict';
+import {build} from 'esbuild';
+const built = await build({
+  stdin:{resolveDir:process.cwd(), contents:`
+    export * from './controllers/settings'; export * from './controllers/updater';
+    export * from './views/models'; export * from './transport';`},
+  format:'iife', globalName:'api', bundle:true, write:false,
+});
+const api = Function(built.outputFiles[0].text + ';return api;')();
+const nodes = new Map();
+globalThis.document = {hidden:false, getElementById:id => nodes.get(id), querySelectorAll:() => []};
+globalThis.window = globalThis;
+Object.defineProperty(globalThis,'navigator',{value:{onLine:true},configurable:true});
+const ok = structuredContent => ({structuredContent});
+const flush = () => new Promise(r => setImmediate(r));
+const row = (slug, extra = {}) => ({slug, display_name:slug, source:'catalog', supported_reasoning_levels:['medium'],
+  probe:{fingerprint:slug,checked_at:10,status:'verified'}, ...extra});
+const data = () => ({
+  models:[row('a/default'),row('a/x'),row('a/y'),row('a/z'),row('b/x'),row('a/orchestrator')],
+  providers:[{id:'A',base_url:'https://a.example'},{id:'B',base_url:'https://b.example'}],
+  workbench_config:{defaults:{model:'a/default',provider:'A'},mapping:{},presets:{},custom_models:[],
+    disabled_presets:[],excluded_models:['a/y']},
+  effective_defaults:{provider:'A'}, standard_efforts:['medium'], enabled:true,
+  doctor:{checks:{},ok:false},cli_install:{status:'idle'},private_oauth:{state:'idle'},
+});
+function setup(sidecar=true) {
+  const calls = [], toasts = [];
+  const ctx = {isSidecarSurface:sidecar,resourcesActive:true, activeTab:'models',viewMode:'panel',
+    configWritePending:false,configMutationSeq:0,configRefresh:api.createRefreshQueue(),
+    pollEpoch:0, cliInstallRevision:0,privateOAuthRevision:0,cliInstallPollTimer:null,
+    workbenchData:data(), workbenchDraft:data().workbench_config,codexEnabled:true,excludeOrchestratorModels:true,
+    slotHtmlCache:new Map(), render(){},checkVersionMismatch(){},showToast:m => toasts.push(m),
+    errorText:String,extractToolErrorMessage:api.extractToolErrorMessage,
+    callTool:(name,args) => new Promise((resolve,reject) => calls.push({name,args,reply:d => resolve(ok(d)),reject})),
+  };
+  const ctrl = api.createSettingsController(ctx);
+  return {ctx,ctrl,calls,toasts,state:ctrl.getModelManager()};
+}
+"""
+
+
+@unittest.skipUnless(NODE and (UI / "node_modules" / "esbuild").exists(), "node/esbuild unavailable")
+class TestUiSettings(unittest.TestCase):
+    def run_js(self, script: str) -> None:
+        result = subprocess.run(
+            [NODE, "--input-type=module"], input=HARNESS + script, cwd=UI,
+            encoding="utf-8", errors="replace", capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_filtered_bulk_operations_and_pending_default_protection(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,state,calls} = setup();
+state.open = true; state.provider = 'A';
+const panel = () => api.renderModelManagerPanel(ctx.workbenchData, ctx.workbenchDraft, state, true);
+ctrl.setModelManagerQuery('a/x');
+assert.match(panel(), /data-manager-group-action="on" disabled>全开可见 0 项/);
+assert.match(panel(), /data-manager-group-action="off">全关可见 1 项/);
+nodes.set('manager-search-input',{defaultValue:'a/x'});
+ctrl.setModelManagerQuery(''); // Debounce has not repainted hidden rows yet.
+const off = ctrl.toggleManagerGroup('a',false); await flush();
+nodes.delete('manager-search-input'); ctrl.setModelManagerQuery('a/x');
+assert.deepEqual(calls[0].args.hide,['a/x']);
+assert.match(panel(), /data-manager-group-action="on" disabled>全开可见 0 项/);
+calls[0].reply({ok:true,workbench:data()}); await off;
+ctrl.setModelManagerFilter('off'); ctrl.setModelManagerQuery('');
+assert.match(panel(), /data-manager-group-action="on">全开可见 1 项/);
+await ctrl.toggleManagerGroup('a',false); assert.equal(calls.length,1);
+const on = ctrl.toggleManagerGroup('a',true); await flush();
+assert.deepEqual(calls[1].args.unhide,['a/y']);
+calls[1].reply({ok:true,workbench:data()}); await on;
+ctrl.setModelManagerFilter('prefix:b'); await ctrl.toggleManagerGroup('a',false);
+assert.equal(calls.length,2);
+ctrl.setModelManagerFilter('all'); ctrl.setModelManagerQuery('default');
+assert.match(panel(), /data-manager-group-action="off" disabled>全关可见 0 项/);
+""")
+
+    def test_switch_provider_while_loading_or_discarding(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,calls,state} = setup();
+const preview = provider => ({ok:true,provider,catalog_writable:true,remote_count:1,
+  endpoint:'https://'+provider+'.example/v1/models',remote_models:[row(provider+'/new')]});
+ctrl.openModelManager(); ctrl.closeModelManager();
+ctx.workbenchDraft.defaults.provider='B'; ctrl.openModelManager();
+assert.deepEqual(calls.map(c => c.args.provider),['A','B']);
+calls[0].reply(preview('A')); await flush();
+assert.equal(state.preview,null); assert.equal(state.loading,true);
+calls[1].reply(preview('B')); await flush();
+assert.equal(state.preview.provider,'B'); assert.equal(state.loading,false);
+ctx.workbenchDraft = data().workbench_config;
+const panel = () => api.renderModelManagerPanel(ctx.workbenchData,ctx.workbenchDraft,state,true);
+assert.doesNotMatch(panel(), /网关已同步|b.example|B.new/);
+assert.equal(api.managerCatalogWritable(ctx.workbenchData,state,ctx.workbenchDraft),false);
+nodes.set('cfg-def-model',{value:'a/default'}); nodes.set('cfg-def-provider',{value:'B'});
+ctrl.syncModelManagerProvider('A');
+assert.equal(calls[2].args.provider,'A');
+calls[2].reply(preview('B')); await flush();
+assert.equal(state.preview,null); assert.match(state.error,/Provider/);
+""")
+
+    def test_manager_and_global_writes_are_mutually_exclusive(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,calls,state} = setup();
+const toggle = () => ctrl.toggleConfigFlag('enabled',false,'toggle_codex_enabled',['yes','no']);
+ctx.workbenchDraft.presets.unsaved = {label:'draft'};
+const first=ctrl.toggleModelEnabled('a/x',false);
+const second=ctrl.toggleModelEnabled('a/z',false);
+await toggle(); await ctrl.saveWorkbenchConfig(); await flush();
+assert.equal(ctx.configWritePending,true);
+assert.deepEqual(calls.map(c=>c.name),['apply_catalog_sync']);
+const next=data(); next.workbench_config.excluded_models.push('a/x');
+next.workbench_config.custom_models = [row('a/custom')];
+calls[0].reply({ok:true,workbench:next}); await first; await flush();
+assert.equal(ctx.workbenchDraft.presets.unsaved.label,'draft');
+assert.deepEqual(ctx.workbenchDraft.excluded_models,['a/y','a/x']);
+assert.equal(ctx.workbenchDraft.custom_models[0].slug,'a/custom');
+await toggle(); assert.equal(calls.length,2); assert.equal(ctx.configWritePending,true);
+calls[1].reject(new Error('rejected')); await second;
+assert.equal(ctx.configWritePending,false); assert.equal(state.pendingSlugs.size,0);
+const flag=toggle(); assert.equal(ctx.codexEnabled,false);
+await ctrl.toggleModelEnabled('a/z',false); assert.equal(calls.length,3);
+calls[2].reply({enabled:false}); await flag; assert.equal(ctx.codexEnabled,false);
+const saved=ctrl.saveWorkbenchConfig(); await ctrl.toggleModelEnabled('a/z',false);
+assert.equal(calls.length,4); assert.equal(calls[3].name,'save_workbench_config');
+calls[3].reply({...next,saved:next.workbench_config,enabled:false}); await saved;
+assert.equal(ctx.configWritePending,false); assert.equal(ctx.codexEnabled,false);
+""")
+
+    def test_stale_read_is_requeued_once_after_write(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,calls} = setup();
+const load = ctrl.refreshWorkbenchConfig(); await flush();
+const flag = ctrl.toggleConfigFlag('enabled',false,'toggle_codex_enabled',['yes','no']);
+calls[0].reply(data()); await load; await flush();
+assert.equal(ctx.codexEnabled,false); assert.equal(calls.length,2);
+await ctrl.refreshWorkbenchConfig(true); assert.equal(calls.length,2);
+calls[1].reply({enabled:false}); await flag; await flush();
+assert.equal(calls.length,3); assert.equal(calls[2].name,'get_workbench_config');
+calls[2].reply({...data(),enabled:false,retention_hours:120}); await flush();
+assert.equal(ctx.retentionHours,120); assert.equal(ctx.codexEnabled,false);
+assert.equal(calls.length,3);
+""")
+
+    def test_workbench_revisions_for_load_save_and_catalog(self) -> None:
+        self.run_js(r"""
+for (const operation of ['load','save','catalog']) {
+  const {ctx,ctrl,calls} = setup();
+  const snapshot = operation==='load' ? ctrl.loadWorkbenchConfig() : operation==='save'
+    ? ctrl.saveWorkbenchConfig() : ctrl.toggleModelEnabled('a/x',false);
+  await flush();
+  const oauth = ctrl.handlePrivateOAuthAction('get_private_oauth_status');
+  const probe = ctrl.probeModel(ctx.workbenchData.models[1]);
+  calls[1].reply({private_oauth:{state:'running'}});
+  calls[2].reply({fingerprint:'a/x',status:'failed',checked_at:10});
+  ctrl.acceptCliInstall({status:'completed',doctor:{checks:{},ok:true}});
+  await Promise.all([oauth,probe]);
+  const stale=data(); stale.retention_hours=72;
+  stale.models[2].probe = {fingerprint:'changed',status:'untested',checked_at:null};
+  calls[0].reply(operation==='load' ? stale : operation==='save'
+    ? {...stale,saved:stale.workbench_config} : {ok:true,workbench:stale});
+  await snapshot;
+  assert.equal(ctx.retentionHours,72,operation);
+  assert.equal(ctx.cliInstall.status,'completed',operation);
+  assert.equal(ctx.workbenchData.cli_install.status,'completed',operation);
+  assert.equal(ctx.workbenchData.doctor.ok,true,operation);
+  assert.equal(ctx.workbenchData.private_oauth.state,'running',operation);
+  assert.equal(ctx.workbenchData.models[1].probe.status,'failed',operation);
+  assert.equal(ctx.workbenchData.models[2].probe.fingerprint,'changed',operation);
+}
+const {ctx,ctrl,calls} = setup();
+const load = ctrl.refreshWorkbenchConfig(); await flush();
+const doctor = ctrl.runDoctorCheck(); calls[1].reply({checks:{},ok:true}); await flush();
+calls[0].reply(data()); await load; await flush();
+assert.equal(ctx.workbenchData.doctor.ok,true);
+assert.equal(calls[2].name,'get_workbench_config');
+calls[2].reply({...data(),doctor:{checks:{},ok:true}}); await doctor;
+""")
+
+    def test_mcp_hides_private_actions_and_returns_explicit_refusal(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,calls,state} = setup(false);
+ctx.workbenchData.private_eligible = false;
+state.open = true;
+const render = sidecar => api.renderModelsView({isSidecarSurface:sidecar,data:ctx.workbenchData,
+  draft:ctx.workbenchDraft,searchQuery:'',modelManager:state,update:{},excludeOrchestratorModels:true});
+assert.match(render(true),/id="manage-models-btn"/);
+assert.match(render(true),/data-private-oauth-action/);
+assert.match(render(false),/打开 Sidecar 工作台/);
+assert.doesNotMatch(render(false),/manage-models-btn|data-hide-model|data-private-oauth-action|data-open-model-manager|model-manager-panel/);
+ctrl.openModelManager(); await ctrl.syncProviderModels(); await ctrl.toggleModelEnabled('a/x',false);
+await ctrl.handlePrivateOAuthAction('start_private_oauth_login'); assert.equal(calls.length,0);
+const app = {callServerTool:request => {calls.push(request.name); return ok({});}};
+const transport = api.createWorkbenchTransport({isSidecarSurface:false,app});
+for (const name of ['steer_run','force_stop_broker','apply_catalog_sync','sync_provider_models','restart_sidecar',
+                    'start_private_oauth_login','get_private_oauth_status','cancel_private_oauth_login','logout_private_oauth']) {
+  const response = await transport.callTool(name,{});
+  assert.equal(response.isError,true);
+  assert.equal(response.structuredContent.reason_code,'sidecar_required');
+  assert.match(api.extractToolErrorMessage(response,''), /打开 Sidecar 工作台/);
+  assert.doesNotMatch(response.structuredContent.error, /网络|投递未知/);
+}
+await transport.callTool('cancel_run',{}); assert.deepEqual(calls,['cancel_run']);
+""")
+
+    def test_update_notice_uses_running_disk_and_remote_builds(self) -> None:
+        self.run_js(r"""
+const {ctx} = setup();
+const update = api.createUpdaterController(ctx);
+ctx.updateCheck = {ok:true,can_self_update:true,channel:'release',current_version:'1.5.0',
+  remote_version:'1.6.0',update_available:true,is_dismissed:false};
+ctx.updateStatus = {status:'completed',can_self_update:true,server_version:'1.5.0',disk_version:'1.5.0',
+  current_version:'1.5.0',target_version:'v1.5.0',restart_required:true};
+const card = () => api.renderUpdateCard(update.getUpdateViewState());
+const reason = () => api.updateBlockReason(update.getUpdateViewState());
+assert.equal(update.hasUpdateNotice(),true); assert.equal(reason(),null);
+assert.match(card(), /发现新版 v1.6.0/); assert.match(card(), /id="start-update-btn">/);
+assert.doesNotMatch(card(), /刷新 agy-codex/);
+ctx.updateCheck.remote_version='1.5.0';
+assert.equal(update.hasUpdateNotice(),false);
+const a='a'.repeat(40), b='b'.repeat(40), c='c'.repeat(40);
+Object.assign(ctx.updateCheck,{channel:'main',current_commit:b,remote_commit:c});
+Object.assign(ctx.updateStatus,{target_commit:b,server_commit:b,disk_commit:b,current_commit:b});
+assert.equal(update.hasUpdateNotice(),true); assert.equal(reason(),null);
+assert.match(card(), /发现新版 v1.5.0 \/ cccccccc/);
+ctx.updateStatus.server_commit=a;
+assert.equal(update.hasUpdateNotice(),true); assert.match(reason(), /刷新 MCP/);
+assert.match(card(), /id="start-update-btn" disabled/);
+ctx.updateCheck.remote_commit=b;
+assert.equal(update.hasUpdateNotice(),false); assert.match(card(), /已安装，待重载/);
+ctx.updateStatus.server_commit=b;
+ctx.updateCheck.remote_commit=c;
+const banner={innerHTML:'',querySelectorAll:()=>[],querySelector:()=>null};
+nodes.set('panel-update-region',banner);
+update.renderUpdateUi();
+assert.match(banner.innerHTML,/发现新版本/);
+assert.equal(ctx.slotHtmlCache.get('update'),banner.innerHTML);
+ctx.updateCheck.is_dismissed=true; update.renderUpdateUi();
+assert.equal(ctx.slotHtmlCache.get('update'),''); assert.equal(banner.innerHTML,'');
+ctx.updateCheck.is_dismissed=false; ctx.updateStatus.can_self_update=false;
+assert.match(reason(),/不支持在线更新/);
+""")

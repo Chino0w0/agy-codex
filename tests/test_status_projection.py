@@ -169,6 +169,10 @@ class TestStatusProjection(McpServerTestBase):
                 eventually(lambda: broker.get_run(b)["in_flight_command"])
                 peer.request("test/question", {})
                 eventually(lambda: broker.get_run(b)["pending_questions"])
+                progress = self._runtime_tool("get_progress_snapshot", run_ids=[a, b])
+                self.assertEqual(progress["attention_count"], 1)
+                self.assertEqual(progress["items"][1]["attention_kind"], "question_pending")
+                self.assertNotIn("Which option?", json.dumps(progress))
                 only_a = {a: left["reply_token"], b: left["reply_token"]}
                 both = {a: left["reply_token"], b: right["reply_token"]}
                 status, _ = self._poll("get_codex_task_status", reply_tokens=only_a)
@@ -191,6 +195,8 @@ class TestStatusProjection(McpServerTestBase):
                     self.assertEqual(full["wake_reason"], "question_pending")
                     self.assertEqual(set(full["control_events"]), {a, b})
                     self.assertEqual(full["runs"][1]["pending_question"]["question_id"], "q1")
+                    self.assertEqual(full["runs"][1]["pending_question"]["deadline_at"],
+                                     broker.get_run(b)["pending_questions"][0]["deadline_at"])
                     self.assertIn("private-command-right", full["runs"][1]["in_flight_command"])
                 # A 的控制游标已读完，B 未获授权的待答问题不能唤醒 A 的长轮询。
                 waiting, _ = self._poll(

@@ -142,6 +142,8 @@ class TestRoutingHook(unittest.TestCase):
             notice = routing_hook.handle_session_start({}, self.codex_home, self.data_dir)
         message = notice["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("MCP_SERVER_STATUS_DISABLED_BY_ADMIN", message)
+        self.assertIn("本轮先回退原生子代理", message)
+        self.assertIn("重启 Antigravity 恢复", message)
         self.assertIn("自动放行 Antigravity 原生子代理", message)
 
     def test_only_known_fresh_host_failures_affect_routing_and_messages(self) -> None:

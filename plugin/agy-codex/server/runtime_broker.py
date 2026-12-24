@@ -152,6 +152,7 @@ class _QuestionRPC:
     rpc_id: int | str
     questions: dict[str, dict[str, Any]]
     expires: float
+    deadline_at: float
     answers: dict[str, str] = field(default_factory=dict)
     state: str = "pending"
     timer: threading.Timer | None = None
@@ -1201,7 +1202,7 @@ class RuntimeBroker:
     def _pending(run: _Run) -> list[dict[str, Any]]:
         now = time.monotonic()
         return [{**copy.deepcopy(batch.questions[qid]), "question_id": qid, "turn_id": run.record["turn_id"],
-                 "run_id": run.record["run_id"]}
+                 "run_id": run.record["run_id"], "deadline_at": batch.deadline_at}
                 for qid, batch in run.questions.items()
                 if batch.state == "pending" and qid not in batch.answers and batch.expires > now][:32]
 
@@ -1260,7 +1261,9 @@ class RuntimeBroker:
             pending_count = sum(batch.state == "pending" for batch in run.questions.values())
             if pending_count + len(normalized) > 32 or any(qid in run.questions for qid in normalized):
                 return False
-            batch = _QuestionRPC(rpc_id, normalized, time.monotonic() + self.question_timeout)
+            # 超时裁决只看单调时钟，另存一次墙钟截止时间供 UI 原地倒计时。
+            batch = _QuestionRPC(rpc_id, normalized, time.monotonic() + self.question_timeout,
+                                 time.time() + self.question_timeout)
             batch.timer = threading.Timer(self.question_timeout, self._expire_question, args=(group, run, batch))
             batch.timer.daemon = True
             run.last_activity_at = time.time()

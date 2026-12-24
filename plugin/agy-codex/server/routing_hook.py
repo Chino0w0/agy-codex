@@ -141,8 +141,8 @@ def _inspect_codex_readiness(
     if host_status is not None and host_status["ready"] is False:
         status = host_status["status"]
         if status == "MCP_SERVER_STATUS_DISABLED_BY_ADMIN":
-            return None, "Antigravity 宿主当前已通过策略禁用 agy-codex MCP（MCP_SERVER_STATUS_DISABLED_BY_ADMIN）"
-        return None, f"Antigravity 宿主当前未连接 agy-codex MCP（{status}）"
+            return None, "agy-codex MCP 未拉起或已被禁用（MCP_SERVER_STATUS_DISABLED_BY_ADMIN），当前无法派发 Codex，本轮先回退原生子代理；若用户未主动禁用，多为启动时未完成加载，可提示用户重启 Antigravity 恢复"
+        return None, f"agy-codex MCP 当前未连接（{status}），当前无法派发 Codex，本轮先回退原生子代理；可提示用户刷新 MCP 或重启 Antigravity 恢复"
     try:
         codex_run.find_codex_bin()
     except OSError:

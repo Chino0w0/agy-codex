@@ -612,7 +612,10 @@ broker.steer_turn("group1", run_id="run1", expected_turn_id=run["turn_id"], prom
             self.peer(broker, run).request("test/question", {})
             result = wait.result(timeout=2)
             self.assertEqual(result["wake_reason"], "question_pending")
-            self.assertEqual(result["runs"][0]["pending_questions"][0]["question_id"], "q1")
+            question = result["runs"][0]["pending_questions"][0]
+            self.assertEqual(question["question_id"], "q1")
+            self.assertGreater(question["deadline_at"], time.time())
+            self.assertEqual(broker.get_run("run1")["pending_questions"][0]["deadline_at"], question["deadline_at"])
             self.assertEqual(result["control_events"]["run1"][0]["seq"], 1)
             steer = self.steer(broker, run, expected_control_seq=1, prompt="not an answer")
             self.assertEqual(steer["disposition"], "accepted")

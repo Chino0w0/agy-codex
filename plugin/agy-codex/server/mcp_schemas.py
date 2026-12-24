@@ -329,7 +329,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
             "ui": {"resourceUri": APP_URI},
             "com.google.antigravity/ui": {
                 "entrypoints": [
-                    {"type": "aux_pane", "title": "Agy Codex"},
+                    {"type": "aux_pane", "title": "Agy Codex", "hideFloatingComposer": True},
                     {"type": "global", "title": "Agy Codex"},
                 ]
             },

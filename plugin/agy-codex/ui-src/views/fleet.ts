@@ -7,7 +7,7 @@
 import type { AttentionRunItem, RunSnapshot, ThreadGroupSummary } from "../types";
 import {
   escapeHtml,
-  formatDuration,
+  renderRunDuration,
   getRunShortTitle,
   groupHead,
   groupRunning,
@@ -17,8 +17,8 @@ import { isSchemaOnlyHandoffFallback } from "./trace";
 
 const ATTENTION_RANK: Record<AttentionRunItem["kind"], number> = {
   question_pending: 0,
-  blocked: 1,
-  error: 2,
+  error: 1,
+  blocked: 2,
   transport_lost: 3,
   stalled: 4,
   loop_warning: 5,
@@ -27,16 +27,17 @@ const ATTENTION_RANK: Record<AttentionRunItem["kind"], number> = {
 export function renderAttentionQueue(
   items: AttentionRunItem[],
   currentScopeSessionId: string | null,
-  activeRunId: string | null,
+  activeRunId: string | null = null,
 ): string {
   const visible = items.filter((item) => {
     if (item.run_id === activeRunId) return false;
-    return !currentScopeSessionId || item.parent_session_id !== currentScopeSessionId || item.run_id !== activeRunId;
+    return !currentScopeSessionId || item.parent_session_id !== currentScopeSessionId;
   });
   if (visible.length === 0) return "";
 
-  const sorted = [...visible].sort(
-    (a, b) => (ATTENTION_RANK[a.kind] - ATTENTION_RANK[b.kind]) || ((b.updated_at ?? 0) - (a.updated_at ?? 0)),
+  const rank = (item: AttentionRunItem) => Number.isFinite(ATTENTION_RANK[item.kind]) ? ATTENTION_RANK[item.kind] : 99;
+  const sorted = visible.sort(
+    (a, b) => (rank(a) - rank(b)) || ((b.updated_at ?? 0) - (a.updated_at ?? 0)),
   );
   const top = sorted[0];
   const detailText = top.detail ? ` - ${escapeHtml(top.detail)}` : "";
@@ -48,7 +49,8 @@ export function renderAttentionQueue(
 }
 
 function formatFleetActionPhrase(run: RunSnapshot): string {
-  if (isSchemaOnlyHandoffFallback(run)) return "未附 JSON";
+  if (run.status === "error") return "执行失败";
+  if (isSchemaOnlyHandoffFallback(run)) return "交接不完整";
   if (run.pending_question) return "盘中提问";
   if (run.status === "blocked" || run.status === "partial" || run.health === "error") return "异常/待裁决";
   if (run.health === "stalled") return "输出停滞";
@@ -63,30 +65,24 @@ function formatFleetActionPhrase(run: RunSnapshot): string {
   if (run.status === "running") return "运行中";
   if (run.status === "done") return "已完成";
   if (run.status === "cancelled") return "已取消";
-  if (run.status === "error") return "出错";
   return run.status;
 }
 
 export function renderFleetRail(
   groups: ThreadGroupSummary[],
   activeRunId: string | null,
-  nowMs = Date.now(),
 ): string {
   if (groups.length < 2) return "";
-  const nowSec = nowMs / 1000;
   const rows = groups
     .map((group) => {
       const head = groupHead(group);
       const selected = group.runs.some((run) => run.run_id === activeRunId);
       const running = groupRunning(group);
-      const elapsedSec = head.status === "running"
-        ? Math.max(0, nowSec - (head.started_at ?? nowSec))
-        : (head.duration_sec ?? head.elapsed_sec ?? 0);
       return `<button type="button" class="fleet-row${selected ? " is-selected" : ""}" data-fleet-run="${escapeHtml(head.run_id)}" aria-current="${selected ? "true" : "false"}">
         <span class="${statusDotClass(running ? "running" : (isSchemaOnlyHandoffFallback(head) ? "blocked" : head.status))}" aria-hidden="true"></span>
         <span class="fleet-row-title">${escapeHtml(getRunShortTitle(head))}</span>
         <span class="fleet-row-action">${escapeHtml(formatFleetActionPhrase(head))}</span>
-        <span class="fleet-row-duration tabular-nums">${escapeHtml(formatDuration(elapsedSec))}</span>
+        ${renderRunDuration(head, "fleet-row-duration")}
       </button>`;
     })
     .join("");

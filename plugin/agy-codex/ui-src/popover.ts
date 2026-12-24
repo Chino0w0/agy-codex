@@ -62,7 +62,6 @@ export function createPopoverController(ctx: PopoverContext) {
       const pop = document.getElementById(targetId) as (HTMLElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
       if (!pop) return;
       if (supportsNativePopover && typeof pop.showPopover === "function" && typeof pop.hidePopover === "function") {
-        requestAnimationFrame(() => positionTipFallback(trigger, pop));
         return;
       }
       ev.preventDefault();
@@ -104,9 +103,7 @@ export function createPopoverController(ctx: PopoverContext) {
         triggers.forEach((btn) => {
           btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
         });
-        if (isOpen && triggers.length > 0 && (pop.matches(".trace-info-popover, .trace-more-popover") || triggers[0].hasAttribute("data-popover-anchor"))) {
-          requestAnimationFrame(() => positionTipFallback(triggers[0], pop));
-        }
+        if (isOpen && triggers.length > 0) positionTipFallback(triggers[0], pop);
       },
       { capture: true, signal },
     );
@@ -168,6 +165,8 @@ export function createPopoverController(ctx: PopoverContext) {
         if (interestOpenTimer !== null) window.clearTimeout(interestOpenTimer);
         const delay = interestPolyfillActiveTip ? 0 : 120;
         interestOpenTimer = window.setTimeout(() => {
+          interestOpenTimer = null;
+          if (!trigger.isConnected || !tip.isConnected || !ctx.resourcesActive) return;
           if (interestPolyfillActiveTip && interestPolyfillActiveTip !== tip) {
             try {
               (interestPolyfillActiveTip as { hidePopover?: () => void }).hidePopover?.();
@@ -213,7 +212,9 @@ export function createPopoverController(ctx: PopoverContext) {
       trigger.addEventListener("mouseleave", scheduleClose);
       trigger.addEventListener("blur", scheduleClose);
       trigger.addEventListener("click", () => {
-        positionTipFallback(trigger, tip);
+        // 点击交由 toggle 处理；取消悬停延迟，避免再次点击关闭后又自动弹开。
+        if (interestOpenTimer !== null) window.clearTimeout(interestOpenTimer);
+        interestOpenTimer = null;
       });
 
       if (!tip._hoverWired) {
@@ -230,10 +231,12 @@ export function createPopoverController(ctx: PopoverContext) {
   }
 
   function disconnectAllTablistObservers(): void {
-    for (const obs of tablistObservers.values()) {
+    // 增量重绘可能继续使用原 tablist；彻底释放只在 cleanupPopoverResources 中执行。
+    for (const [el, obs] of tablistObservers) {
+      if (el.isConnected) continue;
       obs.disconnect();
+      tablistObservers.delete(el);
     }
-    tablistObservers.clear();
   }
 
   function attachTablistOverflowHints(tablist: HTMLElement | null): void {

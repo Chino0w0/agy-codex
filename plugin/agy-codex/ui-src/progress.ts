@@ -9,7 +9,8 @@ interface ProgressSnapshotItem {
   turn_count: number;
   title: string;
   role: string;
-  status: "running" | "done" | "blocked" | "partial" | "error" | "cancelled";
+  attention_kind?: string | null;
+  status: "starting" | "interrupting" | "running" | "done" | "blocked" | "partial" | "error" | "cancelled";
   health?: "healthy" | "stalled" | "loop_warning" | "error";
   health_reason?: string | null;
   elapsed_sec: number;
@@ -30,7 +31,7 @@ interface ProgressSnapshotPayload {
 }
 
 const statusLabels = {
-  running: "运行中", done: "完成", blocked: "已阻塞",
+  starting: "启动中", interrupting: "停止中", running: "运行中", done: "完成", blocked: "已阻塞",
   partial: "部分完成", error: "错误", cancelled: "已取消",
 } satisfies Record<ProgressSnapshotItem["status"], string>;
 const healthNames = ["healthy", "stalled", "loop_warning", "error"];
@@ -58,7 +59,7 @@ function isItem(value: unknown): value is ProgressSnapshotItem {
     [value.turn_index, value.turn_count, value.elapsed_sec, value.completed_commands].every(isNumber) &&
     typeof value.status === "string" && Object.prototype.hasOwnProperty.call(statusLabels, value.status) &&
     (value.health === undefined || (typeof value.health === "string" && healthNames.includes(value.health))) &&
-    [value.health_reason, value.latest_step, value.model].every(isNullableText);
+    [value.health_reason, value.latest_step, value.model, value.attention_kind].every(isNullableText);
 }
 
 function isSnapshot(value: unknown): value is ProgressSnapshotPayload {
@@ -142,24 +143,30 @@ function render(): void {
 
   const previousClocks = clocks;
   clocks = new Map();
-  const fragment = document.createDocumentFragment();
   const now = performance.now();
-  for (const item of error ? [] : snapshot?.items ?? []) {
-    const row = document.createElement("li");
+  const scrollTop = rows.scrollTop;
+  const existing = new Map(Array.from(rows.children, (el: HTMLElement) => [el.dataset.headRunId, el] as const));
+  let position = 0;
+  for (const item of snapshot?.items ?? []) {
+    const row = existing.get(item.head_run_id) ?? document.createElement("li");
+    existing.delete(item.head_run_id);
+    const before = rows.children.item(position++);
+    if (row !== before) rows.insertBefore(row, before);
     row.className = "row";
     row.dataset.headRunId = item.head_run_id;
+    const next: HTMLElement[] = [];
     const dot = label(`dot ${item.status}`);
     dot.setAttribute("role", "img");
     dot.setAttribute("aria-label", statusLabels[item.status]);
     dot.title = statusLabels[item.status];
     const title = label("task-title ellipsis", item.title || item.role || item.run_id);
     title.title = title.textContent ?? "";
-    row.append(dot, title);
-    if (item.turn_count > 1) row.append(label("turn", `第 ${item.turn_index} 轮`));
+    next.push(dot, title);
+    if (item.turn_count > 1) next.push(label("turn", `第 ${item.turn_index} 轮`));
 
-    const elapsed = label("elapsed", duration(item.elapsed_sec));
-    row.append(elapsed);
-    if (item.status === "running") {
+    const elapsed = row.querySelector<HTMLElement>(".elapsed") ?? label("elapsed");
+    next.push(elapsed);
+    if (["running", "starting", "interrupting"].includes(item.status)) {
       const previous = previousClocks.get(item.head_run_id);
       // 同一 head 保留本地秒表相位，避免快照到达时倒跳或重置整秒节奏。
       const clock = previous && clockSeconds(previous, now) >= item.elapsed_sec
@@ -167,27 +174,42 @@ function render(): void {
         : { node: elapsed, seconds: item.elapsed_sec, measuredAt: now };
       elapsed.textContent = duration(clockSeconds(clock, now));
       clocks.set(item.head_run_id, clock);
-    }
+    } else setCount(elapsed, duration(item.elapsed_sec));
     if (item.latest_step) {
       const step = label("step ellipsis", item.latest_step);
       step.title = item.latest_step;
-      row.append(step);
+      next.push(step);
     }
-    if (item.health === "stalled" || item.health === "loop_warning") {
-      const warning = label("warning", item.health === "stalled" ? "停滞" : "疑似循环");
-      warning.title = item.health_reason || warning.textContent || "";
-      row.append(warning);
+    const warningText = item.attention_kind === "question_pending" ? "待回答" :
+      item.attention_kind === "transport_lost" ? "连接中断" : item.health === "stalled" ? "停滞" :
+      item.health === "loop_warning" ? "疑似循环" : "";
+    if (warningText) {
+      const warning = label("warning", warningText);
+      warning.title = item.health_reason || warningText;
+      next.push(warning);
     }
-    fragment.append(row);
+    // 保留未改变的标题和步骤节点，避免定时刷新清除用户选区。
+    next.forEach((node, i) => {
+      const old = row.children.item(i);
+      if (!old) row.append(node);
+      else if (!old.isEqualNode(node)) row.replaceChild(node, old);
+    });
+    while (row.childElementCount > next.length) row.lastElementChild!.remove();
   }
-  const scrollTop = rows.scrollTop;
-  rows.hidden = !fragment.childElementCount;
-  rows.replaceChildren(fragment);
+  for (const stale of existing.values()) stale.remove();
+  rows.hidden = position === 0;
   rows.scrollTop = scrollTop;
   message.hidden = !rows.hidden;
   message.classList.toggle("error", Boolean(error));
   message.textContent = error || (snapshot ? "暂无任务进度" : "等待进度数据…");
   reportSize();
+}
+
+function showError(text: string): void {
+  snapshot = undefined;
+  stopTimers();
+  error = text;
+  render();
 }
 
 function stopTimers(): void {
@@ -229,8 +251,7 @@ async function fetchSnapshot(force: boolean): Promise<void> {
     acceptSnapshot(result.structuredContent);
   } catch {
     if (requestedGeneration === generation && visible()) {
-      error = "无法获取任务进度，请刷新重试。";
-      render();
+      showError("无法获取任务进度，请刷新重试。");
     }
   } finally {
     inFlight = false;
@@ -253,7 +274,7 @@ app.ontoolinput = ({ arguments: args }) => {
   const conversationId = args.conversation_id;
   requestArgs = {
     run_ids: args.run_ids,
-    conversation_id: typeof conversationId === "string" || conversationId === null ? conversationId : undefined,
+    conversation_id: typeof conversationId === "string" ? conversationId : undefined,
   };
   render();
 };
@@ -263,8 +284,7 @@ app.ontoolresult = (result) => {
   if (!result.isError && isSnapshot(result.structuredContent)) {
     acceptSnapshot(result.structuredContent);
   } else {
-    error = "无法获取任务进度，请刷新重试。";
-    render();
+    showError("无法获取任务进度，请刷新重试。");
   }
 };
 app.ontoolcancelled = () => {
@@ -318,6 +338,5 @@ void app.connect().then(() => {
   syncTimers();
 }).catch(() => {
   if (disposed) return;
-  error = "连接 Agy Codex 主机失败。";
-  render();
+  showError("连接 Agy Codex 主机失败。");
 });

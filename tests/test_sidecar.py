@@ -91,7 +91,7 @@ class TestWorkbenchUiContract(unittest.TestCase):
     def test_reverse_handoff_and_native_review_output(self) -> None:
         for marker in (
             "reverse_handoff", "observed_git", "model_reported", "artifact_ref", "observed_files",
-            "model_reported_files", "Git 实测改动", "Git 实测无文件改动", "模型自报改动", "非独立 Worktree 写任务", "已截断",
+            "model_reported_files", "Git 实测改动", "Git 实测无文件改动", "模型自报改动", "未经 Git 核验", "已截断",
             "review_result", "native-review-card", "原生 Git 审查", "未发现问题", "发现 ${",
             "项问题", "结论未定", "审查期间工作区已变化", "target_changed",
         ):
@@ -134,7 +134,10 @@ class TestWorkbenchUiContract(unittest.TestCase):
         self.assertNotIn('followupDrafts.delete', before_ack)
         self.assertIn('followupDrafts.delete', acknowledged)
         self.assertIn('turn_already_completed', self.trace)
-        self.assertIn('value="${escapeHtml(draft?.prompt ?? "")}"', self.trace)
+        self.assertNotIn('value="${escapeHtml(draft?.prompt ?? "")}"', self.trace)
+        self.assertIn('bindDraftInput(prompt, ctx.followupDrafts.get(key)?.prompt ?? ""', self.run_actions)
+        self.assertIn('!ctx.isComposingInput(field) && field !== document.activeElement', self.run_actions)
+        self.assertIn('syncFocusedFooter(el, nextHtml)', self.main)
         self.assertIn('data-send-next-turn=', self.trace)
         self.assertIn('作为下一轮发送', self.app)
         self.assertIn('void submitFollowup(run, draft, true)', self.main)
@@ -146,7 +149,7 @@ class TestWorkbenchUiContract(unittest.TestCase):
                        '主 Agent', '用户', '已送达', '已拒绝', '状态未知', '实时计划预览'):
             self.assertIn(marker, self.app)
         self.assertIn('实时 diff 预览', self.app.lower())
-        self.assertIn('renderPendingQuestionStrip(run)', self.trace)
+        self.assertIn('renderPendingQuestionStrip(turn)', self.trace)
         self.assertIn('pq.question', self.trace)
         self.assertIn('formatPlanPreview(run.live_plan_preview)', self.trace)
         self.assertIn('renderControlEvents(run, st)', self.trace)
@@ -233,6 +236,7 @@ const built = await esbuild.build({
 const mod = await import("data:text/javascript;base64," + Buffer.from(built.outputFiles[0].text).toString("base64"));
 
 const baseState = () => ({
+  isSidecarSurface: true,
   timelineEntries: [],
   timelineRunId: null,
   expandedCmdIds: new Set(),
@@ -385,7 +389,7 @@ if (multiSlots.tabActivity.includes("\u00b7") || multiSlots.jumpRail.includes("\
   throw new Error("Forbidden U+00B7 found in rendered HTML");
 }
 
-// Case C: raw=False missing_structured_handoff noise reduction + commentary dedup + calm status
+// Case C: preserve structured handoff errors and distinguish diagnostics from reply text.
 const schemaRun = {
   run_id: "r_schema",
   thread_group_id: "r_schema",
@@ -414,18 +418,16 @@ const schemaSlots = mod.renderTraceSlots(schemaRun, stSchema, { compact: true })
 if (!schemaSlots.tabActivity.includes("handoff-schema-notice") || !schemaSlots.tabActivity.includes("建议合并缓存表")) {
   throw new Error("Expected quiet schema notice + full natural-language reply");
 }
-if (schemaSlots.tabActivity.includes("log-error")) {
-  throw new Error("Redundant red .log-error should be suppressed for exit_code=0 missing_structured_handoff");
+if (!schemaSlots.tabActivity.includes("log-error") || !schemaSlots.tabActivity.includes("交接不完整，待核验")) {
+  throw new Error("Missing structured handoff diagnostics must be visible even with exit code zero");
 }
 const replyOccurrences = schemaSlots.tabActivity.split("建议合并缓存表").length - 1;
 if (replyOccurrences !== 1) {
   throw new Error("Expected matching trailing commentary to be deduplicated, occurrences=" + replyOccurrences);
 }
-if (!mod.isSchemaOnlyHandoffFallback(schemaRun)) {
-  throw new Error("Expected isSchemaOnlyHandoffFallback(schemaRun) === true");
-}
-if (!schemaSlots.header.includes("未附 JSON") || !schemaSlots.header.includes("status-dot is-blocked") || schemaSlots.header.includes("执行失败")) {
-  throw new Error("Expected calm amber header status without red 执行失败, got: " + schemaSlots.header);
+if (mod.isSchemaOnlyHandoffFallback(schemaRun) || schemaSlots.header.includes("未附 JSON") ||
+    !schemaSlots.header.includes("status-dot is-error") || !schemaSlots.header.includes("执行失败")) {
+  throw new Error("Expected actual error status in the header, got: " + schemaSlots.header);
 }
 if (!multiSlots.jumpRail.includes("prompt-rail-card")) {
   throw new Error("Expected inner .prompt-rail-card inside .prompt-rail-popover");
@@ -552,7 +554,9 @@ console.log("TRACE_RUNTIME_OK");
         popover_block = css.split(".prompt-rail-popover {", 1)[1].split("}", 1)[0]
         self.assertIn("left: 100%;", popover_block)
         self.assertIn("padding-left: 8px;", popover_block)
-        self.assertIn("overflow: visible;", popover_block)
+        self.assertIn("display: none;", popover_block)
+        self.assertIn("max-height: min(320px, 100%);", popover_block)
+        self.assertNotIn(".prompt-rail-popover::before", css)
         self.assertNotIn("overflow-y: auto;", popover_block)
         self.assertIn(".prompt-rail-card {", css)
         self.assertIn(".prompt-rail-list {", css)
@@ -572,10 +576,10 @@ console.log("TRACE_RUNTIME_OK");
         handoff = (self.source / "views" / "handoff_cards.ts").read_text(encoding="utf-8")
         for marker in ('countUnifiedDiffLines', 'line.startsWith("diff --git ")', 'stats.added++', 'stats.deleted++'):
             self.assertIn(marker, handoff)
-        for marker in ('diffCount(handoff?.added_lines) ?? live?.added', 'diffCount(handoff?.deleted_lines) ?? live?.deleted',
-                       'diffCount(handoff?.file_count) ?? live?.files', 'run.status === "running" || !hasDiffPatch(run)',
+        for marker in ('handoff?.source === "observed_git"', 'observed ? added : live?.added',
+                       'observed ? deleted : live?.deleted', 'observed ? observedFiles : live?.files || reportedFiles', 'run.status === "running" || !hasDiffPatch(run)',
                        'renderDiffLines(liveDiff)', 'diff-stat-add', 'diff-stat-del',
-                       '只读模式：禁止修改工作区文件，本次无代码改动。'):
+                       '只读模式，暂无实测 Diff。'):
             self.assertIn(marker, self.trace)
 
     def test_private_oauth_card_is_gated_and_uses_https(self) -> None:
@@ -769,7 +773,7 @@ const preview = {
 const data = baseData();
 const draft = config();
 const closedMgr = api.createModelManagerState();
-let html = api.renderModelsView({ data, draft, modelManager: closedMgr, searchQuery: '', update: {}, enabled: true, excludeOrchestratorModels: true });
+let html = api.renderModelsView({ isSidecarSurface: true, data, draft, modelManager: closedMgr, searchQuery: '', update: {}, enabled: true, excludeOrchestratorModels: true });
 assert.match(html, /可用模型 \(2\)/);
 assert.match(html, /data-hide-model="axon\/default"[^>]*disabled/);
 assert.match(html, /data-hide-model="agy\/stale"[^>]*>移除<\/button>/);
@@ -800,7 +804,7 @@ assert.deepEqual(
   beforeOrder,
 );
 
-html = api.renderModelsView({ data, draft, modelManager: openMgr, searchQuery: '', update: {}, enabled: true, excludeOrchestratorModels: true });
+html = api.renderModelsView({ isSidecarSurface: true, data, draft, modelManager: openMgr, searchQuery: '', update: {}, enabled: true, excludeOrchestratorModels: true });
 assert.ok(html.indexOf('id="model-manager-panel"') < html.indexOf('class="catalog-list"'));
 assert.match(html, /https:\/\/example\.test\/v1\/models/);
 assert.doesNotMatch(html, /private-secret|password|key=secret/);
@@ -818,7 +822,7 @@ globalThis.document = { getElementById: () => null, querySelectorAll: () => [], 
 Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true } });
 let wbState = baseData();
 const ctx = {
-  workbenchData: wbState, workbenchDraft: config(), resourcesActive: true, activeTab: 'models', viewMode: 'panel',
+  isSidecarSurface: true, workbenchData: wbState, workbenchDraft: config(), resourcesActive: true, activeTab: 'models', viewMode: 'panel',
   configMutationSeq: 0, excludeOrchestratorModels: true, render() {}, errorText: String,
   showToast: (m) => toasts.push(m), extractToolErrorMessage: (_r, fb) => fb,
   callTool: async (tool, args) => {
@@ -941,9 +945,42 @@ assert.equal(ctrl.getModelManager().manual.slug, '');
         )
         self.assertEqual(build.returncode, 0, build.stderr or build.stdout)
 
+    def test_build_rejects_stale_assets_and_versions(self) -> None:
+        node = shutil.which("node")
+        if not node or not (self.source / "node_modules/esbuild").is_dir():
+            self.skipTest("Node and esbuild required")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = shutil.copytree(self.source, root / "ui-src")
+            shutil.copy2(self.plugin / "plugin.json", root)
+
+            def check(*args, error=None):
+                result = subprocess.run([node, "build.mjs", *args], cwd=src, capture_output=True,
+                                        encoding="utf-8", errors="replace", timeout=30)
+                if error:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+            check()
+            check("--check")
+            for asset in ("app.html", "progress.html"):
+                path = root / "assets" / asset
+                actual = path.read_bytes()
+                self.assertNotIn(bytes([13]), actual)
+                path.write_bytes(actual + b" ")
+                check("--check", error="Stale UI asset")
+                path.write_bytes(actual)
+            for manifest in (root / "plugin.json", src / "package.json"):
+                original = manifest.read_bytes()
+                manifest.write_bytes(b'{"version":"0.0.0","type":"module"}')
+                check("--check", error="Version mismatch")
+                manifest.write_bytes(original)
+
     def test_live_trace_activity_in_bundled_workbench(self) -> None:
-        self.assertIn("trace-rail-elapsed", self.app)
-        self.assertIn("trace-phase-elapsed", self.app)
+        self.assertIn("data-trace-elapsed data-started-at=", self.app)
+        self.assertIn("[data-started-at]:not(#metric-elapsed-timer)", self.app)
         self.assertIn("rail-live-status", self.app)
         self.assertRegex(self.app, r'\.status\s*===\s*"inProgress"')
         self.assertNotIn(chr(0xB7), self.app)
@@ -952,7 +989,9 @@ assert.equal(ctrl.getModelManager().manual.slug, '');
         main_ts = (self.plugin / "ui-src" / "main.ts").read_text(encoding="utf-8")
         self.assertIn("host_mcp_status", main_ts)
         self.assertIn("MCP_SERVER_STATUS_DISABLED_BY_ADMIN", main_ts)
-        self.assertIn("自动派发与左侧全局入口暂不可用", main_ts)
+        self.assertIn("agy-codex MCP 未成功拉起或当前已被禁用", main_ts)
+        self.assertIn("若未主动禁用该 MCP，请重启 Antigravity 重新加载", main_ts)
+        self.assertIn("自动派发暂不可用；请刷新 MCP 或重启 Antigravity", main_ts)
 
     def test_no_unicode_middle_dot_in_workbench(self) -> None:
         source = self.plugin / "ui-src"

@@ -73,8 +73,10 @@ export function groupHead(group: ThreadGroupSummary): RunSnapshot {
 }
 
 export function renderTurnCountBadge(group: ThreadGroupSummary): string {
-  if (group.turn_count <= 1) return "";
-  const count = group.runs.length < group.turn_count ? `${group.runs.length}/${group.turn_count}` : group.turn_count;
+  const loaded = group.runs.length;
+  const total = Number.isInteger(group.turn_count) ? Math.max(group.turn_count, loaded) : loaded;
+  if (total <= 1) return "";
+  const count = loaded < total ? `${loaded}/${total}` : total;
   return `<span class="turn-count-badge">${count} 轮</span>`;
 }
 
@@ -126,7 +128,18 @@ export function formatInlineMarkdown(text: string): string {
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
 }
 
+// 按稳定的起点渲染，由 paintLiveTimers 原位填充，不让秒数变化触发整块替换。
+export function renderRunDuration(run: RunSnapshot, className: string): string {
+  const started = run.started_at;
+  const live = run.status === "running";
+  const attr = live && typeof started === "number" && Number.isFinite(started) && started > 0
+    ? ` data-live-started-at="${started}"` : "";
+  const text = live ? (attr ? "0s" : "--") : formatDuration(run.duration_sec ?? run.elapsed_sec ?? 0);
+  return `<span class="${escapeHtml(className)} tabular-nums"${attr}>${text}</span>`;
+}
+
 export function formatDuration(sec: number): string {
+  if (!Number.isFinite(sec)) return "--";
   const s = Math.max(0, Math.round(sec));
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
@@ -135,6 +148,7 @@ export function formatDuration(sec: number): string {
 }
 
 export function formatNumber(n: number): string {
+  if (typeof n !== "number" || !Number.isFinite(n)) return "0";
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
   return n.toLocaleString();
@@ -274,12 +288,9 @@ export function getRunWorkDigest(run: RunSnapshot): string {
 export function formatTtlRemaining(run: RunSnapshot | ThreadGroupSummary, retentionHours = 24): string {
   if (run.pinned) return "已归档";
   if (run.status === "running") return "运行结束后计时";
-  const remaining = run.expires_at != null ? run.expires_at - Date.now() / 1000 : run.ttl_remaining_sec;
-  if (remaining == null) return `${retentionHours}h 临时`;
-  if (remaining <= 60) return "即将自动销毁";
-  const hours = Math.floor(remaining / 3600);
-  const minutes = Math.floor(remaining % 3600 / 60);
-  return `剩余 ${hours ? `${hours}h ` : ""}${minutes}m 自动销毁`;
+  const expires = run.expires_at;
+  return typeof expires === "number" && Number.isFinite(expires) && expires > 0
+    ? `自动销毁于 ${formatTimestamp(expires)}` : `${retentionHours}h 临时`;
 }
 
 export function stripWinPrefix(p: string): string {
@@ -469,7 +480,7 @@ export function renderDailySvgChart(
       const labelStep = slice.length > 8 ? 2 : 1;
       const labelHtml =
         idx % labelStep === 0 || idx === slice.length - 1
-          ? `<text x="${(x + barW / 2).toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="12" fill="var(--color-text-tertiary, #6e7781)">${escapeHtml(shortDate)}</text>`
+          ? `<text x="${(x + barW / 2).toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="12" fill="var(--color-text-tertiary, var(--agy-muted))">${escapeHtml(shortDate)}</text>`
           : "";
       const tip = `${d.date}: ${d.count} 次派发 | 总用量 ${formatNumber(d.tokens)} tok | 缓存 ${formatNumber(d.cached_tokens)} tok`;
       return `<g>
@@ -494,7 +505,7 @@ export function renderDailySvgChart(
 export function renderHelpTip(id: string, label: string, text: string): string {
   const tipId = `tip-${id}`;
   return `<span class="help-tip-wrap">
-    <button type="button" class="help-tip-btn" interestfor="${escapeHtml(tipId)}" popovertarget="${escapeHtml(tipId)}" popovertargetaction="show" aria-expanded="false" aria-label="关于 ${escapeHtml(label)} 的说明">?</button>
+    <button type="button" class="help-tip-btn" interestfor="${escapeHtml(tipId)}" popovertarget="${escapeHtml(tipId)}" popovertargetaction="toggle" aria-expanded="false" aria-label="关于 ${escapeHtml(label)} 的说明">?</button>
     <div id="${escapeHtml(tipId)}" popover="hint" role="tooltip" class="help-tip-popover prose-inline-code">${formatInlineMarkdown(text)}</div>
   </span>`;
 }

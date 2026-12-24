@@ -1,6 +1,7 @@
 import type { CommandEvent, DiffPreviewPayload, ErrorEvent, FileChangeEvent, RunSnapshot, SteerTimelineEvent, ThreadGroupSummary, TimelineEvent } from "../types";
 import {
-  buildMainAgentCopyPrompt,
+  renderMainAgentCopyButton,
+  decisionItems,
   countUnifiedDiffLines,
   extractSmartPromptSummary,
   hasDiffPatch,
@@ -62,10 +63,18 @@ export interface TraceViewState {
   lifecycleBusy: boolean;
   pendingWriteRetryRunId: string | null;
   transitionFeedback: TransitionFeedback | null;
+  getTransitionFeedback?: (runId: string) => TransitionFeedback | null;
   followupSending: boolean;
   steerSending: boolean;
   userPinnedToBottom: boolean;
   canSendMessage: boolean;
+  isSidecarSurface?: boolean;
+  stopPending?: boolean;
+  stopConfirm?: boolean;
+  stopUnconfirmed?: boolean;
+  canForceStop?: boolean;
+  forceStopConfirm?: boolean;
+  onTraceSlots?: (slots: TraceSlots) => void;
   retentionHours: number;
   actionFeedback: string | null;
   turnEndedNoticeTurnIndex?: number | null;
@@ -119,6 +128,8 @@ export function renderStepEvent(
     const isFailed = typeof cmdEv.exit_code === "number" && cmdEv.exit_code !== 0;
     const cls = classifyCommand(cmdEv);
 
+    const exitCode = !isRunning && Number.isInteger(cmdEv.exit_code)
+      ? `<span class="exit-badge ${isFailed ? "exit-fail" : "exit-ok"}">实测退出码 ${cmdEv.exit_code}</span>` : "";
     const rowClass = `step-row${isFailed ? " is-failed" : ""}${isRunning ? " is-running" : ""}`;
     const leadIcon =
       cls.semantic === "read"
@@ -141,7 +152,7 @@ export function renderStepEvent(
 
     return `<div class="step-item">
       <button type="button" class="${rowClass}" data-toggle-cmd="${escapeHtml(id)}" title="${escapeHtml(cmdEv.command)}">
-        ${leadIcon}${runningDot}<span class="${labelClass}">${escapeHtml(cls.label)}</span>
+        ${leadIcon}${runningDot}<span class="${labelClass}">${escapeHtml(cls.label)}</span>${exitCode}
         ${expanded ? ICONS.chevronDown : ICONS.chevron}
       </button>
       ${outputHtml}
@@ -161,7 +172,7 @@ export function renderStepEvent(
 
   if (ev.kind === "error" || ev.kind === "log") {
     const msg = String((ev as ErrorEvent).message || (ev as ErrorEvent).text || "");
-    return `<div class="log-error">${escapeHtml(msg)}</div>`;
+    return `<div class="${ev.kind === "error" ? "log-error" : "log-message"}">${escapeHtml(msg)}</div>`;
   }
 
   return "";
@@ -174,44 +185,37 @@ const STRUCTURED_HANDOFF_FAILURES = new Set([
   "invalid_structured_handoff",
 ]);
 
+function incompleteHandoff(run: RunSnapshot): boolean {
+  return run.status !== "running" && run.result == null && STRUCTURED_HANDOFF_FAILURES.has(run.handoff_failure_reason || "");
+}
+
 export function getFlatHandoffReply(run: RunSnapshot): string {
-  if (
-    !STRUCTURED_HANDOFF_FAILURES.has(run.handoff_failure_reason || "") ||
-    run.result != null ||
-    (run.exit_code != null && run.exit_code !== 0)
-  ) {
-    return "";
-  }
-  const prefix = `${run.handoff_failure_reason}: `;
-  const raw = run.last_agent_message || run.diagnostic_output || run.error || "";
-  return raw.startsWith(prefix) ? raw.slice(prefix.length).trim() : raw.trim();
+  // 诊断与退出状态不是模型回复，不能用它们伪造成功的交接正文。
+  return incompleteHandoff(run) ? run.last_agent_message?.trim() || "" : "";
 }
 
 export function isSchemaOnlyHandoffFallback(run: RunSnapshot): boolean {
-  return Boolean(getFlatHandoffReply(run));
+  return run.status !== "error" && (run.exit_code == null || run.exit_code === 0) && Boolean(getFlatHandoffReply(run));
 }
 
 export function isSchemaNoiseEvent(run: RunSnapshot, ev: TimelineEvent): boolean {
-  if (!getFlatHandoffReply(run) || ev.kind !== "error") return false;
+  if (!incompleteHandoff(run) || ev.kind !== "error") return false;
   const msg = String((ev as ErrorEvent).message || (ev as ErrorEvent).text || "").trim();
-  const reason = (run.handoff_failure_reason || "").trim();
-  const runErr = (run.error || "").trim();
-  return Boolean(
-    (reason && (msg === reason || msg.startsWith(`${reason}:`) || msg.includes(reason))) ||
-    (runErr && msg === runErr),
-  );
+  // 只去掉交接诊断栏已完整展示的同一条错误，不模糊过滤其他报错。
+  return Boolean(msg && (msg === run.error?.trim() || msg === run.diagnostic_output?.trim()));
 }
 
 export function renderHandoffFlat(run: RunSnapshot): string {
   const flatReply = getFlatHandoffReply(run);
   const res = run.result;
-  if (!res && flatReply) {
+  if (incompleteHandoff(run)) {
+    const diagnostics = [...new Set([run.error, run.diagnostic_output].map((text) => text?.trim())
+      .filter((text) => text && text !== flatReply))];
     return `<div class="handoff-flat is-schema-fallback">
-      <div class="handoff-schema-notice" role="note">
-        <span class="badge badge-warn">未附 JSON 交接</span>
-        <span>任务已正常结束，已直接展示回复正文</span>
-      </div>
-      <div class="handoff-summary prose-inline-code">${formatInlineMarkdown(flatReply)}</div>
+      <div class="handoff-schema-notice" role="note"><span class="badge badge-warn">交接不完整，待核验</span></div>
+      ${flatReply ? `<div class="handoff-section-label">模型回复</div><div class="handoff-summary prose-inline-code">${formatInlineMarkdown(flatReply)}</div>` : ""}
+      <div class="handoff-section-label">交接诊断</div>
+      <div class="${run.status === "error" ? "log-error" : "log-message"}">${escapeHtml(diagnostics.join("\n") || run.handoff_failure_reason || "缺少结构化交接")}</div>
     </div>`;
   }
   if (!res || run.status === "running" || (typeof res === "object" && res.kind === "review")) return "";
@@ -231,7 +235,7 @@ export function renderHandoffFlat(run: RunSnapshot): string {
   const files = Array.isArray(res.changed_files) ? res.changed_files.filter((f) => typeof f === "string" && f.trim()) : [];
   const filesHtml =
     files.length > 0
-      ? `<div class="file-row">${files
+      ? `<div class="handoff-section-label">模型自报改动</div><div class="file-row">${files
           .map(
             (f) =>
               `<button type="button" class="file-link" data-open-file="${escapeHtml(f)}" title="在侧边栏打开 ${escapeHtml(f)}"><span class="kind-update">~</span><span>${escapeHtml(shortFileName(f, run.cwd || "."))}</span></button>`,
@@ -245,7 +249,7 @@ export function renderHandoffFlat(run: RunSnapshot): string {
     : [];
   const verifyHtml =
     checks.length > 0
-      ? `<div class="verify-list">${checks
+      ? `<div class="handoff-section-label">模型自报验证</div><div class="verify-list">${checks
           .map((v) => {
             const cls = v.passed ? "exit-ok" : "exit-fail";
             const label = v.passed ? "PASS" : "FAIL";
@@ -310,15 +314,25 @@ function diffCount(value: unknown): number | undefined {
 function getRunDiffStats(run: RunSnapshot, liveDiff: string) {
   const handoff = run.reverse_handoff;
   const live = liveDiff ? countUnifiedDiffLines(liveDiff) : undefined;
+  // 非独立工作树的计数是占位零，不能覆盖实时预览或模型自报。补丁路径本身也不是变更凭证。
+  const observed = handoff?.source === "observed_git" ? handoff : undefined;
+  const reportedFiles = handoff?.source === "model_reported" && Array.isArray(handoff.model_reported_files)
+    ? handoff.model_reported_files.length : 0;
+  const added = diffCount(observed?.added_lines);
+  const deleted = diffCount(observed?.deleted_lines);
+  const count = diffCount(observed?.file_count);
+  const observedFiles = Math.max(count ?? 0, Array.isArray(observed?.observed_files) ? observed.observed_files.length : 0);
+  const measured = Boolean(observedFiles || added || deleted);
+  const clean = !measured && observed?.truncated === false && count === 0 && added === 0 && deleted === 0;
+  const files = observed ? observedFiles : live?.files || reportedFiles;
   return {
-    added: diffCount(handoff?.added_lines) ?? live?.added,
-    deleted: diffCount(handoff?.deleted_lines) ?? live?.deleted,
-    files: diffCount(handoff?.file_count) ?? live?.files
-      ?? (handoff?.source === "model_reported" ? handoff.model_reported_files?.length : handoff?.observed_files?.length) ?? 0,
+    files, measured, clean, reportedFiles, live,
+    added: observed ? added : live?.added,
+    deleted: observed ? deleted : live?.deleted,
   };
 }
 
-function renderDiffStats({ added, deleted }: ReturnType<typeof getRunDiffStats>): string {
+function renderDiffStats({ added, deleted }: { added?: number; deleted?: number }): string {
   return [
     typeof added === "number" ? `<span class="diff-stat-add">+${added}</span>` : "",
     typeof deleted === "number" ? `<span class="diff-stat-del">-${deleted}</span>` : "",
@@ -328,22 +342,20 @@ function renderDiffStats({ added, deleted }: ReturnType<typeof getRunDiffStats>)
 function renderReverseHandoff(run: RunSnapshot, stats: ReturnType<typeof getRunDiffStats>): string {
   const handoff = run.reverse_handoff;
   if (!handoff) return "";
-  const hasChanges = stats.files > 0 || Boolean(stats.added || stats.deleted) || hasDiffPatch(run);
-  if (run.mode === "read-only" && !hasChanges) return "";
-  const counts = renderDiffStats(stats);
   let content: string;
   if (handoff.source === "observed_git") {
-    content = `<strong>${hasChanges ? "Git 实测改动" : "Git 实测无文件改动"}</strong>${hasChanges ? `<span>${stats.files} 个文件</span>` : ""}
-      ${!counts && handoff.stats ? `<span class="reverse-handoff-stats">${escapeHtml(handoff.stats.trim().replace(/\s+/g, " "))}</span>` : ""}
+    const verdict = stats.measured ? "Git 实测改动" : stats.clean ? "Git 实测无文件改动" : "Git 观测不完整，待核验";
+    const counts = stats.measured ? renderDiffStats(stats) : "";
+    content = `<strong>${verdict}</strong>${stats.files ? `<span>${stats.files} 个文件</span>` : ""}${counts}
+      ${stats.measured && !counts && handoff.stats ? `<span class="reverse-handoff-stats">${escapeHtml(handoff.stats.trim().replace(/\s+/g, " "))}</span>` : ""}
       ${handoff.artifact_ref ? `<code class="artifact-ref">${escapeHtml(handoff.artifact_ref)}</code>` : ""}
       ${handoff.truncated ? '<span class="badge badge-warn">已截断</span>' : ""}`;
-  } else if (handoff.source === "model_reported") {
-    content = `<strong>模型自报改动</strong><span>${stats.files} 个文件</span>`;
+  } else if (handoff.source === "model_reported" && stats.reportedFiles) {
+    content = `<strong>模型自报改动</strong><span>${stats.reportedFiles} 个文件，未经 Git 核验</span>`;
   } else {
-    content = run.mode === "write" ? '<strong>非独立 Worktree 写任务</strong><span class="reverse-handoff-stats">（未生成独立 diff 补丁）</span>' : "";
+    content = run.mode === "write" ? '<strong>暂无实测 Diff。</strong>' : "";
   }
-  if (!content && !counts) return "";
-  return `<div class="reverse-handoff-bar" aria-label="改动观测">${content}${counts}</div>`;
+  return content ? `<div class="reverse-handoff-bar" aria-label="改动观测">${content}</div>` : "";
 }
 
 function renderNativeReview(run: RunSnapshot): string {
@@ -384,8 +396,12 @@ function safeTurnNumber(raw: unknown, fallback: number): number {
 }
 
 function renderTurnStrip(group: ThreadGroupSummary | null | undefined, _activeRunId: string, _readOnly: boolean): string {
-  if (!group || group.runs.length <= 1) return "";
-  return `<div class="thread-continuity-bar"><span class="thread-continuity-badge">共 ${group.runs.length} 轮对话</span><span class="turn-continuity-hint" title="复用同一 Codex 线程 session_id 与工作树，上下文连续继承">同线程上下文连续</span></div>`;
+  if (!group) return "";
+  const visible = group.runs.length;
+  const total = Math.max(visible, safeTurnNumber(group.turn_count, visible));
+  if (total <= 1) return "";
+  const label = visible < total ? `已加载 ${visible} / 共 ${total} 轮` : `共 ${total} 轮对话`;
+  return `<div class="thread-continuity-bar"><span class="thread-continuity-badge">${label}</span><span class="turn-continuity-hint" title="复用同一 Codex 线程 session_id 与工作树，上下文连续继承">同线程上下文连续</span></div>`;
 }
 
 function renderPinAction(run: RunSnapshot, group: ThreadGroupSummary | null | undefined, st: TraceViewState): string {
@@ -430,7 +446,7 @@ export function renderMetricStrip(run: RunSnapshot, group?: ThreadGroupSummary |
   const head = run.run_id === group?.head_run_id ? group : null;
   const rawPct = run.context_usage_pct;
   const pct = typeof rawPct === "number" && Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : null;
-  const compact = (n: number | null | undefined) => n == null ? "--" : formatNumber(n);
+  const compact = (n: number | null | undefined) => typeof n === "number" && Number.isFinite(n) ? formatNumber(n) : "--";
   const usage = run.usage ?? run.last_turn_usage ?? head?.last_turn_usage;
   const hasIn = typeof usage?.input_tokens === "number" && Number.isFinite(usage.input_tokens);
   const hasCached = typeof usage?.cached_input_tokens === "number" && Number.isFinite(usage.cached_input_tokens);
@@ -449,13 +465,11 @@ export function renderMetricStrip(run: RunSnapshot, group?: ThreadGroupSummary |
   ].filter(Boolean).join(" / ");
   const tokenTip = [usageParts,
     groupTokens != null && `本轮 ${compact(tokens)} / 整组累计 ${compact(groupTokens)}`].filter(Boolean).join(" | ");
-  const elapsed = run.duration_sec ?? run.total_duration_sec ?? run.elapsed_sec;
-  const hasStartedAt = typeof run.started_at === "number" && run.started_at > 0;
-  const started = hasStartedAt ? run.started_at! : Date.now() / 1000 - (elapsed ?? 0);
+  const elapsed = diffCount(run.duration_sec) ?? diffCount(run.total_duration_sec) ?? diffCount(run.elapsed_sec);
+  const started = diffCount(run.started_at) ?? 0;
   const running = run.status === "running";
-  // Keep running template markup stable across 1s ticks when started_at is anchored; paintLiveTimers() fills live text synchronously before paint.
-  const current = running ? (hasStartedAt ? 0 : Math.max(0, Date.now() / 1000 - started)) : elapsed;
-  const cumulative = multi ? group?.total_duration_sec : null;
+  const current = running ? (started ? 0 : null) : elapsed;
+  const cumulative = multi ? diffCount(group?.total_duration_sec) : null;
   return `<div class="metric-strip${flat ? " is-flat" : ""} tabular-nums" aria-label="运行指标">
     <div class="metric-cell"><span>上下文占用</span><strong>${pct == null ? "--" : `${pct}%`}</strong>
       <small>${pct == null ? "未知" : `${compact(run.context_tokens ?? head?.context_tokens)} / ${compact(run.context_window ?? head?.context_window)}`}</small>
@@ -629,7 +643,7 @@ function formatPlanPreview(plan: RunSnapshot["live_plan_preview"]): string {
 function renderLivePreviews(run: RunSnapshot): string {
   const planText = formatPlanPreview(run.live_plan_preview);
   if (!planText) return "";
-  return `<section class="live-preview-stack" aria-label="实时预览"><details data-live-preview="plan"><summary>实时计划预览</summary><pre>${escapeHtml(planText)}</pre></details></section>`;
+  return `<section class="live-preview-stack" aria-label="实时预览"><details data-live-preview="${escapeHtml(run.run_id)}:plan"><summary>实时计划预览</summary><pre>${escapeHtml(planText)}</pre></details></section>`;
 }
 
 function renderPendingQuestionStrip(run: RunSnapshot): string {
@@ -655,7 +669,25 @@ function renderPendingQuestionStrip(run: RunSnapshot): string {
   const optionsHtml = options.length
     ? `<div class="pending-question-options">${options.map((text) => `<span class="badge badge-info">${escapeHtml(text)}</span>`).join("")}</div>`
     : "";
-  return `<div class="pending-question-strip" role="alert"><strong>等待主 Agent 回答盘中提问</strong><span>${escapeHtml(`${header}${body}`)}</span>${optionsHtml}</div>`;
+  return `<div class="pending-question-strip" id="question-${escapeHtml(run.run_id)}" tabindex="-1"><strong>等待主 Agent 回答盘中提问</strong><span>${escapeHtml(`${header}${body}`)}</span>${optionsHtml}</div>`;
+}
+
+function renderPendingActions(turns: RunSnapshot[], head: RunSnapshot): string {
+  const questions = turns.filter((turn) => turn.pending_question);
+  const pending = questions[questions.length - 1];
+  // 旧轮的裁决卡保留为历史记录，不重复计入当前线程的待办。
+  const count = decisionItems(head).length;
+  if (!pending && !count) return "";
+  const deadline = pending?.pending_question?.deadline_at;
+  const timer = typeof deadline === "number" && Number.isFinite(deadline) && deadline > 0
+    ? `<span class="tabular-nums" aria-live="off" data-question-deadline="${deadline}">核对时限中</span>`
+    : "<span>时限未知</span>";
+  const jump = (anchor: string, label: string) => `<button type="button" class="link-btn" data-jump-pending data-jump-anchor="${escapeHtml(anchor)}">${label}</button>`;
+  return `<div class="trace-pending-actions" role="status">
+    ${pending ? `${jump(`question-${pending.run_id}`, `待回答 ${questions.length}`)}${timer}${renderMainAgentCopyButton(pending, "question", "复制提醒主对话")}` : ""}
+    ${count ? jump(`decision-${head.run_id}`, `待裁决 ${count}`) : ""}
+    ${pending ? '<span class="trace-muted">普通插话不能替代业务问题的回答。</span>' : ""}
+  </div>`;
 }
 
 export interface TraceSlots {
@@ -672,6 +704,17 @@ export interface TraceSlots {
   footer: string;
 }
 
+// 仅允许当前列表确认归属的轮次参与详情与写操作，不能把旧作用域的快照拼入新组。
+export function belongsToTraceGroup(run: RunSnapshot, group: ThreadGroupSummary): boolean {
+  const row = group.runs.find((item) => item.run_id === run.run_id);
+  if (!row || !run.run_id || !group.thread_group_id) return false;
+  if (row.thread_group_id && row.thread_group_id !== group.thread_group_id) return false;
+  if (run.thread_group_id && run.thread_group_id !== group.thread_group_id) return false;
+  const session = row.parent_session_id || run.parent_session_id || group.parent_session_id;
+  return (!group.parent_session_id || group.parent_session_id === session)
+    && (!run.parent_session_id || run.parent_session_id === session);
+}
+
 export function orderedThreadTurns(
   run: RunSnapshot,
   group: ThreadGroupSummary | null | undefined,
@@ -680,10 +723,16 @@ export function orderedThreadTurns(
   const byId = new Map<string, RunSnapshot>();
   for (const item of group?.runs ?? []) {
     const cached = st.turnDetailsByRunId?.get(item.run_id);
-    byId.set(item.run_id, cached ? { ...item, ...cached } : item);
+    const sameTurn = cached?.run_id === item.run_id && (!cached.thread_group_id || cached.thread_group_id === group?.thread_group_id)
+      && (!cached.parent_session_id || !item.parent_session_id || cached.parent_session_id === item.parent_session_id);
+    // 摘要通常没有完整正文。仅在快照同属该轮且不会将终态回滚为运行中时采用详情。
+    const useDetail = sameTurn && (item.status === "running" || cached.status !== "running");
+    byId.set(item.run_id, useDetail ? { ...item, ...cached } : item);
   }
   const existing = byId.get(run.run_id);
-  byId.set(run.run_id, existing ? { ...existing, ...run } : run);
+  if (!group || belongsToTraceGroup(run, group)) {
+    byId.set(run.run_id, existing ? { ...existing, ...run } : run);
+  }
   return [...byId.values()].sort(
     (a, b) =>
       (a.turn_index ?? 999999) - (b.turn_index ?? 999999) ||
@@ -875,10 +924,8 @@ function renderTurnSectionHtml(
       : typeof turn.elapsed_sec === "number"
         ? turn.elapsed_sec
         : 0;
-  const nowSec = Date.now() / 1000;
-  const hasStartedAt = typeof turn.started_at === "number" && turn.started_at > 0;
-  const started = hasStartedAt ? turn.started_at! : nowSec - turnElapsed;
-  const liveElapsedSeed = hasStartedAt ? 0 : Math.max(0, nowSec - started);
+  const started = diffCount(turn.started_at) ?? 0;
+  const liveElapsed = `<span data-trace-elapsed data-started-at="${started}">${started ? "0s" : "--"}</span>`;
 
   // Older completed turns default-collapse into a single compact line; current/latest turn stays expanded.
   const defaultTraceOpen = !isOlderCompleted;
@@ -891,7 +938,7 @@ function renderTurnSectionHtml(
       ? escapeHtml(summaryStepCount > 0 ? `已完成 ${summaryStepCount} 步，收起` : "收起本轮步骤")
       : escapeHtml(summaryStepCount > 0 ? `已完成 ${summaryStepCount} 步，展开查看` : (loaded ? "展开本轮步骤" : "查看本轮执行步骤")))
     : turn.status === "running"
-      ? `执行中 <span${isLiveHead ? ' id="trace-rail-elapsed"' : ""} data-started-at="${started}">${escapeHtml(formatDuration(liveElapsedSeed))}</span> | ${stepCount} 个步骤`
+      ? `执行中 ${liveElapsed} | ${stepCount} 个步骤`
       : escapeHtml(`用时 ${formatDuration(turnElapsed)} | ${stepCount} 个执行步骤`);
 
   let lastCommand: CommandEvent | undefined;
@@ -918,9 +965,9 @@ function renderTurnSectionHtml(
     const { icon, title, hasRunning } = summarizeGroup(blk.events);
     const groupKey = keyPrefix ? `${keyPrefix}${blk.id}` : blk.id;
     const defaultOpen = hasRunning || bIdx === lastGroupIdx || blk.events.length <= 4;
-    const isOpen = st.groupOpenOverrides.has(groupKey)
-      ? st.groupOpenOverrides.get(groupKey)!
-      : defaultOpen;
+    // 首显后冻结自动展开结果，避免命令完成或新增分组时收起用户正在查看的内容。
+    if (!st.groupOpenOverrides.has(groupKey)) st.groupOpenOverrides.set(groupKey, defaultOpen);
+    const isOpen = st.groupOpenOverrides.get(groupKey)!;
     if (isOpen && lastCommand && blk.events.includes(lastCommand)) lastCommandVisible = true;
     const innerHtml = isOpen
       ? `<div class="group-rail">${blk.events
@@ -940,11 +987,10 @@ function renderTurnSectionHtml(
     const inFlight = turn.in_flight_command;
     const commandVisible = lastCommandVisible && lastCommand && isCommandInProgress(lastCommand) &&
       (lastCommand.command === inFlight || lastCommand.display_command === inFlight);
-    const phaseElapsed = `<span${isLiveHead ? ' id="trace-phase-elapsed"' : ""} data-started-at="${started}">${escapeHtml(formatDuration(liveElapsedSeed))}</span>`;
     const phaseText = inFlight ? `正在执行: <code>${escapeHtml(inFlight)}</code>`
-      : visibleBlockCount > 0 ? `模型推理与整理中（已运行 ${phaseElapsed}）`
+      : visibleBlockCount > 0 ? `模型推理与整理中（已运行 ${liveElapsed}）`
         : turn.live_phase === "starting" ? "正在启动 Codex 运行时..."
-          : `模型推理中（已运行 ${phaseElapsed}）`;
+          : `模型推理中（已运行 ${liveElapsed}）`;
     if (!inFlight || !commandVisible) {
       liveStatusHtml = `<div class="rail-live-status${inFlight ? " is-cmd" : ""}"><span class="status-dot is-running" aria-hidden="true"></span><span>${phaseText}</span></div>`;
     }
@@ -955,7 +1001,7 @@ function renderTurnSectionHtml(
     ? `<div class="empty-hint">正在加载本轮执行步骤...</div>`
     : visibleBlockCount > 0 || turn.status === "running"
       ? stepGroupsHtml + liveStatusHtml
-      : `<div class="empty-hint">${turn.error && !getFlatHandoffReply(turn) ? escapeHtml(turn.error) : "暂无中间步骤记录。"}</div>`;
+      : `<div class="empty-hint">${turn.error && !incompleteHandoff(turn) ? escapeHtml(turn.error) : "暂无中间步骤记录。"}</div>`;
 
   const showRailToggle = isOlderCompleted
     ? summaryStepCount > 0 || (!loaded && !turn.expired)
@@ -990,9 +1036,8 @@ function renderTurnSectionHtml(
   const warnHtml = Array.isArray(turn.warnings) && turn.warnings.length > 0
     ? `<div class="banner-warn">${turn.warnings.map((w) => escapeHtml(w)).join("<br/>")}</div>`
     : "";
-  const schemaNoise = isSchemaOnlyHandoffFallback(turn);
   const errorBannerHtml =
-    turn.error && !schemaNoise && blocks.every((b) => b.type !== "group" || !b.events.some((e) => e.kind === "error"))
+    turn.error && !incompleteHandoff(turn) && blocks.every((b) => b.type !== "group" || !b.events.some((e) => e.kind === "error"))
       ? `<div class="log-error">${escapeHtml(turn.error)}</div>`
       : "";
   const feedbackHtml = isHeadTurn && st.actionFeedback ? `<div class="banner-ok">${escapeHtml(st.actionFeedback)}</div>` : "";
@@ -1012,17 +1057,16 @@ function renderDiffSection(run: RunSnapshot, st: TraceViewState): { diffLabel: s
   const liveDiff = run.live_diff_preview?.trim() ? run.live_diff_preview : "";
   const diffStats = getRunDiffStats(run, liveDiff);
   const diffCounts = renderDiffStats(diffStats);
-  const hasChanges = diffStats.files > 0 || Boolean(diffStats.added || diffStats.deleted) || hasDiffPatch(run);
+  const hasChanges = diffStats.files > 0 || Boolean(diffStats.added || diffStats.deleted);
   const diffLabel = hasChanges ? `Diff${diffStats.files ? ` (${diffStats.files})` : ""}${diffCounts ? ` ${diffCounts}` : ""}` : "Diff";
-  const showLiveDiff = Boolean(liveDiff && (run.status === "running" || !hasDiffPatch(run)));
+  const live = diffStats.live;
+  const showLiveDiff = live && (run.status === "running" || !hasDiffPatch(run) || !diffStats.measured);
   const liveDiffHtml = showLiveDiff ? `<section class="diff-preview-box" aria-label="实时 Diff 预览">
-    <div class="diff-preview-actions"><strong>实时 Diff 预览</strong>${diffCounts}${diffStats.files ? `<span>${diffStats.files} 个文件</span>` : ""}</div>
+    <div class="diff-preview-actions"><strong>实时 Diff 预览</strong>${renderDiffStats(live)}${live.files ? `<span>${live.files} 个文件</span>` : ""}</div>
     <pre class="diff-preview-pre">${renderDiffLines(liveDiff)}</pre>
   </section>` : "";
   const diffHtml = `${renderReverseHandoff(run, diffStats)}${renderDiffPreviewPanel(run, st.diffPreviewByRunId?.get(run.run_id) ?? { loading: false, error: null, payload: null, expanded: false })}${liveDiffHtml}`;
-  const tabDiff = !hasChanges && !liveDiff
-    ? `<div class="trace-muted">${run.mode === "read-only" ? "只读模式：禁止修改工作区文件，本次无代码改动。" : "暂无实测 Diff。"}</div>${diffHtml}`
-    : diffHtml || `<div class="trace-muted">暂无实测 Diff。</div>`;
+  const tabDiff = diffHtml || `<div class="trace-muted">${run.mode === "read-only" ? "只读模式，暂无实测 Diff。" : "暂无实测 Diff。"}</div>`;
   return { diffLabel, tabDiff, diffHtml };
 }
 
@@ -1059,13 +1103,14 @@ function buildTraceParts(
   const compact = Boolean(opts.compact);
   const activeDetailTab = opts.activeDetailTab ?? "activity";
   const group = opts.group;
-  const elapsedSec =
-    typeof run.duration_sec === "number"
-      ? run.duration_sec
-      : typeof run.elapsed_sec === "number"
-        ? run.elapsed_sec
-        : 0;
-
+  if (group && !belongsToTraceGroup(run, group)) {
+    return {
+      readOnly, compact, activeDetailTab, nonCompactScrollBody: "",
+      header: '<div class="empty-hint">正在核对当前会话和线程，请稍候。</div>',
+      metrics: "", turns: "", pendingQ: "", tablist: "", tabActivity: "", jumpRail: "",
+      tabPrompt: "", tabDiff: "", tabControl: "", footer: "",
+    };
+  }
   const roleText = getRunRole(run);
   const schemaFallback = isSchemaOnlyHandoffFallback(run);
   const statusMeta = schemaFallback ? { label: "未附 JSON", badgeClass: "badge-warn" } : getRunStatusMeta(run.status);
@@ -1075,10 +1120,8 @@ function buildTraceParts(
   const storage = persistenceMeta(run, group, st.retentionHours);
   const provOpen = st.provenanceExpandedIds.has(run.run_id);
 
-  const remTimeoutSec =
-    run.status === "running" && typeof run.timeout_sec === "number" && run.timeout_sec > 0
-      ? Math.max(0, run.remaining_timeout_sec ?? run.timeout_sec - elapsedSec)
-      : null;
+  const timeoutAt = run.status === "running" && diffCount(run.started_at) && diffCount(run.timeout_sec)
+    ? run.started_at! + run.timeout_sec! : null;
 
   const hasObserved = Boolean(run.observed?.model || run.observed?.effort);
   const observedText = hasObserved
@@ -1109,7 +1152,7 @@ function buildTraceParts(
         <div>留存策略: <span class="prov-val">${escapeHtml(storage.label)}</span></div>
         ${
           typeof run.timeout_sec === "number" && run.timeout_sec > 0
-            ? `<div>超时限制: <span class="prov-val">${escapeHtml(formatDuration(run.timeout_sec))}${remTimeoutSec !== null ? ` (<span${!readOnly ? ' id="timeout-remaining-hint"' : ""}>超时剩余 ${escapeHtml(formatDuration(remTimeoutSec))}</span>)` : ""}</span></div>`
+            ? `<div>超时限制: <span class="prov-val">${escapeHtml(formatDuration(run.timeout_sec))}${timeoutAt !== null ? ` (<span data-timeout-at="${timeoutAt}">核对超时时限中</span>)` : ""}</span></div>`
             : ""
         }
         ${
@@ -1212,11 +1255,15 @@ function buildTraceParts(
   const lateTurn = !readOnly && !opts.inline && failure?.reasonCode === "turn_already_completed";
   const receiptStyle = failure?.disposition === "accepted" ? 'class="trace-action-note banner-ok" role="status"'
     : 'class="trace-action-note banner-warn" role="alert"';
-  const failureHtml = failure ? `<div ${receiptStyle}><span>${escapeHtml(failure.error)}</span>${lateTurn ? `<button type="button" class="btn btn-primary btn-sm" data-send-next-turn="${runId}"${st.followupSending ? " disabled" : ""}>作为下一轮发送</button>` : ""}</div>` : "";
-
-  // Steer receipts are audit records, not messages. Other action errors still belong with their form.
-  const auditReceiptHtml = compact && (failure?.disposition != null || lateTurn) ? failureHtml : "";
-  const footerFeedbackHtml = auditReceiptHtml ? "" : failureHtml;
+  const receipt = failure ? `<span>${escapeHtml(failure.error)}</span>` : "";
+  const retryAsNext = lateTurn ? `<button type="button" class="btn btn-primary btn-sm" data-send-next-turn="${runId}"${st.followupSending ? " disabled" : ""}>作为下一轮发送</button>` : "";
+  const auditReceiptHtml = compact && (failure?.disposition != null || lateTurn) ? `<div ${receiptStyle}>${receipt}</div>` : "";
+  const headFeedback = head.run_id !== run.run_id ? st.getTransitionFeedback?.(head.run_id) ?? st.transitionFeedback : null;
+  const olderTurnNotice = !readOnly && !opts.inline
+    && headFeedback?.runId === head.run_id && headFeedback.reasonCode === "turn_already_completed"
+    ? `<div class="trace-action-note banner-warn" role="alert"><span>最新轮的插话未送达。</span><button type="button" class="link-btn" data-select-turn="${escapeHtml(head.run_id)}">切回最新轮处理</button></div>` : "";
+  const pendingFeedbackHtml = `${olderTurnNotice}${failure && (!compact || failure.disposition !== "accepted" || lateTurn)
+    ? `<div ${receiptStyle} data-control-feedback>${receipt}${retryAsNext}</div>` : ""}`;
 
   const moreId = `trace-more-pop-${runId}`;
   const renderMoreMenu = (itemsHtml: string, dangerHtml = "") => {
@@ -1237,68 +1284,67 @@ function buildTraceParts(
       ? `<button type="button" class="btn btn-primary btn-sm" data-reopen-run="${runId}">恢复到活跃标签栏</button>`
       : !run.closed ? `<button type="button" class="btn btn-sm" data-jump-active="${runId}">前往活跃标签</button>` : "";
     footerHtml = `<div class="trace-footer">
-      <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${actionBtn}${retryButton}${pinAction}</div>${destroyAction.button ? `<div class="trace-footer-danger">${destroyAction.button}</div>` : ""}</div>${destroyAction.confirm}${confirmationHtml}${footerFeedbackHtml}</div>`;
+      <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${actionBtn}${retryButton}${pinAction}</div>${destroyAction.button ? `<div class="trace-footer-danger">${destroyAction.button}</div>` : ""}</div>${destroyAction.confirm}${confirmationHtml}</div>`;
   } else if (run.status === "running") {
-    const draft = st.followupDrafts.get(runThreadId(run));
-    const canSteer = run.can_steer_live === true && Boolean(run.active_turn_id);
+    const canControl = !run.closed && !run.expired && (!group || (!group.closed && group.head_run_id === run.run_id
+      && group.runs.some((item) => item.run_id === run.run_id && item.status === "running" && !item.closed && !item.expired)));
+    const canSteer = canControl && st.isSidecarSurface === true && run.can_steer_live === true && Boolean(run.active_turn_id);
     const steerPlaceholder = run.ephemeral_broker
       ? "执行中，发送将实时插话（临时线程）..."
       : "执行中，发送将实时插话...";
     const runningTroubleshootBtn = run.health && run.health !== "healthy"
-      ? `<button type="button" class="btn btn-sm" data-copy="${escapeHtml(buildMainAgentCopyPrompt(run, "troubleshoot"))}">复制回主对话</button>`
+      ? renderMainAgentCopyButton(run, "troubleshoot", "复制回主对话")
       : "";
     const moreMenu = compact && !opts.inline ? renderMoreMenu(`${pinAction}${runningTroubleshootBtn}`) : "";
-    const steerUnavailable = !opts.inline && run.can_steer_live !== true
-      ? `<div class="trace-muted live-steer-unavailable">${escapeHtml(run.steer_unavailable_reason || (run.backend === "broker" ? "当前运行在回退通道，暂不可实时插话" : "当前任务运行在标准执行通道，完成后可继续对话"))}</div>`
-      : "";
+    const unavailableReason = !canControl ? "当前轮次已变化，请刷新核对最新任务。"
+      : !st.isSidecarSurface ? "当前面板不支持实时插话，请打开 Sidecar 工作台。"
+      : run.can_steer_live === true && !run.active_turn_id
+        ? "正在等待当前轮次就绪，稍后可实时插话..."
+        : run.steer_unavailable_reason || (run.backend === "broker" ? "当前运行在回退通道，暂不可实时插话" : "当前任务运行在标准执行通道，完成后可继续对话");
+    const steerUnavailable = !opts.inline && !canSteer
+      ? `<div class="trace-muted live-steer-unavailable">${escapeHtml(unavailableReason)}</div>` : "";
+    const stopLabel = st.stopPending ? "停止中..." : st.stopConfirm ? "确认停止" : st.stopUnconfirmed ? "重试停止" : "停止";
+    const stopButton = `<button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}"${!canControl || st.stopPending ? " disabled" : ""}>${stopLabel}</button>`;
+    const stopNotice = canControl && st.stopUnconfirmed ? `<div class="trace-action-note banner-warn stop-unconfirmed" role="alert">
+      <span>停止未确认，请刷新核对或重试。</span>
+      <button type="button" class="btn btn-sm" id="refresh-stop-btn" data-stop-run="${runId}">刷新核对</button>
+      ${st.canForceStop && st.isSidecarSurface ? `<span>强制结束 Broker 会影响其他运行中的任务。</span>
+        <button type="button" class="btn btn-danger btn-sm" id="force-stop-broker-btn" data-stop-run="${runId}"${st.stopPending ? " disabled" : ""}>${st.forceStopConfirm ? "确认强制结束 Broker" : "强制结束 Broker"}</button>` : ""}
+    </div>` : "";
+    const steerInput = `<input id="steer-prompt" type="text" maxlength="4096" data-steer-input="${runId}" aria-label="盘中插话" placeholder="${steerPlaceholder}"${st.steerSending || st.followupSending ? " readonly" : ""} />`;
+    const steerSubmit = `<button type="submit" id="steer-submit-btn" class="btn btn-steer btn-sm"${st.steerSending || st.followupSending || lateTurn || st.stopPending ? " disabled" : ""}>${st.steerSending ? "发送中..." : "盘中插话"}</button>`;
+    // 提交在 DOM 中紧跟输入框；停止按钮仅在视觉上排到左端，避免 Tab 误停。
     const steerForm = !opts.inline && canSteer
       ? (compact
         ? `<form class="trace-footer-form steer-form trace-composer is-steer" data-steer-form="${runId}">
-            <div class="trace-composer-input-row">
-              <input id="steer-prompt" type="text" maxlength="4096" data-steer-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="盘中插话" placeholder="${steerPlaceholder}"${st.steerSending ? " disabled" : ""} />
-            </div>
+            <div class="trace-composer-input-row">${steerInput}</div>
             <div class="trace-composer-toolbar">
-              <div class="trace-composer-tools">
-                <span class="trace-composer-hint"><span class="status-dot is-running" aria-hidden="true"></span>${run.ephemeral_broker ? "临时线程" : "运行中"}</span>
-              </div>
-              <div class="trace-composer-actions">
-                <button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}">停止</button>
-                ${moreMenu}
-                <button type="submit" class="btn btn-steer btn-sm"${st.steerSending || st.followupSending || lateTurn ? " disabled" : ""}>${st.steerSending ? "发送中..." : "盘中插话"}</button>
-              </div>
+              ${steerSubmit}${moreMenu}${stopButton}
+              <span class="trace-composer-hint"><span class="status-dot is-running" aria-hidden="true"></span>${run.ephemeral_broker ? "临时线程" : "运行中"}</span>
             </div>
           </form>`
-        : `<form class="trace-footer-form steer-form" data-steer-form="${runId}">
-            <input id="steer-prompt" type="text" maxlength="4096" data-steer-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="盘中插话" placeholder="${steerPlaceholder}"${st.steerSending ? " disabled" : ""} />
-            <button type="submit" class="btn btn-steer btn-sm"${st.steerSending || st.followupSending || lateTurn ? " disabled" : ""}>${st.steerSending ? "发送中..." : "盘中插话"}</button>
-          </form>`)
+        : `<form class="trace-footer-form steer-form" data-steer-form="${runId}">${steerInput}${steerSubmit}</form>`)
       : steerUnavailable;
     footerHtml = compact && !opts.inline
       ? `<div class="trace-footer trace-footer-compact">
-          ${footerFeedbackHtml}
-          ${canSteer
-            ? steerForm
-            : `<div class="trace-compact-bar">
-                ${steerUnavailable}
-                <button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}">停止</button>
-                ${moreMenu}
-              </div>`}
+          ${stopNotice}
+          ${canSteer ? steerForm : `<div class="trace-compact-bar">${stopButton}${steerUnavailable}${moreMenu}</div>`}
         </div>`
       : `<div class="trace-footer">
-          ${steerForm}
-          <div class="trace-footer-status"><span class="status-dot is-running" aria-hidden="true"></span><span id="running-footer-elapsed">已运行 ${escapeHtml(formatDuration(elapsedSec))}</span></div>
-          <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${pinAction}${runningTroubleshootBtn}</div><div class="trace-footer-danger"><button type="button" class="btn btn-danger btn-sm" id="stop-run-btn" data-stop-run="${runId}">停止</button></div></div>
-          ${footerFeedbackHtml}
+          ${stopNotice}${steerForm}
+          <div class="trace-footer-status"><span class="status-dot is-running" aria-hidden="true"></span><span>已运行 <span data-live-started-at="${diffCount(run.started_at) ?? 0}">0s</span></span></div>
+          <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${pinAction}${runningTroubleshootBtn}</div><div class="trace-footer-danger">${stopButton}</div></div>
         </div>`;
   } else {
     const draft = st.followupDrafts.get(runThreadId(run));
     const images = draft?.images ?? [];
     const sending = st.followupSending || st.steerSending ? " disabled" : "";
+    const readOnlyDraft = sending ? " readonly" : "";
     const attachDisabled = st.followupSending || st.steerSending || images.length >= MAX_RUN_IMAGES ? " disabled" : "";
     const canArchive = !run.closed && !run.expired && (!group || !groupRunning(group));
     const closeTabBtn = canArchive ? `<button type="button" class="btn btn-sm" data-close-run="${escapeHtml(head.run_id)}">关闭标签</button>` : "";
     const troubleshootBtn = (run.status === "error" || run.status === "blocked" || run.status === "partial")
-      ? `<button type="button" class="btn btn-sm" data-copy="${escapeHtml(buildMainAgentCopyPrompt(run, "troubleshoot"))}">复制回主对话</button>`
+      ? renderMainAgentCopyButton(run, "troubleshoot", "复制回主对话")
       : "";
     const followupAvailable = !opts.inline && canFollowup(run, group);
     const moreMenu = compact && !opts.inline
@@ -1308,7 +1354,7 @@ function buildTraceParts(
         )
       : "";
     const attachmentFieldHtml = draft?.imagesOpen ? `<div class="attachment-field">
-        <div class="image-path-row"><input id="followup-image-input" type="text" spellcheck="false" aria-label="本地图片路径" aria-describedby="followup-image-note" value="${escapeHtml(draft.imageInput ?? "")}"${attachDisabled} />
+        <div class="image-path-row"><input id="followup-image-input" type="text" spellcheck="false" aria-label="本地图片路径" aria-describedby="followup-image-note" data-followup-image-input="${runId}"${readOnlyDraft}${images.length >= MAX_RUN_IMAGES ? " disabled" : ""} />
         <button type="button" id="followup-add-image" class="btn btn-sm"${attachDisabled}>添加</button></div>
         <span id="followup-image-note" class="trace-muted">本地 PNG/JPEG 路径将在执行机读取并发送给当前 Provider（最多 ${MAX_RUN_IMAGES} 张）</span>
         ${renderImagePathChips(images, st.followupSending)}
@@ -1323,7 +1369,7 @@ function buildTraceParts(
       ? (compact
         ? `<form class="trace-footer-form followup-form trace-composer" data-followup-form="${runId}">
             <div class="trace-composer-input-row">
-              <input id="followup-prompt" type="text" data-followup-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="继续在此线程对话" placeholder="继续在此线程对话..."${sending} />
+              <input id="followup-prompt" type="text" data-followup-input="${runId}" aria-label="继续在此线程对话" placeholder="继续在此线程对话..."${readOnlyDraft} />
             </div>
             ${attachmentFieldHtml}
             <div class="trace-composer-toolbar">
@@ -1332,26 +1378,26 @@ function buildTraceParts(
               </div>
               <div class="trace-composer-actions">
                 ${moreMenu}
-                <button type="submit" class="btn btn-primary btn-sm"${sending}>${st.followupSending ? "发送中..." : "发送"}</button>
+                <button type="submit" id="followup-submit-btn" class="btn btn-primary btn-sm"${sending}>${st.followupSending ? "发送中..." : "发送"}</button>
               </div>
             </div>
           </form>`
         : `<form class="trace-footer-form followup-form" data-followup-form="${runId}">
-            <input id="followup-prompt" type="text" data-followup-input="${runId}" value="${escapeHtml(draft?.prompt ?? "")}" aria-label="继续在此线程对话" placeholder="继续在此线程对话..."${sending} />
+            <input id="followup-prompt" type="text" data-followup-input="${runId}" aria-label="继续在此线程对话" placeholder="继续在此线程对话..."${readOnlyDraft} />
             <button type="button" id="followup-toggle-images" class="btn btn-sm" aria-expanded="${Boolean(draft?.imagesOpen)}"${sending}>+ 图片${images.length ? ` (${images.length})` : ""}</button>
-            <button type="submit" class="btn btn-primary btn-sm"${sending}>${st.followupSending ? "发送中..." : "发送"}</button>
+            <button type="submit" id="followup-submit-btn" class="btn btn-primary btn-sm"${sending}>${st.followupSending ? "发送中..." : "发送"}</button>
             ${attachmentFieldHtml}
           </form>`)
       : "";
-    const headHint = !opts.inline && head.run_id !== run.run_id && canFollowup(head, group)
+    const headHint = !opts.inline && !olderTurnNotice && head.run_id !== run.run_id && canFollowup(head, group)
       ? `<div class="trace-action-note"><span class="trace-muted">当前查看较早轮次。</span><button type="button" class="link-btn" data-select-turn="${escapeHtml(head.run_id)}">切到最新轮同线程继续</button></div>` : "";
-    const statusDesc = !followupForm && !headHint
+    const statusDesc = !followupForm && !headHint && !olderTurnNotice
       ? `<span class="trace-muted">${run.persist ? "此轮不可续聊" : "会话不可续聊"}</span>` : "";
     footerHtml = compact && !opts.inline
-      ? `<div class="trace-footer trace-footer-compact">${brokerNotice}${turnEndedNotice}${headHint}${destroyAction.confirm}${confirmationHtml}${footerFeedbackHtml}
+      ? `<div class="trace-footer trace-footer-compact">${brokerNotice}${turnEndedNotice}${headHint}${destroyAction.confirm}${confirmationHtml}
           ${followupForm || `<div class="trace-compact-bar"><div class="trace-compact-fallback">${statusDesc}${retryButton}</div>${moreMenu}</div>`}
         </div>`
-      : `<div class="trace-footer">${brokerNotice}${turnEndedNotice}${followupForm}${headHint}${destroyAction.confirm}${confirmationHtml}${footerFeedbackHtml}${statusDesc}
+      : `<div class="trace-footer">${brokerNotice}${turnEndedNotice}${followupForm}${headHint}${destroyAction.confirm}${confirmationHtml}${statusDesc}
           <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${retryButton}${pinAction}${reviewButton}${troubleshootBtn}
             ${closeTabBtn}
           </div>${destroyAction.button ? `<div class="trace-footer-danger">${destroyAction.button}</div>` : ""}</div>
@@ -1359,7 +1405,7 @@ function buildTraceParts(
   }
 
   const { diffLabel, tabDiff, diffHtml } = renderDiffSection(detailTurn, st);
-  const pendingQuestionHtml = renderPendingQuestionStrip(run);
+  const pendingQuestionHtml = renderPendingActions(orderedTurns, orderedTurns.find((turn) => turn.run_id === head.run_id) ?? head);
   const totalControlCount = orderedTurns.reduce((sum, turn) => sum + (turn.control_events?.length ?? 0), 0);
   const controlBodyHtml = `${detailTurn.run_id === run.run_id ? auditReceiptHtml : ""}${renderControlEvents(detailTurn, st)}`;
   const tablistHtml = ([
@@ -1379,7 +1425,7 @@ function buildTraceParts(
     header: ctxBarHtml,
     metrics: renderMetricStrip(run, group, compact),
     turns: renderTurnStrip(group, run.run_id, readOnly),
-    pendingQ: compact ? "" : pendingQuestionHtml,
+    pendingQ: pendingQuestionHtml + pendingFeedbackHtml,
     tablist: tablistHtml,
     tabActivity: activityHtml,
     jumpRail: jumpRailHtml,
@@ -1410,9 +1456,13 @@ export function renderTraceView(
   opts: TraceRenderOptions = {},
 ): string {
   const parts = buildTraceParts(run, st, opts);
-  const { readOnly, compact, activeDetailTab } = parts;
+  const { readOnly, compact, activeDetailTab, nonCompactScrollBody, ...slots } = parts;
   const threadGroupId = escapeHtml(opts.group?.thread_group_id || runThreadId(run));
+  const jumpLatest = !readOnly
+    ? `<button type="button" class="jump-circle-btn" id="jump-latest-btn" aria-label="回到底部" title="回到底部" style="display:${!st.userPinnedToBottom ? "inline-flex" : "none"}">${ICONS.arrowDown}</button>`
+    : "";
   if (compact) {
+    st.onTraceSlots?.(slots);
     return `<div class="trace-shell trace-shell-compact" data-trace-run="${escapeHtml(run.run_id)}" data-trace-group="${threadGroupId}" data-trace-mode="${readOnly ? "history" : "monitor"}">
       <div data-trace-slot="header">${parts.header}</div>
       <div data-trace-slot="metrics">${parts.metrics}</div>
@@ -1420,7 +1470,7 @@ export function renderTraceView(
       <div data-trace-slot="pendingQ">${parts.pendingQ}</div>
       <div class="detail-tablist" role="tablist" aria-label="任务详情分区" data-trace-slot="tablist">${parts.tablist}</div>
       <div class="detail-tab-panels">
-        <section id="detail-panel-activity" role="tabpanel" data-detail-panel="activity"${activeDetailTab === "activity" ? "" : ` hidden="until-found"`}><div class="detail-tab-inner detail-tab-inner-activity"><div class="trace-activity-stage${parts.jumpRail ? " has-jump-rail" : ""}"><div class="jump-rail-slot" data-trace-slot="jumpRail">${parts.jumpRail}</div><div class="trace-scroll custom-scroll" id="timeline-box" role="region" aria-label="同线程连续对话流" tabindex="0" data-trace-slot="tabActivity">${parts.tabActivity}</div></div></div></section>
+        <section id="detail-panel-activity" role="tabpanel" data-detail-panel="activity"${activeDetailTab === "activity" ? "" : ` hidden="until-found"`}><div class="detail-tab-inner detail-tab-inner-activity"><div class="trace-activity-stage${parts.jumpRail ? " has-jump-rail" : ""}"><div class="jump-rail-slot" data-trace-slot="jumpRail">${parts.jumpRail}</div><div class="trace-scroll custom-scroll" id="timeline-box" role="region" aria-label="同线程连续对话流" tabindex="0" data-trace-slot="tabActivity">${parts.tabActivity}</div>${jumpLatest}</div></div></section>
         <section id="detail-panel-prompt" role="tabpanel" data-detail-panel="prompt"${activeDetailTab === "prompt" ? "" : ` hidden="until-found"`}><div class="detail-tab-inner" data-trace-slot="tabPrompt">${parts.tabPrompt}</div></section>
         <section id="detail-panel-diff" role="tabpanel" data-detail-panel="diff"${activeDetailTab === "diff" ? "" : ` hidden="until-found"`}><div class="detail-tab-inner" data-trace-slot="tabDiff">${parts.tabDiff}</div></section>
         <section id="detail-panel-control" role="tabpanel" data-detail-panel="control"${activeDetailTab === "control" ? "" : ` hidden="until-found"`}><div class="detail-tab-inner" data-trace-slot="tabControl">${parts.tabControl}</div></section>
@@ -1435,8 +1485,8 @@ export function renderTraceView(
     ${parts.pendingQ}
     <div class="trace-scroll-wrap trace-activity-stage${parts.jumpRail ? " has-jump-rail" : ""}">
       <div class="jump-rail-slot">${parts.jumpRail}</div>
-      <div class="trace-scroll custom-scroll" id="timeline-box" role="region" aria-label="同线程连续对话流" tabindex="0">${parts.nonCompactScrollBody}</div>
-      ${!readOnly && run.status === "running" ? `<button type="button" class="jump-circle-btn" id="jump-latest-btn" title="回到底部" style="display:${!st.userPinnedToBottom ? "inline-flex" : "none"}">${ICONS.arrowDown}</button>` : ""}
+      <div class="trace-scroll custom-scroll" id="timeline-box" role="region" aria-label="同线程连续对话流" tabindex="0">${nonCompactScrollBody}</div>
+      ${jumpLatest}
     </div>
     ${parts.footer}
   </div>`;

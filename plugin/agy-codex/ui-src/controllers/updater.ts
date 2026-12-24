@@ -1,6 +1,6 @@
 // Plugin update checks, status polling, update actions, and update rendering.
 import { PollBackoff } from "../polling";
-import { isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderUpdateCard, updateBlockReason, updateComparisonWarning } from "../views/models";
+import { isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderUpdateCard, updateBlockReason, updateComparisonWarning, updatePresentation } from "../views/models";
 import { escapeHtml } from "../utils";
 import { UI_VERSION } from "../version";
 import type { UpdateCheckPayload, UpdateStatusPayload } from "../types";
@@ -16,8 +16,8 @@ export function createUpdaterController(ctx: UpdaterContext) {
     return {
       check: ctx.updateCheck,
       status: ctx.updateStatus,
-      pluginVersion: ctx.workbenchData?.plugin_version ?? UI_VERSION,
-      pluginCommit: ctx.workbenchData?.disk_commit,
+      pluginVersion: ctx.workbenchData?.server_version ?? UI_VERSION,
+      pluginCommit: ctx.workbenchData?.server_commit,
       checking: ctx.updateChecking,
       starting: ctx.updateStarting,
       error: ctx.updateStartError || ctx.updateCheckError || ctx.updateStatusError,
@@ -38,7 +38,7 @@ export function createUpdaterController(ctx: UpdaterContext) {
       ctx.updateCheck = data;
       if (announce) {
         const label = remoteUpdateLabel(data);
-        ctx.showToast(updateComparisonWarning(data) ?? (args.dismiss_version ? "已忽略此版本" : data.update_available
+        ctx.showToast(updateComparisonWarning(data) ?? (args.dismiss_version ? "已忽略此版本" : updatePresentation(getUpdateViewState()).available
           ? `发现更新${label ? `: ${label}` : ""}` : "当前已是最新版本"));
       }
     } catch (err) {
@@ -75,7 +75,8 @@ export function createUpdaterController(ctx: UpdaterContext) {
     const wasRunning = isUpdateRunning(ctx.updateStatus);
     ctx.updateStatus = status;
     updateBackoff.reset();
-    if (status.check?.ok && (fromStart || !ctx.updateCheck)) ctx.updateCheck = status.check;
+    if (status.check?.ok && (!ctx.updateCheck || (status.check.checked_at ?? 0) > (ctx.updateCheck.checked_at ?? 0) ||
+        (fromStart && status.check.latest_id === ctx.updateCheck.latest_id))) ctx.updateCheck = status.check;
     if (!isUpdateRunning(status)) stopUpdatePolling();
     if ((wasRunning || fromStart) && (status.status === "completed" || status.status === "failed")) {
       ctx.showToast(status.status === "completed"
@@ -116,7 +117,9 @@ export function createUpdaterController(ctx: UpdaterContext) {
   }
 
   async function startPluginUpdate(): Promise<void> {
-    if (!ctx.resourcesActive || ctx.updateStarting || ctx.updateChecking || isUpdateRunning(ctx.updateStatus) || updateBlockReason(getUpdateViewState())) return;
+    const view = getUpdateViewState();
+    if (!ctx.resourcesActive || ctx.updateStarting || ctx.updateChecking || isUpdateRunning(ctx.updateStatus) ||
+        !updatePresentation(view).available || updateBlockReason(view)) return;
     const lifecycle = ctx.updateLifecycleSeq;
     ctx.updateStarting = true;
     ctx.updateStatusSeq++;
@@ -146,7 +149,7 @@ export function createUpdaterController(ctx: UpdaterContext) {
   }
 
   function hasUpdateNotice(): boolean {
-    return Boolean(ctx.updateCheck?.update_available && !ctx.updateCheck.is_dismissed && ctx.updateStatus?.status !== "completed");
+    return updatePresentation(getUpdateViewState()).available && !ctx.updateCheck?.is_dismissed;
   }
 
   function renderUpdateBanner(): string {
@@ -198,13 +201,19 @@ export function createUpdaterController(ctx: UpdaterContext) {
     // 仅替换更新区域，不打断正在编辑的配置或对话草稿。
     const focused = document.activeElement as HTMLElement | null;
     const notice = hasUpdateNotice();
-    document.querySelectorAll<HTMLElement>(".badge-dot.is-update").forEach((dot) => { dot.hidden = !notice; });
+    const slots = ctx.slotHtmlCache as Map<string, string>;
+    document.querySelectorAll<HTMLElement>(".badge-dot.is-update").forEach((dot) => {
+      if (dot.hidden !== !notice) {
+        dot.hidden = !notice;
+        slots.delete("topbar");
+      }
+    });
     const bannerRegion = document.getElementById("panel-update-region");
     if (bannerRegion) {
       const html = renderUpdateBanner();
-      if (html !== updateMarkup.get(bannerRegion)) {
+      if (html !== slots.get("update")) {
         bannerRegion.innerHTML = html;
-        updateMarkup.set(bannerRegion, html);
+        slots.set("update", html);
         bindUpdateActions(bannerRegion);
       }
     }
@@ -216,6 +225,8 @@ export function createUpdaterController(ctx: UpdaterContext) {
         const previousOptions = card.querySelector<HTMLDetailsElement>("#plugin-update-options");
         const optionsOpen = Boolean(previousOptions?.open);
         card.outerHTML = html;
+        // 新卡片只占 body 的一部分，不能继续沿用替换前的整槽模板。
+        slots.delete("body");
         const newCard = document.getElementById("plugin-update-card");
         if (newCard) {
           updateMarkup.set(newCard, html);

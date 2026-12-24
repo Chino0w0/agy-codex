@@ -5,7 +5,7 @@ import {
   ICONS,
   renderTurnCountBadge,
   escapeHtml,
-  formatDuration,
+  renderRunDuration,
   formatNumber,
   formatSessionLabel,
   getRunDisplayTitle,
@@ -14,7 +14,7 @@ import {
   getRunStatusMeta,
   statusDotClass,
 } from "../utils";
-import { isSchemaOnlyHandoffFallback, renderPersistenceBadge, renderTraceView, type TraceViewState } from "./trace";
+import { belongsToTraceGroup, isSchemaOnlyHandoffFallback, renderPersistenceBadge, renderTraceView, type TraceViewState } from "./trace";
 
 export interface MonitorScopeInfo {
   sessionId: string | null;
@@ -159,7 +159,7 @@ export function renderNarrowAgentSwitcher(
         ? `<button type="button" data-toggle-scope class="link-btn">仅看本对话</button>`
         : "")
     : "";
-  const showSessionTag = scope?.mode === "all" && (scope.sessions.length ?? 0) > 1;
+  const showSessionTag = scope?.mode === "all";
 
   return `<div class="narrow-agent-switcher-bar">
     <button type="button" id="narrow-agent-picker-btn" aria-haspopup="listbox" aria-controls="narrow-agent-options" aria-expanded="${open}" title="${escapeHtml(activeTitle)}">
@@ -197,7 +197,7 @@ export function renderNarrowAgentSwitcher(
           const sessionPrefix = showSessionTag
             ? `${shortScopeTitle(formatSessionLabel(run.parent_session_title || sessionMeta?.title, sessionMeta?.project_name, run.parent_session_id || "default"), 20)} | `
             : "";
-          const meta = `${sessionPrefix}${model} | ${effort} | ${isRunning ? "已运行" : "用时"} ${formatDuration(run.duration_sec ?? run.elapsed_sec ?? 0)}`;
+          const meta = `${sessionPrefix}${model} | ${effort} | ${isRunning ? "已运行" : "用时"}`;
           return `<div class="switcher-option-row${selected ? " is-selected" : ""}" role="presentation">
             <button type="button" role="option" id="narrow-option-${id}" data-narrow-run="${id}" aria-selected="${selected}" tabindex="${selected ? 0 : -1}" class="switcher-option">
               <span class="${statusDotClass(isRunning ? "running" : (isSchemaOnlyHandoffFallback(run) ? "blocked" : run.status))}" aria-hidden="true"></span>
@@ -209,7 +209,7 @@ export function renderNarrowAgentSwitcher(
                   ${renderPersistenceBadge(run, group, retentionHours)}
                   ${alert ? `<span class="badge ${alert.badgeClass}" title="${escapeHtml(run.health_reason || alert.label)}">${alert.label}</span>` : ""}
                 </span>
-                <span class="switcher-option-meta trace-muted">${escapeHtml(meta)}</span>
+                <span class="switcher-option-meta trace-muted">${escapeHtml(meta)} ${renderRunDuration(run, "switcher-duration")}</span>
               </span>
               ${selected ? `<span class="switcher-selected-mark" aria-hidden="true">✓</span>` : ""}
             </button>
@@ -223,7 +223,7 @@ export function renderNarrowAgentSwitcher(
 
 
 function overviewStatusPhrase(run: RunSnapshot): string {
-  if (isSchemaOnlyHandoffFallback(run)) return "已完成";
+  if (isSchemaOnlyHandoffFallback(run)) return "交接不完整，待核验";
   if (run.pending_question) return "等待回答";
   if (run.health === "error" || run.status === "error") return "出错";
   if (run.status === "blocked" || run.status === "partial") return "待裁决";
@@ -240,7 +240,7 @@ function overviewStatusPhrase(run: RunSnapshot): string {
 }
 
 function overviewAlert(run: RunSnapshot): string {
-  if (isSchemaOnlyHandoffFallback(run)) return "未附 JSON";
+  if (isSchemaOnlyHandoffFallback(run)) return "交接不完整";
   if (run.pending_question) return "待回答";
   if (run.status === "blocked" || run.status === "partial") return "待裁决";
   if (run.status === "error" || run.health === "error") return "异常";
@@ -291,29 +291,28 @@ export function renderMonitorOverview(
       </div>
     </div></div>`;
   }
+  const projects = new Map((scope?.sessions ?? []).map((session) => [session.session_id, session.project_name]));
   const cards = groups.map((group) => {
     const run = groupHead(group);
     const selected = group.runs.some((item) => item.run_id === activeRunId);
     const running = groupRunning(group);
-    const baseElapsed = run.duration_sec ?? run.elapsed_sec ?? 0;
-    const startedAt = run.started_at && run.started_at > 0 ? run.started_at : null;
-    const displayDuration = running && startedAt
-      ? Math.max(0, Date.now() / 1000 - startedAt)
-      : baseElapsed;
+    const sessionId = run.parent_session_id || group.parent_session_id || "default";
+    const project = scope?.mode === "all"
+      ? shortScopeTitle(projects.get(sessionId)?.trim() || run.cwd?.split(/[\\/]/).filter(Boolean).pop() || sessionId, 20)
+      : "";
     const title = getRunDisplayTitle(run);
     const model = run.observed?.model || run.model || run.effective?.model || "默认模型";
     const metric = overviewMetric(run);
     const alert = overviewAlert(run);
-    const durationAttr = running && startedAt ? ` data-live-started-at="${startedAt}"` : "";
     const statusPhrase = overviewStatusPhrase(run);
-    const metaParts = [model, statusPhrase && statusPhrase !== alert ? statusPhrase : "", metric].filter(Boolean).join(" | ");
+    const metaParts = [project, model, statusPhrase && statusPhrase !== alert ? statusPhrase : "", metric].filter(Boolean).join(" | ");
     return `<article class="overview-card${selected ? " is-selected" : ""}" data-overview-card="${escapeHtml(run.run_id)}">
-      <button type="button" class="overview-card-main" data-open-detail-run="${escapeHtml(run.run_id)}" aria-label="打开任务 ${escapeHtml(title)}">
+      <button type="button" class="overview-card-main" data-open-detail-run="${escapeHtml(run.run_id)}" aria-label="打开任务 ${escapeHtml([project, title].filter(Boolean).join(" / "))}">
         <span class="${statusDotClass(running ? "running" : (isSchemaOnlyHandoffFallback(run) ? "blocked" : run.status))}" aria-hidden="true"></span>
         <span class="overview-card-title">${escapeHtml(title)}</span>
-        ${group.runs.length > 1 ? `<span class="badge badge-muted tabular-nums">${group.runs.length} 轮</span>` : ""}
-        <span class="overview-card-duration tabular-nums"${durationAttr}>${escapeHtml(formatDuration(running ? baseElapsed : displayDuration))}</span><span class="overview-card-arrow" aria-hidden="true">›</span>
-        <span class="overview-card-meta">${escapeHtml(metaParts)}${alert ? ` <span class="badge badge-warn">${escapeHtml(alert)}</span>` : ""}</span>
+        ${renderTurnCountBadge(group)}
+        ${renderRunDuration(run, "overview-card-duration")}<span class="overview-card-arrow" aria-hidden="true">›</span>
+        <span class="overview-card-meta"><span class="overview-card-meta-text" title="${escapeHtml(metaParts)}">${escapeHtml(metaParts)}</span>${alert ? `<span class="badge badge-warn">${escapeHtml(alert)}</span>` : ""}</span>
       </button>
       ${!running ? `<button type="button" class="icon-btn overview-card-close" data-close-run="${escapeHtml(run.run_id)}" aria-label="关闭标签 ${escapeHtml(title)}" title="关闭标签">${ICONS.closeX}</button>` : ""}
     </article>`;
@@ -381,13 +380,13 @@ export function renderMonitorView(st: MonitorViewState): string {
     </div>`;
   }
 
-  const group = st.groups.find((group) => group.runs.some((run) => run.run_id === st.activeRunId)) ?? st.groups[0];
-  const targetRun = st.currentRun && st.currentRun.run_id === st.activeRunId
-    ? st.currentRun
-    : group.runs.find((run) => run.run_id === st.activeRunId) ?? groupHead(group);
-
-  if (!targetRun) {
-    return `${cliHint}<div class="empty-hint">正在加载子 Agent 运行日志...</div>`;
+  const group = st.groups.find((group) => group.runs.some((run) => run.run_id === st.activeRunId));
+  const row = group?.runs.find((run) => run.run_id === st.activeRunId);
+  const targetRun = st.currentRun?.run_id === st.activeRunId ? st.currentRun : row;
+  const session = st.scope?.mode === "session" ? st.scope.sessionId : null;
+  if (!group || !targetRun || !belongsToTraceGroup(targetRun, group)
+    || (session && (targetRun.parent_session_id || row?.parent_session_id || group.parent_session_id || "default") !== session)) {
+    return renderMonitorOverview(st.groups, null, st.scope, st.scopeSwitching, st.scopeOptionsHtml, cliHint, st.resumeAutoFollowBtnHtml);
   }
 
   return `${cliHint}<div role="tabpanel" id="panel-${escapeHtml(targetRun.run_id)}" class="monitor-tabpanel">

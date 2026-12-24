@@ -206,11 +206,12 @@ assert.equal(clock.delay(ui.timers()[3]),1500);
     def test_reload_auth_deadline_and_late_response(self) -> None:
         self.run_js(r"""
 const {ui,env,clock,calls,root,banner} = await boot();
-env.reply = () => ({isError:true});
+const identity = ok({status:'idle',instance_id:'before'});
+env.reply = name => name === 'get_update_status' ? identity : {isError:true};
 await ui.reloadSidecar();
 assert.match(banner.innerHTML,/未接受重启请求/);
-assert.deepEqual(calls,['restart_sidecar']);
-env.reply = () => ok({ok:true,restarting:true});
+assert.deepEqual(calls,['get_update_status','restart_sidecar']);
+env.reply = name => name === 'get_update_status' ? identity : ok({ok:true,restarting:true});
 let timedOut = false;
 env.health = signal => new Promise((_,reject) => {
   signal.addEventListener('abort',() => {timedOut = true;reject(new Error());});
@@ -237,6 +238,29 @@ resolve({status:200,ok:true}); await attempt;
 assert.equal(other.env.reloads,0);
 """)
 
+    def test_reload_requires_new_instance_and_keeps_retry(self) -> None:
+        self.run_js(r"""
+const {ui,env,clock,calls,banner} = await boot();
+ui.checkVersionMismatch({server_version:'old',disk_version:ui.UI_VERSION});
+let identity = {instance_id:'old',status:'idle'};
+env.reply = name => name === 'get_update_status' ? ok(identity) : ok({ok:true,restarting:true});
+const first = ui.reloadSidecar();
+await clock.advance(10000); await first;
+assert.equal(env.reloads,0); // 旧进程一直返回 200，不能被当作新实例。
+assert.ok(banner.querySelector('#reload-sidecar-btn'));
+const retry = ui.reloadSidecar();
+await clock.advance(1200);
+assert.equal(env.reloads,0);
+identity = {status:'idle'};
+await clock.advance(350); assert.equal(env.reloads,0);
+identity = {status:'idle',instance_id:'new',server_version:'old',disk_version:ui.UI_VERSION};
+await clock.advance(350); assert.equal(env.reloads,0);
+identity.server_version = ui.UI_VERSION;
+await clock.advance(350); await retry;
+assert.equal(env.reloads,1);
+assert.equal(calls.filter(n => n === 'restart_sidecar').length,2);
+""")
+
     def test_host_status_whitelist_expiry_and_safe_output(self) -> None:
         self.run_js(r"""
 const {ui,clock,banner} = await boot();
@@ -251,7 +275,10 @@ for (const patch of [{server_name:'wrong'}, {checked_at:sample.checked_at-31}, {
 assert.deepEqual(Object.keys(ui.readHostStatus(sample)).sort(),['checked_at','ready','server_name','status']);
 show(null);
 show({...sample,checked_at:sample.checked_at-29});
-assert.match(banner.innerHTML,/禁用了 agy-codex MCP/);
+assert.match(banner.innerHTML,/agy-codex MCP 未成功拉起或当前已被禁用/);
+assert.match(banner.innerHTML,/若未主动禁用该 MCP，请重启 Antigravity 重新加载/);
+show({...sample,checked_at:sample.checked_at-29,status:'MCP_SERVER_STATUS_ERROR'});
+assert.match(banner.innerHTML,/agy-codex MCP 当前未连接/);
 assert.doesNotMatch(banner.innerHTML,/private-marker/);
 await clock.advance(1001);
 assert.equal(banner.hidden,true);

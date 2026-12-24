@@ -188,7 +188,10 @@ def _pending_question(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict) or not isinstance(value.get("question_id"), str):
         return None
     options = value.get("options")
-    return {"question_id": value["question_id"][:128], "turn_id": _control_text(value.get("turn_id"), 128),
+    deadline = value.get("deadline_at")
+    if type(deadline) not in (int, float) or not 0 < deadline < math.inf:
+        deadline = None
+    return {"deadline_at": deadline, "question_id": value["question_id"][:128], "turn_id": _control_text(value.get("turn_id"), 128),
             "header": _control_text(value.get("header"), 128), "question": _control_text(value.get("question"), 1024),
             "options": [{key: _control_text(item.get(key), 256) for key in ("label", "description")}
                         for item in (options[:8] if isinstance(options, list) else []) if isinstance(item, dict)],
@@ -410,8 +413,7 @@ def _run_health(status: str, last_activity_at: float, loop_reason: str | None,
         return ("error" if status in _ERROR_STATUSES else "healthy", None, None)
     idle = max(0.0, now - last_activity_at)
     if idle >= 180:
-        minutes, seconds = divmod(int(idle), 60)
-        return "stalled", f"已静默 {minutes}m {seconds}s 无新输出", round(idle, 1)
+        return "stalled", "已较长时间无新输出", round(idle, 1)
     if loop_reason:
         return "loop_warning", loop_reason, round(idle, 1)
     return "healthy", None, round(idle, 1)

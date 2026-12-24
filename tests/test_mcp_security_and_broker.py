@@ -109,7 +109,11 @@ class TestMcpSecurityAndBroker(McpServerTestBase):
             summary = state.to_summary_dict()
         self.assertEqual(summary["health"], "stalled")
         self.assertEqual(summary["idle_sec"], 190.0)
-        self.assertIn("3m 10s", summary["health_reason"])
+        self.assertEqual(summary["health_reason"], "已较长时间无新输出")
+        with mock.patch.object(mcp_server.time, "time", return_value=state.last_activity_at + 191):
+            later = state.to_summary_dict()
+        self.assertEqual(later["idle_sec"], 191.0)
+        self.assertEqual(later["health_reason"], summary["health_reason"])
 
     def test_repeated_tool_calls_and_distinct_arguments(self) -> None:
         state = self._test_state()
