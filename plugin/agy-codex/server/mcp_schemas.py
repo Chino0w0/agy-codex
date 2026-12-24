@@ -27,7 +27,7 @@ _PROGRESS_SCHEMA = {
     "properties": {"run_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                    "conversation_id": {"type": ["string", "null"]}},
 }
-_NO_AUTO_WAKE = "MCP does not automatically wake the parent agent. Without further tool calls you get no results."
+_NO_AUTO_WAKE = "MCP does not wake you automatically."
 _REPLY_TOKEN_SCHEMA = {
     "type": "string",
     "description": "Unscoped thread secret.",
@@ -153,7 +153,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
     },
     {
         "name": "show_codex_progress", "title": "Show Codex Progress",
-        "description": f"Display a progress card only, not a subscription. {_NO_AUTO_WAKE} Call wait_codex_task.",
+        "description": f"Display only. {_NO_AUTO_WAKE} Do independent work before wait_codex_task.",
         "inputSchema": _PROGRESS_SCHEMA,
         "_meta": {"ui": {"resourceUri": PROGRESS_URI}},
     },
@@ -195,9 +195,9 @@ TOOLS_DEF: list[dict[str, Any]] = [
         "name": "start_codex_task",
         "title": "Start Codex Worker",
         "description": (
-            "Start an isolated worker asynchronously. Supply references, acceptance criteria, and boundaries. "
+            "Start an isolated worker with context, acceptance criteria and boundaries. "
             f"{_NO_AUTO_WAKE} "
-            "Call wait_codex_task with run_id and reply_token."
+            "Check callers and steer before waiting; retain run_id and reply_token for wait_codex_task."
         ),
         "inputSchema": {
             "type": "object",
@@ -258,8 +258,8 @@ TOOLS_DEF: list[dict[str, Any]] = [
         "name": "wait_codex_task",
         "title": "Wait for Codex Worker(s)",
         "description": (
-            f"Wait for all/any or a control cursor change. {_NO_AUTO_WAKE} "
-            "Keep waiting only on unfinished IDs with their reply_tokens, even after timeout; do not re-spawn."
+            f"Wait for all/any, control changes or needs_guidance. {_NO_AUTO_WAKE} "
+            "Inspect the pulse, steer if needed, then resume unfinished IDs with reply_tokens and after_guidance_seq (run_id to guidance_seq). Never re-spawn on timeout."
         ),
         "inputSchema": {
             "type": "object",
@@ -268,6 +268,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "reply_token": _REPLY_TOKEN_SCHEMA,
                 "reply_tokens": _REPLY_TOKENS_SCHEMA,
                 "after_control_seq": _CURSOR_SCHEMA,
+                "after_guidance_seq": _CURSOR_SCHEMA,
                 "run_id": {"type": "string"},
                 "run_ids": {"type": "array", "items": {"type": "string"}},
                 "wait_mode": {"type": "string", "enum": ["all", "any"], "default": "all"},
@@ -284,7 +285,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "get_codex_task_status",
         "title": "Get Codex Task Status",
-        "description": "Read run status, model, progress, usage, and slots without blocking.",
+        "description": "Read authorized live pulses, status, usage and slots without waiting.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,

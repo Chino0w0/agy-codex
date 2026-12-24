@@ -70,8 +70,10 @@ flowchart LR
 - **多模型 & 跨网关友好**：完整支持官方 Codex 账号、本地 `models-catelog.local.json` 自定义模型目录、多 Provider / 推理强度预设与非 OpenAI 网关容错（如 DeepSeek 等），对正常退出仅未附 JSON 块的回复自动温和降噪展示原文，不再满屏标红误报崩溃。
 
 ### 2. 盘中实时插话（Live Steer）与常驻 Broker 引擎
+- **派发后的协作**：主 Agent 打开一次进度卡后，先查上下游调用、核对接口约束或准备回归用例。通过授权后，`get_codex_task_status` 会显示最新计划、最近三步操作和报错。独立工作树中的写任务还会列出最多十个有改动的文件。比如，调用方要求兼容旧字段，但 Codex 正准备删除该字段，主 Agent 就可以用 `steer_codex_task` 补充调用位置和兼容要求。
+- **异常提醒**：当任务陷入循环、连续 180 秒没有活动或命令连续三次以非零状态退出时，正在进行的 `wait_codex_task` 会提前返回 `needs_guidance`。主 Agent 应先核查报错和步骤，必要时补充线索，然后用 `after_guidance_seq` 按任务传回已处理的 `guidance_seq`，继续等待未完成项。进度卡只展示状态，MCP 不会自动唤醒主 Agent。交付前须逐项确认终态并验收结果。
 - **解耦实时通道与持久化**：通过 OS-ACL 权限保护的本机常驻 `RuntimeBroker`（Windows 仅当前用户 DACL Named Pipe / POSIX `0o600` Unix Socket）托管 `codex app-server --stdio` 连接池，即使 `persist=false` 的临时无痕只读任务也能享受实时插话、Token 遥测与全量步骤流。
-- **盘中双向沟通**：支持主 Agent（`steer_codex_task`）与人类用户在右侧工作台运行中实时插话，带 `expected_turn_id` / `expected_control_seq` / `request_id` 幂等防撞机制，迟到插话自动保留草稿并支持「作为下一轮发送」；Codex 发起 `requestUserInput` 提问时自动唤醒并呈现待答提示。
+- **盘中双向沟通**：支持主 Agent（`steer_codex_task`）与人类用户在右侧工作台运行中实时插话，带 `expected_turn_id` / `expected_control_seq` / `request_id` 幂等防撞机制，迟到插话自动保留草稿并支持「作为下一轮发送」；Codex 发起 `requestUserInput` 提问时，正在等待的主 Agent 会收到待答提示。
 - **重连与停止确认**：工作台会根据 Broker 进程、任务记录和上游回执核实执行状态。遇到“停止未确认”时，请先刷新任务状态。强停 Broker 会影响所有会话，且无法保证所有子进程都已退出。
 - **工作台重载**：升级后可通过顶部横幅重载 Sidecar。工作台会检查新实例是否就绪，MCP 需要单独刷新。
 

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 
 import copy
-import hashlib
 import hmac
 import http.client
 import json
@@ -44,6 +43,7 @@ import codex_updater
 import runtime_broker
 import codex_broker_telemetry
 import codex_scope
+from codex_pulse import Pulse, STALL_SECONDS, _ERROR_STATUSES, _UTF16_BOM_NUL_RE, _clean_error_text, _run_health
 from run_errors import CapacityExhaustedError
 from codex_app_server_client import (
     AppServerClient, AppServerError, build_secret_free_app_server_config, write_private_app_server_config,
@@ -189,8 +189,6 @@ _ERROR_LINE_RE = re.compile(
 
 _ISSUE_STATUSES = frozenset({"error", "blocked", "partial", "cancelled"})
 
-_ERROR_STATUSES = frozenset({"error"})
-
 _HISTORY_FILTERS = ("all", "pinned", "temporary", "closed", "active", "issue")
 
 _CONTEXT_FIELDS = ("context_window", "last_turn_usage", "context_tokens", "context_usage_pct")
@@ -300,17 +298,6 @@ def _context_fields(window: Any, last_usage: Any) -> dict[str, Any]:
         "context_usage_pct": min(100.0, round(tokens / window * 100.0, 1)) if window and tokens else None,
     }
 
-_UTF16_BOM_NUL_RE = re.compile(r"\ufffd+(?=[\x09\x0a\x0d\x20-\x7e]\x00)")
-
-def _clean_error_text(text: str) -> str:
-    """Clean WSL/Windows UTF-16LE NUL-interleaved stderr/output text before storing or formatting."""
-    if not isinstance(text, str):
-        return ""
-    if "\x00" not in text:
-        return text
-    cleaned = _UTF16_BOM_NUL_RE.sub("", text)
-    return cleaned.replace("\x00", "")
-
 def _usage_snapshot(usage: dict[str, Any]) -> dict[str, int]:
     return {key: _positive_int(usage.get(key)) or 0 for key in _USAGE_KEYS}
 
@@ -386,17 +373,6 @@ def _find_private_rollout(runtime_codex_home: Path | None, session_id: str | Non
         except OSError:
             continue
     return best[1] if best is not None else None
-
-def _run_health(status: str, last_activity_at: float, loop_reason: str | None,
-                now: float) -> tuple[str, str | None, float | None]:
-    if status != "running":
-        return ("error" if status in _ERROR_STATUSES else "healthy", None, None)
-    idle = max(0.0, now - last_activity_at)
-    if idle >= 180:
-        return "stalled", "已较长时间无新输出", round(idle, 1)
-    if loop_reason:
-        return "loop_warning", loop_reason, round(idle, 1)
-    return "healthy", None, round(idle, 1)
 
 def _image_path_variants(paths):
     variants = set()
@@ -498,17 +474,11 @@ class RunState:
     idle_timeout_sec: int = 0
     last_activity_at: float = field(init=False)
     in_flight_command: str | None = None
-    recent_errors: list[str] = field(default_factory=list)
-    _loop_reason: str | None = field(default=None, repr=False)
+    pulse: Pulse = field(default_factory=Pulse, repr=False)
+    _broker_pulse: bool = field(default=False, repr=False)
+    _announced_guidance_seq: int = field(default=0, repr=False)
     _completed_ids: set[str] = field(default_factory=set, repr=False)
     _anonymous_commands: int = field(default=0, repr=False)
-    _tool_ids: set[str] = field(default_factory=set, repr=False)
-    _failure_command: str = field(default="", repr=False)
-    _failure_fingerprint: str = field(default="", repr=False)
-    _failure_count: int = field(default=0, repr=False)
-    _fingerprint_count: int = field(default=0, repr=False)
-    _tool_key: str = field(default="", repr=False)
-    _tool_count: int = field(default=0, repr=False)
     worker: threading.Thread | None = field(default=None, repr=False)
     exit_code: int | None = None
     session_id: str | None = None
@@ -542,13 +512,39 @@ class RunState:
     _last_state_write: float = field(default=0.0, repr=False)
     _review_header: bool = field(default=True, repr=False)
     _snapshot_seq: int = field(default=0, repr=False)
+    _pending_progress_snapshot: int = field(default=-1, repr=False)
     _written_seq: int = field(default=0, repr=False)
     process: subprocess.Popen[str] | None = field(default=None, repr=False)
     done_event: threading.Event = field(default_factory=threading.Event, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def __post_init__(self) -> None:
-        self.last_activity_at = self.started_at
+        self.last_activity_at = self.pulse.last_activity_at = self.started_at
+
+    @property
+    def guidance_seq(self) -> int:
+        return self.pulse.guidance_seq
+
+    @property
+    def consecutive_command_failures(self) -> int:
+        return self.pulse.consecutive_command_failures
+
+    @property
+    def recent_errors(self) -> list[str]:
+        return self.pulse.recent_errors
+
+    def record_activity(self, now: float) -> None:
+        # 管道可能先于事件消费更新活动时间，不能覆盖尚未被 owner 观察到的静默边沿。
+        if now - self.last_activity_at >= STALL_SECONDS:
+            self.pulse.refresh(self.status, self.last_activity_at, now)
+        self.last_activity_at = now
+
+    def take_guidance_notification(self) -> bool:
+        """Claim an edge under state.lock; the caller notifies only after releasing it."""
+        if self.status != "running" or self.guidance_seq <= self._announced_guidance_seq:
+            return False
+        self._announced_guidance_seq = self.guidance_seq
+        return True
 
     @property
     def completed_commands(self) -> int:
@@ -564,58 +560,13 @@ class RunState:
         return True
 
     def record_error(self, message: str) -> None:
-        compact = codex_run.truncate_text(_redact_credentials_text(_clean_error_text(message)), 300)
-        if compact:
-            if compact in self.recent_errors:
-                self.recent_errors.remove(compact)
-            self.recent_errors.append(compact)
-            del self.recent_errors[:-5]
+        self.pulse.record_error(message)
 
     def record_command_outcome(self, command: str, exit_code: Any, output: str) -> None:
-        self._tool_key, self._tool_count = "", 0
-        self._loop_reason = None
-        normalized = " ".join(command.split())
-        if exit_code in (0, None) or not normalized:
-            self._failure_command, self._failure_fingerprint = "", ""
-            self._failure_count = self._fingerprint_count = 0
-            return
-        clean_output = _clean_error_text(output)
-        fingerprint = hashlib.sha256(" ".join(clean_output.split()).encode("utf-8")).hexdigest()
-        same_command = normalized == self._failure_command
-        self._failure_count = self._failure_count + 1 if same_command else 1
-        self._fingerprint_count = (
-            self._fingerprint_count + 1 if same_command and fingerprint == self._failure_fingerprint else 1
-        )
-        self._failure_command, self._failure_fingerprint = normalized, fingerprint
-        label = codex_run.truncate_text(normalized, 80)
-        excerpt = codex_run.truncate_text(clean_output, 180)
-        self.record_error(f"命令 {label!r} 退出码 {exit_code}" + (f": {excerpt}" if excerpt else ""))
-        if self._fingerprint_count >= 4:
-            self._loop_reason = f"检测到命令 {label!r} 连续 {self._fingerprint_count} 次相同报错循环"
-        elif self._failure_count >= 4:
-            self._loop_reason = f"检测到命令 {label!r} 连续 {self._failure_count} 次失败"
+        self.pulse.record_command_outcome(command, exit_code, output)
 
     def record_tool_call(self, item: dict[str, Any], label: str) -> None:
-        item_id = str(item.get("id") or "")
-        if item_id in self._tool_ids:
-            return
-        if item_id:
-            self._tool_ids.add(item_id)
-        args = item.get("arguments")
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except json.JSONDecodeError:
-                pass
-        key = json.dumps([label, args], sort_keys=True, ensure_ascii=False)
-        self._tool_count = self._tool_count + 1 if key == self._tool_key else 1
-        self._tool_key = key
-        self._failure_command, self._failure_fingerprint = "", ""
-        self._failure_count = self._fingerprint_count = 0
-        self._loop_reason = (
-            f"检测到工具 {label!r} 连续 {self._tool_count} 次使用相同参数调用"
-            if self._tool_count >= 6 else None
-        )
+        self.pulse.record_tool_call(item, label)
 
     def _context_metrics(self) -> dict[str, Any]:
         return _context_fields(self.context_window, self.last_turn_usage)
@@ -636,7 +587,12 @@ class RunState:
 
     def _summary_locked(self) -> dict[str, Any]:
         now = time.time()
-        health, health_reason, idle_sec = _run_health(self.status, self.last_activity_at, self._loop_reason, now)
+        # 现代 Broker 是自己的序号与健康度权威，镜像不能再次按本机时钟判断边沿。
+        if not self._broker_pulse or self.status != "running":
+            self.pulse.refresh(self.status, self.last_activity_at, now)
+        pulse = self.pulse.snapshot()
+        if self.backend == "broker" and not self._broker_pulse:
+            pulse.pop("guidance_seq")
         elapsed = (
             self.duration_sec
             if self.duration_sec is not None
@@ -748,12 +704,8 @@ class RunState:
             "prompt_preview": preview,
             "started_at": self.started_at,
             "updated_at": self.updated_at,
-            "last_activity_at": self.last_activity_at,
+            **pulse,
             "in_flight_command": self.in_flight_command,
-            "recent_errors": list(self.recent_errors),
-            "health": health,
-            "health_reason": health_reason,
-            "idle_sec": idle_sec,
             "finished_at": self.finished_at,
             "elapsed_sec": elapsed,
             "duration_sec": self.duration_sec,

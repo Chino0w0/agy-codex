@@ -11,6 +11,7 @@ from typing import Any
 
 import codex_run
 from codex_app_server_client import redact_diagnostic_text
+from codex_pulse import _brief
 
 _USAGE_KEYS = {
     "input_tokens": ("input_tokens", "inputTokens"),
@@ -87,6 +88,31 @@ def _text(item: Mapping[str, Any]) -> str:
     return value if isinstance(value, str) else ""
 
 
+def shell_command(item: Mapping[str, Any]) -> str:
+    """Decode the full command for matching; do not retain it in telemetry."""
+    command = item.get("command", item.get("cmd", ""))
+    if isinstance(command, (list, tuple)):
+        return " ".join(str(part) for part in command)
+    return command if isinstance(command, str) else ""
+
+
+def normalize_plan(params: Mapping[str, Any], *, env_secrets: Sequence[str] = ()) -> tuple[list[dict[str, str]], str]:
+    """Keep the Sidecar preview and one current step, never the raw plan payload."""
+    raw = params.get("plan")
+    plan = []
+    for row in raw[:20] if isinstance(raw, list) else ():
+        if isinstance(row, Mapping):
+            step = _brief(row.get("step"), 256, env_secrets)
+            if step:
+                plan.append({"step": step, "status": _brief(row.get("status"), 32, env_secrets)})
+    # 已完成的旧步骤不应盖住当前动作；没有进行中步骤时，优先下一步。
+    current = next((row["step"] for row in plan if row["status"] in ("inProgress", "in_progress", "running")), None)
+    if not current:
+        current = next((row["step"] for row in plan if row["status"] != "completed"), None)
+    fallback = raw if isinstance(raw, str) else params.get("explanation")
+    return plan, current or (plan[-1]["step"] if plan else _brief(fallback, 160, env_secrets))
+
+
 def normalize_broker_item_event(method: str, item: Mapping[str, Any], *, env_secrets: Sequence[str] = (), ts: float | None = None) -> dict[str, Any] | None:
     """Normalize command, MCP, file-change, commentary, and reasoning items."""
     if method not in ("item/started", "item/completed") or not isinstance(item, Mapping):
@@ -98,28 +124,28 @@ def normalize_broker_item_event(method: str, item: Mapping[str, Any], *, env_sec
     started = method == "item/started"
     status = normalize_item_status(item.get("status"), started=started)
     if kind == "commandexecution":
-        command = item.get("command", item.get("cmd", ""))
-        if isinstance(command, (list, tuple)):
-            command = " ".join(str(part) for part in command)
-        command = command if isinstance(command, str) else ""
+        command = shell_command(item)
         display = codex_run.strip_shell_wrapper(command)
-        command, display = (redact_diagnostic_text(command, env_secrets, limit=240), redact_diagnostic_text(display, env_secrets, limit=240))
+        command, display = _brief(command, 240, env_secrets), _brief(display, 240, env_secrets)
         output = item.get("aggregatedOutput", item.get("aggregated_output", item.get("output", "")))
-        output = redact_diagnostic_text(output if isinstance(output, str) else "", env_secrets, limit=4000)
+        output = _brief(output, 4000, env_secrets) if not started else ""
+        code = item.get("exitCode", item.get("exit_code"))
         event = {"kind": "command", "item_id": item_id, "command": command, "display_command": display,
-                 "status": status, "exit_code": None if started else item.get("exitCode", item.get("exit_code")), "output": output if not started else "", "ts": stamp}
+                 "status": status, "exit_code": code if not started and type(code) is int else None,
+                 "output": output, "ts": stamp}
         return {"event_kind": "command", "counts_as_command": True, "item_id": item_id, "started": started,
                 "in_flight_command": display if started else None, "event": event}
     if kind == "mcptoolcall":
         event, observed_model, observed_effort = codex_run.extract_mcp_tool_call_event(dict(item))
         event["status"] = status
         for key in ("command", "display_command", "output"):
-            event[key] = redact_diagnostic_text(event.get(key, ""), env_secrets, limit=4000 if key == "output" else 240)
+            event[key] = _brief(event.get(key), 4000 if key == "output" else 240, env_secrets)
         if started:
             event["exit_code"] = None
             event["output"] = ""
         event["ts"] = stamp
-        return {"event_kind": "command", "counts_as_command": True, "item_id": item_id, "started": started,
+        # 保留时间线的 command 形状和计数，但脉搏不能把工具错误当成 shell 非零退出。
+        return {"event_kind": "tool", "counts_as_command": True, "item_id": item_id, "started": started,
                 "in_flight_command": event.get("display_command") if started else None, "event": event,
                 "observed_model": observed_model, "observed_effort": observed_effort}
     if kind == "filechange":
@@ -130,11 +156,16 @@ def normalize_broker_item_event(method: str, item: Mapping[str, Any], *, env_sec
                 changes.append({"path": redact_diagnostic_text(path if isinstance(path, str) else "", env_secrets, limit=240), "kind": change.get("kind")})
         return {"event_kind": "file_change", "counts_as_command": False, "item_id": item_id, "started": started,
                 "in_flight_command": None, "event": {"kind": "file_change", "item_id": item_id, "status": status, "changes": changes, "ts": stamp}}
-    if kind == "agentmessage" and not started:
+    if kind in ("agentmessage", "commentary", "plan") and not started:
+        # 最终答复由 Broker 私有缓冲交给 turn/completed，不进入运行中的时间线或脉搏。
+        if str(item.get("phase") or "").lower().replace("_", "") == "finalanswer":
+            return None
         text = _text(item)
         if text.strip() and not codex_run.is_structured_handoff_text(text):
-            return {"event_kind": "commentary", "counts_as_command": False, "item_id": item_id, "started": False,
-                    "in_flight_command": None, "event": {"kind": "commentary", "item_id": item_id, "text": redact_diagnostic_text(text, env_secrets, limit=2000), "ts": stamp}}
+            return {"event_kind": "plan" if kind == "plan" else "commentary", "counts_as_command": False,
+                    "item_id": item_id, "started": False,
+                    "in_flight_command": None, "event": {"kind": "commentary", "item_id": item_id,
+                                                        "text": _brief(text, 2000, env_secrets), "ts": stamp}}
     if kind == "reasoning":
         return {"event_kind": "phase", "phase": "thinking", "counts_as_command": False, "item_id": item_id,
                 "started": started, "in_flight_command": None, "event": None}

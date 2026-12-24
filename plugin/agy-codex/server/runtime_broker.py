@@ -37,6 +37,7 @@ import codex_run
 import codex_workbench_config
 import run_capacity
 from codex_process import child_process_env
+from codex_pulse import Pulse, STALL_SECONDS
 from codex_version import SERVER_VERSION
 import codex_telemetry
 from cancel_reason import cancel_message, cancel_reason_code, normalize_cancel_actor, sanitize_cancel_reason
@@ -190,6 +191,7 @@ class _Run:
     control_inflight: int | None = None
     cancel_requested: bool = False
     last_activity_at: float = field(default_factory=time.time)
+    pulse: Pulse = field(default_factory=Pulse)
     completed_commands: int = 0
     in_flight_command: str | None = None
     completed_command_ids: set[str] = field(default_factory=set)
@@ -265,7 +267,7 @@ class RuntimeBroker:
                     or (record["status"] in ("running", "interrupting")
                         and not all((record.get(k) or "").strip() for k in ("thread_id", "turn_id")))
                     or any(type(record.get(k, 0)) is not int or record.get(k, 0) < 0
-                           for k in ("batch_seq", "staged_bytes", "completed_commands"))):
+                           for k in ("batch_seq", "staged_bytes", "completed_commands", "guidance_seq"))):
                 raise ValueError("invalid journaled run")
             run_key = _identifier(key).casefold()
             if run_key in self._runs or run_key in restored:
@@ -283,6 +285,11 @@ class RuntimeBroker:
                        run_dir=Path(raw_dir) if isinstance(raw_dir, str) and raw_dir else None,
                        worktree=dict(raw_wt) if isinstance(raw_wt, Mapping) else None,
                        structured=bool(record.get("structured")), lenient_handoff=bool(record.get("lenient_handoff")))
+            run.pulse.guidance_seq = record.get("guidance_seq", 0)
+            if isinstance(record.get("pulse"), dict) and record["status"] not in _TERMINAL:
+                run.pulse.restore(record["pulse"])
+                run.last_activity_at = run.pulse.last_activity_at or run.last_activity_at
+                run.record["pulse"] = run.pulse.snapshot()
             self._observe(run, record.get("observed"))
             restored[run_key] = run
             if record.get("thread_id") and record.get("turn_id"):
@@ -359,6 +366,27 @@ class RuntimeBroker:
         with self._changed:
             self._generation += 1
             self._changed.notify_all()
+
+    def _refresh_pulse(self, group: GroupControlLedger, run: _Run, *, previous_failures: int = 0) -> None:
+        """Under group.lock, sample time as well as events; no per-run polling thread."""
+        pulse = run.pulse
+        status = run.record["status"]
+        previous_health = pulse.health
+        advanced = pulse.refresh(status, run.last_activity_at, time.time())
+        if status != "running" or not pulse.guidance_seq or self._closing or run.completing:
+            return
+        # 仅在升级或解除时保存有界快照。流式增量不写账本，控制游标也不因脉搏前进。
+        recovered = previous_health != pulse.health or previous_failures >= 3 > pulse.consecutive_command_failures
+        if not advanced and not recovered:
+            return
+        if self._run(run.record["run_id"]) is not run:
+            return
+        try:
+            self._save_run(group, run, pulse=pulse.snapshot(),
+                           completed_commands=max(run.completed_commands, run.record.get("completed_commands", 0)))
+        except (OSError, ValueError):
+            # 只读等待不依赖磁盘可写。即使快照无法保存，也要唤醒已入睡的等待者。
+            self._notify()
 
     def active_models(self) -> dict[str, str | None]:
         # 准入只认启动时的有效模型，不能用服务端回报或遥测覆盖它。
@@ -488,6 +516,9 @@ class RuntimeBroker:
         if next_record.get("status") in _TERMINAL:
             # 历史集合只用于启动歧义消除，终态不重复存储每一轮的完整历史。
             next_record.pop("prior_turn_ids", None)
+            next_record.pop("pulse", None)
+            if run.pulse.guidance_seq:
+                next_record["guidance_seq"] = run.pulse.guidance_seq
         if run.observed:
             next_record["observed"] = dict(run.observed)
         if changes.get("status") == "cancelled":
@@ -513,6 +544,9 @@ class RuntimeBroker:
             # 终态日志和持久化已完成，长寿命 Broker 不再需要保留明文。
             run.env_secrets = ()
             run.telemetry.pop("_agent_message", None)
+            run.completed_command_ids.clear()
+            run.last_anon_cmd_sig = None
+            run.pulse.refresh(next_record["status"], run.last_activity_at, time.time())
             key = (next_record.get("thread_id"), next_record.get("turn_id"))
             getattr(run.client, "turn_diff_snapshots", {}).pop(key, None)
             snapshots = getattr(run.client, "notification_snapshots", {})
@@ -533,6 +567,7 @@ class RuntimeBroker:
             run.leased = False
 
     def _view(self, group: GroupControlLedger, run: _Run) -> dict[str, Any]:
+        self._refresh_pulse(group, run)
         record = run.record
         recovery = codex_recovery.compute_recovery_state(
             {**record, "session_id": record.get("thread_id")}, {"head_run_id": group.head_run_id}, None,
@@ -545,9 +580,12 @@ class RuntimeBroker:
                    "diagnostic_output", "batch_seq", "staged_bytes", "error", "cancel_actor", "cancel_reason")
         return {**{key: copy.deepcopy(record.get(key)) for key in fields}, "transport": run.transport,
                 "control_seq": group.control_seq, "recovery": recovery, "pending_questions": self._pending(run),
-                "last_activity_at": run.last_activity_at,
+                **run.pulse.snapshot(),
                 "ephemeral": bool(record.get("ephemeral", False)),
-                "live_phase": codex_broker_telemetry.compute_live_phase(record.get("status", ""), in_flight_command=run.in_flight_command, completed_commands=run.completed_commands, saw_reasoning=run.saw_reasoning, saw_any_event=bool(run.activity_events or run.command_events)),
+                "live_phase": codex_broker_telemetry.compute_live_phase(
+                    record.get("status", ""), in_flight_command=run.in_flight_command,
+                    completed_commands=run.completed_commands, saw_reasoning=run.saw_reasoning,
+                    saw_any_event=bool(run.pulse.latest_event or run.activity_events or run.command_events)),
                 "observed": {"model": None, "effort": None, **run.observed},
                 "completed_commands": max(run.completed_commands, int(record.get("completed_commands") or 0)),
                 "in_flight_command": run.in_flight_command}
@@ -658,6 +696,7 @@ class RuntimeBroker:
                        lenient_handoff=bool(lenient_handoff), timeout_sec=timeout_sec,
                        idle_timeout_sec=idle_timeout_sec, starter_active=True, env_secrets=env_secrets)
             run.last_activity_at = run.record["started_at"]
+            run.pulse.last_activity_at = run.last_activity_at
             with self._table_lock:
                 if self._closing:
                     return {"run_id": run_id, "reason_code": "broker_closing"}
@@ -1125,6 +1164,53 @@ class RuntimeBroker:
         reverse = self._resolve_completion(prepared)
         self._finish_complete(group, run, prepared, reverse)
 
+    def _record_item(self, run: _Run, method: str, item: dict[str, Any]) -> None:
+        normalized = codex_broker_telemetry.normalize_broker_item_event(method, item, env_secrets=run.env_secrets)
+        if not normalized:
+            return
+        kind = normalized["event_kind"]
+        event = normalized["event"]
+        if kind == "phase":
+            run.saw_reasoning = True
+            return
+        started = normalized["started"]
+        if normalized["counts_as_command"]:
+            # 计数、失败边沿和可见步骤共用完成去重，重放不能清掉下一条在途命令。
+            item_id = normalized["item_id"]
+            if item_id and item_id in run.completed_command_ids:
+                return
+            if started:
+                run.in_flight_command = normalized["in_flight_command"] or None
+                run.last_anon_cmd_sig = None
+            else:
+                if item_id:
+                    run.completed_command_ids.add(item_id)
+                else:
+                    sig = (str(run.record.get("turn_id") or ""), event["command"])
+                    if sig == run.last_anon_cmd_sig:
+                        return
+                    run.last_anon_cmd_sig = sig
+                run.completed_commands += 1
+                run.in_flight_command = None
+            label = event["display_command"]
+            if kind == "tool":
+                if not started or (item_id and "arguments" in item):
+                    run.pulse.record_tool_call(item, label, secrets=run.env_secrets)
+                if not started and event["exit_code"] not in (None, 0):
+                    run.pulse.record_error(f"{label}: {event['output'] or '工具调用失败'}", secrets=run.env_secrets)
+                self._observe(run, {"model": normalized.get("observed_model"), "effort": normalized.get("observed_effort")})
+            elif not started:
+                # 展示标签仅有 240 字；同前缀的长命令不能误判为相同命令循环。
+                command = codex_run.strip_shell_wrapper(codex_broker_telemetry.shell_command(item))
+                run.pulse.record_command_outcome(command, event["exit_code"], event["output"], secrets=run.env_secrets)
+            run.command_events.append(event)
+            del run.command_events[:-64]
+            run.telemetry["command_events"] = run.command_events
+        run.pulse.record_event({**event, "kind": kind, "started": started}, secrets=run.env_secrets)
+        run.activity_events.append(event)
+        del run.activity_events[:-128]
+        run.telemetry["activity_events"] = run.activity_events
+
     def _on_notification(self, group: GroupControlLedger, binding: Mapping[str, AppServerClient],
                          method: str, params: dict[str, Any]) -> None:
         pending_complete: tuple[_Run, dict[str, Any]] | None = None
@@ -1156,42 +1242,14 @@ class RuntimeBroker:
                         return
                 run.last_activity_at = time.time()
                 run.last_notification = time.monotonic()
+                previous_failures = run.pulse.consecutive_command_failures
                 if method in _CONTEXT_NOTIFICATIONS:
                     self._observe(run, params, turn, msg, params.get("payload"), msg.get("payload"))
                 if method in ("item/started", "item/completed") and isinstance(params.get("item"), dict):
-                    normalized = codex_broker_telemetry.normalize_broker_item_event(method, params["item"], env_secrets=run.env_secrets)
-                    if normalized:
-                        event = normalized.get("event")
-                        if normalized.get("counts_as_command"):
-                            if normalized["started"]:
-                                run.in_flight_command = normalized.get("in_flight_command") or None
-                                run.last_anon_cmd_sig = None
-                            else:
-                                run.in_flight_command = None
-                                item_id = normalized.get("item_id") or ""
-                                if item_id:
-                                    if item_id not in run.completed_command_ids:
-                                        run.completed_commands += 1
-                                        run.completed_command_ids.add(item_id)
-                                else:
-                                    sig = (str(turn_id or ""), str((event or {}).get("command") or ""))
-                                    if sig != run.last_anon_cmd_sig:
-                                        run.completed_commands += 1
-                                        run.last_anon_cmd_sig = sig
-                            if isinstance(event, dict):
-                                run.command_events.append(event)
-                                run.command_events[:] = run.command_events[-64:]
-                                run.telemetry["command_events"] = list(run.command_events)
-                        if isinstance(event, dict):
-                            run.activity_events.append(event)
-                            run.activity_events[:] = run.activity_events[-128:]
-                            run.telemetry["activity_events"] = list(run.activity_events)
-                        if normalized.get("observed_model"):
-                            run.observed["model"] = normalized["observed_model"]
-                        if normalized.get("observed_effort"):
-                            run.observed["effort"] = normalized["observed_effort"]
-                        if normalized.get("event_kind") == "phase":
-                            run.saw_reasoning = True
+                    item = params["item"]
+                    self._record_item(run, method, item)
+                    if method == "item/completed" and item.get("type") in ("agentMessage", "agent_message"):
+                        run.telemetry["_agent_message"] = self._final_text(item.get("text"))
                 elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
                     run.saw_reasoning = True
                 if method == "turn/diff/updated":
@@ -1203,7 +1261,9 @@ class RuntimeBroker:
                 elif method == "thread/status/changed":
                     run.telemetry[method] = {"status": params.get("status")}
                 elif method == "turn/plan/updated":
-                    run.telemetry[method] = {"plan": params.get("plan")}
+                    plan, text = codex_broker_telemetry.normalize_plan(params, env_secrets=run.env_secrets)
+                    run.telemetry[method] = {"plan": plan}
+                    run.pulse.record_event({"kind": "plan", "text": text}, secrets=run.env_secrets)
                 elif method in ("thread/tokenUsage/updated", "codex/event/token_count"):
                     normalized = codex_broker_telemetry.normalize_token_usage_notification(method, params)
                     if normalized:
@@ -1212,8 +1272,12 @@ class RuntimeBroker:
                         run.telemetry["thread/tokenUsage/updated"] = {"tokenUsage": merged}
                 elif method == "error.willRetry":
                     run.telemetry[method] = {"willRetry": True}
-                elif method == "item/completed" and params.get("item", {}).get("type") == "agentMessage":
-                    run.telemetry["_agent_message"] = self._final_text(params["item"].get("text"))
+                    error = params.get("error")
+                    message = (error.get("message") if isinstance(error, dict) else error) or params.get("message")
+                    if isinstance(message, str) and message.strip():
+                        run.pulse.record_error(message, secrets=run.env_secrets)
+                        run.pulse.record_event({"kind": "error", "message": message}, secrets=run.env_secrets)
+                self._refresh_pulse(group, run, previous_failures=previous_failures)
         if pending_complete is not None:
             run, prepared = pending_complete
             reverse = self._resolve_completion(prepared)
@@ -1228,6 +1292,7 @@ class RuntimeBroker:
                 run.last_activity_at = time.time()
             if run is not None and run.record["status"] not in _TERMINAL and not self._closing:
                 run.transport = "lost"
+                self._refresh_pulse(group, run)
                 self._close_questions(group, run, "question_disconnected")
                 self._release(run)
                 run.client = None
@@ -1271,14 +1336,14 @@ class RuntimeBroker:
                 or not isinstance(turn_id, str) or not turn_id):
             raise ValueError("invalid broker control parameters")
 
-    @staticmethod
-    def _reserve_control(group: GroupControlLedger, run: _Run, receipt: dict[str, Any], digest: str,
+    def _reserve_control(self, group: GroupControlLedger, run: _Run, receipt: dict[str, Any], digest: str,
                          kind: str, text: str) -> dict[str, Any]:
         # 先持久化未知回执并预占序号。并发重试只能读取回执，不能重放写 RPC。
         receipt.update(disposition="unknown", reason_code="delivery_unknown")
         intent = group.record(receipt, digest, intent=kind, prompt_preview=text[:240])
         run.control_inflight = intent["control_seq"]
         run.last_activity_at = time.time()
+        self._refresh_pulse(group, run)
         return intent
 
     def _matches_target(self, group: GroupControlLedger, run: _Run, *, run_id: str, thread_id: str,
@@ -1483,6 +1548,7 @@ class RuntimeBroker:
             batch.timer.daemon = True
             run.last_activity_at = time.time()
             run.last_notification = time.monotonic()
+            self._refresh_pulse(group, run)
             question_preview = "\n".join(
                 f"{item['header']}: {item['question']}" if item["header"] else item["question"]
                 for item in normalized.values()
@@ -1507,6 +1573,7 @@ class RuntimeBroker:
 
     def _end_question(self, group: GroupControlLedger, run: _Run, batch: _QuestionRPC, reason: str) -> None:
         run.last_activity_at = time.time()
+        self._refresh_pulse(group, run)
         group.append_event("broker", reason, "rejected", reason,
                            run_id=run.record.get("run_id"), turn_id=run.record.get("turn_id"))
         batch.state = reason
@@ -1898,7 +1965,8 @@ class RuntimeBroker:
             return False
 
     def wait_for_events(self, run_ids: Sequence[str], *, wait_mode: str = "all", timeout: float = 120.0,
-                        after_control_seq: Mapping[str, int] | int | None = None) -> dict[str, Any]:
+                        after_control_seq: Mapping[str, int] | int | None = None,
+                        after_guidance_seq: Mapping[str, int] | None = None) -> dict[str, Any]:
         if (not isinstance(run_ids, (list, tuple)) or not 0 < len(run_ids) <= 128 or wait_mode not in ("all", "any")
                 or type(timeout) not in (int, float) or not 0 <= timeout <= _MAX_WAIT
                 or not all(isinstance(run_id, str) for run_id in run_ids)):
@@ -1911,12 +1979,19 @@ class RuntimeBroker:
             raise ValueError("invalid control cursor")
         if any(type(value) is not int or value < 0 for value in cursors.values()):
             raise ValueError("invalid control cursor")
+        if after_guidance_seq is not None and not isinstance(after_guidance_seq, Mapping):
+            raise ValueError("invalid guidance cursor")
+        guidance = dict(after_guidance_seq or {})
+        if any(not isinstance(rid, str) or type(seq) is not int or seq < 0 for rid, seq in guidance.items()):
+            raise ValueError("invalid guidance cursor")
         deadline = time.monotonic() + timeout
         while True:
             with self._changed:
                 generation = self._generation
             runs, events = [], {}
             advanced = pending = has_more = expired = False
+            needs_guidance = False
+            check_at = deadline
             for run_id in dict.fromkeys(run_ids):
                 run = self._run(run_id)
                 if run is None:
@@ -1926,6 +2001,12 @@ class RuntimeBroker:
                 with group.lock:
                     view = self._view(group, run)
                     runs.append(view)
+                    # 仅显式传入的运行可因告警提前返回。静默没有通知，把最近的阈值纳入原条件等待。
+                    if run_id in guidance and view["status"] == "running" and not run.completing:
+                        needs_guidance |= view["guidance_seq"] > guidance[run_id]
+                        if view["health"] != "stalled":
+                            until_stall = view["last_activity_at"] + STALL_SECONDS - time.time()
+                            check_at = min(check_at, time.monotonic() + max(0.0, until_stall))
                     if run_id in cursors:
                         page = group.events_after(cursors[run_id])
                         events[run_id] = page["control_events"]
@@ -1937,15 +2018,15 @@ class RuntimeBroker:
                     elif view["pending_questions"]:
                         pending = True
             terminal = (all if wait_mode == "all" else any)(run.get("status") in _TERMINAL for run in runs)
-            remaining = deadline - time.monotonic()
             reason = ("question_pending" if pending else "control_changed" if advanced else "terminal" if terminal
-                      else "broker_closing" if self._closing else "timeout" if remaining <= 0 else None)
+                      else "broker_closing" if self._closing else "needs_guidance" if needs_guidance
+                      else "timeout" if time.monotonic() >= deadline else None)
             if reason is not None:
                 return {"wake_reason": reason, "runs": runs, "control_events": events, "has_more": has_more,
                         "cursor_expired": expired}
             with self._changed:
                 if generation == self._generation:
-                    self._changed.wait(remaining)
+                    self._changed.wait(max(0.0, check_at - time.monotonic()))
 
     def _set_ui(self, attached: bool) -> dict[str, bool]:
         with self._table_lock:

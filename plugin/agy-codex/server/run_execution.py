@@ -42,6 +42,7 @@ import codex_handoff
 import codex_oauth
 import codex_probe
 from codex_process import child_process_env
+from codex_pulse import Pulse, _brief as _pulse_brief
 import codex_recovery
 import codex_telemetry
 import codex_updater
@@ -121,6 +122,18 @@ def _decode_worker_line(raw: bytes, *, is_stderr: bool) -> str:
             except (LookupError, UnicodeDecodeError):
                 continue
         return raw.decode("utf-8", errors="replace")
+
+
+def _plan_step(item: Mapping[str, Any]) -> str:
+    """Prefer the current todo/plan step, ignoring internal reasoning and unknown payloads."""
+    steps = item.get("items")
+    if isinstance(steps, list):
+        steps = [{"step": row.get("text") or row.get("step"),
+                  "status": "completed" if row.get("completed") else row.get("status")}
+                 for row in steps[:20] if isinstance(row, Mapping)]
+    else:
+        steps = item.get("plan") or item.get("text") or item.get("step")
+    return codex_broker_telemetry.normalize_plan({"plan": steps, "explanation": item.get("explanation")})[1]
 
 
 class RunExecutionMixin:
@@ -810,6 +823,11 @@ class RunExecutionMixin:
         if type(broker_activity) in (int, float) and math.isfinite(broker_activity) and broker_activity > 0:
             data["last_activity_at"] = max(float(data.get("last_activity_at") or 0), float(broker_activity))
         status = view.get("status")
+        seq = view.get("guidance_seq")
+        broker_pulse = type(seq) is int and seq >= 0
+        if not broker_pulse and status not in codex_recovery.TERMINAL_RUN_STATUSES:
+            # 旧版 Broker 不认识 after_guidance_seq。不能让本地默认值伪装成它支持该参数。
+            data.pop("guidance_seq", None)
         if status is None:
             data.update(can_steer_live=False, active_turn_id=None, transport_state="lost", pending_question=None)
             if data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
@@ -859,15 +877,18 @@ class RunExecutionMixin:
         broker_commands = view.get("completed_commands")
         if type(broker_commands) is int and broker_commands >= 0:
             data["completed_commands"] = max((_positive_int(data.get("completed_commands")) or 0), broker_commands)
-        inflight = view.get("in_flight_command")
-        data["in_flight_command"] = (
-            _control_text(inflight, 240)
-            if active and isinstance(inflight, str) and _control_text(inflight, 240)
-            else None
-        )
-        loop_reason = data.get("health_reason") if data.get("health") == "loop_warning" else None
-        data.update(dict(zip(("health", "health_reason", "idle_sec"),
-                             _run_health(status, data.get("last_activity_at") or 0, loop_reason, time.time()))))
+        inflight = _pulse_brief(view.get("in_flight_command"), 240) if active else ""
+        data["in_flight_command"] = _control_text(inflight, 240) or None
+        if broker_pulse and seq >= (_positive_int(data.get("guidance_seq")) or 0):
+            pulse = Pulse()
+            pulse.restore(view)
+            # 仅接受脱敏、限长的公开字段；活动时间沿用上方对迟到快照的单调合并。
+            pulse.last_activity_at = data.get("last_activity_at") or 0
+            data.update(pulse.snapshot())
+        if not broker_pulse or not active or not view.get("health"):
+            loop_reason = data.get("health_reason") if data.get("health") == "loop_warning" else None
+            data.update(dict(zip(("health", "health_reason", "idle_sec"),
+                                 _run_health(status, data.get("last_activity_at") or 0, loop_reason, time.time()))))
         data["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(data)
         for field in ("cancel_actor", "cancel_reason", "reason_code"):
             if view.get(field):
@@ -1002,8 +1023,9 @@ class RunExecutionMixin:
             status = codex_broker_telemetry.normalize_item_status(raw.get("status"), started=False)
             event = {"kind": kind, "item_id": item_id}
             if kind == "command":
-                command = _control_text(raw.get("command"), 4096)
-                display = _control_text(raw.get("display_command") or codex_run.strip_shell_wrapper(command), 240)
+                command = _control_text(_pulse_brief(raw.get("command"), 4096), 4096)
+                label = raw.get("display_command") or codex_run.strip_shell_wrapper(command)
+                display = _control_text(_pulse_brief(label, 240), 240)
                 output = _control_text(_clean_error_text(raw.get("output")), 12000)
                 exit_code = raw.get("exit_code")
                 event.update(command=command, display_command=display, status=status,
@@ -1049,8 +1071,10 @@ class RunExecutionMixin:
                     event["wall_ts"] = float(stamp)
             yield event
 
-    def _append_event(self, state: RunState, event_payload: dict[str, Any]) -> None:
+    def _append_event(self, state: RunState, event_payload: dict[str, Any], *, pulse_kind: str | None = None) -> None:
         with state.lock:
+            if not state._broker_pulse:
+                state.pulse.record_event({**event_payload, "kind": pulse_kind} if pulse_kind else event_payload)
             state.seq += 1
             state.updated_at = time.time()
             event_payload["seq"] = state.seq
@@ -1068,6 +1092,27 @@ class RunExecutionMixin:
                 warning = "events_persistence_degraded: failed to persist run events to events.jsonl"
                 if warning not in state.warnings:
                     state.warnings.append(warning)
+
+    def _notify_guidance(self) -> None:
+        # 与 wait_runs 的检查和入睡共用代数，通知时绝不能持有 state.lock。
+        with self._any_done_cond:
+            self._guidance_generation += 1
+            self._any_done_cond.notify_all()
+
+    def _publish_exec_progress(self, state: RunState, *, force: bool = False, idle: bool = False) -> None:
+        with state.lock:
+            previous = state.pulse.health
+            state.pulse.refresh(state.status, state.last_activity_at, time.time())
+            notify = state.take_guidance_notification()
+            force = force or notify or previous != state.pulse.health
+            # _persist_state 仅在通过节流、取得快照后递增序号。后续任一快照都能消掉
+            # 待写标记，只有被节流且再无输出的最后一次进展需要空闲轮询补刷。
+            if idle and not force and state._pending_progress_snapshot != state._snapshot_seq:
+                return
+            state._pending_progress_snapshot = state._snapshot_seq
+        if notify:
+            self._notify_guidance()
+        self._persist_state(state, force=force)
 
     def _notify_done(self, state: RunState) -> None:
         state.done_event.set()
@@ -1201,6 +1246,10 @@ class RunExecutionMixin:
                 restored_activity = restored.get("last_activity_at")
                 if type(restored_activity) in (int, float) and math.isfinite(restored_activity) and restored_activity > 0:
                     state.last_activity_at = max(state.last_activity_at, float(restored_activity))
+                # 新 Broker 已对真实事件计数。镜像只补时间线，不把轮询缓冲重放为新的脉搏。
+                state._broker_pulse = "guidance_seq" in restored
+                if state._broker_pulse:
+                    state.pulse.restore(restored)
                 before_seq = state.seq
                 for event in self._broker_activity_events(view, started_at=state.started_at):
                     event_key = self._broker_activity_key(event)
@@ -1208,14 +1257,13 @@ class RunExecutionMixin:
                         continue
                     seen_broker_events.add(event_key)
                     self._append_event(state, event)
-                    if (event["kind"] == "command" and event["status"] != "in_progress"
+                    if (not state._broker_pulse and event["kind"] == "command" and event["status"] != "in_progress"
                             and state.record_command_completion(event["item_id"])):
                         state.record_command_outcome(event["display_command"], event["exit_code"], event["output"])
                 broker_commands = restored.get("completed_commands")
                 if type(broker_commands) is int and broker_commands >= 0:
-                    missing = broker_commands - state.completed_commands
-                    if missing > 0:
-                        state._anonymous_commands += missing
+                    # start 回包可能只有计数；get_run 稍后才提供对应 ID，不能再次累加。
+                    state._anonymous_commands = max(0, broker_commands - len(state._completed_ids))
                 state.in_flight_command = (
                     restored.get("in_flight_command")
                     if state.status not in codex_recovery.TERMINAL_RUN_STATUSES else None
@@ -1228,9 +1276,10 @@ class RunExecutionMixin:
                     restored.get("live_diff_preview"), plan_sig, state.status, state.session_id,
                     state.live_phase, state.reason_code, restored.get("transport_state"),
                     restored.get("active_turn_id"), restored.get("pending_question"),
+                    state.guidance_seq, state.pulse.latest_event, state.pulse.latest_commentary, state.pulse.health,
                 )
                 changed = cur_sig != prev_sig or state.seq != before_seq
-                if changed and prev_sig is not None:
+                if changed and prev_sig is not None and not state._broker_pulse:
                     state.last_activity_at = max(state.last_activity_at, time.time())
                 prev_sig = cur_sig
                 if state.finished_at is not None:
@@ -1241,6 +1290,9 @@ class RunExecutionMixin:
                     state.updated_at = time.time()
                 if terminal and (not state.saw_usage or state.last_turn_usage is None):
                     self._backfill_usage_from_private_rollout(state, force=True)
+                notify = state._broker_pulse and state.take_guidance_notification()
+            if notify:
+                self._notify_guidance()
             if persist:
                 try:
                     self._persist_state(state, force=True)
@@ -1303,7 +1355,7 @@ class RunExecutionMixin:
                         if stop_readers.is_set():
                             break
                         with state.lock:
-                            state.last_activity_at = time.time()
+                            state.record_activity(time.time())
                         enqueue(stderr, _decode_worker_line(raw_line, is_stderr=stderr))
             except (OSError, ValueError):
                 pass
@@ -1420,8 +1472,8 @@ class RunExecutionMixin:
                                 backfilled = (not state._stdout_last_turn_usage and state.session_id
                                               and state.codex_home_mode == "private"
                                               and self._backfill_usage_from_private_rollout(state, force=False))
-                            if backfilled:
-                                self._persist_state(state)
+                            # 复用现有管道轮询检测静默，无需额外线程或依赖状态查询。
+                            self._publish_exec_progress(state, idle=not backfilled)
                             if idle_timeout:
                                 on_timeout(idle=True)
                         continue
@@ -1524,6 +1576,7 @@ class RunExecutionMixin:
         with state.lock:
             if state.status != "running":
                 return
+            state.record_activity(time.time())
             if review and stripped.lower() in ("user", "exec", "thinking", "codex"):
                 state._review_header = False
             match = re.fullmatch(r"session id:\s*([0-9a-f-]{36})", stripped, re.I)
@@ -1539,7 +1592,7 @@ class RunExecutionMixin:
                     self._append_event(state, {"kind": "log", "text": stripped})
             elif not review and ("ERROR" in stripped or "fatal" in stripped.lower() or "warning:" in stripped.lower()):
                 self._append_event(state, {"kind": "log", "text": stripped})
-        self._persist_state(state)
+        self._publish_exec_progress(state)
 
     @staticmethod
     def _restore_broker_usage(state, restored):
@@ -1763,13 +1816,54 @@ class RunExecutionMixin:
         if not state.launch_rolled_back:
             self._record_group_session(state)
 
+    def _record_exec_command(self, state: RunState, item: dict[str, Any], *, started: bool) -> None:
+        # 完成重放与迟到的开始事件都不能覆盖下一条在途命令。
+        item_id = str(item.get("id") or "")
+        if started:
+            if item_id in state._completed_ids:
+                return
+        elif not state.record_command_completion(item_id):
+            return
+        if item["type"] == "mcp_tool_call":
+            method = "item/started" if started else "item/completed"
+            normalized = codex_broker_telemetry.normalize_broker_item_event(method, item)
+            event = normalized["event"]
+            label = event["display_command"]
+            if not started or (item_id and "arguments" in item):
+                state.record_tool_call(item, label)
+            if event["exit_code"] not in (None, 0):
+                state.record_error(f"{label}: {event['output'] or '工具调用失败'}")
+            for key in ("model", "effort"):
+                if value := normalized.get(f"observed_{key}"):
+                    state.observed[key] = value
+            event.pop("ts", None)  # exec 时间线使用相对时间。
+            self._append_event(state, event, pulse_kind="tool")
+            return
+        command = codex_broker_telemetry.shell_command(item)
+        label = codex_run.strip_shell_wrapper(command)
+        display = _pulse_brief(label, 240)
+        state.in_flight_command = display if started else None
+        output = "" if started else _redact_credentials_text(str(item.get("aggregated_output") or ""))[:12000]
+        code = item.get("exit_code")
+        exit_code = code if not started and type(code) is int else None
+        if not started:
+            # 相同前缀不能被展示截断误判为循环。完整命令只用于内存中的摘要匹配。
+            state.record_command_outcome(label, exit_code, output)
+        self._append_event(state, {
+            "kind": "command", "item_id": item_id,
+            "command": _pulse_brief(command, 4096), "display_command": display,
+            "status": "in_progress" if started else str(item.get("status") or ""),
+            "exit_code": exit_code, "output": output,
+        })
+
     def _handle_json_event(self, state: RunState, evt: dict[str, Any]) -> None:
         etype = evt.get("type")
         force_write = False
         with state.lock:
             if state.status != "running":
                 return
-            state.last_activity_at = state.updated_at = time.time()
+            state.updated_at = time.time()
+            state.record_activity(state.updated_at)
             payload_obj = evt.get("payload")
             info = payload_obj.get("info") if isinstance(payload_obj, dict) else None
             for source in (evt, info):
@@ -1803,37 +1897,25 @@ class RunExecutionMixin:
                     state.session_id = tid
                     self._append_event(state, {"kind": "session", "session_id": tid})
                     force_write = True
-            elif etype in ("item.started", "item.completed"):
+            elif etype in ("turn.plan.updated", "turn/plan/updated"):
+                if text := _plan_step(evt):
+                    self._append_event(state, {"kind": "plan", "text": text})
+            elif etype in ("item.started", "item.updated", "item.completed"):
                 item = evt.get("item")
                 state.live_phase = codex_broker_telemetry.compute_live_phase(
                     state.status, in_flight_command=state.in_flight_command,
                     completed_commands=state.completed_commands, saw_any_event=True)
                 if not isinstance(item, dict):
-                    return
+                    item = {}
                 item_id = str(item.get("id") or "")
                 itype = str(item.get("type") or "")
-                if itype == "command_execution":
-                    raw_cmd = _redact_credentials_text(str(item.get("command") or ""))
-                    display_command = codex_run.strip_shell_wrapper(raw_cmd)
-                    output = _redact_credentials_text(str(item.get("aggregated_output") or ""))[:12000]
-                    if etype == "item.started":
-                        state.in_flight_command = display_command
-                    else:
-                        state.in_flight_command = None
-                        if state.record_command_completion(item_id):
-                            state.record_command_outcome(display_command, item.get("exit_code"), output)
-                    self._append_event(
-                        state,
-                        {
-                            "kind": "command",
-                            "item_id": item_id,
-                            "command": raw_cmd,
-                            "display_command": display_command,
-                            "status": str(item.get("status") or ""),
-                            "exit_code": item.get("exit_code"),
-                            "output": output,
-                        },
-                    )
+                if itype in ("todo_list", "plan"):
+                    if text := _plan_step(item):
+                        self._append_event(state, {"kind": "plan", "item_id": item_id, "text": text})
+                elif etype == "item.updated":
+                    pass  # 其他增量不代表命令完成，也不应记录推理内容。
+                elif itype in ("command_execution", "mcp_tool_call"):
+                    self._record_exec_command(state, item, started=etype == "item.started")
                     state.live_phase = codex_broker_telemetry.compute_live_phase(
                         state.status, in_flight_command=state.in_flight_command,
                         completed_commands=state.completed_commands, saw_any_event=True)
@@ -1856,30 +1938,14 @@ class RunExecutionMixin:
                             "changes": norm_changes,
                         },
                     )
-                elif itype == "agent_message":
-                    text = str(item.get("text") or "")
-                    state.last_agent_message = text
-                    if text.strip() and not codex_run.is_structured_handoff_text(text):
-                        self._append_event(
-                            state,
-                            {
-                                "kind": "commentary",
-                                "item_id": item_id,
-                                "text": _redact_credentials_text(text.strip()),
-                            },
-                        )
-                elif itype == "mcp_tool_call":
-                    mcp_ev, obs_m, obs_e = codex_run.extract_mcp_tool_call_event(item)
-                    if "arguments" in item or etype == "item.completed":
-                        state.record_tool_call(item, mcp_ev["display_command"])
-                    if etype == "item.completed" and state.record_command_completion(item_id):
-                        if mcp_ev["exit_code"] not in (None, 0):
-                            state.record_error(f"{mcp_ev['display_command']}: {mcp_ev['output'] or '工具调用失败'}")
-                    if obs_m:
-                        state.observed["model"] = obs_m
-                    if obs_e:
-                        state.observed["effort"] = obs_e
-                    self._append_event(state, mcp_ev)
+                elif itype in ("agent_message", "commentary"):
+                    if itype == "agent_message":
+                        state.last_agent_message = str(item.get("text") or "")
+                    normalized = codex_broker_telemetry.normalize_broker_item_event("item/completed", item)
+                    if normalized:
+                        event = normalized["event"]
+                        event.pop("ts", None)
+                        self._append_event(state, event)
             elif etype == "turn.completed":
                 u = evt.get("usage")
                 if isinstance(u, dict):
@@ -1927,5 +1993,5 @@ class RunExecutionMixin:
                     state.tokens_used = (snap["input_tokens"] + snap["output_tokens"]
                                          or _positive_int(snap_u.get("total_tokens")) or 0)
 
-        self._persist_state(state, force=force_write)
+        self._publish_exec_progress(state, force=force_write)
 

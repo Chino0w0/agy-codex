@@ -103,6 +103,7 @@ from run_state import (
 )
 from run_execution import RunExecutionMixin
 from run_lifecycle import RunLifecycleMixin
+from codex_live_progress import LiveWorktreeFiles, without_pulse
 
 # Preserve the historical facade namespace, including single-underscore helpers.
 for _source_module in (_mcp_schemas, _run_state):
@@ -207,6 +208,9 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         self._first_offline_monotonic: dict[str, float] = {}
         self._reconcile_attempts: dict[str, tuple[float, float]] = {}
         self._rollout_probes: dict[tuple[Path, str], tuple[float, Path | None]] = {}
+        self._live_files = LiveWorktreeFiles(self.data_dir)
+        self._guidance_generation = 0
+        self._guidance_delivered: dict[str, int] = {}
         self._any_done_cond = threading.Condition(self._lock)
         self._broker_waiters: set[threading.Event] = set()
         self._shutting_down = False
@@ -1388,9 +1392,13 @@ class McpServer:
             payload = self.manager.get_progress_snapshot(arguments.get("run_ids"), arguments.get("conversation_id"),
                                                          model_visible=name == "show_codex_progress")
             if name == "get_progress_snapshot":
-                return self._tool_ok(payload)
+                return self._tool_ok(payload, trusted_ui=trusted_ui)
             brief = f"Codex progress: {payload['running_count']} running, {payload['done_count']} done, {payload['attention_count']} need attention."
-            brief += " Display only: MCP will not wake you automatically. Call wait_codex_task for pending runs."
+            brief += (
+                " Display only: MCP will not wake you automatically. Check callers and contracts first; "
+                "inspect progress with get_codex_task_status and steer if needed. "
+                "When independent work is exhausted, use wait_codex_task and verify each result."
+            )
             return self._tool_ok(payload, text=brief)
         if name == "start_codex_task":
             if "fork_from_run_id" in arguments and "session_id" in arguments:
@@ -1420,13 +1428,15 @@ class McpServer:
             req_timeout = 120 if raw_timeout is None else int(raw_timeout)
             clamped = max(1, min(120, req_timeout))
             cursor = self.manager._control_cursors(arguments["after_control_seq"]) if "after_control_seq" in arguments else None
+            guidance = self.manager._guidance_cursors(arguments["after_guidance_seq"]) if "after_guidance_seq" in arguments else None
             payload = self.manager.wait_runs(
-                run_ids, wait_mode=wait_mode, timeout=clamped, after_control_seq=cursor, model_visible=True,
+                run_ids, wait_mode=wait_mode, timeout=clamped, after_control_seq=cursor,
+                after_guidance_seq=guidance, model_visible=True,
                 reply_token=arguments.get("reply_token"), reply_tokens=arguments.get("reply_tokens"),
             )
             if req_timeout > 120:
                 payload["wait_timeout_clamped_sec"] = 120
-            return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=True))
+            return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=True), projected=True)
 
         if name == "get_codex_task_status":
             token = arguments.get("reply_token")
@@ -1444,7 +1454,7 @@ class McpServer:
             payload = self.manager.get_status(
                 run_ids, after_control_seq=cursor, reply_token=token, reply_tokens=tokens, model_visible=True,
             )
-            return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=False))
+            return self._tool_ok(payload, text=format_wait_or_status_brief(payload, is_wait=False), projected=True)
 
         if name == "stop_codex_task":
             run_id = str(arguments.get("run_id") or "").strip()
@@ -1582,7 +1592,7 @@ class McpServer:
                         "text": f"Opened Agy Codex workbench (tab={tab}, runs={len(runs)}).",
                     }
                 ],
-                "structuredContent": payload,
+                "structuredContent": without_pulse(payload, keep_diagnostics=True),
             }
 
         if name == "start_user_task":
@@ -1665,7 +1675,7 @@ class McpServer:
             if not run_id:
                 raise ValueError("'run_id' is required.")
             since_seq = int(arguments.get("since_seq") or 0)
-            return self._tool_ok(self.manager.get_run_events(run_id, since_seq=since_seq))
+            return self._tool_ok(self.manager.get_run_events(run_id, since_seq=since_seq), trusted_ui=trusted_ui)
 
         if name == "list_runs":
             status = str(arguments.get("status") or "all")
@@ -1717,7 +1727,7 @@ class McpServer:
                     "max_concurrent_runs": int(
                         (wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5)
                     ),
-                }
+                }, trusted_ui=trusted_ui,
             )
 
         if name == "get_history":
@@ -1725,7 +1735,7 @@ class McpServer:
             filter_mode = str(arguments.get("filter") or arguments.get("filter_mode") or "all")
             limit = int(arguments.get("limit") or 80)
             return self._tool_ok(
-                self.manager.get_history(query=query, filter_mode=filter_mode, limit=limit)
+                self.manager.get_history(query=query, filter_mode=filter_mode, limit=limit), trusted_ui=trusted_ui
             )
 
         if name == "pin_run":
@@ -1755,7 +1765,7 @@ class McpServer:
                 closed_24h_count=sum(bool(r.get("closed") or r.get("closed_at")) for r in all_disk),
                 pinned_count=sum(r["pinned"] for r in all_disk), temporary_count=sum(not r["pinned"] for r in all_disk),
             )
-            return self._tool_ok(res)
+            return self._tool_ok(res, trusted_ui=trusted_ui)
 
         if name == "close_run":
             run_ids = self._collect_run_ids(arguments)
@@ -1802,7 +1812,7 @@ class McpServer:
             res["global_active_runs"] = sum(1 for r in all_unclosed if r.get("status") == "running")
             res["active_runs"] = sum(1 for r in runs if r.get("status") == "running")
             res["closed_24h_count"] = closed_24h
-            return self._tool_ok(res)
+            return self._tool_ok(res, trusted_ui=trusted_ui)
 
         if name == "reopen_run":
             run_id = str(arguments.get("run_id") or "").strip()
@@ -2043,7 +2053,11 @@ class McpServer:
             "latest_session_seq": latest_seq,
         }
 
-    def _tool_ok(self, payload: dict[str, Any], *, text: str | None = None) -> dict[str, Any]:
+    def _tool_ok(self, payload: dict[str, Any], *, text: str | None = None,
+                 projected: bool = False, trusted_ui: bool = False) -> dict[str, Any]:
+        # MCP app 工具仍可调用，但只有逐项鉴权的 status/wait 能新增运行中脉搏。
+        if not projected:
+            payload = without_pulse(payload, keep_diagnostics=trusted_ui)
         body_text = text if text is not None else json.dumps(payload, ensure_ascii=False, indent=2)
         return {
             "content": [{"type": "text", "text": body_text}],

@@ -2,6 +2,11 @@
 
 All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
+## Unreleased
+
+- After dispatch, the parent can check callers and prepare tests while Codex works. Authorized status and wait results summarize the latest plan, the last three steps and recent errors. Isolated write tasks also report up to ten changed paths.
+- `wait_codex_task` returns `needs_guidance` when a task starts looping, stalls or reaches three consecutive failed commands. Check the evidence, steer the active turn if supported, then pass the last handled `guidance_seq` per run in `after_guidance_seq` when resuming the wait.
+
 ## v1.8.3
 
 - Set optional per-model concurrency caps under Models & Config. The active count includes starting and interrupted-but-unfinished turns. Full models return `model_capacity_exhausted` with the occupying run IDs. You can wait or dispatch another model without losing the original thread or draft.

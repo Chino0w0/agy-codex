@@ -1036,7 +1036,7 @@ class TestReleaseGateOfflineE2E(unittest.TestCase):
             self.assertEqual(init.args[0], "initialize")
             self.assertEqual(init.args[1]["clientInfo"]["version"], manifest_ver)
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        latest = next(line for line in changelog.splitlines() if line.startswith("## "))
+        latest = next(line for line in changelog.splitlines() if line.startswith("## ") and line != "## Unreleased")
         self.assertEqual(latest, f"## v{manifest_ver}")
         self.assertEqual(
             json.loads((PLUGIN_ROOT / "ui-src" / "package.json").read_text(encoding="utf-8"))["version"], manifest_ver

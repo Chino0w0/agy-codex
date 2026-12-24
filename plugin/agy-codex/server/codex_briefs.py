@@ -8,6 +8,8 @@ native Git review (`verdict`, `findings`), and recovery must appear concisely he
 from __future__ import annotations
 
 import json
+import re
+from pathlib import PureWindowsPath
 from typing import Any
 
 import codex_catalog
@@ -31,13 +33,19 @@ _SIDECAR_CAPSULE_HINT = (
     "on its own line once at the end of your final user reply only."
 )
 
+_TERMINAL_ESCAPE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\Z)")
+_SECRET_FLAG = re.compile(r"(--(?:api[-_]?key|(?:reply[-_]?|access[-_]?)?token|password|secret|authorization))\s+", re.I)
+
 
 def _brief(value: Any, limit: int = 128) -> str:
     """动态字段只能占一行；先去控制符、脱敏，再按显示预算裁剪。"""
-    if value is None:
+    if not isinstance(value, (str, int, float)) or limit <= 0:
         return ""
-    clean = "".join(c if c.isprintable() else " " if c.isspace() else "" for c in str(value))
-    return codex_run.truncate_text(codex_run.redact_credentials_text(clean), limit)
+    # 整段去掉终端转义，避免颜色码拆开凭据名。把命令行的空格传参交给同一套键值脱敏规则。
+    plain = _TERMINAL_ESCAPE.sub("", str(value))
+    clean = "".join(c if c.isprintable() else " " if c.isspace() else "" for c in plain)
+    safe = codex_run.redact_credentials_text(_SECRET_FLAG.sub(r"\1=", clean))
+    return codex_run.truncate_text(safe, limit) if limit >= 3 else safe.strip()[:limit]
 
 
 def _fmt_ctx_window(ctx: Any) -> str:
@@ -49,13 +57,15 @@ def _fmt_ctx_window(ctx: Any) -> str:
 
 
 def _start_progress_note(run_id: str, sidecar_ready: bool = False) -> str:
-    run_id = _brief(run_id)
+    rid = json.dumps(_brief(run_id))
     note = (
-        f'Next: call show_codex_progress(run_ids=["{run_id}"]) once (batch run IDs if applicable), '
-        "then continue independent work if available. The card only shows progress. MCP will not wake you automatically. "
-        f'Before your final reply, call wait_codex_task(run_id="{run_id}", timeout=120), '
-        "keep waiting for unfinished runs and verify every result. "
-        f'For the full workbench, call open_codex_panel(tab="subagents", run_id="{run_id}").'
+        f"Next: call show_codex_progress(run_ids=[{rid}]) once (batch IDs if applicable). "
+        "First do independent work: trace callers, check contracts or prepare integration tests. "
+        "Compare get_codex_task_status with your findings; use steer_codex_task for missed constraints or drift "
+        "if live steering is available. The card only shows progress. MCP will not wake you automatically. "
+        f"When no independent work remains, call wait_codex_task(run_id={rid}, timeout=120). "
+        "Track unfinished runs to completion and verify every result before your final reply. "
+        f'Workbench: open_codex_panel(tab="subagents", run_id={rid}).'
     )
     return note + (_SIDECAR_CAPSULE_HINT if sidecar_ready else "")
 
@@ -205,8 +215,8 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
         ),
         (
             f'Quick call: start_codex_task(prompt=..., cwd=..., preset="{preset_hint}") '
-            '-> show_codex_progress(run_ids=[...]) -> wait_codex_task(run_id=..., timeout=120) '
-            "-> close_codex_task(run_id=...)"
+            "-> show_codex_progress(run_ids=[...]) -> independent checks + get_codex_task_status "
+            "(steer_codex_task if needed and supported) -> wait_codex_task when blocked -> verify -> close_codex_task"
         ),
         "",
         ("Presets (choose a non-excluded model):" if default_blocked else
@@ -315,6 +325,68 @@ def format_start_brief(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _has_live_pulse(run: dict[str, Any]) -> bool:
+    # 使用投影给出的原始授权和状态；不能把清洗后的字符串当作授权依据。
+    return run.get("authorized") is True and run.get("status") == "running"
+
+
+def _recent_text(items: Any) -> str:
+    if not isinstance(items, list):
+        return ""
+    return " | ".join(text for item in items[-3:] if isinstance(item, str) and (text := _brief(item, 120)))
+
+
+def _touched_files(run: dict[str, Any]) -> str:
+    files, worktree = run.get("live_touched_files"), run.get("worktree")
+    if run.get("mode") != "write" or not isinstance(worktree, dict) or not worktree.get("path"):
+        return ""
+    if not isinstance(files, list):
+        return ""
+    from codex_handoff import _is_sensitive_relpath
+
+    shown = []
+    for value in files[:10]:
+        if not isinstance(value, str) or not (text := _brief(value, 120)):
+            continue
+        # 仅作词法检查，不访问文件系统；同时拦住盘符、UNC、绝对路径和父目录跳转。
+        path = PureWindowsPath(text)
+        if not path.anchor and ".." not in path.parts and not _is_sensitive_relpath(text):
+            shown.append(text)
+    extra = run.get("live_touched_files_more")
+    more = max(0, len(files) - 10) + (extra if type(extra) is int and extra > 0 else 0)
+    suffix = f" (+{more} more)" if more and shown else ""
+    return ", ".join(shown) + suffix
+
+
+def _format_running_digest(run: dict[str, Any], headline: str) -> list[str]:
+    # 摘要、健康状况、计划和最近步骤各占一行；工作树与待答问题各至多再占一行。
+    # 只读进展投影，绝不回退到原始事件、命令输出或尚未交付的 result。
+    if live_line := _format_live_control_line(run, prefix="live_control: "):
+        headline += " | " + live_line
+    out = [headline]
+    if _has_live_pulse(run):
+        health = _brief(run.get("health"), 40) or "unknown"
+        reason = _brief(run.get("health_reason"), 160)
+        detail = f"  health: {health}" + (f" ({reason})" if reason else "")
+        seq = run.get("guidance_seq")
+        if type(seq) is int and seq >= 0:
+            detail += f" | guidance_seq={seq}"
+        if errors := _recent_text(run.get("recent_errors")):
+            detail += f" | recent_errors: {errors}"
+        plan = run.get("latest_commentary")
+        commentary = _brief(plan, 160) if isinstance(plan, str) else ""
+        out.extend([
+            detail,
+            f"  latest_commentary: {commentary or 'n/a'}",
+            f"  recent_steps: {_recent_text(run.get('recent_steps')) or 'n/a'}",
+        ])
+        if files := _touched_files(run):
+            out.append(f"  live_touched_files: {files}")
+    if question := _format_pending_question_lines(run):
+        out.append("  " + " | ".join(part.strip() for part in question))
+    return out
+
+
 def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
     rid = _brief(r.get("run_id"))
     status = _brief(r.get("status"), 32) or "unknown"
@@ -332,9 +404,10 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
 
     out = [f"- {rid} [{status}] {title} | model={model} ({effort}) | {elapsed_str}{cmd_part} | tokens={tok_str}"]
 
+    if r.get("authorized") is False:
+        return out
     if status == "running":
-        if live_line := _format_live_control_line(r, prefix="  live_control: "):
-            out.append(live_line)
+        return _format_running_digest(r, out[0])
     out.extend(_format_pending_question_lines(r))
 
     health = _brief(r.get("health"), 40) or "healthy"
@@ -354,10 +427,6 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
             if resumable
             else "  attention: partial delivery (non-resumable run; review and start a new task if needed)"
         )
-    if status == "running":
-        for recent in (r.get("recent_errors") or [])[-2:]:
-            out.append(f"  recent_error: {_brief(recent, 300)}")
-
     res = r.get("result") or r.get("review_result")
     if isinstance(res, dict):
         if res.get("kind") == "review":
@@ -424,19 +493,6 @@ def _format_single_run_digest(r: dict[str, Any]) -> list[str]:
         truncated = str(bool(reverse.get("truncated"))).lower()
         out.append(f"  reverse_handoff: {source} | files={len(observed)} | artifact_ref={artifact} | truncated={truncated}")
 
-    if status == "running":
-        latest = r.get("latest_event")
-        if isinstance(latest, dict):
-            kind = _brief(latest.get("kind"), 40) or "event"
-            detail = (
-                latest.get("display_command")
-                or latest.get("text")
-                or latest.get("message")
-                or ""
-            )
-            detail_str = _brief(detail, 140)
-            out.append(f"  latest_step: [{kind}] {detail_str}".rstrip())
-
     return out
 
 
@@ -459,6 +515,18 @@ def _wait_ids(payload: dict[str, Any], runs: list[Any]) -> tuple[list[str], list
               or run.get("pending_question") or run.get("has_pending_question")):
             running[rid] = None
     return [_brief(rid) for rid in finished], [_brief(rid) for rid in running if rid not in finished]
+
+
+def _guidance_cursors(runs: list[Any]) -> dict[str, int]:
+    # 单任务和批量等待都从逐项授权的 run 取游标，不能相信顶层 ID 列表或共用一个序号。
+    cursors = {}
+    for run in runs:
+        if not isinstance(run, dict) or not _has_live_pulse(run):
+            continue
+        rid, seq = run.get("run_id"), run.get("guidance_seq")
+        if isinstance(rid, str) and rid and type(seq) is int and seq > 0:
+            cursors[_brief(rid)] = seq
+    return cursors
 
 
 def _question_answer_hint(run: dict[str, Any]) -> str:
@@ -489,6 +557,13 @@ def format_wait_or_status_brief(payload: dict[str, Any], *, is_wait: bool = Fals
 
     wait_timed_out = bool(payload.get("wait_timed_out"))
     wake_reason = _brief(payload.get("wake_reason"), 64)
+    guidance = _guidance_cursors(runs)
+    affected = {}
+    if wake_reason == "needs_guidance":
+        ids = payload.get("guidance_run_ids")
+        affected = {rid: seq for rid, seq in guidance.items() if not isinstance(ids, list) or rid in ids}
+        if not affected:
+            wake_reason = ""
     lines: list[str] = []
     if is_wait:
         mode = _brief(payload.get("wait_mode"), 32) or "single"
@@ -499,10 +574,17 @@ def format_wait_or_status_brief(payload: dict[str, Any], *, is_wait: bool = Fals
         finished_ids, running_ids = _wait_ids(payload, runs)
         if mode == "any" or running_ids:
             lines.append(f"finished_ids={json.dumps(finished_ids)} | still_running_ids={json.dumps(running_ids)}")
-        if wait_timed_out:
+        if wake_reason == "needs_guidance":
             lines.append(
-                "WAIT TIMED OUT (NOT A TASK FAILURE): still running "
-                f"[{', '.join(running_ids)}]. Call wait_codex_task again (timeout<=120) instead of re-spawning."
+                f"guidance_run_ids={json.dumps(list(affected))}. Inspect recent_errors and recent_steps against the source first. "
+                "If live steering is available, use steer_codex_task to correct drift or supply missing constraints. "
+                "Resume with the processed guidance cursors to avoid an immediate repeat wake."
+            )
+        elif wait_timed_out:
+            lines.append(
+                "WAIT TIMED OUT (NOT A TASK FAILURE): review the available plan, steps, touched files and errors below. "
+                "For drift, missed constraints or repeated failures, check the source or use steer_codex_task "
+                "if live steering is available. Do not re-spawn the task."
             )
     else:
         active = payload.get("active_runs", 0)
@@ -515,7 +597,8 @@ def format_wait_or_status_brief(payload: dict[str, Any], *, is_wait: bool = Fals
             lines.extend(_format_single_run_digest(r))
     lines.extend(_format_control_events_lines(payload))
     control_events = payload.get("control_events")
-    questions = [r for r in runs if isinstance(r, dict) and (r.get("pending_question") or r.get("has_pending_question"))]
+    questions = [r for r in runs if isinstance(r, dict) and r.get("authorized") is not False
+                 and (r.get("pending_question") or r.get("has_pending_question"))]
     if wake_reason == "question_pending" or questions:
         lines.append(
             "A worker question is pending. Check missing details via authorized get_codex_task_status. "
@@ -531,9 +614,15 @@ def format_wait_or_status_brief(payload: dict[str, Any], *, is_wait: bool = Fals
         lines.append("A human supplemented the active turn.")
     if is_wait and running_ids:
         next_mode = "any" if mode == "any" else "all"
+        # 提问、控制事件或其他任务先完成时，快照可能已含尚未通知的异常。不能把它直接写进续等游标。
+        cursors = {rid: affected[rid] for rid in running_ids if rid in affected}
+        resume = ", after_guidance_seq=" + (json.dumps(cursors) if cursors else "...") if guidance else ""
+        condition = "when progress is healthy and no independent work remains, " if wait_timed_out or wake_reason else ""
+        if not condition:
+            lines.append("Review finished results, share relevant findings and complete independent checks before waiting.")
         lines.append(
-            f'Next: call wait_codex_task(run_ids={json.dumps(running_ids)}, wait_mode="{next_mode}", '
-            "timeout=120, after_control_seq=...). Carry forward the last processed sequence per run; "
+            f'Next: {condition}call wait_codex_task(run_ids={json.dumps(running_ids)}, wait_mode="{next_mode}", '
+            f"timeout=120, after_control_seq=...{resume}). Merge only processed cursors per run; "
             "do not re-add finished IDs. MCP will not wake you automatically."
         )
     return "\n".join(lines)

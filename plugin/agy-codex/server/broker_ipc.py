@@ -661,7 +661,11 @@ class RuntimeBrokerClient:
     def reconcile_run(self, run_id: str, **params: Any) -> dict[str, Any]:
         return self.call("reconcile_run", run_id=run_id, **params)
 
-    def wait_for_events(self, run_ids: Sequence[str], **params: Any) -> dict[str, Any]:
+    def wait_for_events(self, run_ids: Sequence[str], *, after_guidance_seq: dict[str, int] | None = None,
+                        **params: Any) -> dict[str, Any]:
+        # 旧调用不发送新参数；服务端按游标字典中的运行选择是否早唤醒。
+        if after_guidance_seq is not None:
+            params["after_guidance_seq"] = after_guidance_seq
         return self.call("wait_for_events", run_ids=run_ids, **params)
 
     def attach_ui(self) -> dict[str, Any]:

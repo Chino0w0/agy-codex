@@ -88,7 +88,11 @@ class TestMcpSecurityAndBroker(McpServerTestBase):
         self.assertNotIn("tok-secret-8888", dumped)
 
     def test_live_health_detects_loop_deduplicates_commands_and_reports_stall(self) -> None:
-        state = self._test_state()
+        state = self._test_state(thread_group_id="health-group")
+        self.manager._write_groups({"health-group": {
+            "origin": "agent", "head_run_id": state.run_id, "turns": [state.run_id],
+            "trusted_owner_session_id": "health-owner",
+        }})
         for n in range(4):
             item = {"id": str(n), "type": "command_execution", "command": "pytest",
                     "exit_code": 1, "aggregated_output": "test failed", "status": "failed"}
@@ -102,9 +106,13 @@ class TestMcpSecurityAndBroker(McpServerTestBase):
         self.assertEqual(summary["completed_commands"], 4)
         self.assertIsNone(summary["in_flight_command"])
         self.assertEqual(len(summary["recent_errors"]), 1)
-        brief = mcp_server.format_wait_or_status_brief(summary, is_wait=True)
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "health-owner"}):
+            projected, = self.manager.redact_model_recovery([summary])
+        self.assertIs(projected["authorized"], True)
+        brief = mcp_server.format_wait_or_status_brief(projected, is_wait=True)
         self.assertIn("health: loop_warning", brief)
-        self.assertIn("recent_error:", brief)
+        self.assertIn("recent_errors:", brief)
+        self.assertIn("test failed", brief)
         with mock.patch.object(mcp_server.time, "time", return_value=state.last_activity_at + 190):
             summary = state.to_summary_dict()
         self.assertEqual(summary["health"], "stalled")
@@ -1282,7 +1290,7 @@ finally:
         for component in (sidecar_server, runtime_broker, codex_app_server_client, codex_oauth):
             self.assertEqual(component.SERVER_VERSION, manifest_ver, component.__name__)
         titles = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(next(title for title in titles if title.startswith("## ")), f"## v{manifest_ver}")
+        self.assertEqual(next(title for title in titles if title.startswith("## ") and title != "## Unreleased"), f"## v{manifest_ver}")
         self.assertIn(f'UI_VERSION = "{manifest_ver}"', (plugin_root / "ui-src" / "version.ts").read_text(encoding="utf-8"))
         self.assertEqual(json.loads((plugin_root / "ui-src" / "package.json").read_text(encoding="utf-8"))["version"], manifest_ver)
         self.assertIn(f'"{manifest_ver}"', (plugin_root / "assets" / "app.html").read_text(encoding="utf-8"))

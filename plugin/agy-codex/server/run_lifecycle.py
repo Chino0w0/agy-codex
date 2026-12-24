@@ -40,6 +40,8 @@ import broker_ipc
 import broker_storage
 import codex_briefs
 import codex_handoff
+import codex_live_progress
+import codex_pulse
 import codex_oauth
 import codex_probe
 import codex_recovery
@@ -1226,6 +1228,10 @@ class RunLifecycleMixin:
             last_activity = now
         loop_reason = data.get("health_reason") if data.get("health") == "loop_warning" else None
         health, reason, idle = _run_health(data.get("status", ""), last_activity, loop_reason, now)
+        if data.get("backend") != "broker" and health == "stalled" and data.get("health") != "stalled":
+            # 跨进程只读的 exec 快照没有新事件写盘。按同一磁盘版本推导一次边沿，不在查询中改写状态。
+            seq = data.get("guidance_seq")
+            data["guidance_seq"] = (seq if type(seq) is int and seq >= 0 else 0) + 1
         data.update(last_activity_at=last_activity, health=health, health_reason=reason, idle_sec=idle)
         data.setdefault("in_flight_command", None)
         data.setdefault("recent_errors", [])
@@ -1275,6 +1281,28 @@ class RunLifecycleMixin:
                                               for key, seq in value.items()):
             raise ValueError("after_control_seq must map run identifiers to non-negative integers.")
         return value
+
+    @staticmethod
+    def _guidance_cursors(value):
+        if not isinstance(value, dict) or any(
+            not isinstance(key, str) or not _RUN_ID_RE.fullmatch(key) or type(seq) is not int or seq < 0
+            for key, seq in value.items()
+        ):
+            raise ValueError("after_guidance_seq must map run identifiers to non-negative integers.")
+        return value
+
+    def _wait_offsets(self, run_ids, after_guidance_seq):
+        # 同时睡眠的调用各自保存起始游标。其他等待者先收到提醒，不能吞掉本次调用的通知。
+        supplied = self._guidance_cursors(after_guidance_seq) if after_guidance_seq is not None else {}
+        with self._cache_lock:
+            return {rid: supplied.get(rid, self._guidance_delivered.get(rid, 0)) for rid in run_ids}
+
+    def _remember_guidance(self, advanced):
+        with self._cache_lock:
+            for rid, seq in advanced.items():
+                self._guidance_delivered[rid] = max(seq, self._guidance_delivered.pop(rid, 0))
+            while len(self._guidance_delivered) > 512:
+                self._guidance_delivered.pop(next(iter(self._guidance_delivered)))
 
     def _control_events_for_run(
         self, run_id: str, group_id: str | None, *, turn_index: int = 1,
@@ -1358,12 +1386,14 @@ class RunLifecycleMixin:
             summary["control_seq"] = control_seq
         return summary
 
-    def _control_page(self, summaries, cursors, *, timeout=0, wait_mode="all"):
+    def _control_page(self, summaries, cursors, *, timeout=0, wait_mode="all", guidance=None):
         ids = list(dict.fromkeys(s["run_id"] for s in summaries if s.get("backend") == "broker"))[:128]
         if not ids:
             return {}
+        # 旧 Broker 不认识新增参数。缺少序号的视图继续使用原本的长轮询协议。
+        offsets = {rid: guidance[rid] for rid in ids if guidance and rid in guidance}
         view = self._broker_call("wait_for_events", ids, timeout=timeout, wait_mode=wait_mode,
-                                 after_control_seq=cursors)
+                                 after_control_seq=cursors, **({"after_guidance_seq": offsets} if offsets else {}))
         pages = view.get("control_events") or {}
         summary_by_id = {item.get("run_id"): item for item in summaries}
         filtered_pages = {}
@@ -1445,7 +1475,7 @@ class RunLifecycleMixin:
         return self._control_run(run_id, expected_turn_id, request_id, expected_control_seq,
                                  actor=actor, reply_token=reply_token, **answer)
 
-    def _wait_control_page(self, runs, cursors, timeout, wait_mode):
+    def _wait_control_page(self, runs, cursors, timeout, wait_mode, *, guidance=None):
         # IPC 的长轮询可能等待 120 秒。只把只读等待交给 daemon，stdio 关闭不必等 Broker 响应。
         wake = threading.Event()
         result = {}
@@ -1453,7 +1483,7 @@ class RunLifecycleMixin:
 
         def poll():
             try:
-                result.update(self._control_page(runs, cursors, timeout=timeout, wait_mode=wait_mode))
+                result.update(self._control_page(runs, cursors, timeout=timeout, wait_mode=wait_mode, guidance=guidance))
             except Exception as exc:
                 failure.append(exc)
             finally:
@@ -1481,6 +1511,7 @@ class RunLifecycleMixin:
         *,
         wait_mode: str = "all",
         timeout: int = 120, after_control_seq: dict[str, int] | None = None,
+        after_guidance_seq: dict[str, int] | None = None,
         reply_token: str | None = None, reply_tokens: dict[str, str] | None = None, model_visible: bool = False,
     ) -> dict[str, Any]:
         """Wait for one or multiple runs (`all` or `any`), treating wait timeout as non-fatal."""
@@ -1491,18 +1522,21 @@ class RunLifecycleMixin:
 
         deadline = None if timeout <= 0 else (time.monotonic() + timeout)
         cursors = self._control_cursors(after_control_seq) if after_control_seq is not None else {}
+        guidance_cursors = self._wait_offsets(run_ids, after_guidance_seq)
         page = {}
+        guided = {}
         terminal = codex_recovery.TERMINAL_RUN_STATUSES
         while True:
             if self._shutting_down:
                 raise ValueError("The run manager is shutting down.")
+            with self._any_done_cond:
+                generation = self._guidance_generation
             summaries = [self._get_summary(rid) for rid in run_ids]
             groups = self._read_groups() if model_visible else {}
-            authorized_broker = [
-                s for s in summaries
-                if s.get("backend") == "broker"
-                and (not model_visible or self._status_access(s, groups, reply_token, reply_tokens) == "authorized")
-            ]
+            authorized = [s for s in summaries if not model_visible or (
+                s.get("authorized") is not False and self._status_access(s, groups, reply_token, reply_tokens) == "authorized"
+            )]
+            authorized_broker = [s for s in authorized if s.get("backend") == "broker"]
             scoped = self._scoped_cursors(authorized_broker, cursors)
             if scoped and page.get("wake_reason") not in ("control_changed", "question_pending"):
                 page = self._control_page(authorized_broker, scoped)
@@ -1521,6 +1555,12 @@ class RunLifecycleMixin:
             if wait_mode == "any" and finished_ids:
                 timed_out = False
                 break
+            live = {r["run_id"]: r["guidance_seq"] for r in authorized
+                    if r.get("status") == "running" and type(r.get("guidance_seq")) is int}
+            guided = {rid: seq for rid, seq in live.items() if seq > guidance_cursors[rid]}
+            if guided:
+                timed_out = False
+                break
             if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -1530,12 +1570,23 @@ class RunLifecycleMixin:
             else:
                 wait_slice = 0.5
 
+            # 静默没有新事件。让本地等待在下一个 180s 边沿重查，Broker 自身按同一阈值计时。
+            now = time.time()
+            until_stall = min((
+                max(0.001, r["last_activity_at"] + codex_pulse.STALL_SECONDS - now)
+                for r in authorized if r.get("backend") != "broker" and r.get("status") == "running"
+                and r.get("health") != "stalled" and type(r.get("last_activity_at")) in (int, float)
+            ), default=0.5)
+            wait_slice = min(wait_slice, until_stall)
             active_broker = [r for r in authorized_broker if r.get("status") not in terminal]
             if active_broker:
                 if len(active_broker) == len(still_running_ids) and len(active_broker) <= 128:
                     wait_slice = min(120, rem) if deadline is not None else 120
+                # starting 可以在本次长轮询内转为 running；先登记游标，实际交付仍只认 running。
+                offsets = {r["run_id"]: guidance_cursors[r["run_id"]] for r in active_broker
+                           if type(r.get("guidance_seq")) is int}
                 next_page = self._wait_control_page(active_broker, scoped, wait_slice,
-                                                    wait_mode if after_control_seq is None else "any")
+                                                    wait_mode if after_control_seq is None else "any", guidance=offsets)
                 if next_page.get("wake_reason") in ("control_changed", "question_pending"):
                     page = next_page
                     continue
@@ -1544,6 +1595,8 @@ class RunLifecycleMixin:
             with self._any_done_cond:
                 if self._shutting_down:
                     raise ValueError("The run manager is shutting down.")
+                if generation != self._guidance_generation:
+                    continue  # 读取快照至进入 Condition 之间已有新的脉搏边沿。
                 in_mem_done = False
                 for rid in still_running_ids:
                     st = self._runs.get(rid)
@@ -1554,12 +1607,10 @@ class RunLifecycleMixin:
                     # 长轮询失败或 Broker 关闭时可能已经耗尽预算，不能再等同样的时长。
                     remaining = 0.5 if deadline is None else min(0.5, deadline - time.monotonic())
                     if remaining > 0:
-                        self._any_done_cond.wait(timeout=remaining)
+                        self._any_done_cond.wait(timeout=min(remaining, until_stall))
 
         if model_visible:
-            summaries = self.redact_model_recovery(
-                summaries, groups=groups, reply_token=reply_token, reply_tokens=reply_tokens,
-            )
+            summaries = self._project_status(summaries, groups, reply_token, reply_tokens)
         if after_control_seq is not None:
             # 长轮询返回后，上一轮取到的控制页也只能按本轮仍有权限的游标交付。
             control = {
@@ -1573,14 +1624,21 @@ class RunLifecycleMixin:
             control = {"wake_reason": "question_pending"}
         else:
             control = {}
+        if guided:
+            self._remember_guidance(guided)
+            control.update(wake_reason="needs_guidance", guidance_run_ids=list(guided))
+        elif after_guidance_seq is not None:
+            control.setdefault("wake_reason", "timeout" if timed_out else "terminal")
         if len(run_ids) == 1:
             single = {**summaries[0], **control}
+            if guided:
+                single.update(wait_timed_out=False, still_running_ids=still_running_ids)
             if timed_out:
                 single["wait_timed_out"] = True
                 single["still_running_ids"] = still_running_ids
                 single["note"] = (
                     "Wait timed out while task is still running. Timeout is NOT a task failure; "
-                    "keep tracking with get_codex_task_status or wait_codex_task instead of re-spawning."
+                    "inspect progress and errors before steering or waiting again. Do not re-spawn."
                 )
             return single
 
@@ -1595,13 +1653,28 @@ class RunLifecycleMixin:
                 {
                     "note": (
                         "Wait timed out while task(s) are still running. Timeout is NOT a task failure; "
-                        "continue tracking rather than duplicate-spawning."
+                        "inspect progress and errors before steering or waiting again. Do not re-spawn."
                     )
                 }
                 if timed_out
                 else {}
             ),
         }
+
+    def _project_status(self, items, groups, reply_token, reply_tokens):
+        # 仅 status/wait 的最终出口做采样，绝不能移入 _live_summary、组投影或等待循环。
+        projected = self.redact_model_recovery(items, groups=groups, reply_token=reply_token, reply_tokens=reply_tokens)
+        secrets = None
+        for run in projected:
+            if run.get("authorized") is not True or run.get("status") != "running":
+                continue
+            if secrets is None:
+                home = codex_run.get_codex_home(self.codex_home)
+                supplied = [reply_token, *((reply_tokens or {}).values())]
+                secrets = (*_collect_runtime_secret_values(home), *(v for v in supplied if isinstance(v, str)))
+            codex_live_progress.project_pulse(run, secrets)
+            self._live_files.attach(run, secrets)
+        return projected
 
     def get_status(
         self, run_ids: list[str], *, after_control_seq=None, reply_token: str | None = None,
@@ -1617,16 +1690,31 @@ class RunLifecycleMixin:
                     # 跨会话只需要状态，不读取完整提示词和事件日志。
                     items.append(summary)
                     continue
+                if summary.get("status") == "running":
+                    # 以实时快照为准，不为找最后一步重放全量日志，也不以空镜像覆盖 Broker 事件。
+                    self._attach_control_summary(summary)
+                    with self._lock:
+                        state = self._runs.get(rid)
+                    if state is not None:
+                        with state.lock:
+                            seq = state.seq
+                    else:
+                        seq = (self._load_persisted_state(rid) or {}).get("seq")
+                    if type(seq) is int and seq >= 0:
+                        summary.update(event_count=seq, latest_seq=seq)
+                    items.append(summary)
+                    continue
             ev_data = self.get_run_events(rid, since_seq=0)
             events = ev_data.get("events") or []
             latest_event = events[-1] if events else None
             ev_data.pop("events", None)
-            ev_data["latest_event"] = latest_event
+            if ev_data.get("status") != "running" or not ev_data.get("latest_event"):
+                ev_data["latest_event"] = latest_event
             ev_data["event_count"] = len(events)
             items.append(ev_data)
 
         if model_visible:
-            items = self.redact_model_recovery(items, groups=groups, reply_token=reply_token, reply_tokens=reply_tokens)
+            items = self._project_status(items, groups, reply_token, reply_tokens)
         wb_cfg = codex_catalog.load_workbench_config(self.data_dir)
         max_conc = int((wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5))
         extra = {}
@@ -2479,7 +2567,7 @@ class RunLifecycleMixin:
                 minimal["command_type"] = "command_execution"
             latest = summary.get("latest_event")
             event_kinds = (*_BROKER_ACTIVITY_KINDS, "session", "turn_done", "error", "log")
-            if isinstance(latest, dict) and latest.get("kind") in event_kinds:
+            if status in codex_recovery.TERMINAL_RUN_STATUSES and isinstance(latest, dict) and latest.get("kind") in event_kinds:
                 minimal["latest_event"] = {"kind": latest["kind"]}
         return _apply_recovery(minimal, authorized=False)
 
@@ -2494,6 +2582,8 @@ class RunLifecycleMixin:
                 access = "foreign"
             if access == "authorized":
                 summary = dict(summary, authorized=True)
+                if summary.get("status") != "running":
+                    summary = codex_live_progress.without_pulse(summary, keep_diagnostics=True)
                 # 原始 prompt 可能含完整附件；线程凭据不能随状态回传。
                 for key in ("prompt", "reply_token", "reply_tokens", "reply_token_hash"):
                     summary.pop(key, None)

@@ -35,16 +35,16 @@ description: >-
 - 一批任务发出后，只调用一次 `show_codex_progress(run_ids=[...], conversation_id=...)`，将该批进度汇总为一张紧凑内联卡。滚动等待不刷新进度卡。若 `SessionStart` 或前序工具已确认 `sidecar_ready=true`，仅在最终答复末尾独立一行附一次 `[Open Agy Codex](sidecar://agy-codex/workbench/)`；未就绪时不附链接。
 
 ### 3. 发车不干等与滚动验收（Rolling Verification）
-不要派完就原地干等，更不要死等所有分支全部跑完才开始看结果：
-1. 发出并发批次并调用一次 `show_codex_progress` 后，主 Agent 应先推进自身不冲突的只读分析、文档校验或无交集准备，再调用 `wait_codex_task(run_ids=[id1, id2, ...], wait_mode="any", reply_tokens=..., timeout=120, after_control_seq=...)`（单次等待封顶 120s，若返回 `wait_timed_out=true` 则继续轮询等待而非重复派发）：
-   - 进度卡仅展示状态，MCP 不会自动唤醒主 Agent。派发后可推进不冲突的独立工作，收尾前必须调用 `wait_codex_task` 收取结果，最终答复前必须逐项等到终态并验收。即使 `wait_timed_out=false`，也要继续等待 `still_running_ids`，按任务续传已处理的 `after_control_seq`，勿回塞已完成的 `run_id`。
-   - 等待期间，任一分支先完成、用户在侧边栏插话（`wake_reason="control_changed"`）或子代理盘中举手提问（`wake_reason="question_pending"`）都会让本次等待提前返回；
-   - 若分支 A 先完成且其新发现影响仍在跑的分支 B（`can_steer_live=true`），可直接用 `steer_codex_task` 同步新线索/截图给 B，无需等 B 跑完返工；若 B 举手提问业务歧义，用 `steer_codex_task(run_id, expected_turn_id, request_id, expected_control_seq, answer={question_id, answer_text}, reply_token=...)` 应答（绝不代人审批权限）；
-   - 或用 `get_codex_task_status(run_ids=[...], reply_tokens=...)` 随时非阻塞查看全部槽位进展。
-2. 对已完成的 `codex/<name>` 分支立即做增量审查（优先结合反向交接的 `artifact_ref` 与真实观测变更，再核对 `git diff HEAD...codex/<name>`）：
+1. 主 Agent 先盘点可并行推进的只读工作。沿上下游调用链检查共享契约、边界条件和隐含约束，准备覆盖分支交界处的回归测试和集成验证用例。用 `get_codex_task_status(run_ids=[...], reply_tokens=...)` 对照各已授权运行的最新计划 `latest_commentary`、最近三步 `recent_steps` 以及独立写工作树的文件清单 `live_touched_files`。
+   - 若发现分支理解有偏差、遗漏调用方或触碰其他分支负责的文件，就核对该分支的 `run_id`、当前轮次及控制序号。若 `can_steer_live=true`，立即用 `steer_codex_task` 发给对应分支具体的源码位置、约束和验证用例。先完成的分支若发现其他分支需要的证据，也按此方式及时转交。
+2. 进度卡仅展示状态，MCP 不会自动唤醒主 Agent。没有独立工作可推进时，用 `wait_codex_task(run_ids=[id1, id2], wait_mode="any", reply_tokens=..., timeout=120)` 等待首个结果，单次最多 120 秒。收尾前必须调用 `wait_codex_task` 收取结果，最终答复前必须逐项等到终态并验收。
+   - 收到 `wake_reason="needs_guidance"` 时，按 `guidance_run_ids` 找到 `runs` 中的对应项，先结合 `recent_errors`、`recent_steps` 和源码定位根因。需要纠偏且支持插话时，立即用 `steer_codex_task` 补充线索。每个分支有自己的 `guidance_seq`，处理后按 `run_id` 续传，例如 `after_guidance_seq={id1: 2, id2: 1}`，避免同一异常立即再次唤醒。
+   - 若 `wait_timed_out=true`，先检查各分支的进展。遇到 `health="stalled"` 或 `"loop_warning"` 时，结合 `health_reason` / `recent_errors` 决定继续核查还是调用 `stop_codex_task(run_id=..., reply_token=...)`。确认进展正常且没有独立工作后再续等。禁止重复派发同一任务，更换执行者前必须先停止原任务。
+   - 若 `wake_reason="control_changed"`，先核对 `control_events` 中的用户插话。若 `wake_reason="question_pending"`，可用 `steer_codex_task(run_id, expected_turn_id, request_id, expected_control_seq, answer={question_id, answer_text}, reply_token=...)` 回答业务问题，绝不代人审批权限。
+   - 即使 `wait_timed_out=false`，也要继续跟踪 `still_running_ids`。续等只传这些 ID 及对应的 `reply_tokens`，按任务保留已处理的 `after_control_seq` 和 `after_guidance_seq`。勿回塞已完成的 `run_id`，否则 `wait_mode="any"` 会立即返回。
+3. 对已完成的 `codex/<name>` 分支立即做增量审查（优先结合反向交接的 `artifact_ref` 与真实观测变更，再核对 `git diff HEAD...codex/<name>`）：
    - `partial` 表示未完成，不直接合入。若 `blocked` / `partial` 回传编号裁决单，或 `error` / `cancelled` 返回 `can_resume_next_turn=true`（`next_action="reply"`），主 Agent 先核对已有改动，一次裁决全部编号，用 `reply_codex_task(run_id, prompt, request_id, reply_token=..., images?)` 在原线程续接，不销毁重起。同一问题没有新证据或无进展则主 Agent 接管，禁止盲目 R3；
    - 若有新需求或可利用空出槽位，在契约明确的前提下派发下一批待办任务，保持流水线满载。
-3. **`wait_timed_out=true` 不等于失败**：若返回 `health="stalled"` 或 `"loop_warning"`，结合 `health_reason` / `recent_errors` 决定继续用 `get_codex_task_status` / `wait_codex_task` 跟踪或调用 `stop_codex_task(run_id=..., reply_token=...)`；禁止重复派发同任务，更换执行者前务必先停止原任务。
 
 ### 4. 合并集成、关闭归档与清理
 1. 按依赖顺序合并或 cherry-pick 各个通过审查的 `codex/<name>` 分支到主工作区。

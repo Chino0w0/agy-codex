@@ -13,11 +13,11 @@ agy-codex/
 ├── uninstall.ps1 / uninstall.sh
 ├── profiles/                        # ~/.codex/worker.config.toml 模板（见 profiles/README.md）
 ├── docs/                            # 架构导航、安装引导与历史归档（见 docs/README.md）
-├── tests/                           # 20 个纯标准库 unittest 测试与发布门禁（见 tests/README.md）
+├── tests/                           # 纯标准库 unittest 测试与发布门禁（见 tests/README.md）
 └── plugin/agy-codex/                # 插件源码包（见 plugin/agy-codex/README.md）
     ├── rules/AGENTS.md              # 常驻路由桩（严格 < 560 字符）
     ├── skills/*/SKILL.md            # 按需加载的派发/并行/对抗审查技能
-    ├── server/                      # 30 个纯 Python 3.11+ 模块（见 server/README.md）
+    ├── server/                      # 纯 Python 3.11+ 模块（见 server/README.md）
     ├── ui-src/                      # TypeScript + CSS 工作台源码（见 ui-src/README.md）
     ├── assets/                      # esbuild 编译出的单文件 app.html / progress.html（勿手改）
     └── sidecars/workbench/          # Sidecar 启动清单
@@ -43,6 +43,20 @@ flowchart TB
     MCP --> HO["codex_handoff.py + codex_recovery.py + codex_briefs.py"]
 ```
 
+### 主 Agent 的实时进展与异常提醒
+
+`codex_pulse.Pulse` 记录每轮的最新事件、最近五步和最近五条报错。`exec` 直接消费子进程事件，托管任务以 `RuntimeBroker` 的快照为准。`run_execution.py` 合并快照时复用 Broker 的序号，防止同一条命令在镜像回放时触发第二次提醒。
+
+`get_codex_task_status` 和 `wait_codex_task` 按 `run_id` 逐项调用 `_status_access`。只有 `_reply_authorized` 通过且状态为 `running` 的任务才会返回实时脉搏。`latest_commentary` 是最后一条非空旁白或计划，最多 160 字符；`recent_steps` 保留最近三步，每步最多 120 字符。简报用 4 至 6 行展示一项运行中的任务，所有动态文本都先清洗和脱敏，再按长度截断。
+
+独立工作树中的写任务可以返回 `live_touched_files`。`codex_live_progress.py` 在状态或等待结果通过鉴权后才采样。采样器在短临界区内按任务预留 5 秒缓存，释放全部内存锁和文件锁后再运行 `git status --porcelain=v1 -z`，超时为 2 秒。结果最多包含十个相对路径，`live_touched_files_more` 记录其余可展示路径数。采样失败时省略文件字段，敏感路径也不会列出。
+
+### 等待游标
+
+每个运行中的任务首次进入 `loop_warning` 或 `stalled`，或连续第三次收到非零命令退出码时，`guidance_seq` 就会递增。持续报错不会按每次失败重复提醒。恢复后再次触发告警会产生新序号。Broker 通过现有的 generation 和 Condition 通知等待者，`exec` 通过 `_any_done_cond` 通知。静默达到 180 秒时，即使没有新事件，等待方也会重查健康状态。
+
+当有新提醒时，`wait_codex_task` 返回 `wake_reason="needs_guidance"`，`guidance_run_ids` 列出需要检查的任务。主 Agent 应先核对 `recent_errors` 和最新步骤。若任务支持盘中插话，可用 `steer_codex_task` 补充具体线索。续等时只传未完成的任务 ID。例如，处理完 `run-a` 的第 2 次提醒和第 5 条控制事件后，传入 `after_guidance_seq={"run-a": 2}` 和 `after_control_seq={"run-a": 5}`。两个游标各自独立，待答问题和控制事件优先。省略提醒游标时，当前 `RunManager` 记住最近已交付的序号；跨进程续等应显式传入游标。
+
 ---
 
 ## 三、“想改 X，去哪个文件？”速查表
@@ -52,6 +66,7 @@ flowchart TB
 | 修改自动接管规则 / 拦截名单 / `PreInvocation` | `server/routing_hook.py`、`hooks.json`、`rules/AGENTS.md` | `tests.test_routing_hook`、`tests.test_codex_scope` |
 | 修改活跃会话跟随 / 标题获取 / 回环安全 | `server/codex_scope.py`、`ui-src/main.ts` | `tests.test_codex_scope` |
 | 增改 MCP 工具 Schema 或简报文案 | `server/mcp_schemas.py`、`server/codex_briefs.py`、`server/mcp_server.py` | `tests.test_mcp_server` |
+| 修改运行中脉搏、授权或异常早唤醒 | `server/codex_pulse.py`、`server/codex_live_progress.py`、`server/run_lifecycle.py`、`server/runtime_broker.py` | `tests.test_proactive_collab`、`tests.test_broker_pulse`、`tests.test_exec_pulse`、`tests.test_collab_briefs` |
 | 修改任务启动编排 / Worktree / 持久化策略 | `server/mcp_server.py`、`server/codex_git.py`、`server/codex_recovery.py` | `tests.test_mcp_server`、`tests.test_codex_recovery` |
 | 修改 Broker 活态插话 / 盘中提问 / 离线自愈 / 临时线程 | `server/runtime_broker.py`、`server/broker_storage.py`、`server/run_execution.py`、`server/codex_app_server_client.py` | `tests.test_runtime_broker`、`tests.test_broker_selfheal`、`tests.test_mcp_security_and_broker` |
 | 修改实时 Token / 上下文百分比 / MCP 步骤流 | `server/codex_broker_telemetry.py`、`server/run_execution.py` | `tests.test_codex_broker_telemetry` |

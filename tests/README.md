@@ -29,6 +29,8 @@ python -m unittest -v tests.test_codex_scope tests.test_routing_hook
 | `test_mcp_security_and_broker.py` | `run_state.py` / `run_execution.py`：跨会话脱敏、附件安全、`ephemeral_broker`、盘中 `steer`、`attention_runs`、`get_run_diff_preview` |
 | `test_runtime_broker.py` | `runtime_broker.py` / `broker_storage.py` / `broker_ipc.py`：OS-ACL IPC、并发池、锁粒度、断链重连、空闲热交接与盘中控制 |
 | `test_broker_selfheal.py` | `broker_storage.py` / `runtime_broker.py` / `run_execution.py` / `run_lifecycle.py` / `sidecar_server.py`：死元数据清理、Broker 写读双向离线僵尸自愈、离线 `cancel_run` 兜底、Sidecar `restart_sidecar` 与非 Broker 通道提示 |
+| `test_proactive_collab.py`、`test_collab_briefs.py` | 真实 MCP 授权、跨会话隔离、运行中简报、异常游标、独立工作树 Git 采样与锁序 |
+| `test_broker_pulse.py`、`test_exec_pulse.py` | Broker 和 exec 的事件去重、脉搏脱敏、失败计数、静默计时与唤醒 |
 | `test_codex_broker_telemetry.py` | `codex_broker_telemetry.py`：命令/MCP/文件变更/思考阶段与双格式 Token 用量归一化 |
 | `test_app_server_client.py` | `codex_app_server_client.py`：`codex app-server --stdio` JSON-RPC 客户端、连接池、无密 TOML 生成与 Windows 后代进程清理 |
 | `test_catalog_and_whitelist.py` | `codex_catalog.py` / `codex_storage.py` / `codex_workbench_config.py`：数据目录回执、白名单隔离、预设与脱敏 |

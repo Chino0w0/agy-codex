@@ -26,6 +26,8 @@
 | `run_state.py` | `RunState` 数据类、运行时环境变量/正则凭据脱敏、控制事件与待决提问清洗、健康度/上下文窗口/Prompt 拆分辅助 |
 | `run_execution.py` | `RunExecutionMixin`：Broker 通道桥接（`_execute_broker` / `_broker_merge` / `_reconcile_broker_run` / `_reconcile_offline_broker_run` 离线僵尸对账与回写，含 `ephemeral_broker` fail-closed 保护）与传统 `codex exec` 子进程执行器、3s 节流 rollout 回填与 JSONL 事件流解析 |
 | `run_lifecycle.py` | `RunLifecycleMixin`：只读查询汇总（预过滤低延迟 `list_runs` / `get_history` / `summarize_attention_runs` / `summarize_active_sessions` / `get_run_diff_preview` / `get_progress_snapshot`）与生命周期变更（`steer` / `reply` / `turn_origin` 与 `lenient_handoff` / `retry` / `pin` / `close` / `reopen` / `destroy` / 离线兜底 `cancel` / 后台异步 24h 清理） |
+| `codex_pulse.py` | Broker 和 exec 共用的运行进展摘要、连续失败计数、循环与静默检测、逐任务异常序号 |
+| `codex_live_progress.py` | 限制模型可见的脉搏字段，仅在授权后为独立写任务采样 Git 工作树 |
 | `codex_briefs.py` | 面向主 Agent 的精简纯文本 MCP 简报格式化（含活态控制元数据与原生 Review Findings 摘要） |
 
 ### 3. 常驻运行时 Broker 层（原 `runtime_broker.py` 拆分）
