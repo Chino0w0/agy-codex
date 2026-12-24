@@ -35,6 +35,7 @@ import { renderAttentionQueue, renderFleetRail } from "./views/fleet";
 import { renderStatsView } from "./views/stats";
 import { canFollowup, canRetry, renderTraceSlots, renderTraceView, type FollowupDraft, type TraceSlots, type TraceViewState, type TransitionFeedback } from "./views/trace";
 import { UI_VERSION } from "./version";
+import { PollBackoff } from "./polling";
 import { createWorkbenchTransport, createRefreshQueue } from "./transport";
 import { createPopoverController, cleanupPopoverResources } from "./popover";
 import { createUpdaterController } from "./controllers/updater";
@@ -53,7 +54,7 @@ let versionMismatchReason: string | null = null;
 let sidecarProcessOutdated = false;
 let brokerOnlyMismatch = false;
 let mcpOutdated = false;
-let sidecarReloadBusy = false;
+let sidecarReload: AbortController | null = null;
 let sidecarReloadMessage: string | null = null;
 let viewMode: "inline" | "panel" = "inline";
 let activeTab: PanelTab = "subagents";
@@ -164,7 +165,13 @@ const monitorRefresh = createRefreshQueue();
 const historyRefresh = createRefreshQueue();
 const statsRefresh = createRefreshQueue();
 const configRefresh = createRefreshQueue();
-let lastWakeupMs = 0;
+let lastWakeupMs = -Infinity;
+let offline = navigator.onLine === false;
+let pollEpoch = 0;
+const listBackoff = new PollBackoff(updateConnectionBanner);
+const eventBackoff = new PollBackoff(updateConnectionBanner);
+const historyBackoff = new PollBackoff(updateConnectionBanner);
+const cancellingRuns = new Set<string>();
 
 // History tab state (strictly isolated from Monitor!)
 let historyQuery = "";
@@ -234,6 +241,37 @@ let updateInitialized = false;
 let updateCheckError: string | null = null;
 let updateStatusError: string | null = null;
 let updateStartError: string | null = null;
+type HostMcpStatus = NonNullable<RuntimeVersion["host_mcp_status"]>;
+let hostMcpStatus: HostMcpStatus | null = null;
+let hostStatusTimer: number | null = null;
+
+// 心跳仍新鲜不代表宿主采样仍有效。仅取四个契约字段，不保留原始诊断文本。
+function readHostStatus(sample: RuntimeVersion["host_mcp_status"]): HostMcpStatus | null {
+  if (sample?.server_name !== "agy-codex_codex") return null;
+  const { server_name, checked_at, status, ready } = sample;
+  const age = Date.now() / 1000 - checked_at;
+  if (!Number.isFinite(checked_at) || age < 0 || age >= 30 || typeof status !== "string") return null;
+  const knownReady = /^MCP_SERVER_STATUS_(READY|CONNECTED|RUNNING)$/.test(status);
+  const knownFailure = /^MCP_SERVER_STATUS_(DISABLED_BY_ADMIN|DISABLED|ERROR|FAILED|BLOCKED|DISCONNECTED|NOT_REGISTERED)$/.test(status);
+  if (knownReady && ready === true || knownFailure && ready === false) return { server_name, checked_at, status, ready };
+  return { server_name, checked_at, status: "MCP_SERVER_STATUS_UNKNOWN", ready: null };
+}
+
+function setHostStatus(sample: RuntimeVersion["host_mcp_status"]): void {
+  const next = readHostStatus(sample);
+  if (next && hostMcpStatus && next.checked_at < hostMcpStatus.checked_at) return;
+  if (hostStatusTimer !== null) window.clearTimeout(hostStatusTimer);
+  hostStatusTimer = null;
+  hostMcpStatus = next;
+  if (next?.ready === false) {
+    // 统计或设置页未必有列表轮询，过期时主动撤掉故障提示。
+    hostStatusTimer = window.setTimeout(() => {
+      hostStatusTimer = null;
+      hostMcpStatus = null;
+      updateVersionBanner();
+    }, Math.ceil(next.checked_at * 1000 + 30_000 - Date.now()));
+  }
+}
 
 // Toast, Toggletip & Observer cleanup state
 let toastTimer: number | null = null;
@@ -241,7 +279,8 @@ let toastTimer: number | null = null;
 function updateVersionBanner(): void {
   const banner = document.getElementById("version-mismatch-banner");
   if (!banner) return;
-  const message = sidecarReloadMessage
+  const sidecarReloadBusy = sidecarReload !== null;
+  const versionMessage = sidecarReloadMessage
     ? sidecarReloadMessage
     : isSidecarSurface && sidecarProcessOutdated
       ? `当前侧边栏工作台进程仍是旧版（${versionMismatchReason || "版本信息不一致"}），刷新 MCP 不会重启侧边栏。`
@@ -250,6 +289,18 @@ function updateVersionBanner(): void {
         : mcpOutdated
           ? `检测到工作台与后端版本不一致（${versionMismatchReason || "版本信息不一致"}）。${MCP_REFRESH_GUIDANCE}`
           : "";
+  let hostMessage = "";
+  const host = readHostStatus(hostMcpStatus);
+  if (isSidecarSurface && host?.ready === false) {
+    const status = host.status;
+    if (status === "MCP_SERVER_STATUS_DISABLED_BY_ADMIN") {
+      hostMessage = `Antigravity 宿主当前禁用了 agy-codex MCP（${status}），自动派发与左侧全局入口暂不可用；请在设置/插件 -> MCP 核查策略或账号，当前仍可在工作台查看历史与直连对话。`;
+    } else {
+      hostMessage = `Antigravity 宿主当前未连接 agy-codex MCP（${status}），自动派发与左侧全局入口暂不可用；当前仍可在工作台查看历史与直连对话。`;
+    }
+  }
+  const messages = [hostMessage, versionMessage].filter(Boolean);
+  const message = messages.join(" ");
   banner.hidden = !message;
   const showReloadBtn = Boolean(isSidecarSurface && sidecarProcessOutdated && !sidecarReloadMessage);
   const nextHtml = message
@@ -264,38 +315,42 @@ function updateVersionBanner(): void {
 }
 
 async function reloadSidecar(): Promise<void> {
-  if (sidecarReloadBusy) return;
-  sidecarReloadBusy = true;
+  if (!isSidecarSurface || !resourcesActive || offline || sidecarReload) return;
+  const reload = sidecarReload = new AbortController();
+  const active = () => resourcesActive && !offline && !reload.signal.aborted;
   sidecarReloadMessage = null;
   updateVersionBanner();
   try {
-    await callTool("restart_sidecar", {});
-  } catch {
-    // The expected restart may close the request before returning a response.
-  }
-  await new Promise((resolve) => window.setTimeout(resolve, 1200));
-  const sid = (() => { try { return sessionStorage.getItem("agy_codex_sidecar_sid"); } catch { return null; } })();
-  const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch("/healthz", { cache: "no-store", headers: sid ? { Authorization: `Bearer ${sid}` } : {} });
-      if (response.status === 401) throw new Error("auth");
-      if (response.ok) { window.location.reload(); return; }
-    } catch {
-      // Keep polling while the host restarts the process.
+    const result = await callTool("restart_sidecar", {});
+    if (!active()) return;
+    if (result?.isError || result?.structuredContent?.ok !== true) {
+      sidecarReloadMessage = "工作台未接受重启请求，请重新打开 Agy Codex 面板。";
+      return;
     }
-    await new Promise((resolve) => window.setTimeout(resolve, 350));
-  }
-  sidecarReloadBusy = false;
-  sidecarReloadMessage = "工作台已触发重启，请重新打开 Agy Codex 面板（或刷新页面）";
-  const banner = document.getElementById("version-mismatch-banner");
-  if (banner) {
-    banner.innerHTML = `<span class="version-mismatch-copy">${escapeHtml(sidecarReloadMessage)}</span>`;
-    banner.hidden = false;
+    await new Promise((resolve) => window.setTimeout(resolve, 1200));
+    const deadline = Date.now() + 8000;
+    while (active() && Date.now() < deadline) {
+      const healthy = await transportController.probeSidecarHealth(Math.min(2000, deadline - Date.now()), reload.signal);
+      // 401 已由传输层清理资源并显示重新打开提示，不能继续探测或覆盖提示。
+      if (!active() || transportController.isAuthLost()) return;
+      if (healthy) { window.location.reload(); return; }
+      await new Promise((resolve) => window.setTimeout(resolve, 350));
+    }
+    if (active()) sidecarReloadMessage = "工作台已触发重启，请重新打开 Agy Codex 面板（或刷新页面）";
+  } catch {
+    if (active()) sidecarReloadMessage = "未能确认工作台重启，请重新打开 Agy Codex 面板。";
+  } finally {
+    if (sidecarReload === reload) {
+      sidecarReload = null;
+      if (resourcesActive) updateVersionBanner();
+    }
   }
 }
 
 function checkVersionMismatch(payload: RuntimeVersion): void {
+  if (Object.prototype.hasOwnProperty.call(payload, "host_mcp_status")) {
+    setHostStatus(payload.host_mcp_status);
+  }
   const { server_version: server, disk_version: disk, server_commit: runningCommit, disk_commit: diskCommit } = payload;
   const reasons: string[] = [];
   if (!server) reasons.push("当前服务尚未报告版本，可能仍在运行旧版本");
@@ -613,7 +668,9 @@ function refreshMonitorRuns(force = false): Promise<void> {
 }
 
 async function loadMonitorRuns(force: boolean): Promise<void> {
-  if (!resourcesActive) return;
+  if (!resourcesActive || offline) return;
+  const epoch = pollEpoch;
+  stopPanelRefresh();
   listInFlight = true;
   const configReadSeq = configMutationSeq;
   try {
@@ -628,12 +685,13 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
       ...(parentSid ? { parent_session_id: parentSid } : {}),
     });
     const data = res?.structuredContent as ListRunsPayload | undefined;
-    if (!resourcesActive || viewMode !== "panel") return;
+    if (!resourcesActive || epoch !== pollEpoch || viewMode !== "panel") return;
     if (res?.isError || !Array.isArray(data?.runs)) {
       throw new Error(extractToolErrorMessage(res, "任务列表接口返回空数据"));
     }
     // 列表请求期间如果发生续接、归档或范围切换，不覆盖较新的本地状态。
     if (listReadSeq !== monitorRunMutationSeq || parentSid !== activeScopeParentSessionId()) return;
+    listBackoff.reset();
     scopeSwitching = false;
     const oldHeadGroup = getMonitorGroups().find((group) => group.head_run_id === activeRunId);
     checkVersionMismatch(data);
@@ -677,7 +735,6 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
           focusedChanged = runAlertSignature(merged) !== runAlertSignature(previous) ||
             runMetricSignature(merged) !== runMetricSignature(previous) ||
             runRecoverySignature(merged) !== runRecoverySignature(previous);
-          if (!pollInFlight && !monitorSelectionPending) void fetchIncrementalEvents();
         } else if (fresh.status !== previous.status || runRecoverySignature(merged) !== runRecoverySignature(previous)) {
           noteTurnEnded(previous, fresh);
           await selectRun(activeRunId, true);
@@ -692,11 +749,14 @@ async function loadMonitorRuns(force: boolean): Promise<void> {
       render();
     }
   } catch (err) {
+    if (!resourcesActive || epoch !== pollEpoch || viewMode !== "panel") return;
+    if (canPollMonitorList()) listBackoff.fail();
     if (force) throw err;
   } finally {
     listInFlight = false;
     syncTickTimer();
-    scheduleNextEventPoll();
+    // 列表刷新不抢跑、不推迟已有的增量请求。
+    if (pollTimer === null) scheduleNextEventPoll();
     scheduleNextMonitorListRefresh();
   }
 }
@@ -724,6 +784,7 @@ async function selectRun(runId: string, force = false): Promise<void> {
     if (token !== selectRunSeq || activeRunId !== runId) return;
     const data = res?.structuredContent as RunSnapshot | undefined;
     if (!res?.isError && data?.run_id === runId) {
+      eventBackoff.reset();
       const previous = keepVisibleTrace ? currentRun : listRun;
       const snapshot = preserveControlCursor(data, previous);
       noteTurnEnded(previous, snapshot);
@@ -885,6 +946,7 @@ async function loadHistoryRunDetail(runId: string): Promise<void> {
     if (detailToken !== historyDetailSeq || historySelectedRunId !== runId) return;
     const detail = res?.structuredContent as RunSnapshot | undefined;
     if (!res?.isError && detail?.run_id === runId) {
+      historyBackoff.reset();
       historySelectedRunDetail = { ...summaryRun, ...detail };
       populateHistoryTimelineFromRun(historySelectedRunDetail);
       if (historySelectedRunDetail.status !== "running") {
@@ -1273,6 +1335,7 @@ function render(): void {
     if (!currentRun) {
       root.innerHTML = `<div class="empty-hint" style="padding:12px">等待 Codex Worker 启动...</div>`;
       finishTimelinePatch(true);
+      updateConnectionBanner();
       return;
     }
     const state = getMonitorTraceViewState();
@@ -1293,6 +1356,7 @@ function render(): void {
       bindInteractions();
       finishTimelinePatch(true);
     }
+    updateConnectionBanner();
     return;
   }
 
@@ -1496,6 +1560,7 @@ function render(): void {
   if (!panelShellMounted || !root.querySelector("[data-slot=topbar]")) {
     root.innerHTML = `<div data-slot="topbar"></div><div id="version-mismatch-banner" class="version-mismatch-banner" role="status" hidden></div><div id="panel-update-region" data-slot="update"></div><div data-slot="scope"></div><div data-slot="paused"></div><div data-slot="wide-strip"></div><div class="panel-body" data-slot="body"></div>`;
     panelShellMounted = true;
+    updateConnectionBanner();
     slotHtmlCache.clear();
     traceSlotHtmlCache.clear();
     mountedTraceRunId = null;
@@ -1700,6 +1765,7 @@ function bindInteractions(scope: ParentNode = document): void {
     button.addEventListener("click", () => {
       monitorView = "overview";
       activeDetailTab = "activity";
+      syncPollingTimers();
       render();
     });
   });
@@ -2233,17 +2299,29 @@ function bindInteractions(scope: ParentNode = document): void {
     });
   });
 
-  const stopBtn = qId("stop-run-btn");
+  const stopBtn = qId<HTMLButtonElement>("stop-run-btn");
+  const paintStopButton = (btn: HTMLButtonElement) => {
+    const busy = cancellingRuns.has(btn.dataset.stopRun || "");
+    btn.disabled = busy;
+    btn.textContent = busy ? "正在停止..." : "停止";
+  };
+  if (stopBtn) paintStopButton(stopBtn);
   stopBtn?.addEventListener("click", async () => {
     const id = stopBtn.getAttribute("data-stop-run") || activeRunId;
-    if (!id) return;
+    if (!id || cancellingRuns.has(id)) return;
+    cancellingRuns.add(id);
+    paintStopButton(stopBtn);
     try {
       const res = await callTool("cancel_run", { run_id: id });
       if (res?.isError) throw new Error(extractToolErrorMessage(res, "停止任务失败"));
       if (activeRunId === id) await fetchIncrementalEvents();
       showToast("已发送停止信号");
     } catch {
-      showToast("停止任务失败");
+      showToast("未确认停止结果，请先刷新任务状态。");
+    } finally {
+      cancellingRuns.delete(id);
+      const current = document.querySelector<HTMLButtonElement>("#stop-run-btn");
+      if (current?.dataset.stopRun === id) paintStopButton(current);
     }
   });
 
@@ -2278,6 +2356,12 @@ function bindInteractions(scope: ParentNode = document): void {
 
   bindSteer(scope);
   bindFollowup(scope);
+  qAll<HTMLButtonElement>("[data-resume-conversation]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const input = document.querySelector<HTMLInputElement>("#followup-prompt");
+      if (input && input.dataset.followupInput === btn.dataset.resumeConversation) input.focus();
+    });
+  });
   qAll<HTMLElement>("[data-question-input]").forEach((input) => {
     input.addEventListener("focusout", () => setTimeout(() => flushDeferredAutoFollow(), 0));
   });
@@ -2743,6 +2827,7 @@ function applyIncomingEvents(events: TimelineEvent[], autoExpandFailures = true)
 function resetMonitorSelection(runId: string | null, summary: RunSnapshot | null): number {
   const token = ++selectRunSeq;
   if (activeRunId !== runId) {
+    eventBackoff.reset();
     pendingWriteRetryRunId = null;
     if (activeTab === "subagents") pendingDestroyRunId = null;
   }
@@ -2768,17 +2853,68 @@ function resetRunTimeline(run: RunSnapshot, preserveExpansion = false): void {
   }
 }
 
+// 断线状态独立于版本提示；只更新顶部节点，避免打断输入或清空已有轨迹。
+function updateConnectionBanner(): void {
+  if (!resourcesActive) return;
+  const root = document.getElementById("root");
+  if (!root) return;
+  let banner = document.getElementById("connection-banner");
+  const attempts = Math.max(
+    canPollMonitorList() ? listBackoff.failures : 0,
+    canPollActiveRun() ? eventBackoff.failures : 0,
+    canPollHistoryRun() ? historyBackoff.failures : 0,
+    viewMode === "panel" ? updaterController.updateBackoff.failures : 0,
+    canUseSettings() ? settingsController.cliBackoff.failures : 0,
+  );
+  if (!offline && attempts < 2) {
+    banner?.remove();
+    return;
+  }
+  if (!banner) {
+    banner = document.createElement("div");
+    banner.id = "connection-banner";
+    banner.className = "version-mismatch-banner";
+    banner.setAttribute("role", "status");
+    root.prepend(banner);
+  }
+  const message = offline ? "网络已离线，已暂停刷新。恢复联网后将自动重连。" : `与工作台失联，正在重连（第 ${attempts} 次）`;
+  if (banner.dataset.message === message) return;
+  banner.dataset.message = message;
+  banner.innerHTML = `<span class="version-mismatch-copy">${message}</span>${offline ? "" : '<button type="button" class="btn btn-primary btn-sm" id="retry-poll-btn">立即重试</button>'}`;
+  banner.querySelector("#retry-poll-btn")?.addEventListener("click", retryFailedPolls);
+}
+
+function retryFailedPolls(): void {
+  if (!pollingEnabled()) return;
+  // 只重试只读查询，不重放停止、续聊、更新等写操作。
+  if (canPollMonitorList() && listBackoff.failures) void refreshMonitorRuns();
+  if (canPollActiveRun() && eventBackoff.failures) void fetchIncrementalEvents();
+  if (canPollHistoryRun() && historyBackoff.failures) void fetchHistoryLiveMetrics();
+  if (updaterController.updateBackoff.failures) void refreshUpdateStatus().catch(() => { /* 更新卡展示错误。 */ });
+  if (settingsController.cliBackoff.failures) void pollCliInstall();
+}
+
+function resetPollBackoff(): void {
+  for (const backoff of [listBackoff, eventBackoff, historyBackoff, updaterController.updateBackoff, settingsController.cliBackoff]) {
+    backoff.reset();
+  }
+}
+
+function pollingEnabled(): boolean {
+  return resourcesActive && !offline && !document.hidden;
+}
+
 function canPollActiveRun(): boolean {
   return (
-    resourcesActive && !document.hidden && !monitorSelectionPending &&
-    (viewMode === "inline" || (viewMode === "panel" && activeTab === "subagents")) &&
+    pollingEnabled() && !monitorSelectionPending &&
+    (viewMode === "inline" || (viewMode === "panel" && activeTab === "subagents" && monitorView === "detail")) &&
     Boolean(activeRunId) &&
     currentRun?.status === "running"
   );
 }
 
 function canPollMonitorList(): boolean {
-  return resourcesActive && !document.hidden && viewMode === "panel" && activeTab === "subagents";
+  return pollingEnabled() && viewMode === "panel" && activeTab === "subagents";
 }
 
 function stopPolling(): void {
@@ -2800,7 +2936,7 @@ function stopPanelRefresh(): void {
 }
 
 function canPollHistoryRun(): boolean {
-  return resourcesActive && !document.hidden && viewMode === "panel" && activeTab === "history" &&
+  return pollingEnabled() && viewMode === "panel" && activeTab === "history" &&
     !historyLoading && historySelectedRunDetail?.status === "running" &&
     historyTimelineRunId === historySelectedRunId;
 }
@@ -2842,14 +2978,14 @@ function paintLiveTimers(): void {
 }
 
 function syncTickTimer(): void {
-  const overviewLive = resourcesActive && !document.hidden && viewMode === "panel"
+  const overviewLive = pollingEnabled() && viewMode === "panel"
     && activeTab === "subagents" && monitorView === "overview" && activeRunsCount > 0;
-  const activeTraceLive = resourcesActive && !document.hidden && currentRun?.status === "running" &&
+  const activeTraceLive = pollingEnabled() && currentRun?.status === "running" &&
     (viewMode === "inline" || (activeTab === "subagents" && monitorView === "detail"));
   if (activeTraceLive || canPollHistoryRun() || overviewLive) {
     if (tickTimer === null) {
       tickTimer = window.setInterval(() => {
-        if (!resourcesActive || document.hidden) return;
+        if (!pollingEnabled()) return;
         paintLiveTimers();
       }, 1000);
     }
@@ -2870,23 +3006,24 @@ function scheduleNextEventPoll(): void {
     pollTimer = null;
     if (monitor) void fetchIncrementalEvents();
     else void fetchHistoryLiveMetrics();
-  }, monitor ? 1000 : 2500);
+  }, (monitor ? eventBackoff : historyBackoff).delay(1750));
 }
 
 function scheduleNextMonitorListRefresh(): void {
-  if (panelRefreshTimer !== null) {
-    window.clearTimeout(panelRefreshTimer);
-    panelRefreshTimer = null;
+  if (!canPollMonitorList() || listInFlight) {
+    stopPanelRefresh();
+    return;
   }
-  if (!canPollMonitorList() || listInFlight) return;
-  const delayMs = activeRunsCount > 0 || globalActiveRuns > 0 ? 2500 : (isSidecarSurface ? 3000 : 8000);
+  if (panelRefreshTimer !== null) return;
+  const normalMs = activeRunsCount > 0 || globalActiveRuns > 0 ? 4500 : (isSidecarSurface ? 12000 : 8000);
   panelRefreshTimer = window.setTimeout(() => {
     panelRefreshTimer = null;
-    void refreshMonitorRuns();
-  }, delayMs);
+    if (canPollMonitorList()) void refreshMonitorRuns();
+  }, listBackoff.delay(normalMs));
 }
 
 function syncPollingTimers(): void {
+  updateConnectionBanner();
   syncTickTimer();
   scheduleNextEventPoll();
   scheduleNextMonitorListRefresh();
@@ -2901,7 +3038,7 @@ function runMetricSignature(run: RunSnapshot | null): string {
 }
 
 function runRecoverySignature(run: RunSnapshot | null): string {
-  return JSON.stringify([run?.can_resume_next_turn, run?.resumable, run?.persist, run?.session_id,
+  return JSON.stringify([run?.reason_code, run?.can_resume_next_turn, run?.resumable, run?.persist, run?.session_id,
     run?.active_turn_id, run?.can_steer_live, run?.control_seq, run?.control_events, run?.transport_state,
     run?.pending_question, run?.reverse_handoff, run?.live_diff_preview, run?.live_plan_preview, run?.forked_from_run_id, run?.steer_count, run?.completed_commands, run?.in_flight_command, run?.task_prompt, run?.context_files,
     run?.closed, run?.expired, run?.codex_home_mode, run?.persist_effective, run?.persist_fallback_reason, run?.expires_at]);
@@ -2963,11 +3100,15 @@ async function fetchIncrementalEvents(): Promise<void> {
   if (!activeRunId || pollInFlight || !canPollActiveRun()) return;
   const targetRunId = activeRunId;
   const pollToken = selectRunSeq;
+  const epoch = pollEpoch;
+  const current = () => epoch === pollEpoch && pollToken === selectRunSeq && activeRunId === targetRunId && canPollActiveRun();
   pollInFlight = true;
   try {
     const res = await callTool("get_run_events", { run_id: targetRunId, since_seq: latestSeq });
     const incoming = res?.structuredContent as RunSnapshot | undefined;
-    if (pollToken !== selectRunSeq || activeRunId !== targetRunId || res?.isError || incoming?.run_id !== targetRunId) return;
+    if (!current()) return;
+    if (res?.isError || incoming?.run_id !== targetRunId) throw new Error("任务事件接口返回无效数据");
+    eventBackoff.reset();
     const data = preserveControlCursor(incoming, currentRun);
 
     const idx = panelRuns.findIndex((r) => r.run_id === targetRunId);
@@ -3016,7 +3157,7 @@ async function fetchIncrementalEvents(): Promise<void> {
       if (pendingSteerToFollowupFocus) { pendingSteerToFollowupFocus = false; setTimeout(() => { const field = document.getElementById("followup-prompt") as HTMLInputElement | null; field?.focus({ preventScroll: true }); field?.setSelectionRange(field.value.length, field.value.length); }, 0); }
     }
   } catch {
-    // Ignore transient reload errors
+    if (current()) eventBackoff.fail();
   } finally {
     pollInFlight = false;
     syncTickTimer();
@@ -3028,11 +3169,15 @@ async function fetchHistoryLiveMetrics(): Promise<void> {
   const previous = historySelectedRunDetail;
   if (!canPollHistoryRun() || historyMetricPollInFlight || !previous) return;
   const sequence = historyDetailSeq;
+  const epoch = pollEpoch;
+  const current = () => epoch === pollEpoch && historyDetailSeq === sequence && canPollHistoryRun();
   historyMetricPollInFlight = true;
   try {
     const res = await callTool("get_run_events", { run_id: previous.run_id, since_seq: previous.latest_seq ?? 0 });
     const data = res?.structuredContent as RunSnapshot | undefined;
-    if (!canPollHistoryRun() || historyDetailSeq !== sequence || res?.isError || data?.run_id !== previous.run_id) return;
+    if (!current()) return;
+    if (res?.isError || data?.run_id !== previous.run_id) throw new Error("历史事件接口返回无效数据");
+    historyBackoff.reset();
     historySelectedRunDetail = { ...previous, ...data };
     const getItemId = (event: TimelineEvent) => "item_id" in event && typeof event.item_id === "string" ? event.item_id : "";
     const byItem = new Map(historyTimeline.map((event, index) => [getItemId(event), index] as const));
@@ -3048,7 +3193,7 @@ async function fetchHistoryLiveMetrics(): Promise<void> {
     if (data.status !== "running") void refreshHistory(historyInspecting ? previous.run_id : undefined, true);
     render();
   } catch {
-    // Keep the existing trace visible if a background refresh fails.
+    if (current()) historyBackoff.fail();
   } finally {
     historyMetricPollInFlight = false;
     syncPollingTimers();
@@ -3155,6 +3300,9 @@ Object.defineProperties(controllerContext, {
   render: { enumerable: true, get: () => render },
   resetMonitorSelection: { enumerable: true, get: () => resetMonitorSelection },
   resetRunTimeline: { enumerable: true, get: () => resetRunTimeline },
+  offline: { enumerable: true, get: () => offline },
+  pollEpoch: { enumerable: true, get: () => pollEpoch },
+  updateConnectionBanner: { enumerable: true, get: () => updateConnectionBanner },
   resourcesActive: { enumerable: true, get: () => resourcesActive, set: (value: any) => { resourcesActive = value; } },
   retentionHours: { enumerable: true, get: () => retentionHours, set: (value: any) => { retentionHours = value; } },
   retrySending: { enumerable: true, get: () => retrySending, set: (value: any) => { retrySending = value; } },
@@ -3393,8 +3541,9 @@ function applyPanelPayload(sc: Record<string, unknown> & RuntimeVersion): void {
   scheduleUpdatePolling();
 }
 
-app.ontoolresult = (result) => {
-  const sc = (result?.structuredContent || {}) as Record<string, unknown>;
+app.ontoolresult = (result) => applyToolResult(result?.structuredContent || {});
+
+function applyToolResult(sc: Record<string, unknown>): void {
   if (sc.view === "panel") {
     applyPanelPayload(sc);
     return;
@@ -3413,10 +3562,16 @@ app.ontoolresult = (result) => {
     syncPollingTimers();
     render();
   }
-};
+}
 
 function cleanupUiResources(): void {
   resourcesActive = false;
+  pollEpoch++;
+  sidecarReload?.abort();
+  sidecarReload = null;
+  resetPollBackoff();
+  setHostStatus(null);
+  document.getElementById("connection-banner")?.remove();
   suspendSettingsWork();
   stopUpdatePolling();
   updateLifecycleSeq++;
@@ -3459,8 +3614,39 @@ function cleanupUiResources(): void {
   setNarrowPickerOpen(false);
 }
 
+function showReconnectCard(message: string): void {
+  const root = document.getElementById("root");
+  if (!root) return;
+  const epoch = pollEpoch;
+  root.innerHTML = `<div class="load-error-card" role="alert"><div>${message}</div>
+    <div class="load-error-actions"><button type="button" id="reconnect-app-btn" class="btn btn-primary btn-sm">重新连接</button></div></div>`;
+  const button = root.querySelector<HTMLButtonElement>("#reconnect-app-btn");
+  if (!button) return;
+  button.addEventListener("click", async () => {
+    if (epoch !== pollEpoch || resourcesActive || button.disabled) return;
+    button.disabled = true;
+    button.textContent = "正在连接...";
+    try {
+      // 工具取消没有关闭 MCP 通道，不重复 connect 或重发原工具输入。
+      const runId = viewMode === "inline" ? activeRunId : null;
+      const result = runId
+        ? await callTool("get_run_events", { run_id: runId, since_seq: 0 })
+        : await callTool("open_codex_panel", { tab: activeTab });
+      if (epoch !== pollEpoch || resourcesActive) return;
+      const data = result?.structuredContent;
+      if (result?.isError || (runId ? data?.run_id !== runId : data?.view !== "panel")) throw new Error("未收到工作台状态");
+      applyToolResult(data);
+    } catch {
+      if (epoch === pollEpoch && !resourcesActive) showReconnectCard("未能重新连接，请重试或在宿主中重新打开工作台。");
+    }
+  });
+}
+
 app.onclose = cleanupUiResources;
-app.ontoolcancelled = cleanupUiResources;
+app.ontoolcancelled = () => {
+  cleanupUiResources();
+  showReconnectCard("工具调用已取消，工作台刷新已暂停。");
+};
 app.onteardown = () => {
   cleanupUiResources();
   return {};
@@ -3472,55 +3658,67 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 function handlePageWakeup(): void {
-  if (!resourcesActive || document.hidden) return;
+  if (!pollingEnabled()) return;
   const now = Date.now();
-  if (now - lastWakeupMs < 250) return;
+  if (now - lastWakeupMs < 1750) return;
   lastWakeupMs = now;
-
-  syncPollingTimers();
-  if (viewMode === "inline") {
-    if (activeRunId && currentRun?.status === "running") {
-      void fetchIncrementalEvents();
-    }
-    return;
-  }
-
+  // 聚焦事件不能绕过失败退避；显式点击「立即重试」才提前请求。
+  if (canPollActiveRun() && !eventBackoff.failures) void fetchIncrementalEvents();
+  if (viewMode === "inline") return;
   if (activeTab === "subagents") {
-    if (activeRunId && currentRun?.status === "running") {
-      void fetchIncrementalEvents();
-    }
-    void refreshMonitorRuns();
+    if (!listBackoff.failures) void refreshMonitorRuns();
   } else if (activeTab === "history") {
-    void refreshHistory();
+    if (!historyBackoff.failures) void refreshHistory();
   } else if (activeTab === "stats") {
     void refreshStats();
   } else if (activeTab === "models") {
-    void refreshWorkbenchConfig(true);
+    if (!settingsController.cliBackoff.failures) void refreshWorkbenchConfig(true);
   }
 }
 
+function pausePolling(): void {
+  suspendSettingsWork();
+  stopPolling();
+  stopPanelRefresh();
+  stopUpdatePolling();
+}
+
+function resumePolling(): void {
+  if (!pollingEnabled()) return;
+  // 即使唤醒请求被防抖，也必须先恢复隐藏前的定时器。
+  syncPollingTimers();
+  scheduleUpdatePolling();
+  scheduleCliInstallPolling();
+  handlePageWakeup();
+}
+
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) {
-    suspendSettingsWork();
-    stopPolling();
-    stopPanelRefresh();
-    stopUpdatePolling();
-  } else {
-    scheduleUpdatePolling();
-    scheduleCliInstallPolling();
-    handlePageWakeup();
-  }
+  if (document.hidden) pausePolling();
+  else resumePolling();
 });
 
-window.addEventListener("offline", suspendSettingsWork);
-window.addEventListener("online", handlePageWakeup);
-window.addEventListener("pagehide", suspendSettingsWork);
-
-window.addEventListener("focus", () => {
-  if (!document.hidden) {
-    handlePageWakeup();
-  }
+window.addEventListener("offline", () => {
+  offline = true;
+  // 已取消的 iframe 没有活跃轮询，网络变化不能让重新连接按钮失效。
+  if (!resourcesActive) return;
+  pollEpoch++;
+  updateStatusSeq++;
+  updateStatusRequest = null;
+  sidecarReload?.abort();
+  pausePolling();
+  updateConnectionBanner();
 });
+window.addEventListener("online", () => {
+  if (offline) {
+    offline = false;
+    resetPollBackoff();
+    updateConnectionBanner();
+    resumePolling();
+  } else handlePageWakeup();
+});
+window.addEventListener("pagehide", pausePolling);
+window.addEventListener("pageshow", (event) => { if (event.persisted) resumePolling(); });
+window.addEventListener("focus", handlePageWakeup);
 
 document.addEventListener("pointerdown", (event) => {
   if (narrowPickerOpen && !(event.target as Element | null)?.closest?.(".narrow-agent-switcher-bar")) {

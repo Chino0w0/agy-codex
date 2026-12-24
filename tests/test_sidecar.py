@@ -948,6 +948,12 @@ assert.equal(ctrl.getModelManager().manual.slug, '');
         self.assertRegex(self.app, r'\.status\s*===\s*"inProgress"')
         self.assertNotIn(chr(0xB7), self.app)
 
+    def test_host_mcp_diagnostic_banner_contract_is_in_source(self) -> None:
+        main_ts = (self.plugin / "ui-src" / "main.ts").read_text(encoding="utf-8")
+        self.assertIn("host_mcp_status", main_ts)
+        self.assertIn("MCP_SERVER_STATUS_DISABLED_BY_ADMIN", main_ts)
+        self.assertIn("自动派发与左侧全局入口暂不可用", main_ts)
+
     def test_no_unicode_middle_dot_in_workbench(self) -> None:
         source = self.plugin / "ui-src"
         assets = self.plugin / "assets"
@@ -960,6 +966,8 @@ assert.equal(ctrl.getModelManager().manual.slug, '');
 
 class TestSidecar(unittest.TestCase):
     def setUp(self) -> None:
+        if str(SERVER.parent) not in sys.path:
+            sys.path.insert(0, str(SERVER.parent))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -1116,6 +1124,10 @@ class TestSidecar(unittest.TestCase):
                 pass
 
             def do_POST(self):
+                if not self.path.startswith("/product.v1.ConversationService/"):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
                 method = self.path.removeprefix("/product.v1.ConversationService/")
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 ls_calls.append((method, body, self.headers.get("Connect-Protocol-Version"),
@@ -1693,6 +1705,209 @@ const [port,a,b,query,sidA,sidB]=process.argv.slice(1);
         except subprocess.TimeoutExpired:
             browser.kill()
             browser.wait(timeout=5)
+
+    def test_restart_requests_main_loop_cleanup_before_exiting(self) -> None:
+        import sidecar_server
+
+        cleanup = []
+        with mock.patch.object(sidecar_server.mcp_server, "RunManager") as manager_cls:
+            server = sidecar_server.SidecarHTTPServer(0, TOKEN, self.data)
+        manager = manager_cls.return_value
+        manager.shutdown.side_effect = lambda: cleanup.append("shutdown")
+        manager.detach_ui.side_effect = lambda: cleanup.append("detach")
+        self.assertFalse(server.stopped.is_set())
+        self.assertEqual(server.requested_exit_code, 0)
+
+        def request():
+            self.assertTrue(server.schedule_restart(delay_sec=0))
+            self.assertFalse(server.schedule_restart(delay_sec=0))
+            self.assertTrue(server.stopped.wait(2))
+            self.assertEqual(cleanup, [])
+
+        with mock.patch.dict(os.environ, {PORT_ENV: str(server.server_port), TOKEN_ENV: TOKEN}),                 mock.patch.object(sidecar_server, "SidecarHTTPServer", return_value=server),                 mock.patch.object(server, "handle_request", side_effect=request),                 mock.patch.object(sidecar_server, "Heartbeat") as heartbeat_cls:
+            heartbeat_cls.return_value.close.side_effect = lambda: cleanup.append("heartbeat")
+            self.assertEqual(sidecar_server.main(["--data-dir", str(self.data)]), 75)
+        self.assertEqual(cleanup, ["shutdown", "heartbeat", "detach"])
+        self.assertEqual(server.socket.fileno(), -1)
+
+    def test_restart_subprocess_removes_heartbeat_and_fallback_stops_on_401(self) -> None:
+        proc = self._launch(server=self._copy_sidecar_server())
+        self.assertTrue(self.ready.is_file())
+        code, _, html = self._request("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn(b"document.hidden", html)
+        self.assertRegex(html, rb"response.status===401\)\{\s*clearInterval\(")
+        self.assertIn("重新打开 Sidecar".encode(), html)
+        code, _, body = self._request("POST", "/api/tool", {
+            "x-sidecar-token": TOKEN, "Content-Type": "application/json",
+        }, b'{"name":"restart_sidecar"}')
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(body)["structuredContent"]["restarting"])
+        proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 75)
+        self.assertFalse(self.ready.exists())
+
+    def test_host_probe_only_accepts_known_states_and_survives_bad_status_line(self) -> None:
+        import sidecar_server
+
+        env = {LS_ENV[0]: "127.0.0.1:12345"}
+        spec = {"serverName": "agy-codex_codex"}
+        with mock.patch.object(sidecar_server.urllib.request, "build_opener") as build:
+            opened = build.return_value.open
+            response = opened.return_value.__enter__.return_value
+            for states, expected, ready in (
+                ([{"spec": spec}], "UNKNOWN", None),
+                ([{"spec": spec, "status": "MCP_SERVER_STATUS_STARTING"}], "UNKNOWN", None),
+                ([{"spec": spec, "status": {"code": "MCP_SERVER_STATUS_READY"}}], "READY", True),
+                ([{"spec": spec, "status": "MCP_SERVER_STATUS_DISABLED_BY_ADMIN"}], "DISABLED_BY_ADMIN", False),
+                ([{"spec": spec, "status": "MCP_SERVER_STATUS_CONNECTED", "error": "synthetic"}], "ERROR", False),
+                ([{"spec": {"serverName": "other_codex", "pluginName": "agy-codex"},
+                   "status": "MCP_SERVER_STATUS_READY"}], "NOT_REGISTERED", False),
+                ([None], "UNKNOWN", None), ([], "NOT_REGISTERED", False),
+            ):
+                with self.subTest(expected=expected):
+                    response.read.return_value = json.dumps({"states": states}).encode()
+                    sample = sidecar_server._probe_host_mcp_status(environment=env)
+                    self.assertIs(sample["ready"], ready)
+                    self.assertEqual(sample["status"], "MCP_SERVER_STATUS_" + expected)
+                    self.assertNotIn("error", sample)
+            opened.side_effect = http.client.BadStatusLine("invalid")
+            self.assertIsNone(sidecar_server._probe_host_mcp_status(environment=env)["ready"])
+
+    def test_heartbeat_records_host_mcp_status_and_snapshot_exposes_cache(self) -> None:
+        import sidecar_server
+        import codex_storage
+        status = {
+            "server_name": "agy-codex_codex",
+            "status": "MCP_SERVER_STATUS_DISABLED_BY_ADMIN",
+            "ready": False,
+            "checked_at": time.time(),
+        }
+        with mock.patch.object(sidecar_server, "_probe_host_mcp_status", return_value=status):
+            heartbeat = sidecar_server.Heartbeat(self.data, 60.0, 30.0)
+            heartbeat.publish()
+        ready = json.loads(self.ready.read_text(encoding="utf-8"))
+        self.assertEqual(ready["host_mcp_status"], status)
+        checked = codex_storage.check_sidecar_ready(self.data, pid_alive_fn=lambda pid: True)
+        self.assertEqual(checked["host_mcp_status"], status)
+        snapshot = sidecar_server.snapshot(self.data, None, False, host_mcp_status=status)
+        self.assertEqual(snapshot["host_mcp_status"], status)
+
+    def test_heartbeat_refresh_thread_recovers_after_probe_raises(self) -> None:
+        import codex_storage
+        import sidecar_server
+
+        recovered = threading.Event()
+        def observe(sample):
+            if sample and sample["ready"] is True:
+                recovered.set()
+
+        heartbeat = sidecar_server.Heartbeat(self.data, 0.02, 30, status_callback=observe)
+        with mock.patch.object(sidecar_server, "_probe_host_mcp_status", side_effect=[
+            RuntimeError("start"), http.client.BadStatusLine("refresh"),
+            codex_storage.host_mcp_sample("MCP_SERVER_STATUS_READY"),
+        ]):
+            try:
+                heartbeat.start()
+                self.assertTrue(recovered.wait(2))
+                self.assertTrue(heartbeat.thread.is_alive())
+            finally:
+                heartbeat.close()
+        self.assertFalse(self.ready.exists())
+
+    def test_host_diagnostics_survive_probe_failure_without_extending_sample_ttl(self) -> None:
+        import codex_storage
+        import sidecar_server
+
+        callbacks = []
+        heartbeat = sidecar_server.Heartbeat(self.data, 60, 30, status_callback=callbacks.append)
+        expected = {"server_name": "agy-codex_codex", "status": "MCP_SERVER_STATUS_ERROR",
+                    "ready": False, "checked_at": 1000.0}
+        with mock.patch.object(sidecar_server.time, "time", return_value=1000.0) as now, mock.patch.object(
+            sidecar_server, "_probe_host_mcp_status", side_effect=[
+                RuntimeError("probe"), {**expected, "error": "synthetic", "detail": "extra"},
+                http.client.BadStatusLine("invalid"), None, RuntimeError("probe"),
+            ],
+        ):
+            heartbeat.publish()
+            self.assertIsNone(callbacks[-1]["ready"])
+            for current in (1000.0, 1010.0, 1029.99):
+                now.return_value = current
+                heartbeat.publish()
+                self.assertEqual(callbacks[-1], expected)
+                self.assertEqual(json.loads(self.ready.read_bytes())["host_mcp_status"], expected)
+            now.return_value = 1030.0
+            ready = codex_storage.check_sidecar_ready(self.data)
+            self.assertTrue(ready["ready"])
+            self.assertIsNone(ready["host_mcp_status"])
+            heartbeat.publish()
+            self.assertIsNone(callbacks[-1]["ready"])
+            self.assertEqual(callbacks[-1]["checked_at"], 1030.0)
+
+    def test_host_status_rejects_wrong_server_invalid_timestamp_and_forced_readiness(self) -> None:
+        import codex_storage
+        import sidecar_server
+
+        heartbeat = sidecar_server.Heartbeat(self.data, 60, 30)
+        with mock.patch.object(sidecar_server, "_probe_host_mcp_status", return_value=None):
+            heartbeat.publish()
+        data = json.loads(self.ready.read_bytes())
+        now = data["updated_at"]
+        status = {"ready": True, "server_name": "agy-codex_codex", "checked_at": now,
+                  "status": "MCP_SERVER_STATUS_READY"}
+        for changes in (
+            {"server_name": "other"}, {"status": "UNKNOWN\nINJECTED"}, {"ready": 1}, {"error": "synthetic"},
+            {"checked_at": True}, {"checked_at": now + 1}, {"checked_at": now - 31}, {"checked_at": 10 ** 400},
+        ):
+            with self.subTest(changes=changes):
+                write_json(self.ready, {**data, "host_mcp_status": {**status, **changes}})
+                checked = codex_storage.check_sidecar_ready(self.data, now=now)
+                self.assertTrue(checked["ready"])
+                self.assertIsNone(checked["host_mcp_status"])
+        self.assertIsNone(sidecar_server.snapshot(
+            self.data, None, False, host_mcp_status={**status, "checked_at": now - 31},
+        )["host_mcp_status"])
+
+    def test_first_panel_and_snapshot_share_only_sanitized_host_status(self) -> None:
+        marker = "synthetic-probe-marker"
+        raw = json.dumps({"states": [{
+            "spec": {"serverName": "agy-codex_codex"}, "status": "MCP_SERVER_STATUS_READY",
+            "error": "Authorization: Bearer " + marker + "\n\x00",
+        }]}).encode()
+
+        class Registry(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        registry = HTTPServer(("127.0.0.1", 0), Registry)
+        self.addCleanup(registry.server_close)
+        threading.Thread(target=registry.serve_forever, daemon=True).start()
+        self.addCleanup(registry.shutdown)
+        self.env[LS_ENV[0]] = f"127.0.0.1:{registry.server_port}"
+        self._launch()
+        ready = self.ready.read_bytes()
+        sample = json.loads(ready)["host_mcp_status"]
+        self.assertNotIn(marker.encode(), ready)
+        self.assertEqual(set(sample), {"server_name", "status", "ready", "checked_at"})
+        self.assertIs(sample["ready"], False)
+        self.assertEqual(sample["status"], "MCP_SERVER_STATUS_ERROR")
+        headers = {"x-sidecar-token": TOKEN, "Content-Type": "application/json"}
+        for tool in ("open_codex_panel", "list_runs", "get_workbench_config", None):
+            if tool:
+                code, _, body = self._request("POST", "/api/tool", headers, json.dumps({"name": tool}).encode())
+            else:
+                code, _, body = self._request("GET", "/api/snapshot", headers)
+            self.assertEqual(code, 200)
+            self.assertNotIn(marker.encode(), body)
+            payload = json.loads(body)
+            self.assertEqual((payload["structuredContent"] if tool else payload)["host_mcp_status"], sample)
 
     def test_heartbeat_is_refreshed_secret_free_and_owned_by_this_instance(self) -> None:
         proc = self._launch(interval="0.07", ttl="2", use_env=True)

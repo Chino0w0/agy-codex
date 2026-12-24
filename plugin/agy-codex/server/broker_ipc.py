@@ -422,6 +422,7 @@ class RuntimeBrokerServer:
         self.server_version = server_version if server_version is not None else SERVER_VERSION
         self.server_commit = server_commit if server_commit is not None else STARTUP_COMMIT
         self._thread: threading.Thread | None = None
+        self._close_lock = threading.Lock()
         self._closed = False
         if self.broker._publish_ui is not None:
             raise RuntimeError("broker IPC already hosted")
@@ -493,7 +494,7 @@ class RuntimeBrokerServer:
                     else:
                         result = {"ok": True, "shutdown": True, "active_runs": 0}
                         threading.Thread(target=self._close_after_response,
-                                         name="agy-codex-broker-handoff", daemon=True).start()
+                                         name="agy-codex-broker-handoff", daemon=False).start()
             elif method in _OPERATIONS:
                 result = getattr(self.broker, method)(**params)
             else:
@@ -523,18 +524,20 @@ class RuntimeBrokerServer:
             self._thread.join()
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self.broker._begin_close()
-        try:
-            if self._thread is not None:
-                self._server.shutdown()
-                self._thread.join(timeout=5.0)
-            self._server.server_close()
-        finally:
-            self.broker._publish_ui = None
-            self.broker.close()
+        # 监听线程退出后主线程也会调用 close，必须等交接线程释放所有权再返回。
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.broker._begin_close()
+            try:
+                if self._thread is not None:
+                    self._server.shutdown()
+                    self._thread.join(timeout=5.0)
+                self._server.server_close()
+            finally:
+                self.broker._publish_ui = None
+                self.broker.close()
 
     def __enter__(self) -> RuntimeBrokerServer:
         try:
@@ -634,7 +637,7 @@ class RuntimeBrokerClient:
         return self.call("wait_for_events", run_ids=run_ids, **params)
 
     def attach_ui(self) -> dict[str, Any]:
-        return self.call("attach_ui")
+        return self._call("attach_ui", {}, 2.0)
 
     def detach_ui(self) -> dict[str, Any]:
         return self.call("detach_ui")

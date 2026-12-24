@@ -85,6 +85,7 @@ _END_REMOTE = {"completed": "done", "failed": "error", "interrupted": "cancelled
 _ACTIVITY_NOTIFICATIONS = frozenset({
     "turn/completed", "turn/diff/updated", "thread/status/changed", "turn/plan/updated",
     "thread/tokenUsage/updated", "codex/event/token_count", "error.willRetry", "item/started", "item/completed",
+    "item/agentMessage/delta", "item/plan/delta", "item/commandExecution/outputDelta", "item/fileChange/outputDelta",
     "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
 })
 SERVER_VERSION = "1.8.2"
@@ -175,6 +176,7 @@ class _Run:
     prior_turn_ids: frozenset[str] = field(default_factory=frozenset)
     completing: bool = False
     reconciling: bool = False
+    control_inflight: int | None = None
     cancel_requested: bool = False
     last_activity_at: float = field(default_factory=time.time)
     completed_commands: int = 0
@@ -686,7 +688,7 @@ class RuntimeBroker:
         if pending_complete is None:
             with group.lock:
                 return self._view(group, run)
-        reverse = self._collect_reverse(pending_complete)
+        reverse = self._resolve_completion(pending_complete)
         with group.lock:
             if run.record["status"] in _TERMINAL:
                 return self._view(group, run)
@@ -719,33 +721,60 @@ class RuntimeBroker:
         if run is None:
             return
         group = self._group(run.record["group_id"])
-        pending_complete: dict[str, Any] | None = None
-        pending_interrupt = None
         with group.lock:
-            if self._closing or run.completing or run.record["status"] in _TERMINAL or run.record.get("turn_id") is not None:
+            if (self._closing or run.completing or run.reconciling or group.head_run_id != run_id
+                    or run.record["status"] != "starting" or run.record.get("turn_id") is not None):
                 return
-            turn = None
-            if run.client is not None and self.pool._client_alive(run.client):
+            client, thread_id, seq = run.client, run.record.get("thread_id"), group.control_seq
+            snapshot = _Run(dict(run.record), client=client, prior_turn_ids=run.prior_turn_ids)
+            run.reconciling = True
+
+        def current(target: AppServerClient | None) -> bool:
+            return self._matches_target(group, run, run_id=run_id, thread_id=thread_id, turn_id=None,
+                                        client=target, status="starting", seq=seq)
+
+        pending_complete = pending_interrupt = None
+        turn = None
+        try:
+            if client is not None and self.pool._client_alive(client):
                 with suppress(AppServerError, OSError):
-                    turn = self._read_latest_turn(run)
-            if turn and turn.get("status") in _END_REMOTE:
-                if isinstance(turn.get("id"), str) and turn["id"]:
+                    turn = self._read_latest_turn(snapshot)
+            with group.lock:
+                if not current(client):
+                    return
+                if client is not None and not self.pool._client_alive(client):
+                    if getattr(client, "notifications_drained", True) is False:
+                        return
+                    turn = None
+                if turn and turn.get("status") in _END_REMOTE:
                     self._save_run(group, run, turn_id=turn["id"])
-                run.completing = True
-                pending_complete = self._prepare_complete(group, run, turn)
-            elif turn and turn.get("status") in _ACTIVE_REMOTE and isinstance(turn.get("id"), str):
-                run.transport = "attached"
-                self._save_run(group, run, turn_id=turn["id"], status="running", reason_code=None)
-                pending_interrupt = self._after_turn_start(run)
-            else:
-                if run.client is not None:
+                    run.completing = True
+                    pending_complete = self._prepare_complete(group, run, turn)
+                elif turn and turn.get("status") in _ACTIVE_REMOTE and turn.get("id"):
+                    run.transport = "attached"
+                    self._save_run(group, run, turn_id=turn["id"], status="running", reason_code=None)
+                    pending_interrupt = self._after_turn_start(run)
+                else:
+                    turn = None
+            if turn is None:
+                # 关闭也会等待通知线程；保留原绑定直至队尾，让已到达的完成通知优先。
+                if client is not None:
                     with suppress(Exception):
-                        run.client.close()
-                self._finalize_lost_run(group, run, reason_code="delivery_unknown")
+                        client.close()
+                with group.lock:
+                    # 本次 close 的断连回调可能已将原绑定清空，绝不能接管替换连接。
+                    if (run.client is not None and run.client is not client) or not current(run.client):
+                        return
+                    if getattr(client, "notifications_drained", True) is False:
+                        return
+                    self._finalize_lost_run(group, run, reason_code="delivery_unknown")
+        finally:
+            with group.lock:
+                run.reconciling = False
         if pending_interrupt is not None:
             self.interrupt_turn(run_id, **pending_interrupt)
         elif pending_complete is not None:
-            reverse = self._collect_reverse(pending_complete)
+            reverse = self._resolve_completion(pending_complete)
             with group.lock:
                 self._finish_complete(group, run, pending_complete, reverse)
 
@@ -754,7 +783,7 @@ class RuntimeBroker:
         run.in_flight_command = None
         run.last_activity_at = time.time()
         run.transport = "lost"
-        self._close_questions(group, run, "question_disconnected", respond=False)
+        self._close_questions(group, run, "question_disconnected")
         if run.record["status"] not in _TERMINAL:
             self._save_run(group, run, status="cancelled" if cancel_actor else "error", reason_code=reason_code,
                            cancel_actor=cancel_actor, cancel_reason=cancel_reason, finished_at=time.time())
@@ -818,7 +847,7 @@ class RuntimeBroker:
                 status = decoded["status"]
             else:
                 final = text or None
-        self._close_questions(group, run, "question_expired", respond=run.transport == "attached")
+        expired = self._close_questions(group, run, "question_expired")
         turn_err = turn.get("error")
         turn_err_msg = ""
         if isinstance(turn_err, dict):
@@ -843,10 +872,19 @@ class RuntimeBroker:
         return {
             "status": status, "reason": reason, "final": final, "diagnostic_output": diag_output,
             "stderr_lines": stderr_lines,
+            "expired_questions": expired, "question_client": run.client if run.transport == "attached" else None,
             "last_agent_message": encoded[:_MAX_FINAL_BYTES].decode("utf-8", errors="ignore"),
             "run_dir": run.run_dir, "cwd": run.cwd, "worktree": copy.deepcopy(run.worktree),
             "model_changed_files": list(final.get("changed_files", ())) if isinstance(final, dict) else [],
         }
+
+    def _resolve_completion(self, prepared: Mapping[str, Any]) -> dict[str, Any] | None:
+        # 终态回查也可能关闭待回答问题，不能在准备终态的组锁内写管道。
+        client = prepared.get("question_client")
+        if client is not None:
+            for rpc_id in prepared["expired_questions"]:
+                self._deny_question(client, rpc_id, "question_expired")
+        return self._collect_reverse(prepared)
 
     @staticmethod
     def _collect_reverse(prepared: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -884,7 +922,7 @@ class RuntimeBroker:
 
     def _complete(self, group: GroupControlLedger, run: _Run, turn: dict[str, Any]) -> None:
         prepared = self._prepare_complete(group, run, turn)
-        reverse = self._collect_reverse(prepared)
+        reverse = self._resolve_completion(prepared)
         self._finish_complete(group, run, prepared, reverse)
 
     def _on_notification(self, group: GroupControlLedger, binding: Mapping[str, AppServerClient],
@@ -964,7 +1002,7 @@ class RuntimeBroker:
                     run.telemetry["_agent_message"] = self._final_text(params["item"].get("text"))
         if pending_complete is not None:
             run, prepared = pending_complete
-            reverse = self._collect_reverse(prepared)
+            reverse = self._resolve_completion(prepared)
             with group.lock:
                 self._finish_complete(group, run, prepared, reverse)
 
@@ -997,9 +1035,12 @@ class RuntimeBroker:
             reason = "turn_mismatch"
         elif question and question_id in run.questions and run.questions[question_id].state != "pending":
             reason = run.questions[question_id].state
-        elif run.transport != "attached" or run.client is None:
+            if reason == "answering":
+                reason = "control_conflict"
+                receipt.update(group.events_after(expected_control_seq))
+        elif run.transport != "attached" or run.client is None or not self.pool._client_alive(run.client):
             reason = "question_disconnected" if question else "transport_lost"
-        elif group.control_seq != expected_control_seq:
+        elif group.control_seq != expected_control_seq or run.control_inflight is not None:
             reason = "control_conflict"
             receipt.update(group.events_after(expected_control_seq))
         else:
@@ -1014,22 +1055,42 @@ class RuntimeBroker:
                 or not isinstance(turn_id, str) or not turn_id):
             raise ValueError("invalid broker control parameters")
 
-    def _commit_call(self, group: GroupControlLedger, receipt: dict[str, Any], digest: str, kind: str,
-                     send: Callable[[], Any], *, reject: Callable[[str], str] | None = None,
-                     ambiguous_reason: str = "delivery_unknown", prompt_preview: str | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _reserve_control(group: GroupControlLedger, run: _Run, receipt: dict[str, Any], digest: str,
+                         kind: str, text: str) -> dict[str, Any]:
+        # 先持久化未知回执并预占序号。并发重试只能读取回执，不能重放写 RPC。
         receipt.update(disposition="unknown", reason_code="delivery_unknown")
-        group.record(receipt, digest, intent=kind, prompt_preview=prompt_preview)
-        try:
-            send()
-        except (AppServerError, OSError) as exc:
-            reason = self._app_reason(exc)
-            if reason in ("timeout", "transport_lost", "delivery_unknown"):
-                disposition, reason = "unknown", ambiguous_reason
-            else:
-                disposition, reason = "rejected", reject(reason) if reject else reason
+        intent = group.record(receipt, digest, intent=kind, prompt_preview=text[:240])
+        run.control_inflight = intent["control_seq"]
+        run.last_activity_at = time.time()
+        return intent
+
+    def _matches_target(self, group: GroupControlLedger, run: _Run, *, run_id: str, thread_id: str,
+                        turn_id: str | None, client: AppServerClient | None, status: str, seq: int) -> bool:
+        return (not self._closing and not run.completing and self._run(run_id) is run
+                and group.head_run_id == run_id and run.record["run_id"] == run_id
+                and run.record.get("thread_id") == thread_id and run.record.get("turn_id") == turn_id
+                and run.client is client and run.record["status"] == status and group.control_seq == seq)
+
+    def _finish_control(self, group: GroupControlLedger, run: _Run, intent: dict[str, Any],
+                        client: AppServerClient, thread_id: str, reason: str | None, *,
+                        ambiguous_reason: str = "delivery_unknown") -> dict[str, Any]:
+        seq = intent["control_seq"]
+        owned = run.control_inflight == seq
+        if owned:
+            run.control_inflight = None
+        if self._closing or self._run(intent["run_id"]) is not run:
+            # 组已被遗忘或 Broker 已交接，不能重建旧日志或覆盖新实例。
+            return {**intent, "reason_code": ambiguous_reason}
+        current = (owned and run.transport == "attached" and self.pool._client_alive(client) and self._matches_target(
+            group, run, run_id=intent["run_id"], thread_id=thread_id, turn_id=intent["turn_id"],
+            client=client, status="running", seq=seq,
+        ))
+        if not current or reason in ("timeout", "transport_lost", "delivery_unknown"):
+            disposition, reason = "unknown", ambiguous_reason
         else:
-            disposition, reason = "accepted", None
-        result = group.finish(receipt["actor"], receipt["request_id"], disposition, reason)
+            disposition = "accepted" if reason is None else "rejected"
+        result = group.finish(intent["actor"], intent["request_id"], disposition, reason)
         self._notify()
         return result
 
@@ -1077,7 +1138,6 @@ class RuntimeBroker:
             if not ready:
                 return receipt
             assert run is not None and run.client is not None
-            run.last_activity_at = time.time()
             staged_images, excerpts = [], []
             if images or context_files:
                 try:
@@ -1103,33 +1163,36 @@ class RuntimeBroker:
                     return group.record(receipt, digest)
             inputs = AppServerClient.build_user_inputs(prompt, staged_images=staged_images, excerpts=excerpts)
             thread_id = run.record["thread_id"]
-
-            late_complete: list[dict[str, Any]] = []
-
-            def reject(reason: str) -> str:
-                if reason in ("rpc_error", "app_server_error", "turn_mismatch", "turn_already_completed"):
-                    with suppress(AppServerError, OSError):
-                        turn = self._read_turn(run)
-                        if turn and turn.get("status") in _END_REMOTE:
-                            if not run.completing and run.record["status"] not in _TERMINAL:
-                                run.completing = True
-                                late_complete.append(self._prepare_complete(group, run, turn))
-                            return "turn_already_completed"
-                return reason
-
-            def send() -> None:
-                ack = run.client.turn_steer(thread_id, expected_turn_id, inputs)
-                if ack.get("accepted") is False:
-                    raise AppServerError("steer refused", reason_code="rpc_error")
-                if ack.get("turnId", expected_turn_id) != expected_turn_id:
-                    raise AppServerError("steer ACK did not identify the expected turn", reason_code="delivery_unknown")
-
+            client = run.client
             text = _redact_control_activity_text(prompt, secrets=run.env_secrets, paths=(*images, *context_files))
-            outcome = self._commit_call(group, receipt, digest, "steer", send, reject=reject, prompt_preview=text[:240])
-            self._append_control_activity(run, outcome, "steer", text, images=images, context_files=context_files)
-        if late_complete:
-            prepared = late_complete[0]
-            reverse = self._collect_reverse(prepared)
+            intent = self._reserve_control(group, run, receipt, digest, "steer", text)
+
+        reason = "delivery_unknown"
+        completed = prepared = None
+        try:
+            ack = client.turn_steer(thread_id, expected_turn_id, inputs)
+            if ack.get("accepted") is False:
+                raise AppServerError("steer refused", reason_code="rpc_error")
+            if ack.get("turnId", expected_turn_id) == expected_turn_id:
+                reason = None
+        except (AppServerError, OSError) as exc:
+            reason = self._app_reason(exc)
+            if reason in ("rpc_error", "app_server_error", "turn_mismatch", "turn_already_completed"):
+                # 只读回查也可能阻塞，且只能查询本次发送所绑定的连接和轮次。
+                snapshot = _Run({"thread_id": thread_id, "turn_id": expected_turn_id}, client=client)
+                with suppress(AppServerError, OSError):
+                    turn = self._read_turn(snapshot)
+                    if turn and turn.get("status") in _END_REMOTE:
+                        completed, reason = turn, "turn_already_completed"
+        finally:
+            with group.lock:
+                outcome = self._finish_control(group, run, intent, client, thread_id, reason)
+                self._append_control_activity(run, outcome, "steer", text, images=images, context_files=context_files)
+                if completed and outcome["disposition"] == "rejected":
+                    run.completing = True
+                    prepared = self._prepare_complete(group, run, completed)
+        if prepared is not None:
+            reverse = self._resolve_completion(prepared)
             with group.lock:
                 self._finish_complete(group, run, prepared, reverse)
         return outcome
@@ -1159,8 +1222,8 @@ class RuntimeBroker:
                 group.group_id, run_id=run.record["run_id"], turn_id=params.get("turnId"), rpc_id=rpc_id,
                 questions=params.get("questions"), thread_id=params.get("threadId"),
             ))
-            if not registered:
-                self._deny_question(client, rpc_id, "question_unavailable")
+        if not registered:
+            self._deny_question(client, rpc_id, "question_unavailable")
 
     def register_pending_question(self, group_id: str, *, run_id: str, turn_id: str, rpc_id: int | str,
                                   questions: Sequence[Mapping[str, Any]], thread_id: str | None = None) -> bool:
@@ -1216,24 +1279,29 @@ class RuntimeBroker:
 
     def _expire_question(self, group: GroupControlLedger, run: _Run, batch: _QuestionRPC) -> None:
         with group.lock:
-            if not self._closing:
-                self._end_question(group, run, batch, "question_expired", respond=True)
+            if self._closing or batch.state != "pending":
+                return
+            client = run.client if run.transport == "attached" else None
+            self._end_question(group, run, batch, "question_expired")
+        if client is not None:
+            self._deny_question(client, batch.rpc_id, "question_expired")
 
-    def _end_question(self, group: GroupControlLedger, run: _Run, batch: _QuestionRPC, reason: str, *, respond: bool) -> None:
-        if batch.state == "pending":
-            run.last_activity_at = time.time()
-            group.append_event("broker", reason, "rejected", reason,
-                               run_id=run.record.get("run_id"), turn_id=run.record.get("turn_id"))
-            batch.state = reason
-            if batch.timer:
-                batch.timer.cancel()
-            if respond and run.client is not None and run.transport == "attached":
-                self._deny_question(run.client, batch.rpc_id, reason)
-            self._notify()
+    def _end_question(self, group: GroupControlLedger, run: _Run, batch: _QuestionRPC, reason: str) -> None:
+        run.last_activity_at = time.time()
+        group.append_event("broker", reason, "rejected", reason,
+                           run_id=run.record.get("run_id"), turn_id=run.record.get("turn_id"))
+        batch.state = reason
+        if batch.timer:
+            batch.timer.cancel()
+        self._notify()
 
-    def _close_questions(self, group: GroupControlLedger, run: _Run, reason: str, *, respond: bool = False) -> None:
+    def _close_questions(self, group: GroupControlLedger, run: _Run, reason: str) -> list[int | str]:
+        closed = []
         for batch in run.questions.values():
-            self._end_question(group, run, batch, reason, respond=respond)
+            if batch.state == "pending":
+                self._end_question(group, run, batch, reason)
+                closed.append(batch.rpc_id)
+        return closed
 
     def answer_pending_question(self, group_id: str, *, run_id: str, turn_id: str, request_id: str,
                                 question_id: str, answer_text: str, actor: str, expected_control_seq: int) -> dict[str, Any]:
@@ -1250,39 +1318,55 @@ class RuntimeBroker:
                 return receipt
             assert run is not None and run.client is not None
             batch = run.questions.get(question_id)
-            if batch is None:
-                receipt["reason_code"] = "question_not_found"
-            elif question_id in batch.answers:
-                receipt["reason_code"] = "question_already_answered"
-            elif time.monotonic() >= batch.expires:
-                self._end_question(group, run, batch, "question_expired", respond=True)
-                receipt.update(reason_code="question_expired", control_seq=group.control_seq)
-            if receipt["reason_code"]:
+            if batch is None or question_id in batch.answers:
+                receipt["reason_code"] = "question_not_found" if batch is None else "question_already_answered"
                 return group.record(receipt, digest)
-            answers = {**batch.answers, question_id: answer_text}
-            final_answer = len(answers) == len(batch.questions)
+            client = run.client
+            thread_id = run.record["thread_id"]
+            expired = time.monotonic() >= batch.expires
+            if expired:
+                self._end_question(group, run, batch, "question_expired")
+                receipt.update(reason_code="question_expired", control_seq=group.control_seq)
+                result = group.record(receipt, digest)
+            else:
+                answers = {**batch.answers, question_id: answer_text}
+                text = _redact_control_activity_text(answer_text, secrets=run.env_secrets)
+                intent = self._reserve_control(group, run, receipt, digest, "question_answer", text)
+                if len(answers) < len(batch.questions):
+                    # 尚未收齐时只提交本地答案，不发送部分响应。
+                    result = self._finish_control(group, run, intent, client, thread_id, None)
+                    if result["disposition"] == "accepted":
+                        batch.answers = answers
+                        self._append_control_activity(run, result, "question_answer", text)
+                    return result
+                # 只有最后一份答案取得回包权，超时、断线或中断不能再回复同一 RPC。
+                batch.state = "answering"
+                if batch.timer:
+                    batch.timer.cancel()
 
-            def send() -> None:
-                if final_answer:
-                    run.client.respond_server_request(batch.rpc_id,
-                                                       result={"answers": {qid: {"answers": [text]} for qid, text in answers.items()}})
-
-            run.last_activity_at = time.time()
-            text = _redact_control_activity_text(answer_text, secrets=run.env_secrets)
-            result = self._commit_call(
-                group, receipt, digest, "question_answer", send,
-                ambiguous_reason="question_disconnected", prompt_preview=text[:240],
-            )
-            if result.get("disposition") == "accepted":
-                self._append_control_activity(run, result, "question_answer", text)
-                batch.answers = answers
-                if final_answer:
-                    batch.state = "question_already_answered"
-            elif final_answer:
-                batch.state = "question_disconnected" if result["disposition"] == "unknown" else "question_expired"
-            if batch.state != "pending" and batch.timer:
-                batch.timer.cancel()
+        if expired:
+            self._deny_question(client, batch.rpc_id, "question_expired")
             return result
+        reason = "delivery_unknown"
+        try:
+            payload = {qid: {"answers": [value]} for qid, value in answers.items()}
+            client.respond_server_request(batch.rpc_id, result={"answers": payload})
+            reason = None
+        except (AppServerError, OSError) as exc:
+            reason = self._app_reason(exc)
+        finally:
+            with group.lock:
+                if run.questions.get(question_id) is not batch or batch.state != "answering":
+                    reason = "delivery_unknown"
+                result = self._finish_control(group, run, intent, client, thread_id, reason,
+                                              ambiguous_reason="question_disconnected")
+                if result["disposition"] == "accepted":
+                    self._append_control_activity(run, result, "question_answer", text)
+                    batch.answers = answers
+                    batch.state = "question_already_answered"
+                elif batch.state == "answering":
+                    batch.state = "question_disconnected" if result["disposition"] == "unknown" else "question_expired"
+        return result
 
     def _read_turn(self, run: _Run, *, client: AppServerClient | None = None) -> dict[str, Any] | None:
         turn, _ = self._read_turn_with_status(run, client=client)
@@ -1339,6 +1423,8 @@ class RuntimeBroker:
             if run.record["status"] in _TERMINAL or run.completing or run.reconciling:
                 return self._view(group, run)
             if run.client is not None and not self.pool._client_alive(run.client):
+                if getattr(run.client, "notifications_drained", True) is False:
+                    return self._view(group, run)
                 self._release(run)
                 run.client = None
                 run.transport = "lost"
@@ -1396,8 +1482,12 @@ class RuntimeBroker:
                     or run.client is not original_client or run.record.get("turn_id") != turn_id
                     or run.record.get("thread_id") != thread_id or self._run(run_id) is not run):
                 return self._view(group, run)
+            # RPC 会先于断连哨兵失败，此时还不能解绑正在排空通知的客户端。
+            client_alive = original_client is not None and self.pool._client_alive(original_client)
+            if not client_alive and getattr(original_client, "notifications_drained", True) is False:
+                return self._view(group, run)
             if turn and turn.get("status") in _ACTIVE_REMOTE:
-                if run.client is not None and self.pool._client_alive(run.client):
+                if client_alive:
                     run.transport = "attached"
                     if run.record.get("turn_id") is None and isinstance(turn.get("id"), str):
                         self._save_run(group, run, turn_id=turn["id"], status="running")
@@ -1418,7 +1508,7 @@ class RuntimeBroker:
             else:
                 if run.client is None and cmd is not None and verified_read:
                     self._finalize_lost_run(group, run)
-                elif run.client is not None and self.pool._client_alive(run.client):
+                elif client_alive:
                     # thread/read 超时或尚未返回本轮，并不能证明仍可响应的控制通道已断开。
                     return self._view(group, run)
                 else:
@@ -1437,7 +1527,7 @@ class RuntimeBroker:
         if pending_interrupt is not None:
             return self.interrupt_turn(run_id, **pending_interrupt)
         assert pending_complete is not None
-        reverse = self._collect_reverse(pending_complete)
+        reverse = self._resolve_completion(pending_complete)
         with group.lock:
             if run.record["status"] in _TERMINAL:
                 return self._view(group, run)
@@ -1483,6 +1573,7 @@ class RuntimeBroker:
         else:
             disposition, outcome = "accepted", code
 
+        expired = []
         with group.lock:
             if self._run(run_id) is not run:
                 return {"run_id": run_id, "reason_code": "run_not_found"}
@@ -1495,7 +1586,7 @@ class RuntimeBroker:
                                run_id=run_id, turn_id=turn_id, prompt_preview=(detail or "")[:240])
             if same_target and run.record["status"] == "interrupting" and not run.completing:
                 if disposition == "accepted":
-                    self._close_questions(group, run, "question_expired", respond=True)
+                    expired = self._close_questions(group, run, "question_expired")
                 elif disposition == "rejected":
                     self._save_run(group, run, status="running", reason_code=None, cancel_actor=None, cancel_reason=None)
                 run.last_activity_at = time.time()
@@ -1503,7 +1594,9 @@ class RuntimeBroker:
             view = self._view(group, run)
             if disposition != "accepted" and run.record["status"] not in _TERMINAL:
                 view["reason_code"] = outcome
-            return view
+        for rpc_id in expired:
+            self._deny_question(client, rpc_id, "question_expired")
+        return view
 
     def forget_group(self, group_id: str) -> dict[str, Any]:
         gid = _identifier(group_id)
@@ -1519,7 +1612,7 @@ class RuntimeBroker:
                 for record in group.runs():
                     run = self._run(record["run_id"])
                     if run is not None:
-                        self._close_questions(group, run, "question_expired", respond=False)
+                        self._close_questions(group, run, "question_expired")
                         self._release(run)
                 with self._table_lock:
                     for record in group.runs():

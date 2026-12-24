@@ -496,6 +496,11 @@ class _Pending:
     error: AppServerError | None = None
 
 
+@dataclass(frozen=True)
+class _Disconnect:
+    reason: str
+
+
 class AppServerClient:
     SERVER_REQUESTS = frozenset({
         "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
@@ -526,6 +531,7 @@ class AppServerClient:
         self._next_id = 1
         self._closed = False
         self._disconnected = False
+        self._disconnect_delivered = False
         self._last_used = time.monotonic()
         self.notification_snapshots: dict[str, dict[str, Any]] = {}
         self.turn_diff_snapshots: dict[tuple[str, str], str] = {}
@@ -540,7 +546,7 @@ class AppServerClient:
             raise AppServerError("could not start app-server", reason_code="spawn_failed") from exc
         self._reader = threading.Thread(target=self._read_stdout, name="agy-codex-app-server-reader", daemon=True)
         self._stderr_reader = threading.Thread(target=self._drain_stderr, name="agy-codex-app-server-stderr", daemon=True)
-        self._notif_queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+        self._notif_queue: queue.Queue[tuple[str, dict[str, Any]] | _Disconnect | None] = queue.Queue()
         self._notif_worker = threading.Thread(target=self._drain_notifications, name="agy-codex-app-server-notify", daemon=True)
         self._notif_worker.start()
         self._reader.start()
@@ -549,6 +555,11 @@ class AppServerClient:
     @property
     def last_used(self) -> float:
         return self._last_used
+
+    @property
+    def notifications_drained(self) -> bool:
+        # 进程可能已经退出，但 stdout 仍有待分发的 turn/completed。
+        return self.on_disconnect is None or self._disconnect_delivered
 
     def _send(self, message: dict[str, Any]) -> None:
         with self._write_lock:
@@ -687,21 +698,23 @@ class AppServerClient:
             params = dict(params)
             params["diff"] = self.turn_diff_snapshots[key]
         self.notification_snapshots[actual_method] = dict(params)
-        if self.on_notification:
-            self._notif_queue.put((actual_method, dict(params)))
+        with self._lock:
+            if self.on_notification and not self._disconnected:
+                self._notif_queue.put((actual_method, dict(params)))
 
     def _drain_notifications(self) -> None:
         while True:
             item = self._notif_queue.get()
             if item is None:
                 return
-            method, params = item
-            cb = self.on_notification
-            if cb is not None:
-                try:
-                    cb(method, params)
-                except Exception:
-                    pass
+            if isinstance(item, _Disconnect):
+                with suppress(Exception):
+                    if self.on_disconnect:
+                        self.on_disconnect(item.reason)
+                self._disconnect_delivered = True
+            elif self.on_notification:
+                with suppress(Exception):
+                    self.on_notification(*item)
 
     def _dispatch_server_request(self, message: dict[str, Any]) -> None:
         rpc_id = message.get("id")
@@ -783,14 +796,12 @@ class AppServerClient:
             if self._disconnected:
                 return
             self._disconnected = True
-            pending = list(self._pending.values())
+            # RPC 等待者立即失败；断连回调不能越过已排队的通知，也不能被 close 的 None 抢先。
+            for item in self._pending.values():
+                item.error = AppServerError("app-server transport lost", reason_code="transport_lost")
+                item.event.set()
             self._pending.clear()
-        error = AppServerError("app-server transport lost", reason_code="transport_lost")
-        for item in pending:
-            item.error = error
-            item.event.set()
-        if self.on_disconnect:
-            threading.Thread(target=self.on_disconnect, args=(reason,), name="agy-codex-disconnect", daemon=True).start()
+            self._notif_queue.put(_Disconnect(reason))
 
     def close(self, timeout: float = 3.0) -> None:
         with self._lock:
@@ -815,11 +826,11 @@ class AppServerClient:
                     # retain a final direct kill fallback for an uncooperative parent.
                     self.process.kill()
                     self.process.wait(timeout=max(0.1, timeout))
-        self._mark_disconnected("closed")
         if self._reader.is_alive():
             self._reader.join(timeout=max(0.0, timeout))
+        self._mark_disconnected("closed")
         self._notif_queue.put(None)
-        if self._notif_worker.is_alive():
+        if self._notif_worker is not threading.current_thread() and self._notif_worker.is_alive():
             self._notif_worker.join(timeout=max(0.0, timeout))
         if self._stderr_reader.is_alive():
             self._stderr_reader.join(timeout=max(0.0, timeout))

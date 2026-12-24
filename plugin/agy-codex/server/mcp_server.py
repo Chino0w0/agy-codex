@@ -203,7 +203,10 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
         self._lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._prune_lock = threading.Lock()
-        self._reconcile_attempts: dict[str, float] = {}
+        # 只在 _cache_lock 短临界区内访问这些表，不持锁探测或发 RPC。
+        self._first_offline_monotonic: dict[str, float] = {}
+        self._reconcile_attempts: dict[str, tuple[float, float]] = {}
+        self._rollout_probes: dict[tuple[Path, str], tuple[float, Path | None]] = {}
         self._any_done_cond = threading.Condition(self._lock)
         self._shutting_down = False
         try:
@@ -213,12 +216,7 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
 
     def _summary_recovery(self, data, *, broker_view=None, use_cache: bool = True, **kwargs):
         self._broker_merge(data, view=broker_view, groups=kwargs.get("groups"))
-        restore = {key: data[key] for key in ("can_steer_live", "next_action") if key in data}
-        self._with_recovery(data, use_cache=use_cache, **kwargs)
-        if data.get("backend") == "broker" and data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
-            data.update(restore)
-        data["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(data)
-        return data
+        return self._recover_merged_summary(data, use_cache=use_cache, **kwargs)
 
     def _storage_write_error(self, detail: str) -> ValueError:
         return ValueError(
@@ -1511,7 +1509,7 @@ class McpServer:
                 "active_runs": sum(1 for r in scoped_runs if r.get("status") == "running"),
                 "max_concurrent_runs": int((wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5)),
                 "runs": scoped_runs,
-                "groups": self.manager.group_summaries(scoped_runs, cached_titles=snapshot["cached_titles"]),
+                "groups": self.manager.group_summaries(scoped_runs, cached_titles=snapshot["cached_titles"], snapshot_runs=snapshot["all_disk"]),
             })
 
         if name == "check_for_updates":
@@ -1548,7 +1546,7 @@ class McpServer:
                     "check": None,
                     **{k: local[k] for k in ("current_version", "current_commit", "can_self_update", "self_update_blocked_reason")},
                 })
-            return self._tool_ok({**codex_updater.get_update_status(PLUGIN_ROOT, ddir), **_runtime_version_meta()})
+            return self._tool_ok({**codex_updater.get_update_status(PLUGIN_ROOT, ddir), **_runtime_version_meta(self.manager)})
 
         if name == "get_run_diff_preview":
             return self._tool_ok(self.manager.get_run_diff_preview(arguments.get("run_id")))
@@ -1591,7 +1589,7 @@ class McpServer:
                     **self._active_session_meta(all_unclosed, scope_sid=scope_sid, cached_titles=snapshot["cached_titles"]),
                     "runs": runs,
                     "attention_runs": self.manager.summarize_attention_runs(all_unclosed),
-                    "groups": self.manager.group_summaries(runs, cached_titles=snapshot["cached_titles"]),
+                    "groups": self.manager.group_summaries(runs, cached_titles=snapshot["cached_titles"], snapshot_runs=snapshot["all_disk"]),
                     "scope_session_id": scope_sid,
                     "total_unclosed_runs": total_unclosed,
                     "other_sessions_runs": other_sessions,
@@ -1639,7 +1637,7 @@ class McpServer:
                 self.manager._apply_recovery_to_runs(runs)
             res.update(
                 **self._active_session_meta(all_unclosed, scope_sid=scope_sid, cached_titles=snapshot["cached_titles"]),
-                runs=runs, groups=self.manager.group_summaries(runs, cached_titles=snapshot["cached_titles"]),
+                runs=runs, groups=self.manager.group_summaries(runs, cached_titles=snapshot["cached_titles"], snapshot_runs=snapshot["all_disk"]),
                 scope_session_id=scope_sid,
                 other_sessions_runs=sum(self.manager._run_parent_session_id(r) != scope_sid for r in all_unclosed) if scope_sid else 0,
                 total_unclosed_runs=len(all_unclosed),
@@ -1688,7 +1686,7 @@ class McpServer:
             closed_24h = snapshot["closed_24h"]
             res.update(self._active_session_meta(all_unclosed, scope_sid=scope_sid, cached_titles=snapshot["cached_titles"]))
             res["runs"] = runs
-            res["groups"] = self.manager.group_summaries(runs, cached_titles=snapshot["cached_titles"])
+            res["groups"] = self.manager.group_summaries(runs, cached_titles=snapshot["cached_titles"], snapshot_runs=snapshot["all_disk"])
             res["scope_session_id"] = scope_sid
             res["total_unclosed_runs"] = len(all_unclosed)
             res["other_sessions_runs"] = sum(self.manager._run_parent_session_id(r) != scope_sid for r in all_unclosed) if scope_sid else 0
@@ -1866,7 +1864,7 @@ class McpServer:
             disc[key] = codex_probe.attach_probe_states(
                 disc.get(key, []), ddir, disc["providers"], disc["effective_defaults"],
             )
-        version_meta = _runtime_version_meta()
+        version_meta = _runtime_version_meta(self.manager)
         return {
             **disc, "doctor": doc,
             "cli_install": codex_probe.get_cli_install_status(

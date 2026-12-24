@@ -533,6 +533,9 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
 
         mgr = self._new_manager()
         with mock.patch.object(mgr, "_current_policy_matches", return_value=True):
+            # 即便旧快照很久未变，也要先观察到连续 15 秒离线。
+            self.assertIsNone(mgr._reconcile_offline_broker_run(mgr._load_persisted_state(rid_zombie)))
+            mgr._first_offline_monotonic[rid_zombie] -= 16
             runs = {r["run_id"]: r for r in mgr.list_runs(_prune=False)}
 
         # Stale zombie (>15s) settles to resumable error at last_activity_at.
@@ -545,6 +548,8 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
 
         z_state = json.loads((self.data / "runs" / rid_zombie / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(z_state["status"], "error")
+        self.assertEqual(z_state["reason_code"], "broker_offline")
+        self.assertEqual(mgr._get_summary(rid_zombie)["reason_code"], "broker_offline")
         self.assertAlmostEqual(z_state["finished_at"], last_act, places=1)
         z_ctrl = json.loads((self.data / "broker-control" / f"{rid_zombie}.json").read_text(encoding="utf-8"))
         self.assertEqual(z_ctrl["runs"][rid_zombie]["status"], "error")
@@ -565,6 +570,7 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
         })
         with mgr._locked_groups() as groups:
             groups[rid_lock] = {"thread_group_id": rid_lock, "head_run_id": rid_lock, "turns": [rid_lock], "status": "running", "persist": True}
+            mgr._first_offline_monotonic[rid_lock] = time.monotonic() - 16
             reconciled = mgr._reconcile_dead_persisted_run(rid_lock, groups=groups)
             self.assertIsNotNone(reconciled)
             self.assertEqual(reconciled["status"], "error")
@@ -626,9 +632,6 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
         self.assertNotEqual(server_b.server_address[1], port_a)
         self.assertNotEqual(server_b.session, session_a1)
 
-        exit_codes: list[int] = []
-        exit_event = threading.Event()
-        server_a._exit_fn = lambda code: (exit_codes.append(code), exit_event.set())
         thread = threading.Thread(target=server_a.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server_a.shutdown)
@@ -659,13 +662,14 @@ class BrokerSelfHealAndReloadTests(unittest.TestCase):
             parsed = json.loads(body)
             self.assertFalse(parsed["isError"])
             self.assertEqual(parsed["structuredContent"], {"ok": True, "restarting": True, "exit_code": 75})
-            self.assertTrue(exit_event.wait(timeout=2.0), "restart_sidecar did not invoke exit callback")
-            self.assertEqual(exit_codes, [75])
-            self.assertGreaterEqual(detach_spy.call_count, 1)
+            self.assertTrue(server_a.stopped.wait(timeout=2.0))
+            self.assertEqual(server_a.requested_exit_code, 75)
+            detach_spy.assert_not_called()
+            server_a.shutdown()
+            server_a.server_close()
+            detach_spy.assert_called_once_with()
 
         # Re-binding the exact same port with the same token produces the exact same session ID.
-        server_a.shutdown()
-        server_a.server_close()
         server_a2 = sidecar_server.SidecarHTTPServer(port_a, token, self.data)
         self.addCleanup(server_a2.server_close)
         self.assertEqual(server_a2.session, session_a1)

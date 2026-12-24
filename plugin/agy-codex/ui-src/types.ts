@@ -262,6 +262,7 @@ export interface RunSnapshot extends RunLifecycle, RunMetrics {
   reverse_handoff?: ReverseHandoff | null;
   review_result?: NativeReviewResult | null;
   error?: string | null;
+  reason_code?: string | null;
   exit_code?: number | null;
   handoff_failure_reason?: string | null;
   diagnostic_output?: string | null;
@@ -348,6 +349,12 @@ export interface RuntimeVersion {
   server_commit?: string | null;
   disk_version?: string | null;
   disk_commit?: string | null;
+  host_mcp_status?: {
+    server_name: "agy-codex_codex";
+    status: string;
+    ready: boolean | null;
+    checked_at: number;
+  } | null;
   broker_version_mismatch?: {
     running_version?: string | null;
     running_commit?: string | null;

@@ -27,6 +27,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import codex_catalog  # noqa: E402
 import codex_run  # noqa: E402
 import codex_scope  # noqa: E402
+import codex_storage  # noqa: E402
 
 BUILTIN_PASSTHROUGH_SUBAGENTS: frozenset[str] = frozenset(
     {
@@ -111,16 +112,37 @@ def _data_dir_writable(data_dir: Path) -> bool:
         return False
 
 
+def _sidecar_readiness(data_dir: Path) -> dict[str, Any]:
+    try:
+        if codex_catalog.read_install_receipt().get("uiLayout") == "mcp-only":
+            return {}
+        sidecar = codex_catalog.check_sidecar_ready(data_dir, pid_alive_fn=codex_run.is_pid_alive)
+        if isinstance(sidecar, dict) and sidecar.get("ready") is True:
+            return sidecar
+    except Exception:
+        pass  # 可选诊断不可用时沿用原有路由策略。
+    return {}
+
+
 def _inspect_codex_readiness(
     codex_home: Path,
     data_dir: Path,
     workbench_config: dict[str, Any] | None,
+    *, sidecar: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     wb_cfg = workbench_config if workbench_config is not None else codex_catalog.load_workbench_config(data_dir)
     if wb_cfg.get("_config_error"):
         return None, "工作台配置损坏或无法读取"
     if not _data_dir_writable(data_dir):
         return None, "工作台数据目录不可写"
+    if sidecar is None:
+        sidecar = _sidecar_readiness(data_dir)
+    host_status = codex_storage.validated_host_mcp_status(sidecar.get("host_mcp_status"))
+    if host_status is not None and host_status["ready"] is False:
+        status = host_status["status"]
+        if status == "MCP_SERVER_STATUS_DISABLED_BY_ADMIN":
+            return None, "Antigravity 宿主当前已通过策略禁用 agy-codex MCP（MCP_SERVER_STATUS_DISABLED_BY_ADMIN）"
+        return None, f"Antigravity 宿主当前未连接 agy-codex MCP（{status}）"
     try:
         codex_run.find_codex_bin()
     except OSError:
@@ -149,7 +171,9 @@ def check_codex_readiness(
     return resolved is not None, reason, resolved["effective"]["model"] if resolved else None
 
 
-def _sync_scope_from_payload(payload: dict[str, Any], data_dir: Path, *, resolve_remote_title: bool = False) -> None:
+def _sync_scope_from_payload(
+    payload: dict[str, Any], data_dir: Path, *, only_if_changed: bool = False,
+) -> None:
     """Best-effort synchronization of the active Antigravity conversation scope."""
     try:
         conversation_id = payload.get("conversationId")
@@ -159,19 +183,30 @@ def _sync_scope_from_payload(payload: dict[str, Any], data_dir: Path, *, resolve
             first = workspace_paths[0]
             if isinstance(first, str) and first.strip():
                 fallback = Path(first).name or None
-        if conversation_id and _data_dir_writable(data_dir):
+        if not isinstance(conversation_id, str) or not (cid := conversation_id.strip()) or cid.lower() == "default":
+            return
+        title = codex_scope.clean_scope_title(payload.get("conversationTitle"))
+        workspace = codex_scope.clean_scope_title(fallback)
+        if only_if_changed:
+            meta = codex_scope.read_active_scope_meta(data_dir)
+            if cid == meta["conversation_id"]:
+                # 同会话缺省字段沿用旧值，宿主缓存标题优先级与 record_active_scope 一致。
+                cached = codex_scope.read_cached_titles(data_dir).get(cid)
+                effective_title = cached or title or meta["conversation_title"] or workspace
+                if (effective_title == meta["conversation_title"]
+                        and (workspace or meta["workspace"]) == meta["workspace"]):
+                    return
+        if _data_dir_writable(data_dir):
             codex_scope.record_active_scope(
-                data_dir, str(conversation_id),
-                payload.get("conversationTitle") if isinstance(payload.get("conversationTitle"), str) else None,
-                resolve_remote_title=resolve_remote_title,
-                fallback_workspace=fallback,
+                data_dir, cid, title, resolve_remote_title=True, fallback_workspace=workspace,
             )
     except Exception:
         pass
 
 
 def handle_pre_invocation(payload: dict[str, Any], data_dir: Path) -> dict[str, Any]:
-    _sync_scope_from_payload(payload, data_dir, resolve_remote_title=True)
+    if payload.get("invocationNum") in (0, None):
+        _sync_scope_from_payload(payload, data_dir, only_if_changed=True)
     return {}
 
 
@@ -181,7 +216,7 @@ def handle_session_start(
     data_dir: Path,
 ) -> dict[str, Any]:
     """Build SessionStart systemMessage reflecting current live switch and readiness."""
-    _sync_scope_from_payload(payload, data_dir, resolve_remote_title=True)
+    _sync_scope_from_payload(payload, data_dir)
     wb_cfg = codex_catalog.load_workbench_config(data_dir)
     if not wb_cfg.get("enabled", True):
         return {
@@ -199,7 +234,8 @@ def handle_session_start(
             ]
         }
 
-    resolved, reason = _inspect_codex_readiness(codex_home, data_dir, wb_cfg)
+    sidecar = _sidecar_readiness(data_dir)
+    resolved, reason = _inspect_codex_readiness(codex_home, data_dir, wb_cfg, sidecar=sidecar)
     if resolved is None:
         return {
             "injectSteps": [
@@ -214,7 +250,7 @@ def handle_session_start(
             ]
         }
 
-    sidecar_ready = bool(codex_catalog.check_sidecar_ready(data_dir, pid_alive_fn=codex_run.is_pid_alive).get("ready"))
+    sidecar_ready = sidecar.get("ready") is True
     sidecar_hint = (" sidecar_ready=true（派发后仅在最终答复末尾独立一行附一次 [Open Agy Codex](sidecar://agy-codex/workbench/)）。" if sidecar_ready else "")
     intercept = bool(wb_cfg.get("intercept_native_subagents", True))
     if not intercept:
@@ -300,7 +336,7 @@ def handle_pre_tool_use(
     data_dir: Path,
 ) -> dict[str, Any]:
     """Intercept general `invoke_subagent` calls when Codex default routing is active."""
-    _sync_scope_from_payload(payload, data_dir, resolve_remote_title=True)
+    _sync_scope_from_payload(payload, data_dir)
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         return {"decision": "allow"}

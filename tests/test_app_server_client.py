@@ -69,6 +69,10 @@ for line in sys.stdin:
         send({"jsonrpc":"2.0", "id":rid, "result":{"accepted":True, "params":params}})
     elif method == "turn/interrupt":
         send({"jsonrpc":"2.0", "id":rid, "result":{"interrupted":True, "params":params}})
+    elif method == "complete_and_exit":
+        send({"method":"item/started", "params":{}})
+        send({"method":"turn/completed", "params":{"turn":{"id":"turn-1", "status":"completed"}}})
+        sys.exit(0)
     elif method == "emit_unknown":
         send({"jsonrpc":"2.0", "id":rid, "method":"unknown/request", "params":{}})
         send({"jsonrpc":"2.0", "id":rid, "result":{"ok":True}})
@@ -79,7 +83,7 @@ for line in sys.stdin:
 
 class AppServerClientTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix=".test-app-server-", dir=SERVER_DIR.parents[2])
+        self.tmp = tempfile.TemporaryDirectory(prefix=".test-app-server-")
         self.root = Path(self.tmp.name)
         self.script = self.root / "fake_app_server.py"
         self.script.write_text(FAKE_SERVER, encoding="utf-8")
@@ -224,6 +228,40 @@ class AppServerClientTests(unittest.TestCase):
         with mock.patch.object(asc.codex_process, "terminate_process_tree") as terminate_tree:
             client.close(timeout=0.01)
         terminate_tree.assert_called_once_with(client.process, force=True)
+
+    def test_eof_wakes_rpc_but_disconnect_waits_for_notifications_even_on_close(self):
+        started, release, disconnected = threading.Event(), threading.Event(), threading.Event()
+        order = []
+
+        def notify(method, params):
+            if method == "item/started":
+                started.set()
+                release.wait(5)
+                raise ValueError("isolated notification error")
+            order.append((method, threading.current_thread()))
+
+        def disconnect(reason):
+            order.append((reason, threading.current_thread()))
+            disconnected.set()
+
+        client = self.client(on_notification=notify, on_disconnect=disconnect)
+        try:
+            with self.assertRaises(AppServerError) as ctx:
+                client.request("complete_and_exit", {}, timeout=2)
+            self.assertEqual(ctx.exception.reason_code, "transport_lost")
+            self.assertTrue(started.wait(1))
+            self.assertFalse(client._pending)
+            self.assertFalse(disconnected.wait(0.05))
+            self.assertFalse(client.notifications_drained)
+            client.close(timeout=0.1)
+            self.assertFalse(disconnected.is_set())
+        finally:
+            release.set()
+            client.close()
+            client._notif_worker.join(2)
+        self.assertFalse(client._notif_worker.is_alive())
+        self.assertTrue(client.notifications_drained)
+        self.assertEqual(order, [("turn/completed", client._notif_worker), ("eof", client._notif_worker)])
 
     def test_transport_loss_wakes_pending_request(self):
         client = self.client()

@@ -12,17 +12,21 @@ import tempfile
 import threading
 import time
 import urllib.request
+import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
+
+import codex_storage
 
 ACTIVE_SCOPE_FILENAME = "active-scope.json"
 TITLE_CACHE_FILENAME = "scope-title-cache.json"
 SCOPE_LOCK_FILENAME = ".scope.lock"
 _TITLE_CACHE_LIMIT = 256 * 1024
 _TITLE_CACHE_ENTRIES = 128
-_THREAD_LOCK = threading.RLock()
+_THREAD_LOCK = threading.Lock()
+_ROOT_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 _LIST_SYNC_TIMES: dict[str, float] = {}
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
 _DEFAULT_TITLE_RE = re.compile(r"^(?:conversation|session|chat)(?:[-_ ]?(?:id|default))?$", re.I)
@@ -91,58 +95,22 @@ def is_raw_session_id_title(title: str | None, conversation_id: str) -> bool:
     return cleaned == cid or bool(_UUID_RE.fullmatch(cleaned)) or bool(_DEFAULT_TITLE_RE.fullmatch(cleaned))
 
 
+def _root_lock(data_dir: Path) -> threading.RLock:
+    # 只在查找锁时串行化；等待跨进程锁及磁盘读写都不占用全局锁。
+    key = os.path.normcase(os.path.abspath(Path(data_dir).expanduser()))
+    with _THREAD_LOCK:
+        lock = _ROOT_LOCKS.get(key)
+        if lock is None:
+            lock = _ROOT_LOCKS[key] = threading.RLock()
+        return lock
+
+
 @contextmanager
 def _scope_lock(data_dir: Path) -> Iterator[None]:
-    """Thread-safe and cross-process exclusive lock around scope metadata read-modify-write operations."""
+    """同根目录的写入和嵌套读取共享可重入锁，不阻塞其他工作区。"""
     root = Path(data_dir).expanduser()
-    lock_path = root / SCOPE_LOCK_FILENAME
-    with _THREAD_LOCK:
-        if _is_link(root) or _is_link(lock_path):
-            raise OSError("refusing linked scope lock")
-        root.mkdir(parents=True, exist_ok=True)
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        fd = os.open(lock_path, flags, 0o600)
-        locked = False
-        try:
-            post_lstat = lock_path.lstat()
-            fd_stat = os.fstat(fd)
-            is_reparse = bool(getattr(post_lstat, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-            if (
-                stat.S_ISLNK(post_lstat.st_mode)
-                or is_reparse
-                or not stat.S_ISREG(fd_stat.st_mode)
-                or not os.path.samestat(post_lstat, fd_stat)
-            ):
-                raise OSError("refusing linked scope lock")
-            if os.name == "nt":
-                import msvcrt
-
-                if os.fstat(fd).st_size == 0:
-                    os.write(fd, b"\0")
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                locked = True
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                locked = True
-            yield
-        finally:
-            if locked:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            os.close(fd)
+    with _root_lock(root), codex_storage.file_lock(root / SCOPE_LOCK_FILENAME):
+        yield
 
 
 def _loopback_address(value: str) -> str | None:
@@ -218,7 +186,7 @@ def _read_title_cache(data_dir: Path) -> dict[str, Any]:
         return {}
     path = Path(data_dir).expanduser() / TITLE_CACHE_FILENAME
     try:
-        with _THREAD_LOCK:
+        with _root_lock(data_dir):
             if _is_link(path):
                 return {}
             info = path.lstat()
@@ -469,7 +437,7 @@ def read_active_scope_meta(data_dir: Path) -> dict[str, Any]:
         if not _safe_root(data_dir):
             return empty
         path = Path(data_dir) / ACTIVE_SCOPE_FILENAME
-        with _THREAD_LOCK:
+        with _root_lock(data_dir):
             if _is_link(path) or not path.is_file():
                 return empty
             value = json.loads(path.read_text(encoding="utf-8"))

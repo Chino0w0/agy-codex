@@ -5,7 +5,15 @@ import { z } from "zod";
 
 const SID_STORAGE_KEY = "agy_codex_sidecar_sid";
 const SID_PATTERN = /^[a-f0-9]{64}$/;
-const LONG_SIDECAR_TOOLS = new Set<string>(["probe_model_connectivity", "run_doctor", "start_cli_install", "start_plugin_update"]);
+// 控制请求可能等待 65s IPC，启动新轮次最长 110s。超时并不代表写操作未送达。
+const LONG_SIDECAR_TOOLS = new Set<string>(["steer_run", "cancel_run", "send_followup", "retry_run"]);
+const MAINTENANCE_TOOLS = new Set<string>(["probe_model_connectivity", "run_doctor", "start_cli_install", "start_plugin_update"]);
+
+export class SidecarHttpError extends Error {
+  constructor(public readonly status: number, name: string) {
+    super(`工作台请求失败（${name}，HTTP ${status}）`);
+  }
+}
 const SIDECAR_AUTH_NOTICE = "认证已失效，请关闭并在 Antigravity 中重新点击「打开 Agy Codex」胶囊。";
 const AuxPaneResponseSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
@@ -27,7 +35,7 @@ export function createWorkbenchTransport(ctx: TransportContext) {
     async callTool(name: ServerToolName | "open_codex_panel", args: Record<string, unknown>) {
       if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
       const controller = new AbortController();
-      const timeoutMs = LONG_SIDECAR_TOOLS.has(name) ? 60_000 : 20_000;
+      const timeoutMs = LONG_SIDECAR_TOOLS.has(name) ? 120_000 : MAINTENANCE_TOOLS.has(name) ? 60_000 : 20_000;
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const response = await fetch("/api/tool", {
@@ -37,15 +45,15 @@ export function createWorkbenchTransport(ctx: TransportContext) {
         });
         if (response.status === 401) handleSidecarAuthLoss();
         if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
-        if (!response.ok) {
-          const detail = (await response.text().catch(() => "")).trim().replace(/\s+/g, " ").slice(0, 100);
-          throw new Error(`工作台请求失败（${name}，HTTP ${response.status}${detail ? ` - ${detail}` : ""}）`);
-        }
+        if (!response.ok) throw new SidecarHttpError(response.status, name);
         const result = await response.json();
         if (sidecarAuthLost) throw new Error(SIDECAR_AUTH_NOTICE);
         return result;
       } catch (err) {
-        if (controller.signal.aborted) throw new Error(`工作台请求超时（${name}，${timeoutMs / 1000} 秒），请重试。`);
+        if (controller.signal.aborted) {
+          const advice = LONG_SIDECAR_TOOLS.has(name) ? "结果未知，请先刷新确认。" : "请重试。";
+          throw new Error(`工作台请求超时（${name}，${timeoutMs / 1000} 秒），${advice}`);
+        }
         throw err;
       } finally {
         clearTimeout(timer);
@@ -68,6 +76,28 @@ export function createWorkbenchTransport(ctx: TransportContext) {
     } catch { return sidecarSid; }
   }
 
+  async function probeSidecarHealth(timeoutMs: number, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted || sidecarAuthLost) return false;
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const timer = window.setTimeout(abort, timeoutMs);
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      const response = await fetch("/healthz", {
+        cache: "no-store", credentials: "omit", signal: controller.signal,
+        headers: sidecarSid ? { Authorization: `Bearer ${sidecarSid}` } : {},
+      });
+      if (controller.signal.aborted) return false;
+      if (response.status === 401) handleSidecarAuthLoss();
+      return response.ok && !sidecarAuthLost;
+    } catch {
+      return false; // 进程切换期间允许短暂拒绝连接，调用方负责总时限。
+    } finally {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+    }
+  }
+
   function handleSidecarAuthLoss(): void {
     if (sidecarAuthLost) return;
     sidecarAuthLost = true; sidecarSid = null;
@@ -83,7 +113,7 @@ export function createWorkbenchTransport(ctx: TransportContext) {
   }
 
   return {
-    callTool: transport.callTool, loadSidecarSid, handleSidecarAuthLoss, openExternalUrl,
+    callTool: transport.callTool, loadSidecarSid, handleSidecarAuthLoss, probeSidecarHealth, openExternalUrl,
     isAuthLost: () => sidecarAuthLost,
     createRefreshQueue, errorText, extractToolErrorMessage, buildFileUri, openFileInAuxPane: (filePath: string) => openFileInAuxPane(ctx, filePath),
   };

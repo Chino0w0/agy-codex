@@ -7,6 +7,7 @@ This module deliberately contains no model-discovery or workbench policy logic.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -15,7 +16,7 @@ import re
 import stat
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -37,6 +38,21 @@ _PRIVATE_HOME_CONTAINER = "private_homes"
 _WINDOWS_DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"{prefix}{i}" for prefix in ("com", "lpt") for i in range(1, 10))})
 
 SIDECAR_READY_FILENAME = "sidecar-ready.json"
+HOST_MCP_SERVER_NAME = "agy-codex_codex"
+HOST_MCP_STATUS_TTL_SEC = 30
+_HOST_MCP_READINESS = {
+    "MCP_SERVER_STATUS_READY": True,
+    "MCP_SERVER_STATUS_CONNECTED": True,
+    "MCP_SERVER_STATUS_RUNNING": True,
+    "MCP_SERVER_STATUS_DISABLED_BY_ADMIN": False,
+    "MCP_SERVER_STATUS_DISABLED": False,
+    "MCP_SERVER_STATUS_ERROR": False,
+    "MCP_SERVER_STATUS_FAILED": False,
+    "MCP_SERVER_STATUS_BLOCKED": False,
+    "MCP_SERVER_STATUS_DISCONNECTED": False,
+    "MCP_SERVER_STATUS_NOT_REGISTERED": False,
+    "MCP_SERVER_STATUS_UNKNOWN": None,
+}
 
 _WORKBENCH_CONFIG_FILENAME = "workbench-config.json"
 
@@ -151,6 +167,26 @@ def read_regular_file_bytes(path: Path, *, max_bytes: int = 16 * 1024 * 1024) ->
             os.close(fd)
 
 
+def _lock_windows_file(fd: int, path: Path, *, timeout: float = 10.0) -> None:
+    """用非阻塞字节锁替代 CRT 固定一秒的重试步长；只重试锁冲突。"""
+    import msvcrt
+
+    deadline = time.monotonic() + timeout
+    delay = 0.005
+    while True:
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) and getattr(exc, "winerror", None) != 33:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"等待文件锁超时: {path}") from exc
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+
+
 @contextmanager
 def file_lock(lock_path: Path) -> Iterator[None]:
     """Cross-process exclusive lock on a non-linked local lock file."""
@@ -164,12 +200,12 @@ def file_lock(lock_path: Path) -> Iterator[None]:
     try:
         finfo = os.fstat(fd)
         pinfo = lock_path.lstat()
-        if not stat.S_ISREG(finfo.st_mode) or not os.path.samestat(finfo, pinfo):
+        if (not stat.S_ISREG(finfo.st_mode) or not stat.S_ISREG(pinfo.st_mode)
+                or getattr(pinfo, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not os.path.samestat(finfo, pinfo)):
             raise ValueError(f"锁文件校验失败: {lock_path}")
         if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            _lock_windows_file(fd, lock_path)
         else:
             import fcntl
 
@@ -205,24 +241,8 @@ def create_rolling_backup(
 @contextmanager
 def _workbench_config_lock(data_dir: Path) -> Iterator[None]:
     """在稳定的锁文件上做跨进程互斥，避免原子替换配置文件时丢失锁。"""
-    path = data_dir / _WORKBENCH_LOCK_FILENAME
-    if _is_link_or_reparse_point(data_dir) or _is_link_or_reparse_point(path):
-        raise ValueError("Workbench lock and data directory must not be symbolic links.")
-    data_dir.mkdir(parents=True, exist_ok=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(path, flags, 0o600)
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
+    with file_lock(data_dir / _WORKBENCH_LOCK_FILENAME):
         yield
-    finally:
-        os.close(fd)
 
 def _reject_json_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant: {value}.")
@@ -392,6 +412,33 @@ def ensure_private_codex_home(data_dir: Path, source_home: Path) -> Path:
     home, _ = ensure_private_codex_home_with_receipt(data_dir, source_home)
     return home
 
+def host_mcp_sample(status: Any = None, *, has_error: bool = False) -> dict[str, Any]:
+    """只发布约定的枚举；不让宿主返回的自由文本进入心跳、工具或 Hook 消息。"""
+    if not isinstance(status, str) or status not in _HOST_MCP_READINESS:
+        status = "MCP_SERVER_STATUS_UNKNOWN"
+    if has_error and _HOST_MCP_READINESS[status] is not False:
+        status = "MCP_SERVER_STATUS_ERROR"
+    return {"server_name": HOST_MCP_SERVER_NAME, "status": status,
+            "ready": _HOST_MCP_READINESS[status], "checked_at": time.time()}
+
+
+def validated_host_mcp_status(value: Any, *, now: float | None = None) -> dict[str, Any] | None:
+    """独立校验诊断采样的来源、时效与三态；刷新外层心跳不能延长采样寿命。"""
+    if not isinstance(value, dict) or value.get("server_name") != HOST_MCP_SERVER_NAME:
+        return None
+    status, checked_at = value.get("status"), value.get("checked_at")
+    if not isinstance(status, str) or status not in _HOST_MCP_READINESS:
+        return None
+    ready = _HOST_MCP_READINESS[status]
+    if "ready" not in value or value["ready"] is not ready or (ready is not False and value.get("error")):
+        return None
+    current = time.time() if now is None else now
+    if (type(checked_at) not in (int, float) or checked_at <= 0
+            or not current - HOST_MCP_STATUS_TTL_SEC < checked_at <= current):
+        return None
+    return {"server_name": HOST_MCP_SERVER_NAME, "status": status, "ready": ready, "checked_at": checked_at}
+
+
 def check_sidecar_ready(
     data_dir: Path, *, now: float | None = None, pid_alive_fn: Callable[[int], bool] | None = None
 ) -> dict[str, Any]:
@@ -400,6 +447,7 @@ def check_sidecar_ready(
 
     result: dict[str, Any] = {
         "ready": False, "reason": None, "instance_id": None, "age_sec": None, "link": None,
+        "host_mcp_status": None,
     }
 
     def not_ready(reason: str) -> dict[str, Any]:
@@ -425,7 +473,8 @@ def check_sidecar_ready(
     if type(updated_at) not in (int, float) or type(ttl_sec) not in (int, float) or not 0 <= ttl_sec <= 120:
         return not_ready("invalid_timestamp_or_ttl")
     try:
-        age = float(time.time() if now is None else now) - float(updated_at)
+        current = float(time.time() if now is None else now)
+        age = current - float(updated_at)
     except (TypeError, ValueError, OverflowError):
         return not_ready("invalid_timestamp_or_ttl")
     if not math.isfinite(age):
@@ -451,6 +500,7 @@ def check_sidecar_ready(
         "ready": True,
         "instance_id": _clean_optional_str(heartbeat.get("instance_id")),
         "link": "[Open Agy Codex](sidecar://agy-codex/workbench/)",
+        "host_mcp_status": validated_host_mcp_status(heartbeat.get("host_mcp_status"), now=current),
     }
 
 def _valid_data_receipt(data: dict[str, Any]) -> bool:

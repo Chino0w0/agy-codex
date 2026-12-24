@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -97,6 +98,74 @@ class TestRoutingHook(unittest.TestCase):
                 handler()
                 lookup.assert_called_once_with(self.data_dir, "cid", env=None)
                 self.assertEqual(routing_hook.codex_scope.read_active_scope(self.data_dir), ("cid", native_title))
+
+    def test_pre_invocation_skips_later_calls_and_unchanged_effective_scope(self) -> None:
+        scope = routing_hook.codex_scope
+        payload = {
+            "conversationId": "cid", "conversationTitle": " Title\n",
+            "workspacePaths": [str(self.root / "workspace")], "invocationNum": 0,
+        }
+        with mock.patch.object(scope, "lookup_conversation_title", return_value=None):
+            routing_hook.handle_pre_invocation(payload, self.data_dir)
+            self.assertEqual(scope.read_active_scope_meta(self.data_dir)["seq"], 1)
+            with mock.patch.object(scope, "record_active_scope") as record, mock.patch.object(
+                routing_hook, "_data_dir_writable",
+            ) as writable:
+                for repeat in (payload, {"conversationId": "cid"}, {**payload, "conversationTitle": "Title"},
+                               {**payload, "invocationNum": 1, "conversationId": "other"}):
+                    self.assertEqual(routing_hook.handle_pre_invocation(repeat, self.data_dir), {})
+                record.assert_not_called()
+                writable.assert_not_called()
+            for seq, changes in enumerate((
+                {"conversationTitle": "New title"}, {"workspacePaths": [str(self.root / "other")]},
+                {"conversationId": "other", "invocationNum": None},
+            ), start=2):
+                payload.update(changes)
+                routing_hook.handle_pre_invocation(payload, self.data_dir)
+                self.assertEqual(scope.read_active_scope_meta(self.data_dir)["seq"], seq)
+
+    def test_host_mcp_disabled_fails_open(self) -> None:
+        disabled = {
+            "ready": True,
+            "host_mcp_status": {
+                "server_name": "agy-codex_codex",
+                "status": "MCP_SERVER_STATUS_DISABLED_BY_ADMIN",
+                "ready": False,
+                "checked_at": time.time(),
+            },
+        }
+        with mock.patch.object(routing_hook.codex_catalog, "check_sidecar_ready", return_value=disabled):
+            decision = routing_hook.handle_pre_tool_use(
+                self._subagent_payload("implementer"), self.codex_home, self.data_dir,
+            )
+            self.assertEqual(decision, {"decision": "allow"})
+            notice = routing_hook.handle_session_start({}, self.codex_home, self.data_dir)
+        message = notice["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("MCP_SERVER_STATUS_DISABLED_BY_ADMIN", message)
+        self.assertIn("自动放行 Antigravity 原生子代理", message)
+
+    def test_only_known_fresh_host_failures_affect_routing_and_messages(self) -> None:
+        base = {"server_name": "agy-codex_codex", "ready": False, "checked_at": time.time(),
+                "status": "MCP_SERVER_STATUS_DISABLED_BY_ADMIN"}
+        for sample in (
+            None, {**base, "checked_at": time.time() - 31}, {**base, "server_name": "other"},
+            {**base, "status": "MCP_SERVER_STATUS_UNKNOWN", "ready": None},
+            {**base, "status": "MCP_SERVER_STATUS_ERROR\nINJECTED"},
+        ):
+            with self.subTest(sample=sample), mock.patch.object(
+                codex_catalog, "check_sidecar_ready", return_value={"ready": True, "host_mcp_status": sample},
+            ) as check:
+                self.assertEqual(self._decision_for_args({"TypeName": "implementer"})["decision"], "deny")
+                self.assertNotIn("INJECTED", self._session_message())
+                self.assertEqual(check.call_count, 2)
+        with mock.patch.object(codex_catalog, "check_sidecar_ready", side_effect=OSError):
+            self.assertIn("默认路由已激活", self._session_message())
+
+    def test_mcp_only_layout_ignores_sidecar_diagnostics(self) -> None:
+        with mock.patch.object(codex_catalog, "read_install_receipt", return_value={"uiLayout": "mcp-only"}),                 mock.patch.object(codex_catalog, "check_sidecar_ready") as check:
+            self.assertEqual(self._decision_for_args({"TypeName": "implementer"})["decision"], "deny")
+            self.assertNotIn("sidecar_ready", self._session_message())
+            check.assert_not_called()
 
     def test_1_fresh_install_defaults_redirect_general_subagent(self) -> None:
         # No workbench-config.json yet; config.toml has compliant model gpt-5.4
@@ -450,7 +519,6 @@ class TestRoutingHook(unittest.TestCase):
         self.assertEqual(p2.returncode, 0)
         out2 = json.loads(p2.stdout)
         self.assertEqual(out2["decision"], "deny")
-
 
 if __name__ == "__main__":
     unittest.main()

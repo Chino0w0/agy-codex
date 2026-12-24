@@ -125,6 +125,15 @@ def _filter_control_events(events, run_id, group_id, *, turn_index=1):
     return result
 
 
+@dataclass
+class _OverlayCursor:
+    # 展示序号仅在本进程内使用，不写入运行状态或镜像日志。
+    latest: int
+    mirrored: int
+    remapped: dict[int, int] = field(default_factory=dict)
+    pending: dict[tuple[str, str], tuple[str, int]] = field(default_factory=dict)
+
+
 class _LockedGroups(dict):
     """仅持组锁的上下文可以把此索引写回，普通查询拿到的是只读快照。"""
     locked = True
@@ -413,14 +422,19 @@ class RunLifecycleMixin:
                 continue
         return total
 
+    def _evict_run_locked(self, rid: str) -> None:
+        # 调用方已经按 _lock -> _cache_lock 的顺序持锁。
+        self._runs.pop(rid, None)
+        self._summary_cache.pop(rid, None)
+        self._control_journal_cache.pop(rid, None)
+        self._first_offline_monotonic.pop(rid, None)
+        self._reconcile_attempts.pop(rid, None)
+        getattr(self, "_event_overlay_cache", {}).pop(rid, None)
+
     def _evict_runs(self, run_ids) -> None:
         with self._lock, self._cache_lock:
             for rid in run_ids:
-                self._runs.pop(rid, None)
-                self._summary_cache.pop(rid, None)
-                journal_cache = getattr(self, "_control_journal_cache", None)
-                if journal_cache is not None:
-                    journal_cache.pop(rid, None)
+                self._evict_run_locked(rid)
 
     def _evict_if_destroyed_on_disk(self, rid: str) -> bool:
         with self._lock, self._cache_lock:
@@ -441,11 +455,7 @@ class RunLifecycleMixin:
                 return False
             else:
                 return False
-            self._runs.pop(rid, None)
-            self._summary_cache.pop(rid, None)
-            journal_cache = getattr(self, "_control_journal_cache", None)
-            if journal_cache is not None:
-                journal_cache.pop(rid, None)
+            self._evict_run_locked(rid)
             return True
 
     def active_count(self) -> int:
@@ -563,16 +573,31 @@ class RunLifecycleMixin:
             and bool(str(run.get("last_agent_message") or run.get("diagnostic_output") or "").strip())
         )
 
+    @staticmethod
+    def _activity_sort_key(run: Mapping[str, Any]) -> tuple[float, float, str]:
+        # 心跳只更新 updated_at，不代表有新的任务活动。
+        def timestamp(value: Any) -> float:
+            return float(value) if type(value) in (int, float) and math.isfinite(value) and value > 0 else 0.0
+
+        started = timestamp(run.get("started_at"))
+        return timestamp(run.get("last_activity_at")) or started, started, str(run.get("run_id") or "")
+
+    @classmethod
+    def _attention_kind(cls, run: dict[str, Any]) -> str | None:
+        if run.get("pending_question"):
+            return "question_pending"
+        if run.get("status") == "error" and not cls._is_schema_only_handoff_fallback(run):
+            return "error"
+        if run.get("status") == "blocked":
+            return "blocked"
+        if run.get("transport_state") == "lost" and run.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
+            return "transport_lost"
+        if run.get("health") in ("stalled", "loop_warning"):
+            return run["health"]
+        return None
+
     @classmethod
     def summarize_attention_runs(cls, all_unclosed: list[dict[str, Any]], *, limit: int = 12) -> list[dict[str, Any]]:
-        priority = (
-            ("question_pending", lambda r: bool(r.get("pending_question"))),
-            ("error", lambda r: r.get("status") == "error" and not cls._is_schema_only_handoff_fallback(r)),
-            ("blocked", lambda r: r.get("status") == "blocked"),
-            ("transport_lost", lambda r: r.get("transport_state") == "lost" and r.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES),
-            ("stalled", lambda r: r.get("health") == "stalled"),
-            ("loop_warning", lambda r: r.get("health") == "loop_warning"),
-        )
         labels = {
             "question_pending": "需要回答",
             "error": "执行失败",
@@ -583,10 +608,14 @@ class RunLifecycleMixin:
         }
         out: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        for kind, predicate in priority:
-            for run in all_unclosed:
+        by_kind = {kind: [] for kind in labels}
+        for run in all_unclosed:
+            if kind := cls._attention_kind(run):
+                by_kind[kind].append(run)
+        for kind, runs in by_kind.items():
+            for run in sorted(runs, key=cls._activity_sort_key, reverse=True):
                 rid = str(run.get("run_id") or "").strip()
-                if not rid or rid in seen_ids or not predicate(run):
+                if not rid or rid in seen_ids:
                     continue
                 seen_ids.add(rid)
                 def clean(v: Any, n: int = 256) -> str:
@@ -599,6 +628,7 @@ class RunLifecycleMixin:
                     )
                 else:
                     detail_raw = run.get("health_reason") or run.get("error") or run.get("steer_unavailable_reason") or ""
+                activity = cls._activity_sort_key(run)[0]
                 out.append({
                     "run_id": clean(rid, 128),
                     "thread_group_id": clean(run.get("thread_group_id") or rid, 128),
@@ -610,7 +640,8 @@ class RunLifecycleMixin:
                     "kind": kind,
                     "label": labels[kind],
                     "detail": clean(detail_raw, 256) or None,
-                    "updated_at": run.get("updated_at"),
+                    "last_activity_at": activity,
+                    "updated_at": activity,  # 工作台现有队列签名与排序字段。
                 })
                 if len(out) >= limit:
                     return out
@@ -701,35 +732,35 @@ class RunLifecycleMixin:
             title = cls._clean_scope_title(run.get("parent_session_title"))
             project_name = cls._run_project_name(run)
             gid = str(run.get("thread_group_id") or run.get("run_id") or "")
-            ts = max(
-                float(v) for v in (run.get("updated_at"), run.get("started_at"))
-                if type(v) in (int, float) and math.isfinite(v)
-            ) if any(type(v) in (int, float) and math.isfinite(v) for v in (run.get("updated_at"), run.get("started_at"))) else 0.0
+            activity = cls._activity_sort_key(run)
             entry = buckets.get(sid)
             if entry is None:
                 entry = {
                     "session_id": sid,
                     "title": title or ("默认会话" if sid == "default" else sid),
                     "project_name": project_name,
-                    "_project_ts": ts if project_name else -1.0,
+                    "_project_key": (),
+                    "_title_key": (),
+                    "_attention": False,
                     "running_count": 0,
                     "total_count": 0,
-                    "latest_ts": ts,
+                    "_latest": activity,
                     "_groups": set(),
                 }
                 buckets[sid] = entry
-            if title and (entry["title"] in (sid, "默认会话") or ts >= entry["latest_ts"]):
+            if title and activity > entry["_title_key"]:
                 entry["title"] = title
-            if project_name and (not entry["project_name"] or ts >= entry["_project_ts"]):
+                entry["_title_key"] = activity
+            if project_name and activity > entry["_project_key"]:
                 entry["project_name"] = project_name
-                entry["_project_ts"] = ts
+                entry["_project_key"] = activity
+            entry["_attention"] |= cls._attention_kind(run) is not None
+            entry["_latest"] = max(entry["_latest"], activity)
             entry["total_count"] += 1
             if run.get("status") == "running":
                 entry["running_count"] += 1
             if gid:
                 entry["_groups"].add(gid)
-            if ts > entry["latest_ts"]:
-                entry["latest_ts"] = ts
         for extra in extra_sessions:
             raw_sid = extra[0] if len(extra) > 0 else None
             raw_title = extra[1] if len(extra) > 1 else None
@@ -744,10 +775,10 @@ class RunLifecycleMixin:
                     "session_id": extra_sid,
                     "title": extra_title or extra_sid,
                     "project_name": extra_project,
-                    "_project_ts": 0.0 if extra_project else -1.0,
+                    "_attention": False,
                     "running_count": 0,
                     "total_count": 0,
-                    "latest_ts": 0.0,
+                    "_latest": (0.0, 0.0, ""),
                     "_groups": set(),
                 }
             else:
@@ -761,7 +792,7 @@ class RunLifecycleMixin:
                     entry["title"] = title
         ordered = sorted(
             buckets.values(),
-            key=lambda item: (item["latest_ts"], item["total_count"], item["session_id"]),
+            key=lambda item: (item["_attention"], *item["_latest"][:2], item["session_id"]),
             reverse=True,
         )
         return [
@@ -772,7 +803,7 @@ class RunLifecycleMixin:
                 "running_count": item["running_count"],
                 "total_count": item["total_count"],
                 "group_count": len(item["_groups"]) or item["total_count"],
-                "latest_ts": item["latest_ts"],
+                "latest_ts": item["_latest"][0],
             }
             for item in ordered
         ]
@@ -1102,7 +1133,8 @@ class RunLifecycleMixin:
             data["turn_index"] = 1
         if data.get("status") == "running":
             now = time.time()
-            identity = self._persisted_process_identity(data)
+            # Broker 任务没有独立的 exec 进程，由 Broker 快照和离线宽限期判断存活。
+            identity = "unverified" if data.get("backend") == "broker" else self._persisted_process_identity(data)
             data["process_verified"] = identity == "verified"
             if identity in ("verified", "unverified") or self._owner_process_may_be_alive(data):
                 started_at = data.get("started_at")
@@ -1130,7 +1162,10 @@ class RunLifecycleMixin:
                 data["error"] = ("Original CLI process exited." if identity == "exited"
                                  else "Original CLI process identity changed (PID reused).")
         now = time.time()
-        last_activity = data.get("last_activity_at") or data.get("updated_at") or data.get("started_at")
+        last_activity = data.get("last_activity_at")
+        if not last_activity and data.get("backend") == "broker":
+            last_activity = data.get("started_at")
+        last_activity = last_activity or data.get("updated_at") or data.get("started_at")
         if not isinstance(last_activity, (int, float)):
             last_activity = now
         loop_reason = data.get("health_reason") if data.get("health") == "loop_warning" else None
@@ -1422,7 +1457,10 @@ class RunLifecycleMixin:
                         in_mem_done = True
                         break
                 if not in_mem_done:
-                    self._any_done_cond.wait(timeout=wait_slice)
+                    # 长轮询失败或 Broker 关闭时可能已经耗尽预算，不能再等同样的时长。
+                    remaining = 0.5 if deadline is None else min(0.5, deadline - time.monotonic())
+                    if remaining > 0:
+                        self._any_done_cond.wait(timeout=remaining)
 
         if model_visible:
             summaries = self.redact_model_recovery(
@@ -1538,23 +1576,77 @@ class RunLifecycleMixin:
                 pass
         return []
 
-    def _run_event_overlay(self, all_events, broker_view, *, started_at, since_seq, latest_seq):
-        events = [ev for ev in all_events if int(ev.get("seq", 0)) > since_seq]
-        if broker_view is None:
-            return events
-        covered = {self._broker_activity_key(ev) for ev in all_events if ev.get("kind") in _BROKER_ACTIVITY_KINDS}
-        finished = {(kind, item_id) for kind, item_id, status in covered
-                    if kind in ("command", "file_change") and item_id and status != "in_progress"}
-        display_seq = latest_seq
-        for ev in self._broker_activity_events(broker_view, started_at=started_at):
-            key = self._broker_activity_key(ev)
-            if key in covered or (ev.get("status") == "in_progress" and key[:2] in finished):
+    @classmethod
+    def _overlay_signature(cls, event):
+        # 时间戳和本地镜像序号不属于内容；同一命令的输出可在状态不变时继续增长。
+        return cls._hash_payload({k: event[k] for k in (
+            "status", "command", "display_command", "exit_code", "output", "changes",
+            "text", "actor", "disposition", "attachments",
+        ) if event.get(k) is not None})
+
+    def _run_event_overlay(self, run_id, all_events, broker_view, *, started_at, since_seq, latest_seq):
+        live = {}
+        for event in self._broker_activity_events(broker_view, started_at=started_at):
+            key = (event["kind"], event["item_id"])
+            if event.get("status") == "in_progress" and key in live and live[key].get("status") != "in_progress":
                 continue
-            covered.add(key)
-            display_seq += 1
-            if display_seq > since_seq:
-                events.append({**ev, "seq": display_seq})
-        return events
+            live[key] = event
+        with self._cache_lock:
+            cache = getattr(self, "_event_overlay_cache", None)
+            if cache is None:
+                cache = self._event_overlay_cache = {}
+            cursor = cache.pop(run_id, None)
+            if not live and cursor is None:
+                return [ev for ev in all_events if int(ev.get("seq", 0)) > since_seq], latest_seq
+            if cursor is None:
+                cursor = _OverlayCursor(latest_seq, latest_seq)
+            cache[run_id] = cursor
+            if len(cache) > 128:
+                cache.pop(next(iter(cache)))
+
+            events = []
+            mirrored = {}
+            for event in all_events:
+                seq = int(event.get("seq", 0))
+                key = (event.get("kind"), event.get("item_id"))
+                if key in live:
+                    mirrored[key] = event
+                # 真实日志追上时，复用已投递的同内容序号；其他新事件不能被虚拟游标吞掉。
+                if seq > cursor.mirrored:
+                    pending = cursor.pending.get(key)
+                    if pending and pending[0] == self._overlay_signature(event):
+                        display = pending[1]
+                        del cursor.pending[key]
+                    else:
+                        display = max(cursor.latest + 1, seq)
+                        cursor.latest = display
+                    if display != seq:
+                        cursor.remapped[seq] = display
+                display = cursor.remapped.get(seq, seq)
+                if display > since_seq:
+                    events.append({**event, "seq": display})
+            cursor.mirrored = max(cursor.mirrored, latest_seq)
+            cursor.latest = max(cursor.latest, latest_seq)
+            for key, event in live.items():
+                signature = self._overlay_signature(event)
+                disk = mirrored.get(key)
+                if disk is not None and (self._overlay_signature(disk) == signature or (
+                    event.get("status") == "in_progress" and disk.get("status") != "in_progress"
+                )):
+                    cursor.pending.pop(key, None)
+                    continue
+                previous = cursor.pending.get(key)
+                if previous is None or previous[0] != signature:
+                    cursor.latest += 1
+                    cursor.pending[key] = signature, cursor.latest
+                display = cursor.pending[key][1]
+                if display > since_seq:
+                    events.append({**event, "seq": display})
+            # Broker 只保留最近 128 项，额外留一页以容纳跨进程镜像延迟。
+            while len(cursor.pending) > 256:
+                cursor.pending.pop(next(iter(cursor.pending)))
+            events.sort(key=lambda event: event["seq"])
+            return events, cursor.latest
 
     def get_run_events(self, run_id: str, since_seq: int = 0) -> dict[str, Any]:
         run_id = self._validate_run_id(run_id)
@@ -1568,10 +1660,10 @@ class RunLifecycleMixin:
             with state.lock:
                 summary["prompt"] = state.prompt
                 latest_seq = state.seq
-                events = self._run_event_overlay(state.events, broker_view, started_at=state.started_at,
-                                                 since_seq=since_seq, latest_seq=latest_seq)
-            summary["events"] = events
-            summary["latest_seq"] = latest_seq
+                all_events = list(state.events)
+            summary["events"], summary["latest_seq"] = self._run_event_overlay(
+                run_id, all_events, broker_view, started_at=state.started_at, since_seq=since_seq, latest_seq=latest_seq,
+            )
             self._apply_cached_session_titles((summary,))
             return summary
 
@@ -1603,11 +1695,10 @@ class RunLifecycleMixin:
         all_events = self._read_persisted_events(run_id)
         max_event_seq = max((int(ev.get("seq", i)) for i, ev in enumerate(all_events, 1)), default=0)
         max_disk_seq = max(int(persisted.pop("seq", 0) or 0), max_event_seq)
-        persisted["events"] = self._run_event_overlay(all_events, broker_view, started_at=persisted.get("started_at"),
-                                                      since_seq=since_seq, latest_seq=max_disk_seq)
-        # A live overlay must not advance the durable polling cursor. When the mirror
-        # catches up, the client fetches the real events and replaces them by item_id.
-        persisted["latest_seq"] = max_disk_seq
+        persisted["events"], persisted["latest_seq"] = self._run_event_overlay(
+            run_id, all_events, broker_view, started_at=persisted.get("started_at"),
+            since_seq=since_seq, latest_seq=max_disk_seq,
+        )
         self._apply_cached_session_titles((persisted,))
         return persisted
 
@@ -1628,71 +1719,124 @@ class RunLifecycleMixin:
         if _prune:
             self._maybe_prune_expired()
         retention_hours = self._retention_hours()
-        seen: dict[str, dict[str, Any]] = {}
+        groups = self._read_groups() if _groups is None else _groups
+        by_run = {rid: group for group in groups.values() for rid in group.get("turns", ())}
+        scope_sid = codex_catalog._clean_optional_str(parent_session_id)
+        try:
+            with os.scandir(self.runs_dir) as entries:
+                disk = {entry.name for entry in entries if entry.is_dir(follow_symlinks=False)}
+        except OSError:
+            disk = set()
         with self._lock:
-            cached_ids = set(self._runs)
+            local = dict(self._runs)
         with self._cache_lock:
-            cached_ids.update(self._summary_cache)
-        for rid in cached_ids:
-            self._evict_if_destroyed_on_disk(rid)
-        with self._lock:
-            active_states = list(self._runs.values())
-        for state in active_states:
-            if _disk_only or state._last_state_write:
-                directory = codex_telemetry.verified_run_directory(self.runs_dir, state.run_id)
+            cached = self._summary_cache.copy()
+        for rid in local.keys() | (cached.keys() - disk):
+            if self._evict_if_destroyed_on_disk(rid):
+                local.pop(rid, None)
+
+        # 时间前缀只精确到秒。同秒的随机后缀不能用于选出最新的一条。
+        candidates = disk | local.keys()
+        if not include_closed:
+            candidates = {rid for rid in candidates if not by_run.get(rid, {}).get("closed")}
+        dated = {rid for rid in candidates if re.match(r"^\d{8}-\d{6}-", rid)}
+        # 组索引只有最新一轮可能仍在运行。没有可靠索引的旧任务不能被窗口静默截掉。
+        required = candidates - dated
+        if not include_closed and status in (None, "", "all", "running"):
+            for rid in dated:
+                group = by_run.get(rid)
+                if rid in local or not group or (
+                    group.get("head_run_id", rid) == rid and group.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES
+                ):
+                    required.add(rid)
+
+        now = time.time()
+        items = []
+        cutoff = None
+        matched = 0
+        for rid in sorted(candidates, reverse=True):
+            past_window = cutoff is not None and rid[:15] < cutoff
+            if past_window and not required:
+                break
+            if past_window and rid not in required:
+                continue
+            required.discard(rid)
+            state = local.get(rid)
+            group = by_run.get(rid)
+            if _disk_only or (state is not None and state._last_state_write):
+                directory = codex_telemetry.verified_run_directory(self.runs_dir, rid)
                 if directory is None or not codex_telemetry._regular_path(directory / "state.json", stat.S_ISREG):
                     continue
-            with state.lock:
-                state.retention_hours = retention_hours
-            seen[state.run_id] = self._live_summary(state, include_recovery=False, groups=_groups)
-            self._attach_control_summary(seen[state.run_id])
-
-        try:
-            disk_entries = sorted(self.runs_dir.iterdir(), reverse=True)
-        except OSError:
-            disk_entries = []
-        if disk_entries:
-            for child in disk_entries:
-                if child.name in seen or not child.is_dir():
-                    continue
-                if _disk_only and (codex_telemetry.verified_run_directory(self.runs_dir, child.name) is None
-                                   or not codex_telemetry._regular_path(child / "state.json", stat.S_ISREG)):
-                    continue
-                try:
-                    persisted = self._load_persisted_state(child.name)
-                except ValueError:
-                    continue
-                if persisted is not None:
-                    persisted = self._normalize_persisted_state(persisted, child.name, retention_hours=retention_hours)
-                    persisted.pop("events", None)
-                    persisted.pop("seq", None)
-                    persisted["expired"] = False
-                    self._attach_control_summary(persisted)
-                    seen[child.name] = persisted
-
-        items = [item for item in seen.values() if not item.get("launch_rolled_back")]
-        groups = self._read_groups() if _groups is None else _groups
-        self._apply_group_metadata(items, groups, retention_hours)
-        if not include_closed:
-            items = [r for r in items if not r.get("closed")]
-        scope_sid = codex_catalog._clean_optional_str(parent_session_id)
-        if scope_sid:
-            items = [r for r in items if self._run_parent_session_id(r) == scope_sid]
-        if status and status != "all":
-            items = [r for r in items if r.get("status") == status]
-        if include_closed:
-            items.sort(key=lambda r: -float(r.get("started_at") or 0))
-        else:
-            items.sort(
-                key=lambda r: (
-                    0 if r.get("status") == "running" else 1,
-                    -float(r.get("started_at") or 0),
+            if state is not None:
+                with state.lock:
+                    state.retention_hours = retention_hours
+                run = self._live_summary(state, include_recovery=False, groups=groups)
+            else:
+                old = cached.get(rid)
+                run = None
+                skip_terminal = (past_window and rid in dated) or (
+                    not include_closed and not group and old and old[3].get("closed")
                 )
-            )
+                if (_defer_recovery or skip_terminal) and old and old[3].get("status") in codex_recovery.TERMINAL_RUN_STATUSES:
+                    try:
+                        state_path = self._state_path(rid)
+                        info = state_path.lstat()
+                    except (OSError, ValueError):
+                        continue
+                    if old[:3] == (info.st_mtime_ns, info.st_size, info.st_ino):
+                        if skip_terminal:
+                            continue
+                        # 全局计数仍需历史记录；命中终态缓存时不重读状态和取消标志的内容。
+                        if not state_path.with_name("cancel.flag").exists():
+                            run = copy.deepcopy(old[3])
+                use_cached_terminal = run is not None
+                if not use_cached_terminal:
+                    try:
+                        run = self._load_persisted_state(rid)
+                    except ValueError:
+                        continue
+                if run is None or run.get("launch_rolled_back"):
+                    continue
+                group = groups.get(run.get("thread_group_id")) or group
+                if not include_closed and (group or {}).get("closed", run.get("closed")):
+                    continue
+                if scope_sid and self._run_parent_session_id(run) != scope_sid:
+                    continue
+                run = self._normalize_persisted_state(run, None if use_cached_terminal else rid,
+                                                      retention_hours=retention_hours)
+                run.pop("events", None)
+                run.pop("seq", None)
+                run["expired"] = False
+                if run.get("backend") == "broker" and (run.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES
+                                                       or run.get("finished_at") is None):
+                    self._broker_merge(run, groups=groups)
+
+            if run.get("launch_rolled_back") or (scope_sid and self._run_parent_session_id(run) != scope_sid):
+                continue
+            if status and status != "all" and run.get("status") != status:
+                continue
+            group = groups.get(run.get("thread_group_id")) or group
+            if group:
+                for key in ("closed", "closed_at", "closed_by", "pinned", "pinned_at"):
+                    if key in group:
+                        run[key] = group[key]
+            if not include_closed and run.get("closed"):
+                continue
+            run.update(_expiry_fields(
+                run.get("status", ""), run.get("pinned") is True,
+                run.get("closed_at") or run.get("finished_at") or run.get("started_at"), retention_hours, now,
+            ))
+            items.append(run)
+            if limit and rid in dated:
+                matched += 1
+                if matched == limit:
+                    cutoff = rid[:15]
+
+        items.sort(key=lambda r: (not include_closed and r.get("status") != "running", -float(r.get("started_at") or 0)))
         items = items if limit is None else items[:limit]
         if not _defer_recovery:
             self._apply_recovery_to_runs(items, groups=groups, retention_hours=retention_hours)
-        return self.redact_model_recovery(items, reply_token=reply_token) if model_visible else items
+        return self.redact_model_recovery(items, reply_token=reply_token, groups=groups) if model_visible else items
 
     def _write_cancel_flag(
         self, run_id: str, reason: str, cancelled_at: float, *, actor: str = "user",
@@ -2776,24 +2920,14 @@ class RunLifecycleMixin:
             return {"ok": True, "destroyed_ids": list(summaries), "thread_group_id": group_id,
                     "deleted_private_sessions": deleted}
 
-    def _apply_group_metadata(self, runs, groups, retention_hours):
-        now = time.time()
-        for run in runs:
-            group = groups.get(run.get("thread_group_id"))
-            if not group:
-                _, group = self._group_for_run(groups, run["run_id"])
-            if group:
-                for key in ("closed", "closed_at", "closed_by", "pinned", "pinned_at"):
-                    if key in group:
-                        run[key] = group[key]
-            if (run.get("backend") == "broker"
-                    and run.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES):
-                self._broker_merge(run, groups=groups)
-            run.update(_expiry_fields(
-                run.get("status", ""), run.get("pinned") is True,
-                run.get("closed_at") or run.get("finished_at") or run.get("started_at"),
-                retention_hours, now,
-            ))
+    def _recover_merged_summary(self, data, *, use_cache: bool = True, **kwargs):
+        # 列表和后续聚合必须共用同一次 Broker 快照，不能在恢复能力判定时重新发 IPC。
+        restore = {key: data[key] for key in ("can_steer_live", "next_action") if key in data}
+        self._with_recovery(data, use_cache=use_cache, **kwargs)
+        if data.get("backend") == "broker" and data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
+            data.update(restore)
+        data["steer_unavailable_reason"] = codex_broker_telemetry.format_steer_unavailable_reason(data)
+        return data
 
     def _apply_recovery_to_runs(self, runs, *, groups=None, retention_hours=None, use_cache: bool = True):
         if not runs:
@@ -2803,17 +2937,25 @@ class RunLifecycleMixin:
         if retention_hours is None:
             retention_hours = self._retention_hours()
         for run in runs:
-            self._summary_recovery(run, groups=groups, retention_hours=retention_hours, use_cache=use_cache)
+            if (run.get("backend") == "broker" and run.get("status") in codex_recovery.TERMINAL_RUN_STATUSES
+                    and run.get("finished_at") is not None):
+                # 持久化终态无需 IPC，只为可见项回填本地用量。
+                self._broker_merge(run, groups=groups)
+            self._attach_control_summary(run)
+            self._recover_merged_summary(run, groups=groups, retention_hours=retention_hours, use_cache=use_cache)
 
     def _apply_group_closure(self, runs, retention_hours):
         self._apply_recovery_to_runs(runs, retention_hours=retention_hours)
 
-    def group_summaries(self, runs, *, model_visible=False, reply_token=None, cached_titles=None, groups=None):
+    def group_summaries(self, runs, *, model_visible=False, reply_token=None, cached_titles=None, groups=None,
+                        snapshot_runs=None):
         runs = list(runs)
         titles = self._apply_cached_session_titles(runs, cached_titles)
         if groups is None:
             groups = self._read_groups()
+        # 模型可见的摘要不可用未投影的快照补全。工作台可复用窗口外的同组运行状态。
         by_id = {run["run_id"]: run for run in runs}
+        snapshot = {} if model_visible or snapshot_runs is None else {run["run_id"]: run for run in snapshot_runs}
         members = {}
         for run in runs:
             members.setdefault(run.get("thread_group_id") or run["run_id"], []).append(run)
@@ -2824,7 +2966,13 @@ class RunLifecycleMixin:
             group = groups.get(group_id, {})
             head_id = group.get("head_run_id") or subset[0]["run_id"]
             turns = group.get("turns", [run["run_id"] for run in subset])
-            all_turns = {rid: run for rid in turns if (run := by_id.get(rid) or self._summary_if_present(rid, groups=groups))}
+            all_turns = {rid: run for rid in turns if (
+                run := by_id.get(rid) or snapshot.get(rid) or self._summary_if_present(rid, groups=groups)
+            )}
+            if head_id not in by_id and head_id in snapshot:
+                head_copy = dict(snapshot[head_id])
+                self._apply_recovery_to_runs([head_copy], groups=groups, retention_hours=retention_hours)
+                all_turns[head_id] = head_copy
             head = all_turns.get(head_id) or subset[0]
             if model_visible and not self._reply_authorized(group, reply_token):
                 head = _apply_recovery(dict(head), authorized=False)

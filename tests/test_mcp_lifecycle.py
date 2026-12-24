@@ -93,7 +93,8 @@ except TimeoutError:
             start.assert_not_called()
             self.assertIs(manager._broker_client(start=True), verified)
             self.assertIs(manager._broker_client(start=True), verified)
-            start.assert_called_once_with(manager.data_dir, enable_ui=True)
+            start.assert_called_once_with(manager.data_dir, enable_ui=False)
+            self.assertEqual(attach_ui.call_count, 2)
             self.assertEqual(manager._broker_call("get_run", "run1"), {"reason_code": "transport_lost"})
             self.assertIsNone(manager.broker)
             self.assertFalse(manager._broker_version_verified)
@@ -102,9 +103,12 @@ except TimeoutError:
                 self.assertIs(manager._broker_client(start=True), injected)
             self.assertEqual(start.call_count, 1)
 
-    def test_in_memory_terminal_overlay_reuses_snapshot_and_does_not_move_cursor(self) -> None:
+    def test_in_memory_terminal_overlay_advances_only_display_cursor(self) -> None:
         manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
         manager._lock = threading.Lock()
+        manager._cache_lock = threading.Lock()
+        manager._first_offline_monotonic = {}
+        manager._reconcile_attempts = {}
         manager.data_dir = Path("data")
         manager.runs_dir = manager.data_dir / "runs"
         state = mcp_server.RunState(run_id="run1", cwd="work", mode="read-only", config_mode="isolated",
@@ -125,9 +129,11 @@ except TimeoutError:
                                                      "telemetry": {"activity_events": [started, steer, done]}})
         result = manager.get_run_events(state.run_id, since_seq=2)
         self.assertEqual(result["status"], "done")
-        self.assertEqual(result["latest_seq"], 2)
+        self.assertEqual(result["latest_seq"], 3)
+        self.assertEqual(state.seq, 2)
         self.assertEqual([(e["item_id"], e["status"], e["seq"]) for e in result["events"]], [("last", "completed", 3)])
         manager._broker_call.assert_called_once_with("get_run", "run1")
+        self.assertEqual(manager.get_run_events(state.run_id, since_seq=3)["events"], [])
 
     def test_control_conflict_and_wait_exclude_other_turns(self) -> None:
         manager = mcp_server.RunManager.__new__(mcp_server.RunManager)
@@ -451,6 +457,8 @@ class TestMcpLifecycle(McpServerTestBase):
                 for turn in turns:
                     self._write_lifecycle_state(turn, status="running", backend="broker", started_at=time.time()-600,
                                                 thread_group_id=rid, mode="read-only", cwd=str(self.workdir))
+                    # 这里验证宽限期结束后的组锁重入，不通过旧的墙钟时间跳过宽限期。
+                    self.manager._first_offline_monotonic[turn] = time.monotonic() - 16
                 with self.manager._locked_groups() as groups:
                     groups[rid] = {"head_run_id": turns[-1], "turns": turns, "closed": op == "reopen", "status": "running"}
                     self.manager._write_groups(groups)
@@ -500,6 +508,157 @@ class TestMcpLifecycle(McpServerTestBase):
             values = mcp_server._collect_runtime_secret_values(self.codex_home)
             self.assertTrue(value in values)
             self.assertEqual(mcp_server._redact_credentials_text(value, extra_secrets=values), "[redacted]")
+
+    def test_wait_runs_recomputes_local_fallback_after_broker_wait(self):
+        rid = "wait-budget"
+        self._write_lifecycle_state(rid, backend="broker", status="running")
+        broker = self.manager.broker = mock.Mock()
+        broker.get_run.return_value = {"status": "running"}
+        for spent, closing, expected in ((119.875, False, [0.125]), (118, True, [0.5]), (120, True, [])):
+            with self.subTest(spent=spent, closing=closing):
+                clock = 500.0
+                waits = []
+                budgets = []
+
+                def long_poll(ids, *, timeout, **kwargs):
+                    nonlocal clock
+                    self.assertEqual(ids, [rid])
+                    self.assertLess(len(budgets), 2)
+                    budgets.append(timeout)
+                    clock += min(timeout, spent)
+                    if not closing:
+                        raise ConnectionError("disconnected")
+                    return {"wake_reason": "broker_closing"}
+
+                def local_wait(*, timeout):
+                    nonlocal clock
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, min(0.5, 620 - clock))
+                    waits.append(timeout)
+                    clock += timeout
+
+                broker.wait_for_events.side_effect = long_poll
+                with (mock.patch("run_lifecycle.time", wraps=time) as timer,
+                      mock.patch.object(self.manager._any_done_cond, "wait", side_effect=local_wait)):
+                    timer.monotonic.side_effect = lambda: clock
+                    result = self.manager.wait_runs([rid], timeout=120)
+                self.assertTrue(result["wait_timed_out"])
+                self.assertEqual(budgets[0], 120)
+                self.assertEqual(waits, expected)
+                self.assertEqual(clock, 620)
+
+    def test_legacy_broker_without_exec_pid_observes_monotonic_grace(self):
+        rid = "legacy-broker"
+        start = time.time() - 600
+        fields = dict(status="running", backend="broker", started_at=start, timeout_sec=1200)
+        self._write_lifecycle_state(rid, **fields, updated_at=start)
+        with (mock.patch("run_execution.time", wraps=time) as timer,
+              mock.patch.object(self.manager, "_persisted_process_identity", side_effect=AssertionError("CLI probe"))):
+            timer.monotonic.return_value = 100
+            first = self.manager._get_summary(rid)
+            self.assertEqual(first["status"], "running")
+            self.assertGreaterEqual(first["elapsed_sec"], 600)
+            self.assertAlmostEqual(first["remaining_timeout_sec"], 600, delta=5)
+            self.assertEqual(self.manager._first_offline_monotonic[rid], 100)
+            self._write_lifecycle_state(rid, **fields, updated_at=time.time())
+            timer.monotonic.return_value = 114.99
+            self.assertEqual(self.manager._get_summary(rid)["status"], "running")
+            timer.monotonic.return_value = 115
+            terminal = self.manager._get_summary(rid)
+            self.assertEqual((terminal["status"], terminal["reason_code"]), ("error", "broker_offline"))
+            self.assertNotIn(rid, self.manager._first_offline_monotonic)
+
+    def test_attention_and_sessions_ignore_heartbeat_and_input_order(self):
+        def row(sid, started, activity, **kw):
+            return dict(run_id=sid, parent_session_id=sid, started_at=started, last_activity_at=activity,
+                        updated_at=5000 + started, status="running", **kw)
+
+        rows = [row("z", 4, 10), row("a", 4, 10), row("b", 2, 10), row("newest", 5, 11),
+                row("question", 1, 3, pending_question={"question": "continue?"}),
+                row("stall", 1, 4, health="stalled"), row("legacy", 1, None)]
+        sessions = self.manager.summarize_active_sessions(rows)
+        attention = self.manager.summarize_attention_runs(rows)
+        self.assertEqual([x["session_id"] for x in sessions], ["stall", "question", "newest", "z", "a", "b", "legacy"])
+        self.assertEqual([x["latest_ts"] for x in sessions], [4, 3, 11, 10, 10, 10, 1])
+        self.assertEqual([(x["kind"], x["last_activity_at"], x["updated_at"]) for x in attention],
+                         [("question_pending", 3, 3), ("stalled", 4, 4)])
+        rows.reverse()
+        for i, run in enumerate(rows):
+            run["updated_at"] = 9000 + i
+        self.assertEqual(self.manager.summarize_active_sessions(rows), sessions)
+        self.assertEqual(self.manager.summarize_attention_runs(rows), attention)
+
+    def test_list_window_skips_closed_and_old_terminal_but_keeps_old_active(self):
+        now = time.time()
+        self.manager._last_prune_ts = now
+        groups = {}
+
+        def add(second, suffix, *, closed=False, running=False, fraction=0.0, sid="wanted"):
+            rid = f"20261223-1000{second:02d}-{suffix}"
+            status = "running" if running else "done"
+            self._write_lifecycle_state(rid, started_at=now - 60 + second + fraction, thread_group_id=rid,
+                                        parent_session_id=sid, status=status, backend="broker" if running else "exec")
+            groups[rid] = dict(head_run_id=rid, turns=[rid], closed=closed, status=status, parent_session_id=sid)
+            return rid
+
+        closed = add(50, "closed", closed=True)
+        other = add(49, "other", sid="other")
+        older = add(48, "z", fraction=0.1)
+        newest = add(48, "a", fraction=0.9)
+        for second in range(5, 45):
+            add(second, "old")
+        active = add(1, "active", running=True)
+        self.manager._write_groups(groups)
+        broker = self.manager.broker = mock.Mock()
+        broker.get_run.return_value = {"status": "running", "recovery": {"can_steer_live": True, "next_action": "steer"}}
+        with mock.patch.object(self.manager, "_load_persisted_state", wraps=self.manager._load_persisted_state) as load:
+            rows = self.manager.list_runs(limit=2, parent_session_id="wanted")
+        self.assertEqual([r["run_id"] for r in rows], [active, newest])
+        self.assertTrue(rows[0]["can_steer_live"])
+        self.assertEqual(rows[0]["next_action"], "steer")
+        self.assertEqual([c.args[0] for c in load.call_args_list], [other, older, newest, active])
+        broker.get_run.assert_called_once_with(active)
+        self.assertNotIn(closed, self.manager._summary_cache)
+
+    def test_list_runs_reuses_broker_snapshot_for_memory_disk_and_off_window_head(self):
+        self.manager._last_prune_ts = time.time()
+        state = self._test_state("local-head", backend="broker", thread_group_id="local-head")
+        self.manager._runs[state.run_id] = state
+        self.manager._persist_state(state, force=True)
+        self._write_lifecycle_state("first", thread_group_id="first", status="done", finished_at=time.time())
+        self._write_lifecycle_state("disk-head", thread_group_id="first", backend="broker", status="running")
+        self.manager._write_groups({
+            "local-head": {"turns": ["local-head"], "head_run_id": "local-head", "status": "running"},
+            "first": {"turns": ["first", "disk-head"], "head_run_id": "disk-head", "status": "running"},
+        })
+        broker = self.manager.broker = mock.Mock(spec=["get_run"])
+        broker.get_run.return_value = {"status": "running", "turn_id": "active", "transport": "connected"}
+        for status in ("all", "done"):
+            with self.subTest(status=status):
+                broker.reset_mock()
+                result = self._runtime_tool("list_runs", status=status)
+                self.assertEqual(result["global_active_runs"], 2)
+                self.assertCountEqual(broker.get_run.call_args_list, [mock.call("local-head"), mock.call("disk-head")])
+                if status == "done":
+                    self.assertEqual([r["run_id"] for r in result["runs"]], ["first"])
+                    self.assertEqual(result["groups"][0]["head_run_id"], "disk-head")
+                    self.assertEqual(result["groups"][0]["status"], "running")
+
+    def test_list_snapshot_reuses_closed_cache_but_rechecks_changes(self):
+        self.manager._last_prune_ts = time.time()
+        rid = "historical"
+        self._write_lifecycle_state(rid, status="done", closed=True)
+        result = self._runtime_tool("list_runs")
+        self.assertEqual((result["closed_24h_count"], result["total_unclosed_runs"]), (1, 0))
+        with mock.patch.object(self.manager, "_load_persisted_state", wraps=self.manager._load_persisted_state) as load:
+            warm = self._runtime_tool("list_runs")
+            self.assertEqual(warm["closed_24h_count"], 1)
+            load.assert_not_called()
+            self._write_lifecycle_state(rid, status="done", closed=False, title="reopened")
+            reopened = self._runtime_tool("list_runs")
+            load.assert_called_once_with(rid)
+        self.assertEqual(reopened["closed_24h_count"], 0)
+        self.assertEqual([r["title"] for r in reopened["runs"]], ["reopened"])
 
     def test_list_runs_tool_uses_one_disk_scan(self) -> None:
         with mock.patch.object(self.manager, "list_runs", wraps=self.manager.list_runs) as listed:
@@ -589,7 +748,7 @@ class TestMcpLifecycle(McpServerTestBase):
             self.assertNotIn("do-not-display", row["text"])
             self.assertNotIn("/home/private", row["text"])
 
-    def test_persisted_broker_events_backfill_without_advancing_disk_cursor(self) -> None:
+    def test_persisted_broker_overlay_tracks_changes_without_losing_mirror_events(self) -> None:
         run_id = "broker-cross-process-events"
         state = mcp_server.RunState(
             run_id=run_id, cwd=str(self.workdir), mode="read-only", config_mode="isolated",
@@ -619,7 +778,9 @@ class TestMcpLifecycle(McpServerTestBase):
         self.assertNotIn(run_id, sidecar._runs)
         self.assertFalse(self.manager._events_path(run_id).exists())
         first = poll(0)
-        self.assertEqual(first["latest_seq"], 0)
+        self.assertEqual(first["latest_seq"], 3)
+        self.assertEqual(poll(first["latest_seq"])["events"], [])
+        self.assertEqual(self.manager._load_persisted_state(run_id)["seq"], 0)
         self.assertEqual(first["active_turn_id"], "broker-turn")
         self.assertEqual([event["kind"] for event in first["events"]], ["command", "file_change", "commentary"])
         self.assertEqual([event["seq"] for event in first["events"]], [1, 2, 3])
@@ -633,28 +794,37 @@ class TestMcpLifecycle(McpServerTestBase):
         # The journal can be ahead of state.json, and the broker can still retain its old start.
         completed = {**command, "status": "completed", "exit_code": 0, "output": "hello"}
         self.manager._append_event(state, completed.copy())
-        caught_up = poll(0)
-        self.assertEqual(caught_up["latest_seq"], 1)
-        self.assertEqual([(ev["item_id"], ev.get("status")) for ev in caught_up["events"]],
-                         [("c1", "completed"), ("f1", "completed"), (anonymous_id, None)])
+        caught_up = poll(first["latest_seq"])
+        self.assertEqual(caught_up["latest_seq"], 4)
+        self.assertEqual([(ev["item_id"], ev.get("status")) for ev in caught_up["events"]], [("c1", "completed")])
+        self.assertEqual({ev["item_id"] for ev in poll(0)["events"]}, {"c1", "f1", anonymous_id})
         view["telemetry"]["activity_events"] = [file_change, commentary]
         incremental = poll(caught_up["latest_seq"])
-        self.assertEqual([ev["item_id"] for ev in incremental["events"]], ["f1", anonymous_id])
+        self.assertEqual(incremental["events"], [])
         # The worker's projection supplies the same IDs when the remaining events are persisted.
         for event in self.manager._broker_activity_events(view, started_at=state.started_at):
-            if event["kind"] != "command":
-                self.manager._append_event(state, event)
+            self.manager._append_event(state, event)
         reconciled = poll(incremental["latest_seq"])
-        self.assertEqual(reconciled["latest_seq"], 3)
-        self.assertEqual([ev["item_id"] for ev in reconciled["events"]], ["f1", anonymous_id])
-        self.assertEqual(poll(3)["events"], [])
+        self.assertEqual(reconciled["latest_seq"], 4)
+        self.assertEqual(reconciled["events"], [])
+        self.assertEqual(len(poll(0)["events"]), 3)
 
         # Legacy brokers may only supply the command list, whose rows can omit kind.
-        view["telemetry"] = {"command_events": [{"item_id": "c2", "command": "echo next", "status": "running"}]}
-        legacy = poll(3)
-        self.assertEqual(legacy["latest_seq"], 3)
+        command = {"item_id": "c2", "command": "echo next", "status": "running"}
+        view["telemetry"] = {"command_events": [command]}
+        legacy = poll(4)
+        self.assertEqual(legacy["latest_seq"], 5)
         self.assertEqual([(ev["seq"], ev["kind"], ev["item_id"], ev["status"]) for ev in legacy["events"]],
-                         [(4, "command", "c2", "in_progress")])
+                         [(5, "command", "c2", "in_progress")])
+        command["output"] = "new output"
+        changed = poll(5)
+        self.assertEqual([(ev["seq"], ev["output"]) for ev in changed["events"]], [(6, "new output")])
+        self.assertEqual(poll(6)["events"], [])
+        # A second subscriber with an older cursor still receives this revision.
+        self.assertEqual(poll(5)["events"], changed["events"])
+        self.manager._append_event(state, {"kind": "log", "text": "durable only"})
+        self.assertEqual([(ev["seq"], ev["text"]) for ev in poll(6)["events"]], [(7, "durable only")])
+        self.assertEqual(poll(7)["events"], [])
 
     def test_control_journal_cache_hits_and_invalidates_on_change_or_delete(self) -> None:
         gid = "20261206-journal-cache"

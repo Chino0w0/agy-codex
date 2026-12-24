@@ -7,6 +7,7 @@ import argparse
 import atexit
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import os
@@ -20,6 +21,7 @@ import threading
 import time
 import unicodedata
 import uuid
+import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -37,6 +39,7 @@ if str(SERVER_DIR) not in sys.path:
 
 import codex_catalog  # noqa: E402
 import codex_scope  # noqa: E402
+import codex_storage  # noqa: E402
 import codex_updater  # noqa: E402
 import mcp_server  # noqa: E402
 
@@ -61,6 +64,53 @@ CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline
        "img-src 'self' data:; base-uri 'none'; form-action 'self'")
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_ID = 256
+
+
+def _probe_host_mcp_status(*, environment: dict[str, str] | None = None, timeout: float = 0.5) -> dict[str, Any] | None:
+    """Probe the Antigravity MCP registry without proxies or non-loopback targets."""
+    env = os.environ if environment is None else environment
+    address = codex_scope._loopback_address(str(env.get("ANTIGRAVITY_LS_ADDRESS", "")))
+    if not address:
+        return None
+    headers = {"Content-Type": "application/json"}
+    csrf = str(env.get("ANTIGRAVITY_CSRF_TOKEN", ""))
+    if csrf:
+        headers["x-codeium-csrf-token"] = csrf
+    request = urllib.request.Request(
+        f"http://{address}/exa.language_server_pb.LanguageServerService/GetMcpServerStates",
+        data=b"{}", headers=headers, method="POST",
+    )
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), codex_scope._NoConversationRedirects(),
+        )
+        with opener.open(request, timeout=min(0.5, max(0.001, float(timeout)))) as response:
+            payload = json.loads(response.read(1024 * 1024).decode("utf-8"))
+    except (OSError, http.client.HTTPException, ValueError, TypeError, RecursionError):
+        return codex_storage.host_mcp_sample()
+
+    states = payload.get("states") if isinstance(payload, dict) else None
+    if not isinstance(states, list):
+        return codex_storage.host_mcp_sample()
+    malformed = False
+    for item in states:
+        spec = item.get("spec") if isinstance(item, dict) else None
+        name = spec.get("serverName") if isinstance(spec, dict) else None
+        if not isinstance(name, str) or not name:
+            malformed = True
+            continue
+        if name != codex_storage.HOST_MCP_SERVER_NAME:
+            continue
+        status = item.get("status")
+        error = item.get("error")
+        if isinstance(status, dict):
+            error = error or status.get("error")
+            status = status.get("status") or status.get("code")
+        return codex_storage.host_mcp_sample(status, has_error=bool(error))
+    # 只有完整、可识别的注册列表才能证明未注册。
+    return codex_storage.host_mcp_sample(None if malformed else "MCP_SERVER_STATUS_NOT_REGISTERED")
+
+
 TEXT_FIELDS = {
     "run_id": MAX_ID, "thread_group_id": MAX_ID, "parent_session_id": MAX_ID,
     "title": 140, "role": 140, "status": 32, "health": 32, "health_reason": 140,
@@ -150,7 +200,7 @@ def _heartbeat_lock(receipt: Path) -> Iterator[None]:
 
 
 class Heartbeat:
-    def __init__(self, data_dir: Path, interval: float, ttl: float) -> None:
+    def __init__(self, data_dir: Path, interval: float, ttl: float, *, status_callback: Callable[[dict[str, Any] | None], None] | None = None) -> None:
         self.data_dir = data_dir
         self.path = data_dir / READY_FILENAME
         self.receipt = _ownership_receipt(data_dir)
@@ -160,11 +210,30 @@ class Heartbeat:
         self.data_dir_hash = hashlib.sha256(str(data_dir.resolve()).encode("utf-8")).hexdigest()[:16]
         self.stop = threading.Event()
         self.thread: threading.Thread | None = None
+        self.status_callback = status_callback
+        self._last_host_status: dict[str, Any] | None = None
+
+    def _sample_host_status(self) -> dict[str, Any] | None:
+        # 宿主诊断不影响 Sidecar 启动和心跳。短暂失败时保持上次明确采样的原始时间。
+        try:
+            sample = codex_storage.validated_host_mcp_status(_probe_host_mcp_status())
+        except Exception:
+            sample = codex_storage.host_mcp_sample()
+        if sample is not None and sample["ready"] is not None:
+            self._last_host_status = sample
+            return sample
+        return codex_storage.validated_host_mcp_status(self._last_host_status) or sample
 
     def publish(self) -> None:
         if self.receipt is None or _regular_stat(self.data_dir, stat.S_ISDIR) is None:
             return
         temp = None
+        host_mcp_status = self._sample_host_status()
+        if self.status_callback is not None:
+            try:
+                self.status_callback(host_mcp_status.copy() if host_mcp_status else None)
+            except Exception:
+                pass
         try:
             with _heartbeat_lock(self.receipt):
                 if _regular_stat(self.data_dir, stat.S_ISDIR) is None:
@@ -174,6 +243,8 @@ class Heartbeat:
                     "data_dir_hash": self.data_dir_hash, "pid": os.getpid(),
                     "updated_at": time.time(), "ttl_sec": self.ttl,
                 }
+                if host_mcp_status is not None:
+                    payload["host_mcp_status"] = host_mcp_status
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=self.data_dir,
                                                  prefix=".sidecar-ready-", suffix=".tmp", delete=False) as stream:
                     temp = Path(stream.name)
@@ -366,7 +437,8 @@ def _has_title_sync_env() -> bool:
 
 
 def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool, *,
-             manager: mcp_server.RunManager | None = None) -> dict[str, Any]:
+             manager: mcp_server.RunManager | None = None,
+             host_mcp_status: dict[str, Any] | None = None) -> dict[str, Any]:
     runs = list(_iter_runs(data_dir, manager))
     candidates = sorted({cid for run in runs if (cid := codex_scope._valid_conversation_id(run["parent_session_id"]))})
     if explicit := codex_scope._valid_conversation_id(parent_session_id):
@@ -415,6 +487,7 @@ def snapshot(data_dir: Path, parent_session_id: str | None, include_closed: bool
         "groups": groups, "sessions": session_list,
         "server_version": SERVER_VERSION, "server_commit": STARTUP_COMMIT,
         "disk_version": local.get("current_version"), "disk_commit": local.get("current_commit"),
+        "host_mcp_status": codex_storage.validated_host_mcp_status(host_mcp_status),
     }
     if manager is not None and (mismatch := getattr(manager, "broker_version_mismatch_info", lambda: None)()):
         payload["broker_version_mismatch"] = mismatch
@@ -490,12 +563,14 @@ def _configured_allowed_origins() -> frozenset[tuple[str, str, int]]:
 class SidecarHTTPServer(ThreadingHTTPServer):
     def __init__(self, port: int, token: str, data_dir: Path, *, broker: Any = None) -> None:
         self.data_dir = data_dir
+        self.host_mcp_status: dict[str, Any] | None = None
         self.token = token.encode("utf-8", errors="surrogateescape")
         self.extra_allowed_origins = _configured_allowed_origins()
         super().__init__(("127.0.0.1", port), Handler)
         actual_port = self.server_address[1]
         self.session = hmac.new(f"agy-codex-sidecar-session-v1:{actual_port}".encode("ascii"), self.token, hashlib.sha256).hexdigest()
-        self._exit_fn = os._exit
+        self.requested_exit_code = 0
+        self.stopped = threading.Event()
         self._restart_lock = threading.Lock()
         self._restart_scheduled = False
         self.manager = mcp_server.RunManager(data_dir, claim_storage=_ownership_receipt(data_dir) is not None,
@@ -507,21 +582,17 @@ class SidecarHTTPServer(ThreadingHTTPServer):
             self._sync_titles_in_background()
 
     def schedule_restart(self, *, delay_sec: float = 0.15, exit_code: int = 75) -> bool:
-        with self._restart_lock:
-            if self._restart_scheduled:
-                return False
-            self._restart_scheduled = True
         def restart() -> None:
-            time.sleep(max(0.0, float(delay_sec)))
-            try:
-                self.manager.detach_ui()
-            except Exception:
-                pass
-            try:
-                self._exit_fn(exit_code)
-            except Exception:
-                pass
-        threading.Thread(target=restart, name="agy-codex-sidecar-restart", daemon=True).start()
+            # 留出返回 HTTP 回执的时间，关闭和清理只由主线程执行。
+            if not self.stopped.wait(delay_sec):
+                self.requested_exit_code = exit_code
+                self.stopped.set()
+
+        with self._restart_lock:
+            if self._restart_scheduled or self.stopped.is_set():
+                return False
+            threading.Thread(target=restart, name="agy-codex-sidecar-restart", daemon=True).start()
+            self._restart_scheduled = True
         return True
 
     def _sync_titles_in_background(self, conversation_ids: tuple[str, ...] = ()) -> None:
@@ -637,7 +708,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self.send_error(400)
                 return
-            data = json.dumps(snapshot(self.server.data_dir, *filters, manager=self.server.manager), ensure_ascii=False, allow_nan=False)
+            data = json.dumps(snapshot(self.server.data_dir, *filters, manager=self.server.manager, host_mcp_status=self.server.host_mcp_status), ensure_ascii=False, allow_nan=False)
             self._respond(200, data.encode("utf-8"), "application/json; charset=utf-8")
         else:
             self.send_error(404)
@@ -758,6 +829,10 @@ class Handler(BaseHTTPRequestHandler):
                 if codex_scope.title_sync_needed(self.server.data_dir, candidates):
                     self.server._sync_titles_in_background(candidates)
             result = self.server.mcp_server._call_tool(tool, arguments)
+            if tool in {"open_codex_panel", "list_runs", "get_workbench_config"} and not result.get("isError"):
+                structured = result.get("structuredContent")
+                if isinstance(structured, dict):
+                    structured["host_mcp_status"] = codex_storage.validated_host_mcp_status(self.server.host_mcp_status)
             if host_available and not result.get("isError"):
                 payload = result["structuredContent"]
                 missing = dict.fromkeys(
@@ -853,6 +928,7 @@ function render(data){
   notice.textContent=data.groups.length?`${data.groups.length} 个任务组 / ${new Date().toLocaleTimeString()} 更新`:'当前范围没有任务。';
 }
 async function refresh(){
+  if(document.hidden||refreshTimer===null)return;
   const ticket=++generation;
   const params=new URLSearchParams({include_closed:closed.checked?'1':'0'});
   if(scope.value)params.set('parent_session_id',scope.value);
@@ -860,7 +936,8 @@ async function refresh(){
     const headers=sid?{Authorization:`Bearer ${sid}`}:{ };
     const response=await fetch(`/api/snapshot?${params}`,{cache:'no-store',credentials:'omit',headers});
     if(response.status===401){
-      if(ticket===generation){groups.replaceChildren();notice.textContent='认证已失效，请从 Antigravity 重新打开';}
+      clearInterval(refreshTimer);refreshTimer=null;++generation;
+      groups.replaceChildren();notice.textContent='认证已失效，请从 Antigravity 重新打开 Sidecar。';
       return;
     }
     if(!response.ok)throw new Error('snapshot');
@@ -869,7 +946,9 @@ async function refresh(){
 }
 scope.addEventListener('change',refresh);closed.addEventListener('change',refresh);
 document.getElementById('refresh').addEventListener('click',refresh);
-refresh();setInterval(refresh,10000);
+let refreshTimer=setInterval(refresh,10000);
+document.addEventListener('visibilitychange',refresh);
+refresh();
 </script>
 </body></html>
 """
@@ -916,18 +995,16 @@ def main(argv: list[str] | None = None) -> int:
     # The HTTP server holds the credential; don't inherit it in workbench subprocesses.
     os.environ.pop("ANTIGRAVITY_SIDECAR_UI_TOKEN", None)
     with server:
-        stopped = threading.Event()
-
         def request_exit(_signum: int, _frame: Any) -> None:
-            stopped.set()
+            server.stopped.set()
 
         previous = {sig: signal.signal(sig, request_exit) for sig in (signal.SIGINT, signal.SIGTERM)}
-        heartbeat = Heartbeat(data_dir, args.heartbeat_interval, args.heartbeat_ttl)
+        heartbeat = Heartbeat(data_dir, args.heartbeat_interval, args.heartbeat_ttl, status_callback=lambda status: setattr(server, "host_mcp_status", status))
         atexit.register(heartbeat.close)
         try:
             heartbeat.start()
             server.timeout = 0.25
-            while not stopped.is_set():
+            while not server.stopped.is_set():
                 server.handle_request()
         finally:
             try:
@@ -937,7 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
                 atexit.unregister(heartbeat.close)
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
-    return 0
+    return server.requested_exit_code
 
 
 if __name__ == "__main__":

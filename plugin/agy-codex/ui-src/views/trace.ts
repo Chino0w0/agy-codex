@@ -1313,6 +1313,9 @@ function buildTraceParts(
         <span id="followup-image-note" class="trace-muted">本地 PNG/JPEG 路径将在执行机读取并发送给当前 Provider（最多 ${MAX_RUN_IMAGES} 张）</span>
         ${renderImagePathChips(images, st.followupSending)}
       </div>` : "";
+    const brokerNotice = followupAvailable && run.reason_code === "broker_offline" && run.session_id?.trim()
+      ? `<div class="trace-action-note banner-warn" role="alert"><span>Broker 已断线，本轮不会自动续跑。发送新消息可在同一线程继续。</span><button type="button" class="btn btn-primary btn-sm" data-resume-conversation="${runId}"${sending}>继续上次对话</button></div>`
+      : "";
     const turnEndedNotice = followupAvailable && typeof st.turnEndedNoticeTurnIndex === "number"
       ? `<div class="trace-action-note banner-warn trace-turn-ended-notice" role="status" data-turn-ended-notice="${runId}"><span>本轮刚结束，继续发送将直接接着对话。</span><button type="button" class="link-btn" data-dismiss-turn-ended="${escapeHtml(runThreadId(run))}">知道了</button></div>`
       : "";
@@ -1345,10 +1348,10 @@ function buildTraceParts(
     const statusDesc = !followupForm && !headHint
       ? `<span class="trace-muted">${run.persist ? "此轮不可续聊" : "会话不可续聊"}</span>` : "";
     footerHtml = compact && !opts.inline
-      ? `<div class="trace-footer trace-footer-compact">${turnEndedNotice}${headHint}${destroyAction.confirm}${confirmationHtml}${footerFeedbackHtml}
+      ? `<div class="trace-footer trace-footer-compact">${brokerNotice}${turnEndedNotice}${headHint}${destroyAction.confirm}${confirmationHtml}${footerFeedbackHtml}
           ${followupForm || `<div class="trace-compact-bar"><div class="trace-compact-fallback">${statusDesc}${retryButton}</div>${moreMenu}</div>`}
         </div>`
-      : `<div class="trace-footer">${turnEndedNotice}${followupForm}${headHint}${destroyAction.confirm}${confirmationHtml}${footerFeedbackHtml}${statusDesc}
+      : `<div class="trace-footer">${brokerNotice}${turnEndedNotice}${followupForm}${headHint}${destroyAction.confirm}${confirmationHtml}${footerFeedbackHtml}${statusDesc}
           <div class="trace-footer-actions trace-footer-actions-split"><div class="trace-footer-safe">${retryButton}${pinAction}${reviewButton}${troubleshootBtn}
             ${closeTabBtn}
           </div>${destroyAction.button ? `<div class="trace-footer-danger">${destroyAction.button}</div>` : ""}</div>

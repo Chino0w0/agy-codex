@@ -1,4 +1,5 @@
 // Plugin update checks, status polling, update actions, and update rendering.
+import { PollBackoff } from "../polling";
 import { isUpdateRunning, MCP_REFRESH_GUIDANCE, remoteUpdateLabel, renderUpdateCard, updateBlockReason, updateComparisonWarning } from "../views/models";
 import { escapeHtml } from "../utils";
 import { UI_VERSION } from "../version";
@@ -9,6 +10,8 @@ export interface UpdaterContext { [key: string]: any; }
 type UpdateCheckArgs = { force?: boolean; channel?: "auto" | "release" | "main"; dismiss_version?: string };
 
 export function createUpdaterController(ctx: UpdaterContext) {
+  const updateBackoff = new PollBackoff(ctx.updateConnectionBanner);
+
   function getUpdateViewState() {
     return {
       check: ctx.updateCheck,
@@ -56,21 +59,22 @@ export function createUpdaterController(ctx: UpdaterContext) {
   }
 
   function scheduleUpdatePolling(): void {
-    if (!ctx.resourcesActive || ctx.viewMode !== "panel" || document.hidden || !isUpdateRunning(ctx.updateStatus)) {
+    if (!ctx.resourcesActive || ctx.offline || ctx.viewMode !== "panel" || document.hidden || !isUpdateRunning(ctx.updateStatus)) {
       stopUpdatePolling();
       return;
     }
     if (ctx.updatePollTimer !== null || ctx.updateStarting || ctx.updateStatusRequest) return;
     ctx.updatePollTimer = window.setTimeout(() => {
       ctx.updatePollTimer = null;
-      if (!ctx.resourcesActive || ctx.viewMode !== "panel" || document.hidden || !isUpdateRunning(ctx.updateStatus)) return;
+      if (!ctx.resourcesActive || ctx.offline || ctx.viewMode !== "panel" || document.hidden || !isUpdateRunning(ctx.updateStatus)) return;
       void refreshUpdateStatus().catch(() => { /* 状态卡显示错误，下一次轮询重试。 */ });
-    }, 1500);
+    }, updateBackoff.delay(1500));
   }
 
   function applyUpdateStatus(status: UpdateStatusPayload, fromStart = false): void {
     const wasRunning = isUpdateRunning(ctx.updateStatus);
     ctx.updateStatus = status;
+    updateBackoff.reset();
     if (status.check?.ok && (fromStart || !ctx.updateCheck)) ctx.updateCheck = status.check;
     if (!isUpdateRunning(status)) stopUpdatePolling();
     if ((wasRunning || fromStart) && (status.status === "completed" || status.status === "failed")) {
@@ -83,10 +87,12 @@ export function createUpdaterController(ctx: UpdaterContext) {
   }
 
   function refreshUpdateStatus(): Promise<void> {
-    if (!ctx.resourcesActive || ctx.viewMode !== "panel") return Promise.resolve();
+    if (!ctx.resourcesActive || ctx.offline || ctx.viewMode !== "panel") return Promise.resolve();
     if (ctx.updateStatusRequest) return ctx.updateStatusRequest;
+    stopUpdatePolling();
     const seq = ctx.updateStatusSeq;
     const request = Promise.resolve().then(async () => {
+      if (seq !== ctx.updateStatusSeq || ctx.offline || !ctx.resourcesActive) return;
       const res = await ctx.callTool("get_update_status", {});
       const data = res?.structuredContent as UpdateStatusPayload | undefined;
       if (res?.isError || !data?.status) throw new Error(ctx.extractToolErrorMessage(res, "更新状态接口返回空数据"));
@@ -96,6 +102,7 @@ export function createUpdaterController(ctx: UpdaterContext) {
       applyUpdateStatus(data);
     }).catch((err) => {
       if (seq === ctx.updateStatusSeq && ctx.resourcesActive && ctx.viewMode === "panel" && !ctx.updateStarting) {
+        if (isUpdateRunning(ctx.updateStatus)) updateBackoff.fail();
         ctx.updateStatusError = `获取更新状态失败: ${ctx.errorText(err)}`;
         renderUpdateUi();
       }
@@ -220,5 +227,5 @@ export function createUpdaterController(ctx: UpdaterContext) {
     }
     if (focused?.id && !focused.isConnected) document.getElementById(focused.id)?.focus({ preventScroll: true });
   }
-  return { applyUpdateStatus, bindUpdateActions, checkForUpdates, getUpdateViewState, hasUpdateNotice, refreshUpdateStatus, renderUpdateBanner, renderUpdateUi, scheduleUpdatePolling, startPluginUpdate, stopUpdatePolling };
+  return { updateBackoff, applyUpdateStatus, bindUpdateActions, checkForUpdates, getUpdateViewState, hasUpdateNotice, refreshUpdateStatus, renderUpdateBanner, renderUpdateUi, scheduleUpdatePolling, startPluginUpdate, stopUpdatePolling };
 }

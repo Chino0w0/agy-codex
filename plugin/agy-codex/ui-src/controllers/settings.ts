@@ -1,4 +1,6 @@
 // Workbench configuration, model settings, CLI installation, and private OAuth actions.
+import { PollBackoff } from "../polling";
+import { SidecarHttpError } from "../transport";
 import { createModelManagerController } from "./model_manager";
 import { activeCatalogModels, isBuiltinPreset } from "../views/models";
 import type { CatalogModel, CliInstallStatus, CommandPreviewPayload, DoctorReport, ModelProbeState, PrivateOAuthState, ServerToolName, WorkbenchConfig, WorkbenchPayload } from "../types";
@@ -9,6 +11,9 @@ export { createModelManagerState, validManagerContextWindow } from "./model_mana
 type ConfigFlags = Pick<WorkbenchConfig, "enabled" | "intercept_native_subagents" | "exclude_orchestrator_models">;
 
 export function createSettingsController(ctx: SettingsContext) {
+  const cliBackoff = new PollBackoff(ctx.updateConnectionBanner);
+  const maxRetries = 5;
+
   function applyWorkbenchSnapshot(workbench: WorkbenchPayload): void {
     const keepDraft = isWorkbenchDirty();
     const saved = cloneConfig(workbench.workbench_config);
@@ -133,7 +138,8 @@ export function createSettingsController(ctx: SettingsContext) {
   }
 
   async function loadWorkbenchConfig(): Promise<void> {
-    if (!ctx.resourcesActive) return;
+    if (!ctx.resourcesActive || ctx.offline) return;
+    const epoch = ctx.pollEpoch;
     const configReadSeq = ctx.configMutationSeq;
     const installReadRevision = ctx.cliInstallRevision;
     const oauthReadRevision = ctx.privateOAuthRevision;
@@ -145,6 +151,7 @@ export function createSettingsController(ctx: SettingsContext) {
     }
     try {
       const res = await ctx.callTool("get_workbench_config", { include_hidden: false });
+      if (epoch !== ctx.pollEpoch) return;
       const data = res?.structuredContent as WorkbenchPayload | undefined;
       if ((res as { isError?: boolean } | undefined)?.isError || !data || !data.workbench_config) {
         ctx.modelsLoadError = ctx.extractToolErrorMessage(res, "配置服务返回空数据");
@@ -156,7 +163,10 @@ export function createSettingsController(ctx: SettingsContext) {
           if (ctx.activeTab === "models") syncDraftFromDom();
           const keepDraft = isWorkbenchDirty();
           if (installReadRevision !== ctx.cliInstallRevision && ctx.workbenchData?.doctor) data.doctor = ctx.workbenchData.doctor;
-          if (installReadRevision === ctx.cliInstallRevision && !ctx.cliStarting && data.cli_install) ctx.cliInstall = data.cli_install;
+          if (installReadRevision === ctx.cliInstallRevision && !ctx.cliStarting && data.cli_install) {
+            ctx.cliInstall = data.cli_install;
+            cliBackoff.reset();
+          }
           data.models = data.models.map((model) => {
             const cached = ctx.workbenchData?.models.find((current) => current.slug === model.slug)?.probe;
             return cached && cached.fingerprint === model.probe?.fingerprint && (cached.checked_at ?? 0) > (model.probe.checked_at ?? 0)
@@ -173,7 +183,7 @@ export function createSettingsController(ctx: SettingsContext) {
         applyConfigFlags(freshConfig ? data : {});
       }
     } catch (err) {
-      ctx.modelsLoadError = err instanceof Error ? err.message : String(err);
+      if (epoch === ctx.pollEpoch) ctx.modelsLoadError = err instanceof Error ? err.message : String(err);
     } finally {
       ctx.modelsLoading = false;
       scheduleCliInstallPolling();
@@ -183,7 +193,7 @@ export function createSettingsController(ctx: SettingsContext) {
   }
 
   function canUseSettings(): boolean {
-    return ctx.resourcesActive && !document.hidden && navigator.onLine !== false && ctx.viewMode === "panel" && ctx.activeTab === "models";
+    return ctx.resourcesActive && !ctx.offline && !document.hidden && navigator.onLine !== false && ctx.viewMode === "panel" && ctx.activeTab === "models";
   }
 
   function stopCliInstallPolling(): void {
@@ -193,6 +203,7 @@ export function createSettingsController(ctx: SettingsContext) {
 
   function suspendSettingsWork(): void {
     ctx.settingsSession++;
+    cliBackoff.reset();
     ctx.cliConfirmOpen = false;
     stopCliInstallPolling();
     if (ctx.batchProbeProgress) ctx.batchProbeProgress.stopping = true;
@@ -205,10 +216,11 @@ export function createSettingsController(ctx: SettingsContext) {
     ctx.cliInstallPollTimer = window.setTimeout(() => {
       ctx.cliInstallPollTimer = null;
       void pollCliInstall();
-    }, 1100);
+    }, cliBackoff.delay(1100));
   }
 
   function acceptCliInstall(status: CliInstallStatus): void {
+    cliBackoff.reset();
     ctx.cliInstallRevision++;
     ctx.cliInstall = status;
     if (ctx.workbenchData) {
@@ -221,19 +233,27 @@ export function createSettingsController(ctx: SettingsContext) {
     if (!canUseSettings() || ctx.cliStatusRequestPending || ctx.cliStarting) return;
     const session = ctx.settingsSession;
     ctx.cliStatusRequestPending = true;
+    stopCliInstallPolling();
     let retry = true;
     try {
       const res = await ctx.callTool("get_cli_install_status", {});
       if (!canUseSettings() || session !== ctx.settingsSession) return;
       const status = res?.structuredContent as CliInstallStatus | undefined;
-      if (res?.isError || !status?.status) throw new Error(ctx.extractToolErrorMessage(res, "未收到 CLI 安装状态"));
+      if (res?.isError || !status?.status) {
+        retry = false;
+        throw new Error("未收到 CLI 安装状态");
+      }
       acceptCliInstall(status);
       if (status.status === "completed") void refreshWorkbenchConfig(true);
     } catch (err) {
-      if (session === ctx.settingsSession) {
-        retry = false;
-        suspendSettingsWork();
-        ctx.showToast(`无法刷新 CLI 安装状态：${ctx.errorText(err)}。请手动刷新。`);
+      if (session === ctx.settingsSession && canUseSettings()) {
+        if (err instanceof SidecarHttpError && err.status < 500) retry = false;
+        if (retry) cliBackoff.fail();
+        if (!retry || cliBackoff.failures > maxRetries) {
+          retry = false;
+          cliBackoff.reset();
+          ctx.showToast("无法刷新 CLI 安装状态，已暂停重试。请手动刷新。");
+        }
       }
     } finally {
       ctx.cliStatusRequestPending = false;
@@ -524,6 +544,7 @@ export function createSettingsController(ctx: SettingsContext) {
   }
   return {
     ...modelManagerController,
+    cliBackoff,
     acceptCliInstall,
     applyConfigFlags,
     beginConfigWrite,

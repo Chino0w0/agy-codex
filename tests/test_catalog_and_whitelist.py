@@ -851,7 +851,7 @@ url = "{endpoint}"
         alive = mock.Mock(return_value=True)
         self.assertEqual(check(self.data_dir, now=1120, pid_alive_fn=alive), {
             "ready": True, "reason": None, "instance_id": "test-instance", "age_sec": 120.0,
-            "link": "[打开 Agy Codex](sidecar://agy-codex/workbench/)",
+            "link": "[Open Agy Codex](sidecar://agy-codex/workbench/)", "host_mcp_status": None,
         })
         alive.assert_called_once_with(123)
         self.assertEqual(check(self.data_dir, now=1000)["age_sec"], 0.0)

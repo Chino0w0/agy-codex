@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import sys
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,6 +17,7 @@ if str(SERVER) not in sys.path:
     sys.path.insert(0, str(SERVER))
 
 import codex_scope  # noqa: E402
+import codex_storage  # noqa: E402
 import routing_hook  # noqa: E402
 import sidecar_server  # noqa: E402
 
@@ -369,6 +373,78 @@ class TestCodexScope(unittest.TestCase):
             self.assertIsNone(codex_scope._loopback_address("0.0.0.0:8080"))
             self.assertIsNone(codex_scope._loopback_address("127.0.0.1:0"))
             self.assertIsNone(codex_scope._loopback_address("127.0.0.1:70000"))
+
+    def test_contended_scope_lock_does_not_block_other_roots(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+
+        entered, release = threading.Event(), threading.Event()
+        with TemporaryDirectory() as td, ThreadPoolExecutor(max_workers=2) as pool:
+            other = Path(td) / "other"
+            other.mkdir()
+            codex_scope.record_active_scope(other, "reader", "Some title")
+            original_lock = codex_storage.file_lock
+
+            @contextmanager
+            def contended(path):
+                if path.parent == Path(td):
+                    entered.set()
+                    if not release.wait(3):
+                        raise TimeoutError
+                with original_lock(path):
+                    yield
+
+            with mock.patch.object(codex_storage, "file_lock", contended):
+                writer = pool.submit(codex_scope.record_active_scope, Path(td), "writer")
+                try:
+                    self.assertTrue(entered.wait(1))
+                    result = pool.submit(codex_scope.read_active_scope, other).result(timeout=1)
+                    self.assertEqual(result, ("reader", "Some title"))
+                finally:
+                    release.set()
+                self.assertEqual(writer.result(timeout=2)["seq"], 1)
+
+    def test_workbench_config_lock_uses_checked_file_lock(self) -> None:
+        with TemporaryDirectory() as td, mock.patch.object(
+            codex_storage, "file_lock", wraps=codex_storage.file_lock,
+        ) as lock:
+            with codex_storage._workbench_config_lock(Path(td)):
+                lock.assert_called_once_with(Path(td) / ".workbench-config.lock")
+
+    def test_windows_lock_retry_budget_and_unrelated_errors(self) -> None:
+        clock = [0.0]
+        def sleep(seconds):
+            clock[0] += seconds
+
+        path = Path("busy.lock")
+        crt = mock.Mock()
+        crt.locking.side_effect = PermissionError(errno.EACCES, "busy")
+        with mock.patch.dict(sys.modules, {"msvcrt": crt}), mock.patch.object(
+            codex_storage.time, "monotonic", side_effect=lambda: clock[0],
+        ), mock.patch.object(codex_storage.time, "sleep", side_effect=sleep) as slept:
+            with self.assertRaisesRegex(TimeoutError, "busy.lock"):
+                codex_storage._lock_windows_file(42, path, timeout=0.2)
+            self.assertAlmostEqual(clock[0], 0.2)
+            delays = [call.args[0] for call in slept.call_args_list]
+            self.assertEqual(delays[:3], [0.005, 0.01, 0.02])
+            self.assertLessEqual(max(delays), 0.05)
+            crt.locking.assert_called_with(42, crt.LK_NBLCK, 1)
+            crt.locking.side_effect = OSError(errno.EBADF, "invalid")
+            slept.reset_mock()
+            with self.assertRaises(OSError) as caught:
+                codex_storage._lock_windows_file(42, path)
+            self.assertEqual(caught.exception.errno, errno.EBADF)
+            slept.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows byte-range lock")
+    def test_native_windows_lock_released_after_contention(self) -> None:
+        with TemporaryDirectory() as td:
+            path = Path(td) / "busy.lock"
+            with codex_storage.file_lock(path), path.open("r+b") as other:
+                with self.assertRaisesRegex(TimeoutError, "busy.lock"):
+                    codex_storage._lock_windows_file(other.fileno(), path, timeout=0.03)
+            with codex_storage.file_lock(path):
+                pass
 
     def test_concurrent_scope_and_title_cache_writes_preserve_all_entries(self) -> None:
         from concurrent.futures import ThreadPoolExecutor

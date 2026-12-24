@@ -63,6 +63,7 @@ for (const [entry, templateName, outputName] of [
     entryPoints: [path.join(here, entry)],
     bundle: true,
     minify: true,
+    charset: "utf8",
     format: "esm",
     target: ["es2020"],
     write: false,

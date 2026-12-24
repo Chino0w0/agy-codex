@@ -125,6 +125,7 @@ class RunExecutionMixin:
     """Single-responsibility methods mixed into ``mcp_server.RunManager``."""
 
     def _broker_client(self, *, start: bool = False) -> Any:
+        notify = False
         with self._broker_guard:
             if self.storage_error is None:
                 try:
@@ -132,19 +133,30 @@ class RunExecutionMixin:
                         isinstance(self.broker, runtime_broker.RuntimeBrokerClient)
                         and not getattr(self, "_broker_version_verified", False)
                     )):
-                        self.broker = runtime_broker.start_or_connect_broker(self.data_dir, enable_ui=self._ui_attached)
+                        self.broker = runtime_broker.start_or_connect_broker(self.data_dir, enable_ui=False)
                         self._broker_version_verified = True
+                        notify = self._ui_attached
                     elif self.broker is None and (self.data_dir / "runtime-broker.json").is_file():
                         meta_status, _ = runtime_broker.broker_metadata_status(self.data_dir)
                         if meta_status != "dead":
                             self.broker = runtime_broker.RuntimeBrokerClient(self.data_dir)
                             self._broker_version_verified = False
-                            if self._ui_attached:
-                                self.broker.attach_ui()
+                            notify = self._ui_attached
                 except _BROKER_ERRORS:
                     self.broker = None
                     self._broker_version_verified = False
-            return self.broker
+            client = self.broker
+        # UI 附着是尽力通知；不能持发现锁等通知，失败也不能丢弃已连通的客户端。
+        if notify and client is not None:
+            self._notify_ui_attach(client)
+        return client
+
+    @staticmethod
+    def _notify_ui_attach(client):
+        try:
+            client.attach_ui()
+        except _BROKER_ERRORS:
+            _LOG.debug("Broker UI attachment unavailable")
 
     def broker_version_mismatch_info(self) -> dict[str, Any] | None:
         if self.broker is None or not getattr(self.broker, "version_mismatch", False):
@@ -172,9 +184,11 @@ class RunExecutionMixin:
         return {"reason_code": "transport_lost"}
 
     def attach_ui(self) -> None:
-        self._ui_attached = True
-        if self.broker is not None:
-            self._broker_call("attach_ui")
+        with self._broker_guard:
+            self._ui_attached = True
+            client = self.broker
+        if client is not None:
+            self._notify_ui_attach(client)
         else:
             self._broker_client()
 
@@ -275,9 +289,9 @@ class RunExecutionMixin:
                 resolved, home_id=home_id, home=home, cwd=cwd, mode=spec.get("mode"),
                 worktree=spec.get("worktree"), group_id=gid, codex_bin=codex_run.find_codex_bin(),
             )
-            return self._broker_call("reconcile_run", run_id, **context)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError):
             return self._broker_call("reconcile_run", run_id)
+        return self._broker_call("reconcile_run", run_id, **context)
 
     def _is_broker_offline(self) -> bool:
         """Return True when no live local runtime broker process is available."""
@@ -562,6 +576,8 @@ class RunExecutionMixin:
 
         # Branch 2: Broker is confirmed offline and ledger is still running (or missing).
         if not self._is_broker_offline():
+            with self._cache_lock:
+                self._first_offline_monotonic.pop(run_id, None)
             return None
         with self._lock:
             in_mem = self._runs.get(run_id)
@@ -569,16 +585,23 @@ class RunExecutionMixin:
         if still_launching:
             return None
         is_ephemeral = bool(data.get("ephemeral_broker") or (isinstance(rec, dict) and rec.get("ephemeral")))
+        # 只计算连续观察到 Broker 离线的时间；镜像心跳不能延长宽限期。
+        if not is_ephemeral and not force_settle:
+            now_mono = time.monotonic()
+            with self._cache_lock:
+                first = self._first_offline_monotonic.setdefault(run_id, now_mono)
+            if now_mono - first < 15.0:
+                return None
         timestamps = [
             float(val)
             for src in (data, rec if isinstance(rec, dict) else {})
-            for key in ("last_activity_at", "updated_at", "started_at")
+            for key in ("last_activity_at", "started_at")
             if type(val := src.get(key)) in (int, float) and math.isfinite(val) and 0 < float(val) <= now + 5.0
         ]
         last_act = min(now, max(timestamps)) if timestamps else now
-        age = max(0.0, now - last_act)
-        if not is_ephemeral and not force_settle and age <= 15.0:
-            return None
+        with self._cache_lock:
+            self._first_offline_monotonic.pop(run_id, None)
+            self._reconcile_attempts.pop(run_id, None)
 
         err_msg = (
             "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。"
@@ -592,6 +615,7 @@ class RunExecutionMixin:
             "ok": False,
             "finished_at": float(last_act),
             "error": err_msg,
+            "reason_code": reason_code,
             "diagnostic_output": err_msg,
             "transport_state": "lost",
             "control_seq": control_seq,
@@ -635,36 +659,49 @@ class RunExecutionMixin:
             data.get("status") in codex_recovery.TERMINAL_RUN_STATUSES and data.get("finished_at") is not None
         ):
             return None
-        view = self._broker_call("get_run", data["run_id"])
-        if view.get("status") is None and view.get("reason_code") in ("transport_lost", "run_not_found"):
-            reconciled = self._reconcile_offline_broker_run(data, groups=groups)
-            if reconciled is not None:
-                return reconciled
-        is_ephemeral = bool(data.get("ephemeral_broker") or view.get("ephemeral"))
-        if (view.get("transport") == "lost" and view.get("thread_id")
-                and view.get("status") not in (None, *codex_recovery.TERMINAL_RUN_STATUSES)):
-            if is_ephemeral:
-                view = {
-                    **view,
-                    "status": "error",
-                    "ephemeral": True,
-                    "reason_code": view.get("reason_code") or "ephemeral_transport_lost",
-                    "diagnostic_output": (
-                        view.get("diagnostic_output")
-                        or "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。"
-                    ),
-                    "finished_at": view.get("finished_at") or time.time(),
-                    "recovery": {"can_steer_live": False, "next_action": "none"},
-                }
-            else:
-                now_mono = time.monotonic()
-                rid = data["run_id"]
-                if now_mono - self._reconcile_attempts.get(rid, 0.0) >= 5.0:
-                    self._reconcile_attempts[rid] = now_mono
-                    reconciled = self._reconcile_broker_run(rid)
-                    if reconciled.get("status") is not None:
-                        view = reconciled
-        return view
+        return self._refresh_transport(data, self._broker_call("get_run", data["run_id"]), groups=groups)
+
+    def _refresh_transport(self, data, view, *, groups=None):
+        """查询和后台镜像共用断线计时与对账，不重试有副作用的控制请求。"""
+        rid = data["run_id"]
+        status = view.get("status")
+        if status is None:
+            return self._reconcile_offline_broker_run(data, groups=groups) or view
+        lost = view.get("transport") == "lost" and status not in codex_recovery.TERMINAL_RUN_STATUSES
+        with self._cache_lock:
+            self._first_offline_monotonic.pop(rid, None)
+            if not lost:
+                self._reconcile_attempts.pop(rid, None)
+                return view
+        if data.get("ephemeral_broker") or view.get("ephemeral"):
+            return {
+                **view, "status": "error", "ephemeral": True,
+                "reason_code": view.get("reason_code") or "ephemeral_transport_lost",
+                "diagnostic_output": view.get("diagnostic_output") or "临时实时通道已断开（未持久化，不可恢复），请重新发起任务。",
+                "finished_at": view.get("finished_at") or time.time(),
+                "recovery": {"can_steer_live": False, "next_action": "none"},
+            }
+        if not view.get("thread_id"):
+            return view
+        with self._cache_lock:
+            next_try, delay = self._reconcile_attempts.get(rid, (0.0, 5.0))
+            if time.monotonic() < next_try:
+                return view
+            # 长 RPC 期间也只允许一个读者发起对账；不能持锁等新客户端启动。
+            ticket = (math.inf, delay)
+            self._reconcile_attempts[rid] = ticket
+        try:
+            recovered = self._reconcile_broker_run(rid)
+            if recovered.get("status") is not None:
+                view = recovered
+            return view
+        finally:
+            with self._cache_lock:
+                if self._reconcile_attempts.get(rid) is ticket:
+                    if view.get("transport") == "lost" and view.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
+                        self._reconcile_attempts[rid] = (time.monotonic() + delay, min(30.0, 2 * delay))
+                    else:
+                        self._reconcile_attempts.pop(rid, None)
 
     @staticmethod
     def _cancelled_error(view):
@@ -698,11 +735,6 @@ class RunExecutionMixin:
         if type(broker_activity) in (int, float) and math.isfinite(broker_activity) and broker_activity > 0:
             data["last_activity_at"] = max(float(data.get("last_activity_at") or 0), float(broker_activity))
         status = view.get("status")
-        if status is None and data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
-            offline_view = self._reconcile_offline_broker_run(data, groups=groups)
-            if offline_view is not None:
-                view = offline_view
-                status = view.get("status")
         if status is None:
             data.update(can_steer_live=False, active_turn_id=None, transport_state="lost", pending_question=None)
             if data.get("status") not in codex_recovery.TERMINAL_RUN_STATUSES:
@@ -776,7 +808,7 @@ class RunExecutionMixin:
             data.update(finished_at=finished_at, result=result, reverse_handoff=view.get("reverse_handoff"),
                         reason_code=view.get("reason_code") or data.get("reason_code"),
                         exit_code=0 if status in ("done", "partial", "blocked") else None,
-                        error=((codex_run.truncate_text(diag, 400) if diag else (view.get("reason_code") or "Codex turn failed."))
+                        error=((codex_run.truncate_text(diag, 400) if diag else (view.get("error") or view.get("reason_code") or "Codex turn failed."))
                                if status == "error"
                                else (self._cancelled_error(view) if status == "cancelled" else None)),
                         diagnostic_output=diag or data.get("diagnostic_output"),
@@ -819,7 +851,7 @@ class RunExecutionMixin:
             home_id = data.get("home_id") or "default"
             try:
                 private_home = codex_catalog.get_private_codex_home_by_id(self.data_dir, str(home_id))
-                rollout = _find_private_rollout(private_home, str(data["session_id"]))
+                rollout = self._probe_private_rollout(private_home, str(data["session_id"]))
                 if rollout is not None:
                     with self._cache_lock:
                         if len(self._rollout_usage_cache) > 256:
@@ -838,6 +870,23 @@ class RunExecutionMixin:
         last_usage = data.get("last_turn_usage") if isinstance(data.get("last_turn_usage"), dict) else None
         data.update(_context_fields(data.get("context_window"), last_usage))
         return data
+
+    def _probe_private_rollout(self, home, sid):
+        key = (home, sid)
+        now = time.monotonic()
+        # 查询侧也缓存未找到的结果。先登记探测，避免多个 HTTP 线程同时遍历目录。
+        with self._cache_lock:
+            previous = self._rollout_probes.get(key)
+            if previous and now - previous[0] < 3.0:
+                return previous[1]
+            if len(self._rollout_probes) >= 256:
+                self._rollout_probes.pop(next(iter(self._rollout_probes)))
+            self._rollout_probes[key] = (now, None)
+        found = _find_private_rollout(home, sid)
+        with self._cache_lock:
+            if self._rollout_probes.get(key) == (now, None):
+                self._rollout_probes[key] = (now, found)
+        return found
 
     @staticmethod
     def _broker_activity_key(event):
@@ -1009,8 +1058,11 @@ class RunExecutionMixin:
         prev_sig = None
         seen_broker_events = {self._broker_activity_key(event) for event in state.events
                               if event.get("kind") in _BROKER_ACTIVITY_KINDS}
+        last_write = time.monotonic()
         while not self._broker_stop.is_set():
-            restored = self._broker_merge(state.to_summary_dict(), view=view)
+            snapshot = state.to_summary_dict()
+            view = self._refresh_transport(snapshot, view)
+            restored = self._broker_merge(snapshot, view=view)
             with state.lock:
                 if state.status in codex_recovery.TERMINAL_RUN_STATUSES and state.status != restored.get("status"):
                     break  # 迟到的 RPC 不能覆盖离线取消或已提交的终态。
@@ -1037,6 +1089,7 @@ class RunExecutionMixin:
                 restored_activity = restored.get("last_activity_at")
                 if type(restored_activity) in (int, float) and math.isfinite(restored_activity) and restored_activity > 0:
                     state.last_activity_at = max(state.last_activity_at, float(restored_activity))
+                before_seq = state.seq
                 for event in self._broker_activity_events(view, started_at=state.started_at):
                     event_key = self._broker_activity_key(event)
                     if event_key in seen_broker_events:
@@ -1060,22 +1113,29 @@ class RunExecutionMixin:
                 cur_sig = (
                     restored.get("tokens_used"), restored.get("completed_commands"),
                     restored.get("in_flight_command"), restored.get("control_seq"),
-                    len(restored.get("live_diff_preview") or ""), plan_sig, restored.get("status"),
+                    restored.get("live_diff_preview"), plan_sig, state.status, state.session_id,
+                    state.live_phase, state.reason_code, restored.get("transport_state"),
+                    restored.get("active_turn_id"), restored.get("pending_question"),
                 )
-                if cur_sig != prev_sig:
+                changed = cur_sig != prev_sig or state.seq != before_seq
+                if changed and prev_sig is not None:
                     state.last_activity_at = max(state.last_activity_at, time.time())
                 prev_sig = cur_sig
                 if state.finished_at is not None:
                     state.duration_sec = round(max(0, state.finished_at - state.started_at), 2)
-                state.updated_at = time.time()
-                if (state.status in codex_recovery.TERMINAL_RUN_STATUSES
-                        and (not state.saw_usage or state.last_turn_usage is None)):
+                terminal = state.status in codex_recovery.TERMINAL_RUN_STATUSES
+                persist = changed or terminal or time.monotonic() - last_write >= 10.0
+                if persist:
+                    state.updated_at = time.time()
+                if terminal and (not state.saw_usage or state.last_turn_usage is None):
                     self._backfill_usage_from_private_rollout(state, force=True)
-            try:
-                self._persist_state(state, force=True)
-            except (OSError, ValueError):
-                pass
-            if state.status in codex_recovery.TERMINAL_RUN_STATUSES:
+            if persist:
+                try:
+                    self._persist_state(state, force=True)
+                    last_write = time.monotonic()
+                except (OSError, ValueError):
+                    pass
+            if terminal:
                 break
             if not self._broker_stop.wait(0.5):
                 view = self._broker_call("get_run", state.run_id)
