@@ -19,6 +19,7 @@ __all__ = [
     "_fmt_ctx_window",
     "_start_progress_note",
     "_format_single_run_digest",
+    "format_model_limits",
     "format_models_brief",
     "format_start_brief",
     "format_wait_or_status_brief",
@@ -137,11 +138,39 @@ def _format_control_events_lines(payload: dict[str, Any]) -> list[str]:
     return out
 
 
+def format_model_limits(limits: dict[str, int], active: dict[str, int] | None = None) -> str:
+    """SessionStart 和列表共用单行摘要；具体列表会另逐项展示占用。"""
+    if not limits:
+        return ""
+    parts = []
+    for slug, cap in list(limits.items())[:3]:
+        maximum = _brief(cap, 16)
+        item = f"{_brief(slug, 64)}={maximum}"
+        if active is not None:
+            item += f" (active={_brief(active.get(slug, '?'), 16)}/{maximum})"
+        parts.append(item)
+    if len(limits) > len(parts):
+        parts.append(f"(+{len(limits) - len(parts)} more)")
+    return "model_limits: " + ", ".join(parts)
+
+
 def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str:
     """Format a compact ~25-line plain-text dispatch brief for Antigravity."""
+    from run_capacity import model_key
+
     enabled = bool(payload.get("enabled", True))
     intercept = bool(payload.get("intercept_native_subagents", True))
     max_conc = _brief(payload.get("max_concurrent_runs", 5), 16)
+    limits = payload.get("model_concurrency_limits") or {}
+    limited = {model_key(slug) for slug in limits}
+
+    def concurrency_tag(model: dict[str, Any]) -> str:
+        if model_key(model.get("slug")) not in limited:
+            return ""
+        count = _brief(model.get("active_for_model"), 16) or "?"
+        cap = _brief(model.get("max_concurrency"), 16) or "?"
+        return f" [concurrency: {count}/{cap}]"
+
     eff = payload.get("effective_defaults") or {}
     eff_model = codex_catalog._clean_optional_str(eff.get("model"))
     eff_prov = _brief(eff.get("provider")) or "auto"
@@ -169,6 +198,7 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
             f"Status: enabled={str(enabled).lower()} | intercept_native={str(intercept).lower()} "
             f"| slots={_brief(active_runs, 16)}/{max_conc} | worker_timeout=workbench (0=unlimited) | wait_timeout<=120s"
         ),
+        *([format_model_limits(limits)] if limits else []),
         (
             f"Default: {_brief(default_label)} "
             f"(provider={eff_prov}, effort={eff_effort}, config_mode={cfg_mode})"
@@ -222,11 +252,12 @@ def format_models_brief(payload: dict[str, Any], *, active_runs: int = 0) -> str
             if m.get("supports_search_tool") is False:
                 tags.append("no-search")
             default_mark = " (default)" if compliant_default and slug == compliant_default else ""
-            lines.append(f"- {_brief(slug)} [{', '.join(tags)}]{default_mark}")
+            lines.append(f"- {_brief(slug)} [{', '.join(tags)}]{concurrency_tag(m)}{default_mark}")
 
     if guarded:
         g_items = [
             f"{_brief(m.get('slug'))} [{'orchestrator-guarded' if m.get('orchestrator_excluded') else 'excluded'}]"
+            f"{concurrency_tag(m)}"
             for m in guarded
         ]
         lines.append("")

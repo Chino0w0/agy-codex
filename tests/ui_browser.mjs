@@ -111,12 +111,26 @@ function installHost() {
         return reply({ ...runs[args.run_id], latest_seq: events.at(-1).seq,
           events: events.filter(e => e.seq > args.since_seq) });
       case "get_workbench_config": return reply(qa.workbench ?? {});
+      case "apply_catalog_sync":
+        if (!qa.limitTest) break;
+        await new Promise(resolve => { qa.finishCatalog = resolve; });
+        qa.workbench.workbench_config.excluded_models = args.hide;
+        return reply({ ok: true, workbench: qa.workbench });
+      case "save_workbench_config":
+        if (!qa.limitTest) break;
+        Object.assign(qa.workbench.workbench_config, args);
+        qa.workbench.max_concurrent_runs = args.mapping.max_concurrent_runs;
+        return reply({ ...qa.workbench, saved: qa.workbench.workbench_config });
+      case "send_followup":
+      case "retry_run":
+        if (!qa.capacity) break;
+        return reply({ ...qa.capacity, run_id: args.run_id });
       case "get_update_status": return reply({ status: "idle" });
       case "cancel_run":
         if (qa.blockCancel) await new Promise(resolve => { qa.acceptCancel = resolve; });
         return reply({ run_id: args.run_id, status: "interrupting" });
-      default: qa.unexpected.push(name); throw new Error(`Unexpected RPC: ${name}`);
     }
+    qa.unexpected.push(name); throw new Error(`Unexpected RPC: ${name}`);
   };
 }
 
@@ -400,6 +414,92 @@ async function checkNarrowStyles() {
   return { sizes, pill };
 }
 
+async function checkModelLimits() {
+  await evaluate(`{
+    qa.limitTest = true;
+    qa.workbench = {
+      models: ['fixture/expensive', 'fixture/fast'].map(slug => ({slug,display_name:slug,source:'catalog',supported_reasoning_levels:['medium']})),
+      providers:[], standard_efforts:['medium'], effective_defaults:{model:'fixture/expensive'}, max_concurrent_runs:5,
+      workbench_config:{defaults:{model:'fixture/expensive',config_mode:'isolated'},
+        mapping:{max_concurrent_runs:5,catalog_mode:'auto',effort_policy:'clamp_with_warning',context_window_policy:'same_model_only'},
+        presets:{},custom_models:[],excluded_models:[]},
+    };
+    qa.saves = () => qa.calls.filter(c => c.name === 'save_workbench_config');
+  }`);
+  const first = '[data-model-limit="fixture/expensive"]', second = '[data-model-limit="fixture/fast"]';
+  const scroll = selector => evaluate(`q('${selector}').scrollIntoView({block:'center',behavior:'instant'})`);
+  // 用 CDP 发送原生按键，不能只改 select.value 或直接调用控制器。
+  const choose = async (selector, key, windowsVirtualKeyCode, expected) => {
+    await scroll(selector);
+    await evaluate(`{
+      const field = q('${selector}');
+      field.focus(); qa.trustedChange = false;
+      field.addEventListener('change', e => { qa.trustedChange = e.isTrusted; }, {once:true});
+    }`);
+    for (const type of ['rawKeyDown','keyUp']) {
+      await cdp('Input.dispatchKeyEvent', {type, key, code:key, windowsVirtualKeyCode});
+    }
+    assert.deepEqual(await evaluate(`[qa.trustedChange,q('${selector}').value]`),[true,expected]);
+  };
+  await click('.narrow-only-nav[data-nav-tab="models"]');
+  await until(`!!q('#cfg-model-limits')`);
+  await scroll('#cfg-model-limits > summary'); await click('#cfg-model-limits > summary');
+  assert(await evaluate(`q('${first}').checkVisibility() && q('${second}').checkVisibility() &&
+    q('${first}').closest('label').scrollWidth <= q('${first}').closest('label').clientWidth && q('.dirty-save-bar').hidden`));
+  await choose(first,'ArrowDown',40,'1');
+  await click('#discard-workbench-btn');
+  await until(`q('.dirty-save-bar').hidden && q('${first}').value === ''`);
+  await choose(first,'ArrowDown',40,'1'); await choose(second,'End',35,'5');
+  await scroll('#cfg-map-max-conc'); await click('#cfg-map-max-conc');
+  await evaluate(`q('#cfg-map-max-conc').select()`);
+  await cdp('Input.insertText',{text:'3'});
+  assert(await evaluate(`q('#cfg-map-max-conc').value === '3' && q('${second}').value === '5' &&
+    q('${second}').getAttribute('aria-invalid') === 'true' && !q('${second} option[value="4"]')`));
+  await click('#save-workbench-btn-sticky');
+  await until(`q('#toast-msg').textContent.includes('全局上限 3') && qa.saves().length === 0`);
+  await choose(second,'Home',36,'');
+  const hide = '[data-hide-model="fixture/fast"]';
+  await scroll(hide); await click(hide);
+  await until(`!!qa.finishCatalog && q('#save-workbench-btn-sticky').disabled`);
+  await click('#save-workbench-btn-sticky');
+  assert.equal(await evaluate('qa.saves().length'),0);
+  await evaluate('qa.finishCatalog()');
+  await until(`!q('#save-workbench-btn-sticky').disabled && !q('${second}') && q('${first}').value === '1'`);
+  await click('#save-workbench-btn-sticky');
+  await until(`q('.dirty-save-bar').hidden && qa.saves().length === 1`);
+  const saved = await evaluate('qa.saves()[0]');
+  assert.equal(saved.mapping.max_concurrent_runs,3);
+  assert.deepEqual(saved.limits,{model_concurrency_limits:{'fixture/expensive':1}});
+  assert.deepEqual(saved.excluded_models,['fixture/fast']);
+  await choose(first,'Home',36,'');
+  await click('#save-workbench-btn-sticky');
+  await until(`q('.dirty-save-bar').hidden && qa.saves().length === 2`);
+  assert.deepEqual(await evaluate('qa.saves()[1].limits'),{model_concurrency_limits:{}});
+  return { global:3, model:1, discarded:true, blockedDuringCatalog:true, cleared:true };
+}
+
+async function checkModelCapacity() {
+  await evaluate(`qa.capacity = {ok:false,reason_code:'model_capacity_exhausted',model:'fixture/expensive',
+    active_for_model:1,model_limit:1,active_run_ids:['holder-1'],error:'capacity exceeded'}`);
+  await refresh({ status:'done', can_resume_next_turn:true, model:'fixture/expensive', health:'healthy' });
+  await until(`!!q('#followup-prompt')`);
+  await click('#followup-prompt');
+  await cdp('Input.insertText',{text:'保留这段草稿'});
+  const check = async label => {
+    await until(`q('[data-control-feedback]')?.textContent.includes('${label}')`);
+    assert.match(await evaluate(`q('[data-control-feedback]').innerText`), /fixture\/expensive.*已达并发上限.*1\/1.*holder-1/);
+    assert.deepEqual(await evaluate(`[qa.state().current,qa.state().draft,q('#followup-prompt').value,q('#followup-submit-btn').disabled]`),
+      ['A','保留这段草稿','保留这段草稿',false]);
+  };
+  await click('#followup-submit-btn'); await check('同线程继续失败');
+  await click('[popovertarget="trace-more-pop-A"]');
+  await until(`q('#trace-more-pop-A')?.matches(':popover-open')`);
+  await click('[data-retry-run="A"]'); await check('新任务重试失败');
+  const attempts = await evaluate(`qa.calls.filter(c=>['send_followup','retry_run'].includes(c.name)).map(c=>[c.name,c.run_id,c.prompt ?? ''])`);
+  assert.deepEqual(attempts,[['send_followup','A','保留这段草稿'],['retry_run','A','']]);
+  return { followup:1, retry:1, draftPreserved:true };
+}
+
 async function checkTab() {
   await click("#steer-prompt");
   assert(await evaluate(`document.activeElement === q('#steer-prompt')`));
@@ -626,6 +726,8 @@ try {
   await test("rail keyboard", checkRailKeyboard, 360);
   await test("narrow styling and prefix filter", checkNarrowStyles, 360);
   await test("cached scope switch", checkCachedSwitch);
+  await test("model limits edit, discard, lock and clear", checkModelLimits, 360);
+  await test("model capacity followup and retry", checkModelCapacity);
 } finally {
   await cdp("Browser.close");
   ws.close();

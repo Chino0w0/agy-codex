@@ -1,10 +1,23 @@
 // Run lifecycle, steering, follow-up, and retry actions.
 import { buildThreadGroups, createClientRequestId, getRunShortTitle, groupHead, groupRunning, MAX_RUN_IMAGES, runThreadId } from "../utils";
-import type { CloseRunPayload, RetryRunPayload, RunSnapshot, SendFollowupPayload, SteerRunReceipt, ThreadGroupSummary } from "../types";
+import type { CloseRunPayload, RetryRunPayload, RunSnapshot, RunTransitionError, SendFollowupPayload, SteerRunReceipt, ThreadGroupSummary } from "../types";
 import { visibleHistorySessions } from "../views/history";
 import { canFollowup, canRetry, type FollowupDraft, type TransitionFeedback } from "../views/trace";
 
 export interface RunActionsContext { [key: string]: any; }
+
+// 启动被拒时没有 run_id；使用准入层的模型计数，不拿当前会话的任务数代替。
+export function modelCapacityMessage(result: unknown): string | null {
+  const data = result as Partial<RunTransitionError> | undefined;
+  if (data?.reason_code !== "model_capacity_exhausted") return null;
+  const { model, active_for_model: active, model_limit: limit, active_run_ids: ids } = data;
+  const name = typeof model === "string" && model.trim() ? `模型 ${model.trim()}` : "该模型";
+  const usage = Number.isSafeInteger(active) && active >= 0 && Number.isSafeInteger(limit) && limit > 0
+    ? `（当前占用 ${active}/${limit}）` : "";
+  const runs = Array.isArray(ids) ? ids.filter(id => typeof id === "string" && id.trim()) : [];
+  const detail = !usage && typeof data.error === "string" ? data.error : runs.length ? `占用任务：${runs.join("、")}` : "";
+  return `${name}已达并发上限${usage}。请等待任务结束或改用其他模型。${detail}`;
+}
 
 export function createRunActionsController(ctx: RunActionsContext) {
   let generation = 0;
@@ -482,7 +495,9 @@ export function createRunActionsController(ctx: RunActionsContext) {
       });
       if (!inPanel(token)) return;
       const result = res?.structuredContent as SendFollowupPayload | undefined;
-      if (result?.ok === false) ctx.pendingFollowupRequestIds.delete(id);
+      const capacity = modelCapacityMessage(result);
+      if (result?.ok === false || capacity) ctx.pendingFollowupRequestIds.delete(id);
+      if (capacity) throw new Error(capacity);
       if (result?.ok === false && result.reason_code === "idempotency_conflict") {
         throw new Error(`${result.error} 请再次点击「同线程继续」。`);
       }
@@ -552,7 +567,9 @@ export function createRunActionsController(ctx: RunActionsContext) {
       const res = await ctx.callTool("retry_run", { run_id: runId, request_id: requestId });
       if (!inPanel(token)) return;
       const result = res?.structuredContent as RetryRunPayload | undefined;
-      if (result?.ok === false) ctx.pendingRetryRequestIds.delete(runId);
+      const capacity = modelCapacityMessage(result);
+      if (result?.ok === false || capacity) ctx.pendingRetryRequestIds.delete(runId);
+      if (capacity) throw new Error(capacity);
       if (result?.ok === false && result.reason_code === "idempotency_conflict") {
         throw new Error(`${result.error} 请再次点击「新任务重试」。`);
       }

@@ -18,6 +18,7 @@ _APP_URI = APP_URI
 _PROGRESS_URI = PROGRESS_URI
 
 from codex_briefs import _SIDECAR_CAPSULE_HINT, _start_progress_note
+from codex_workbench_config import MAX_MODEL_CONCURRENCY_LIMITS
 from run_state import _HISTORY_FILTERS
 
 _IMAGES_SCHEMA = {"type": "array", "items": {"type": "string"}, "maxItems": 4}
@@ -61,6 +62,20 @@ _STEER_SCHEMA = {
     },
 }
 _OAUTH_DEVICE_SCHEMA = {"type": "object", "additionalProperties": False, "properties": {"device_auth": {"type": "boolean"}}}
+_WORKBENCH_LIMITS_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "model_concurrency_limits": {
+            "type": "object", "maxProperties": MAX_MODEL_CONCURRENCY_LIMITS,
+            "propertyNames": {"type": "string", "pattern": r"\S", "maxLength": 256},
+            "additionalProperties": {"type": "integer", "minimum": 1},
+            "description": "Replace per-model caps (case-insensitive slugs); {} clears. No cap above mapping.max_concurrent_runs.",
+        },
+    },
+}
+_WORKBENCH_CONFIG_OUTPUT = {
+    "type": "object", "properties": {"limits": _WORKBENCH_LIMITS_SCHEMA}, "required": ["limits"],
+}
 _SYNC_PROVIDER_MODELS_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -581,7 +596,11 @@ TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "get_workbench_config",
         "title": "Get Workbench Config",
-        "description": "App-only: fetch model discovery, workbench defaults, mapping policies, presets, and doctor summary.",
+        "description": "App-only: fetch model discovery, workbench defaults, mapping policies, limits, presets, and doctor summary.",
+        "outputSchema": {
+            "type": "object", "required": ["workbench_config"],
+            "properties": {"workbench_config": _WORKBENCH_CONFIG_OUTPUT},
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -595,7 +614,11 @@ TOOLS_DEF: list[dict[str, Any]] = [
     {
         "name": "save_workbench_config",
         "title": "Save Workbench Config",
-        "description": "App-only: persist enabled, exclude_orchestrator_models, defaults, mapping, custom_models, excluded_models, and presets.",
+        "description": "App-only: persist enabled, exclude_orchestrator_models, defaults, mapping, limits, custom_models, excluded_models, and presets.",
+        "outputSchema": {
+            "type": "object", "required": ["workbench_config", "saved"],
+            "properties": {"workbench_config": _WORKBENCH_CONFIG_OUTPUT, "saved": _WORKBENCH_CONFIG_OUTPUT},
+        },
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -606,6 +629,7 @@ TOOLS_DEF: list[dict[str, Any]] = [
                 "exclude_orchestrator_models": {"type": "boolean"},
                 "defaults": {"type": "object"},
                 "mapping": {"type": "object"},
+                "limits": _WORKBENCH_LIMITS_SCHEMA,
                 "custom_models": {"type": "array"},
                 "excluded_models": {"type": "array"},
                 "presets": {"type": "object"},

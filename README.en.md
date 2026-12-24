@@ -53,6 +53,7 @@ flowchart LR
 
 ## v1.8.3 Workbench and dispatch updates
 
+- **Per-model concurrency**: Under Models & Config, expand the per-model limits section. For example, with a global limit of 5, limiting `axon/gpt-6.3-astra` to 1 leaves 4 slots for other models while it runs. Choose the global default to remove a cap.
 - **Tracking tasks**: The progress card displays status. The parent can continue independent work, then waits for and verifies each result before its final reply. Stop confirmation is tied to the selected task. A timeout leaves the stop unconfirmed.
 - **Reconnection and input**: Background refreshes preserve IME composition, drafts and open menus. The workbench retries dropped connections and explains how to recover when the host fails to start MCP.
 
@@ -181,6 +182,8 @@ Uninstalling removes only files tracked in the plugin manifest and never touches
 
 ## FAQ
 
+- **How do I handle `model_capacity_exhausted`?**
+  Check the current count and cap in `list_codex_models`. Starting, running and interrupting tasks occupy slots. Requests are not queued. Wait for one of the listed runs to finish or select another model. You can resume the original thread once a slot is free.
 - **Why does the workbench report `MCP_SERVER_STATUS_DISABLED_BY_ADMIN`?**
   If you did not disable this MCP server, it likely did not finish loading at startup. Restart Antigravity to reload it.
 - **Will installing Agy Codex before setting up Codex CLI break Antigravity?**

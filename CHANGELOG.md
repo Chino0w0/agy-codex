@@ -4,6 +4,7 @@ All notable changes to **Agy Codex (`agy-codex`)** are documented in this file.
 
 ## v1.8.3
 
+- Set optional per-model concurrency caps under Models & Config. The active count includes starting and interrupted-but-unfinished turns. Full models return `model_capacity_exhausted` with the occupying run IDs. You can wait or dispatch another model without losing the original thread or draft.
 - Dispatch now distinguishes the host thread owner from the conversation shown in the workbench. The progress card is display-only. A session-scoped Stop hook can remind the parent to wait for unfinished tasks.
 - Fixed launch and cancellation races, bounded blocked pipe operations, added idle timeouts for managed turns and fixed per-turn usage accounting for resumed and forked threads. An unconfirmed stop no longer appears as a completed cancellation.
 - Reduced polling and disk writes, improved reconnection and idle Broker upgrades, and added a diagnostic banner when Antigravity has not started the plugin MCP server.

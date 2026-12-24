@@ -40,7 +40,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -84,6 +84,8 @@ _BROKER_ERRORS = (AppServerError, OSError, ValueError, KeyError, TypeError, http
 
 
 from run_errors import CapacityExhaustedError
+import run_capacity
+import codex_workbench_config
 
 import mcp_schemas as _mcp_schemas
 import run_state as _run_state
@@ -446,42 +448,57 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
             return False  # Same RunManager instance: local worker liveness is authoritative.
         return self._pid_identity_status(owner_pid, data.get("owner_process_create_time")) not in ("exited", "reused")
 
-    def _check_launch_capacity(self, wb_cfg):
-        """准备昂贵资产前预检；最终在组锁下再次核实并登记。"""
+    def _capacity_snapshot(self, wb_cfg, groups=None):
+        """同一轮在启动进程、磁盘组头和 Broker 中只占一个槽。IPC 不持有管理器内存锁。"""
+        limited = bool(codex_workbench_config.model_concurrency_limits(wb_cfg))
+        broker = self._broker_client() if limited and self.broker is None else self.broker
+        remote = None
         broker_active = 0
-        broker = self.broker
         if broker is not None:
             try:
-                if hasattr(broker, "active_run_count"):
-                    broker_active = int(broker.active_run_count())
-                elif hasattr(broker, "ping"):
-                    pong = broker.ping()
-                    broker_active = int((pong or {}).get("active_runs") or 0)
-                else:
-                    broker_active = int(getattr(broker, "active_runs", 0) or 0)
-            except Exception:
-                broker_active = 0
+                if callable(getattr(broker, "active_models", None)):
+                    remote = broker.active_models()
+                if not isinstance(remote, dict):
+                    remote = None
+                    if hasattr(broker, "active_run_count"):
+                        broker_active = int(broker.active_run_count())
+                    elif hasattr(broker, "ping"):
+                        pong = broker.ping() or {}
+                        broker_active = int(pong.get("active_runs") or 0)
+                        if isinstance(pong.get("active_models"), dict):
+                            remote = pong["active_models"]
+                    else:
+                        broker_active = int(getattr(broker, "active_runs", 0) or 0)
+            except _BROKER_ERRORS + (EOFError, RuntimeError, OverflowError):
+                remote = None
+        active = run_capacity.disk_active_models(self.data_dir, groups, broker_known=remote is not None) if limited else {}
+        if remote is not None:
+            active.update(remote)
+        mirrored = 0
+        with self._lock:
+            for rid, state in self._runs.items():
+                if state.backend == "broker" and state.launch_confirmed and remote is not None:
+                    # wait 可先于本地镜像线程看到终态，此时不能继续扣留已由 Broker 释放的槽位。
+                    continue
+                if state.status in run_capacity.ACTIVE and not state.launch_rolled_back:
+                    active[rid] = state.effective.get("model") or state.model
+                    mirrored += state.backend == "broker"
+                elif remote is None or rid not in remote:
+                    active.pop(rid, None)
+        # 旧 Broker 只能汇报总数，已镜像的受管轮次不能再次计数。
+        count = len(active) + (max(0, broker_active - mirrored) if remote is None else 0)
+        return active, count
+
+    def _check_launch_capacity(self, wb_cfg, model, groups=None):
+        active, count = self._capacity_snapshot(wb_cfg, groups)
         with self._lock:
             if self._shutting_down:
                 raise ValueError("The run manager is shutting down.")
-            mapping = wb_cfg.get("mapping") or {}
-            try:
-                max_conc = max(1, min(20, int(mapping.get("max_concurrent_runs", 5))))
-            except (TypeError, ValueError):
-                max_conc = 5
-            local_active = sum(
-                1 for current in self._runs.values()
-                if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
-            )
-            local_broker_active = sum(
-                1 for current in self._runs.values()
-                if current.status not in codex_recovery.TERMINAL_RUN_STATUSES
-                and current.backend == "broker"
-            )
-            cur_active = local_active + max(0, broker_active - local_broker_active)
-            if cur_active >= max_conc:
-                raise CapacityExhaustedError(cur_active, max_conc)
-            return cur_active, max_conc
+        run_capacity.enforce_capacity(wb_cfg, model, active, check_global=False)
+        maximum = run_capacity.global_limit(wb_cfg)
+        if count >= maximum:
+            raise CapacityExhaustedError(count, maximum)
+        return count, maximum
 
     def _discard_unstarted_run(self, run_id: str, batch) -> None:
         # 只删本次创建的固定文件。未知的输出、链接或其他进程的文件一律不动。
@@ -722,7 +739,20 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 out_secret_env=secret_env,
             )
 
-        active_at_check, max_conc = self._check_launch_capacity(wb_cfg)
+        effective_model = resolved["effective"].get("model")
+        active_at_check, max_conc = self._check_launch_capacity(wb_cfg, effective_model)
+        registration = ExitStack()
+
+        def admit():
+            # 续聊已持有组锁。新任务在创建工作树或写入启动文件前复核，登记后即释放，不等待启动 RPC。
+            if transition:
+                groups = transition["groups"]
+                registration.callback(transition["release_groups"])
+            else:
+                groups = registration.enter_context(self._locked_groups())
+            self._check_launch_capacity(codex_catalog.load_workbench_config(self.data_dir), effective_model, groups)
+            return groups
+
         run_dir_created = worktree_created = worktree_committed = False
         state = None
         try:
@@ -819,6 +849,7 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
             if cloned_from is not None:
                 self._validate_run_id(cloned_from)
 
+            admitted_groups = admit() if wants_worktree else None
             if wants_worktree:
                 wt_name = codex_catalog._clean_optional_str(worktree_arg)
                 worktree_info = codex_run.create_isolated_worktree(initial_cwd, wt_name, run_id, data_dir=self.data_dir)
@@ -973,7 +1004,6 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 if transition:
                     group.update(closed=False, closed_at=None, closed_by=None)
                 group["pending_launch"] = old_group
-                self._check_launch_capacity(wb_cfg)
                 # 组锁保护检查与登记，磁盘 I/O 不占用全局内存锁。
                 self._persist_state(state, force=True)
                 state_written = True
@@ -1009,26 +1039,24 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                     self._write_groups(groups)
 
             try:
-                if not run_dir_created:
-                    run_dir.mkdir(parents=True, exist_ok=False)
-                    run_dir_created = True
-                codex_catalog.atomic_write_text(self._prompt_path(run_id), effective_prompt)
-                codex_catalog.atomic_write_text(self._run_file(run_id, "launch-spec.json"),
-                                                json.dumps(spec, ensure_ascii=False, indent=2) + "\n")
-                if transition:
-                    try:
-                        register_and_launch(transition["groups"])
-                    finally:
-                        transition["release_groups"]()
-                else:
-                    with self._locked_groups() as groups:
-                        register_and_launch(groups)
+                with registration:
+                    if admitted_groups is None:
+                        admitted_groups = admit()
+                    if not run_dir_created:
+                        run_dir.mkdir(parents=True, exist_ok=False)
+                        run_dir_created = True
+                    codex_catalog.atomic_write_text(self._prompt_path(run_id), effective_prompt)
+                    codex_catalog.atomic_write_text(self._run_file(run_id, "launch-spec.json"),
+                                                    json.dumps(spec, ensure_ascii=False, indent=2) + "\n")
+                    register_and_launch(admitted_groups)
                 if not state.launch_event.wait(_LAUNCH_WAIT_SECONDS):
                     with state.lock:
                         if not state.launch_confirmed:
                             state.launch_failed = state.launch_rolled_back = True
                             state.reason_code = "launch_timeout"
                             raise RuntimeError("Timed out waiting for Codex launch confirmation.")
+                if state.launch_failed and state.capacity_error is not None:
+                    raise state.capacity_error
                 if state.launch_failed and state.reason_code in ("pool_exhausted", "pool_capacity"):
                     raise CapacityExhaustedError(active_at_check, max_conc, pool_reason=state.reason_code)
                 if state.launch_failed and (transition or state.backend == "broker"):
@@ -1068,6 +1096,7 @@ class RunManager(RunExecutionMixin, RunLifecycleMixin):
                 reply_credentials["reply_token"] = raw_reply_token
             return state
         except BaseException:
+            registration.close()
             # 超时不等于对端没有执行；保留其目录和工作树供对账。
             if not worktree_committed and (state is None or not state.launch_confirmed and state.reason_code != "launch_timeout"):
                 try:
@@ -1248,7 +1277,18 @@ class McpServer:
                     chome, ddir, enforce_orchestrator_guard=False, enforce_excluded_guard=False,
                 )
                 payload["default_model_blocked"] = bool(resolved.get("default_model_blocked"))
-            active_runs = self.manager.active_count()
+            wb_cfg = payload.get("workbench_config") or {}
+            limits = codex_workbench_config.model_concurrency_limits(wb_cfg)
+            if limits:
+                active, active_runs = self.manager._capacity_snapshot(wb_cfg)
+                payload["model_concurrency_limits"] = limits
+                by_model = {run_capacity.model_key(key): limit for key, limit in limits.items()}
+                for item in payload["models"]:
+                    slug = item.get("slug")
+                    if limit := by_model.get(run_capacity.model_key(slug)):
+                        item.update(max_concurrency=limit, active_for_model=len(run_capacity.model_usage(active, slug)))
+            else:
+                active_runs = self.manager.active_count()
             brief = format_models_brief(payload, active_runs=active_runs)
             payload.pop("hidden_models_count", None)
             payload.pop("hidden_models", None)
@@ -1367,10 +1407,7 @@ class McpServer:
                 try:
                     state = self.manager.start_run({**arguments, "origin": "agent"}, reply_credentials=reply_credentials)
                 except CapacityExhaustedError as exc:
-                    return self._tool_ok({
-                        "ok": False, "reason_code": exc.reason_code, "error": str(exc),
-                        "active_runs": exc.active_runs, "max_concurrent_runs": exc.max_concurrent_runs,
-                    }, text=f"Codex start rejected (capacity_exhausted): {exc}")
+                    return self._tool_ok(exc.payload(), text=f"Codex start rejected ({exc.reason_code}): {exc}")
                 summary = {**self.manager._live_summary(state), **reply_credentials}
             self._add_start_metadata(summary)
             brief = format_start_brief(summary)
@@ -1567,10 +1604,7 @@ class McpServer:
             try:
                 state = self.manager.start_run(user_args, bypass_enabled_check=True)
             except CapacityExhaustedError as exc:
-                return self._tool_ok({
-                    "ok": False, "reason_code": exc.reason_code, "error": str(exc),
-                    "active_runs": exc.active_runs, "max_concurrent_runs": exc.max_concurrent_runs,
-                }, text=f"Codex start rejected (capacity_exhausted): {exc}")
+                return self._tool_ok(exc.payload(), text=f"Codex start rejected ({exc.reason_code}): {exc}")
             wb_cfg = codex_catalog.load_workbench_config(ddir)
             snapshot = self._scan_runs_snapshot(scope_sid=conv_id)
             all_unclosed = snapshot["all_unclosed"]

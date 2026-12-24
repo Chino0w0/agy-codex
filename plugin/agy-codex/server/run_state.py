@@ -44,6 +44,7 @@ import codex_updater
 import runtime_broker
 import codex_broker_telemetry
 import codex_scope
+from run_errors import CapacityExhaustedError
 from codex_app_server_client import (
     AppServerClient, AppServerError, build_secret_free_app_server_config, write_private_app_server_config,
 )
@@ -474,6 +475,7 @@ class RunState:
     forked_from_run_id: str | None = None
     launch_confirmed: bool = False
     launch_failed: bool = False
+    capacity_error: CapacityExhaustedError | None = field(default=None, repr=False)
     launch_rolled_back: bool = False
     reason_code: str | None = None
     cancel_actor: str | None = None

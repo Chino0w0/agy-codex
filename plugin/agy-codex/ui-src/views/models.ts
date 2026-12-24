@@ -188,6 +188,49 @@ function selectOptions(current: string | null | undefined, inherit: string, choi
     (current && !choices.some(({ value }) => current === value) ? option(current, `${current}（当前配置）`) : "");
 }
 
+export function indexedModelLimits(cfg: WorkbenchConfig) {
+  // 按完整 slug 匹配，不改变用户保存的大小写，也不把原型属性当成配置。
+  return new Map(Object.entries(cfg.limits?.model_concurrency_limits ?? {}).map(([slug, limit]) =>
+    [slug.trim().toLowerCase(), [slug.trim(), limit] as const] as const));
+}
+
+export function renderModelLimitOptions(limit: number | undefined, max: number): string {
+  const options = [`<option value="">跟随全局 (${max})</option>`];
+  for (let n = 1; n <= max; n++) {
+    options.push(`<option value="${n}"${n === limit ? " selected" : ""}>${n}</option>`);
+  }
+  // 调低全局上限时保留原选择，不能悄悄把超限的模型重置为跟随全局。
+  if (limit != null && limit > max) {
+    const value = escapeHtml(String(limit));
+    options.push(`<option value="${value}" selected disabled>${value}（超限）</option>`);
+  }
+  return options.join("");
+}
+
+function renderModelLimits(cfg: WorkbenchConfig, models: SelectChoice[]): string {
+  const limits = indexedModelLimits(cfg);
+  const visible = new Map(models.map(({ value }) => [value.trim().toLowerCase(), value.trim()]));
+  // 隐藏或移出目录不等于撤销限制。仍应允许用户修改这些已保存的上限。
+  const keys = new Set([...visible.keys(), ...limits.keys()]);
+  if (!keys.size) return "";
+  const max = cfg.mapping.max_concurrent_runs ?? 5;
+  return `<details class="advanced-cfg" id="cfg-model-limits">
+    <summary>按模型设置并发上限</summary>
+    <div class="advanced-cfg-body">
+      <div class="trace-muted">所有模型共用全局槽位。达到上限时，新任务和续聊不会排队。</div>
+      ${[...keys].map((key) => {
+        const [slug, limit] = limits.get(key) ?? [visible.get(key)!, undefined];
+        const label = escapeHtml(visible.get(key) ?? slug);
+        return `<label class="model-limit-row">
+          <span><code>${label}</code>${visible.has(key) ? "" : ' <small class="trace-muted">不在可用列表</small>'}</span>
+          <select id="cfg-model-limit-${escapeHtml(slug)}" data-model-limit="${escapeHtml(slug)}" data-max="${max}"
+            aria-label="${label} 并发上限" aria-invalid="${limit != null && limit > max}">${renderModelLimitOptions(limit, max)}</select>
+        </label>`;
+      }).join("")}
+    </div>
+  </details>`;
+}
+
 
 export function activeCatalogModels(models: CatalogModel[], excludedModels: string[], excludeOrchestratorModels: boolean, query: string): CatalogModel[] {
   const excluded = new Set(excludedModels);
@@ -381,8 +424,8 @@ export function renderModelsView(st: ModelsViewState): string {
         </div>
 
         <div class="field">
-          <label for="cfg-map-max-conc">最大并发槽位</label>
-          <input type="number" id="cfg-map-max-conc" min="1" max="20" value="${cfg.mapping.max_concurrent_runs}" />
+          <label for="cfg-map-max-conc">全局最大并发槽位</label>
+          <input type="number" id="cfg-map-max-conc" min="1" max="20" step="1" required value="${cfg.mapping.max_concurrent_runs}" />
         </div>
 
         <div class="field">
@@ -417,6 +460,7 @@ export function renderModelsView(st: ModelsViewState): string {
         <div class="trace-muted">默认保存在插件独立目录，不污染个人 Codex Desktop；详细说明见右侧问号。</div>
       </div>
 
+      ${renderModelLimits(cfg, modelChoices)}
       <details class="advanced-cfg">
         <summary>高级映射与隔离策略</summary>
         <div class="advanced-cfg-body">

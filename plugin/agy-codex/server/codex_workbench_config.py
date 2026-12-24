@@ -52,6 +52,8 @@ _WORKBENCH_ENUMS = {
 
 _TIMEOUT_FIELDS = ("worker_timeout_sec", "idle_timeout_sec")
 
+MAX_MODEL_CONCURRENCY_LIMITS = 128
+
 _WORKBENCH_TOGGLES = ("enabled", "intercept_native_subagents", "exclude_orchestrator_models", "stop_guard")
 
 _MAPPING_TOGGLES = ("allow_nested_subagents", "auto_check_updates", "include_models_cache")
@@ -277,6 +279,7 @@ DEFAULT_WORKBENCH_CONFIG: dict[str, Any] = {
         "worker_timeout_sec": 0,
         "idle_timeout_sec": 0,
     },
+    "limits": {"model_concurrency_limits": {}},
     "excluded_models": [],
     "custom_models": [],
     "presets": copy.deepcopy(DEFAULT_PRESETS),
@@ -489,6 +492,42 @@ def _normalize_efforts_list(raw: Any) -> list[str]:
 def _parse_strict_bool(val: Any, default: bool) -> bool:
     return val if isinstance(val, bool) else default
 
+
+def _normalize_model_limits(limits: Any) -> dict[str, int]:
+    if limits is None:
+        return {}
+    if not isinstance(limits, dict):
+        raise ValueError("'limits' must be a JSON object.")
+    raw = limits.get("model_concurrency_limits")
+    if raw is None:
+        return {}
+    field = "limits.model_concurrency_limits"
+    if not isinstance(raw, dict) or len(raw) > MAX_MODEL_CONCURRENCY_LIMITS:
+        raise ValueError(f"'{field}' must be an object with at most {MAX_MODEL_CONCURRENCY_LIMITS} entries.")
+    result: dict[str, int] = {}
+    seen: set[str] = set()
+    for key, value in raw.items():
+        slug = _clean_optional_str(key)
+        if not slug or len(slug) > 256 or not slug.isprintable():
+            raise ValueError(f"Invalid model slug in '{field}'.")
+        if slug.casefold() in seen:
+            raise ValueError(f"Duplicate case-insensitive model slug in '{field}'.")
+        if type(value) is not int or value < 1:
+            raise ValueError(f"Values in '{field}' must be positive integers.")
+        seen.add(slug.casefold())
+        result[slug] = value
+    return result
+
+
+def model_concurrency_limits(cfg: Mapping[str, Any]) -> dict[str, int]:
+    """保留配置的模型拼写；旧配置或手工下调全局上限时，运行期始终取较小值。"""
+    limits = _normalize_model_limits(cfg.get("limits"))
+    if not limits:
+        return {}
+    maximum = (cfg.get("mapping") or {}).get("max_concurrent_runs", 5)
+    return {slug: min(cap, maximum) for slug, cap in limits.items()}
+
+
 def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_WORKBENCH_CONFIG)
     if not isinstance(raw, dict):
@@ -564,6 +603,8 @@ def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
             val = raw_mapping.get(key)
             if type(val) is int:
                 cfg["mapping"][key] = max(0, min(86400, val))
+
+    cfg["limits"]["model_concurrency_limits"] = _normalize_model_limits(raw.get("limits"))
 
     raw_excluded = raw.get("excluded_models")
     if isinstance(raw_excluded, list):
@@ -706,6 +747,11 @@ def save_workbench_config(payload: dict[str, Any], data_dir: Path | str | None =
     """Validate, merge if partial, and atomically save `${PLUGIN_DATA}/workbench-config.json`."""
     _validate_workbench_types(payload)
     _validate_workbench_enums(payload)
+    limits = payload.get("limits", {})
+    if not isinstance(limits, dict) or limits.keys() - {"model_concurrency_limits"}:
+        raise ValueError("'limits' must be an object containing only model_concurrency_limits.")
+    if not isinstance(limits.get("model_concurrency_limits", {}), dict):
+        raise ValueError("'limits.model_concurrency_limits' must be an object; use {} to clear it.")
     ddir = get_plugin_data_dir(data_dir)
     ensure_data_receipt(ddir)
     with _workbench_config_lock(ddir):
@@ -720,7 +766,8 @@ def _save_workbench_config(payload: dict[str, Any], data_dir: Path) -> dict[str,
         if bool_key in payload:
             merged[bool_key] = payload[bool_key]
 
-    for key in ("defaults", "mapping"):
+    # 只合并到段级：省略映射则保留，显式传入 {} 则清空所有模型上限。
+    for key in ("defaults", "mapping", "limits"):
         if key in payload:
             merged[key].update(payload[key])
     for key in ("excluded_models", "custom_models", "presets", "disabled_presets"):
@@ -743,6 +790,14 @@ def _save_workbench_config(payload: dict[str, Any], data_dir: Path) -> dict[str,
             raise ValueError(f"'{key}' must be an integer between 0 and 86400.")
 
     normalized = _normalize_workbench_config(merged)
+    caps = normalized["limits"]["model_concurrency_limits"]
+    maximum = normalized["mapping"]["max_concurrent_runs"]
+    if "model_concurrency_limits" in payload.get("limits", {}):
+        if any(cap > maximum for cap in caps.values()):
+            raise ValueError("'limits.model_concurrency_limits' cannot exceed 'mapping.max_concurrent_runs'.")
+    elif "max_concurrent_runs" in payload.get("mapping", {}):
+        # 只下调全局时，旧客户端无需重发模型表即可保存。
+        normalized["limits"]["model_concurrency_limits"] = model_concurrency_limits(normalized)
     atomic_write_text(
         data_dir / _WORKBENCH_CONFIG_FILENAME,
         json.dumps(normalized, ensure_ascii=False, indent=2) + "\n",

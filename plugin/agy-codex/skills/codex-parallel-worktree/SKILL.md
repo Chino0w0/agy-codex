@@ -25,7 +25,7 @@ description: >-
   5. 反脑补熔断：[SINGLE-PASS PRECHECK] 首次编辑前通读白名单锚点；业务规则不明、缺少前置条件或源码与契约冲突时立即停写，继续安全只读核查。一次交全编号裁决单，逐项列出文件位置、冲突双方和所需裁决。无交付报 `blocked`，有独立可验收成果报 `partial`，结束本轮待父级统一裁决。
   6. 可机检验收标准（`acceptance_criteria` 与必跑验证命令；Windows 沙箱任务禁止要求 Codex 启动无头 `msedge.exe`/`chrome.exe` 做截图或渲染验证，真机渲染验收交由父级 `browser` 子代理完成）
 - 按模块或测试文件划分互不交叉的写入范围；**同一组文件绝不分配给两个并发写任务**，写任务执行期间主 Agent 严禁同时修改同一组文件。
-- 先检查 `SessionStart` 或工作台已给出的 `max_concurrent_runs`（默认 5）与当前活跃任务数，保持活跃槽位不超过上限。
+- 先检查 `SessionStart` 或工作台已给出的 `max_concurrent_runs`（默认 5）与当前活跃任务数，保持活跃槽位不超过上限。若 `model_limits` 列出单模型上限，请先通过 `list_codex_models` 查看当前占用，再分批派发。遇到 `model_capacity_exhausted` 时请求未入队，请等待占用该模型的任务释放槽位，或在用户允许时改派其他模型。
 - **合规默认模型优先沿用、Orchestrator 排除与身份如实汇报**：遵循 `exclude_orchestrator_models=true`，绝不选择 Orchestrator 编排类模型或已排除模型。模型优先级依次为「用户当轮指定 -> `preset.model` -> 工作台 `defaults.model` -> `~/.codex/worker.config.toml` -> `~/.codex/config.toml` 合规默认模型」；只要其中一层已解析出合规模型即可直接并发派发，若 Hook 确认可用但本地模型目录为空，省略 `model` 直接派发，使用 Codex 账号默认模型（实际身份以运行观测为准）。有本地候选但未绑定合规默认模型时，再调用 `list_codex_models` 确认模型与档位分配。汇报模型时必须如实区分 `requested` / `effective` / `observed` 身份，缺失即报未知，禁止猜值。
 
 ### 2. 并发派发（强制写任务启用 `worktree`）

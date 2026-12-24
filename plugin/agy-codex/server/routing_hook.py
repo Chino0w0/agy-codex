@@ -28,6 +28,8 @@ import codex_catalog  # noqa: E402
 import codex_run  # noqa: E402
 import codex_scope  # noqa: E402
 import codex_storage  # noqa: E402
+from codex_briefs import _brief, format_model_limits  # noqa: E402
+from codex_workbench_config import model_concurrency_limits  # noqa: E402
 
 BUILTIN_PASSTHROUGH_SUBAGENTS: frozenset[str] = frozenset(
     {
@@ -207,6 +209,24 @@ def handle_pre_invocation(payload: dict[str, Any], data_dir: Path) -> dict[str, 
     return {}
 
 
+def _session_model_limits(wb_cfg: dict[str, Any], data_dir: Path, default_model: str | None) -> str:
+    limits = model_concurrency_limits(wb_cfg)
+    if not limits:
+        return ""
+    from run_capacity import disk_active_models, model_key, model_usage
+
+    # 同步 Hook 只读一次磁盘快照，绝不启动或连接 Broker；读取失败也不能中断路由。
+    try:
+        active = disk_active_models(data_dir)
+        usage = {slug: len(model_usage(active, slug)) for slug in limits}
+    except (OSError, ValueError, RuntimeError):
+        usage = {}
+    default_key = model_key(default_model)
+    ordered = sorted(limits, key=lambda slug: (model_key(slug) != default_key, -usage.get(slug, 0)))
+    summary = format_model_limits({slug: limits[slug] for slug in ordered}, usage)
+    return f" {summary}。"
+
+
 def handle_session_start(
     payload: dict[str, Any],
     codex_home: Path,
@@ -249,6 +269,8 @@ def handle_session_start(
 
     sidecar_ready = sidecar.get("ready") is True
     sidecar_hint = (" sidecar_ready=true（派发后仅在最终答复末尾独立一行附一次 [Open Agy Codex](sidecar://agy-codex/workbench/)）。" if sidecar_ready else "")
+    default_model = resolved["effective"]["model"]
+    limit_hint = _session_model_limits(wb_cfg, data_dir, default_model)
     intercept = bool(wb_cfg.get("intercept_native_subagents", True))
     if not intercept:
         return {
@@ -258,7 +280,7 @@ def handle_session_start(
                         "systemMessage": (
                             "[Agy Codex 路由状态] enabled=true, intercept_native_subagents=false（按需模式）："
                             "仅在用户显式指定 Codex 时走 `agy-codex` MCP，否则直接走原生 `invoke_subagent`."
-                            + sidecar_hint + _SKILL_POINTER
+                            + limit_hint + sidecar_hint + _SKILL_POINTER
                         )
                     }
                 }
@@ -266,11 +288,9 @@ def handle_session_start(
         }
 
     max_conc = int((wb_cfg.get("mapping") or {}).get("max_concurrent_runs", 5))
-    default_model = resolved["effective"]["model"]
     if default_model:
-        model_hint = (
-            f"default_model=`{default_model}`，max_concurrent_runs={max_conc}（直派，免先调 `list_codex_models`）。"
-        )
+        direct = "" if limit_hint else "（直派，免先调 `list_codex_models`）"
+        model_hint = f"default_model=`{_brief(default_model)}`，max_concurrent_runs={max_conc}{direct}。"
     elif not resolved["models"]:
         model_hint = (
             f"本地模型目录为空，max_concurrent_runs={max_conc}，省略 `model` 直接派发，使用{_ACCOUNT_DEFAULT_MODEL}。"
@@ -286,7 +306,7 @@ def handle_session_start(
                 "systemMessage": {
                     "systemMessage": (
                         "[Agy Codex 默认路由已激活] enabled=true, intercept_native_subagents=true；"
-                        + model_hint + sidecar_hint + _DELEGATION_RULE + _SKILL_POINTER
+                        + model_hint + limit_hint + sidecar_hint + _DELEGATION_RULE + _SKILL_POINTER
                     )
                 }
             }
@@ -370,7 +390,7 @@ def handle_pre_tool_use(
 
     default_model = resolved["effective"]["model"]
     if default_model:
-        model_guidance = f"当前合规默认模型: `{default_model}`，可直接派发无需再问"
+        model_guidance = f"当前合规默认模型: `{_brief(default_model)}`，可直接派发无需再问"
     elif not resolved["models"]:
         model_guidance = f"省略 `model` 直接派发，使用{_ACCOUNT_DEFAULT_MODEL}"
     else:

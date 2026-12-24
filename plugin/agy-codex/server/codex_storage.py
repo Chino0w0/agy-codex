@@ -390,7 +390,11 @@ def ensure_private_codex_home_with_receipt(
             return None
 
     check_destination()
-    if existing_receipt() is None:
+    try:
+        _read_private_home_receipt(home, home_id)
+    except FileNotFoundError:
+        # 另一条并发启动可能正在原子替换收据。只在锁内判断目录是否被外来文件占用，
+        # 否则会把它的临时文件误判为未认领目录，进而绕过 Broker 降级到 exec。
         ensure_data_receipt(root)
         with _workbench_config_lock(root):
             check_destination()

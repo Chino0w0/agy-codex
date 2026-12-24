@@ -20,6 +20,7 @@
 | :--- | :--- |
 | `mcp_server.py` | **MCP Stdio 入口与总门面**：`McpServer`（JSON-RPC 分发）、`RunManager`（组合执行与生命周期 Mixin + `start_run` 编排）、`serve_stdio` / `main()`，并向后兼容重导出下层符号 |
 | `codex_version.py` | MCP、Sidecar、Broker、app-server 和私有 OAuth 共用的启动版本 |
+| `run_capacity.py` | 按运行 ID 合并管理器、磁盘组头和 Broker 的占用记录，校验全局与单模型并发限制 |
 | `run_errors.py`、`cancel_reason.py` | 统一容量拒绝、取消来源和停止原因，供脚本与模块入口复用 |
 | `mcp_schemas.py` | 全部 MCP 工具 JSON Schema 定义（**严格保持模型可见工具 = 10 个**，其余均为 `visibility: ["app"]` 管理/UI 工具） |
 | `run_state.py` | `RunState` 数据类、运行时环境变量/正则凭据脱敏、控制事件与待决提问清洗、健康度/上下文窗口/Prompt 拆分辅助 |

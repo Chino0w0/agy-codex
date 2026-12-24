@@ -136,6 +136,23 @@ queued.resolve(ok({...panelA,runs:[done]})); await flush();
 assert.equal(ui.state().monitorTimeline.length,1);
 """)
 
+    def test_mcp_start_capacity_rejection_replaces_pending_without_polling(self) -> None:
+        self.run_js(r"""
+const {ui,root,clock,calls} = await boot(false);
+const start = () => ui.app.ontoolinput({arguments:{prompt:'启动测试',model:'a/x'}});
+start(); assert.equal(ui.state().currentRun.run_id,'pending');
+ui.app.ontoolresult(ok({ok:false,reason_code:'model_capacity_exhausted',model:'a/<unsafe>',
+  active_for_model:1,model_limit:1,active_run_ids:['holder-1'],error:'rejected'}));
+assert.equal(ui.state().currentRun,null); assert.equal(ui.state().activeRunId,null);
+assert.match(root.innerHTML,/role="alert".*a\/&lt;unsafe&gt;.*已达并发上限.*1\/1.*holder-1/);
+assert.doesNotMatch(root.innerHTML,/<unsafe>|等待 Codex Worker 启动|stop-run-btn/);
+await clock.advance(15000); assert.deepEqual(calls,[]);
+start(); assert.doesNotMatch(root.innerHTML,/已达并发上限/);
+ui.app.ontoolresult(ok(a)); assert.equal(ui.state().activeRunId,'a');
+ui.app.ontoolresult(ok({ok:false,reason_code:'model_capacity_exhausted',run_id:'stale',model:'a/x',active_for_model:1,model_limit:1}));
+assert.equal(ui.state().activeRunId,'a');
+""")
+
     def test_mcp_replay_preserves_cursors_and_expansion(self) -> None:
         self.run_js(r"""
 const {ui,env} = await boot(false);

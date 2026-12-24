@@ -40,7 +40,7 @@ import { PollBackoff } from "./polling";
 import { createWorkbenchTransport, createRefreshQueue } from "./transport";
 import { createPopoverController, cleanupPopoverResources } from "./popover";
 import { createUpdaterController } from "./controllers/updater";
-import { createRunActionsController } from "./controllers/run_actions";
+import { createRunActionsController, modelCapacityMessage } from "./controllers/run_actions";
 import { createSettingsController, type ConfigFlags } from "./controllers/settings";
 
 const isSidecarSurface = document.querySelector('meta[name="agy-codex-surface"]')?.getAttribute("content") === "sidecar";
@@ -107,6 +107,7 @@ let monitorView: "overview" | "detail" = "overview";
 let activeDetailTab: "activity" | "prompt" | "diff" | "control" = "activity";
 let scopeSwitching = false;
 let currentRun: RunSnapshot | null = null;
+let inlineStartError: string | null = null;
 let monitorTimeline: TimelineEvent[] = [];
 let monitorTimelineLoadedRunId: string | null = null;
 let monitorItemIndexById = new Map<string, number>();
@@ -1499,7 +1500,9 @@ function render(): void {
     const wasPanel = panelShellMounted;
     panelShellMounted = false;
     if (!currentRun) {
-      root.innerHTML = `<div class="empty-hint" style="padding:12px">等待 Codex Worker 启动...</div>`;
+      root.innerHTML = inlineStartError
+        ? `<div class="load-error-card" role="alert">${escapeHtml(inlineStartError)}</div>`
+        : `<div class="empty-hint" style="padding:12px">等待 Codex Worker 启动...</div>`;
       finishTimelinePatch(true);
       updateConnectionBanner();
       return;
@@ -2854,6 +2857,8 @@ function bindInteractions(scope: ParentNode = document): void {
     previewRequestSeq++;
     previewLoading = false;
     previewPayload = null;
+    // 用户直接编辑过的 DOM 与缓存模板不同，放弃时必须用已保存配置重新挂载控件。
+    slotHtmlCache.delete("body");
     render();
   });
 
@@ -3025,6 +3030,7 @@ function resetMonitorSelection(runId: string | null, summary: RunSnapshot | null
   monitorSelectionPending = false;
   activeRunId = runId;
   currentRun = summary;
+  inlineStartError = null;
   actionFeedback = null;
   resetMonitorTimelineState();
   if (summary) updateLocalTiming(summary);
@@ -3698,6 +3704,17 @@ app.ontoolresult = (result) => applyToolResult(result?.structuredContent || {});
 function applyToolResult(sc: Record<string, unknown>): void {
   if (sc.view === "panel") {
     applyPanelPayload(sc);
+    return;
+  }
+  const capacity = modelCapacityMessage(sc);
+  if (capacity) {
+    // 不把原线程的 run_id 当作新轮次，也不让无 run_id 的拒绝停留在“启动中”。
+    if (viewMode === "inline" && !activeRunId) {
+      resetMonitorSelection(null, null);
+      inlineStartError = capacity;
+      syncPollingTimers();
+      render();
+    } else showToast(capacity);
     return;
   }
   if (typeof sc.run_id !== "string" || !sc.run_id) return;

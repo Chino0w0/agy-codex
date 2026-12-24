@@ -31,6 +31,7 @@ from broker_storage import (
     _directory, _json, _read, broker_stop_target,
 )
 from cancel_reason import normalize_cancel_actor, sanitize_cancel_reason
+from run_errors import CapacityExhaustedError
 
 _MAX_IPC_BODY = 2 * 1024 * 1024
 _MAX_IPC_RESPONSE_BODY = 32 * 1024 * 1024
@@ -516,6 +517,12 @@ class RuntimeBrokerServer:
                         result = {"ok": True, "shutdown": True, "active_runs": 0}
                         threading.Thread(target=self._close_after_response,
                                          name="agy-codex-broker-handoff", daemon=False).start()
+            elif method == "start_managed_turn":
+                try:
+                    result = self.broker.start_managed_turn(**params)
+                except CapacityExhaustedError as exc:
+                    # 准入拒绝发生在投递前；保留业务错误，不能让客户端误判为回包丢失。
+                    result = exc.payload()
             elif method in _OPERATIONS:
                 result = getattr(self.broker, method)(**params)
             else:

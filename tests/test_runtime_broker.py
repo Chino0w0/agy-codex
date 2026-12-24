@@ -691,6 +691,14 @@ time.sleep(60)
         lock = BrokerSingletonLock(self.data)
         eventually(lock.acquire)
         lock.release()
+        self.wait_for_peer_exit()
+
+    def wait_for_peer_exit(self):
+        if os.name == "nt":
+            # Broker 退出与测试 peer 处理管道 EOF 不是同一事件；Windows 在后者退出前仍锁着 workspace。
+            pids = [int(path.stem.split("-")[1]) for path in self.root.glob("wire-*.jsonl")]
+            self.assertTrue(pids)
+            eventually(lambda: not any(rb.is_broker_pid_alive(pid) for pid in pids))
 
     def test_detached_owner_survives_the_process_that_spawned_it(self):
         code = """
@@ -836,11 +844,7 @@ broker.steer_turn("group1", run_id="run1", expected_turn_id=run["turn_id"], prom
         process = self.process(code, self.data, json.dumps(launch))
         _, stderr = process.communicate(timeout=10)
         self.assertEqual(process.returncode, 73, stderr)
-        if os.name == "nt":
-            # os._exit 不等待测试 peer 处理管道 EOF；Windows 在其退出前仍锁着 workspace。
-            pids = [int(path.stem.split("-")[1]) for path in self.root.glob("wire-*.jsonl")]
-            self.assertTrue(pids)
-            eventually(lambda: not any(rb.is_broker_pid_alive(pid) for pid in pids))
+        self.wait_for_peer_exit()
         path = self.data / "broker-control" / "group1.json"
         state = json.loads(path.read_text())
         self.assertTrue(next(iter(state["receipts"].values()))["pending_intent"])

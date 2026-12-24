@@ -2962,6 +2962,16 @@
     .about-strip details .section-actions { margin-top: 5px; }
     .defaults-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
     .defaults-grid > details { grid-column: 1 / -1; }
+    .model-limit-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) min(120px, 48%);
+      gap: 8px;
+      align-items: center;
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+    .model-limit-row select { min-width: 0; padding: 4px 6px; }
+    .model-limit-row select[aria-invalid="true"] { border-color: var(--agy-amber); }
     .field, .field :is(input, select), .catalog-tools, .catalog-tools input { min-width: 0; max-width: 100%; }
     .catalog-tools { display: flex; flex: 1 1 245px; align-items: center; gap: 6px; }
     .catalog-tools { flex-wrap: wrap; }

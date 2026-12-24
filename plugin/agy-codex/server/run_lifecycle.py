@@ -48,6 +48,7 @@ import codex_updater
 import runtime_broker
 import codex_broker_telemetry
 import codex_scope
+from run_errors import CapacityExhaustedError
 from cancel_reason import cancel_message, cancel_reason_code, normalize_cancel_actor, sanitize_cancel_reason
 from codex_app_server_client import (
     AppServerClient, AppServerError, build_secret_free_app_server_config, write_private_app_server_config,
@@ -2808,8 +2809,11 @@ class RunLifecycleMixin:
                                    transition=transition)
         except (ValueError, RuntimeError, OSError) as exc:
             error = str(exc)
-            if getattr(exc, "reason_code", None) == "capacity_exhausted":
-                return fail(exc.reason_code, error)
+            if getattr(exc, "reason_code", None) in ("capacity_exhausted", "model_capacity_exhausted"):
+                result = fail(exc.reason_code, error)
+                if isinstance(exc, CapacityExhaustedError):
+                    result.update(exc.payload())
+                return result
             reason = ("unsupported_image_flag" if error.startswith("unsupported_image_flag:") else
                       "invalid_images" if error.startswith(("Image", "images")) else
                       "invalid_context_files" if error.startswith("Context file") else
@@ -2921,6 +2925,8 @@ class RunLifecycleMixin:
                 state = self.start_run(params, bypass_enabled_check=spec["origin"] == "user", transition=transition)
             except (ValueError, RuntimeError, OSError) as exc:
                 error = str(exc)
+                if isinstance(exc, CapacityExhaustedError):
+                    return {**fail(exc.reason_code, error), **exc.payload()}
                 reason = getattr(exc, "reason_code", None) or (
                     "policy_changed" if error.startswith("policy_changed:") else "launch_failed"
                 )

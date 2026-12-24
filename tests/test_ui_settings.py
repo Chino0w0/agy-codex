@@ -47,6 +47,14 @@ function setup(sidecar=true) {
   const ctrl = api.createSettingsController(ctx);
   return {ctx,ctrl,calls,toasts,state:ctrl.getModelManager()};
 }
+function modelLimitFields(...slugs) {
+  const fields = slugs.map(modelLimit => ({
+    value:'', dataset:{modelLimit,max:'5'},
+    getAttribute(key) {return this[key];}, setAttribute(key,value) {this[key] = value;},
+  }));
+  document.querySelectorAll = selector => selector==='[data-model-limit]' ? fields : [];
+  return fields;
+}
 """
 
 
@@ -58,6 +66,106 @@ class TestUiSettings(unittest.TestCase):
             encoding="utf-8", errors="replace", capture_output=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_model_limit_controls_and_case_insensitive_draft(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,calls} = setup();
+const baseline = ctx.workbenchData.workbench_config;
+baseline.mapping.max_concurrent_runs = 5;
+ctx.workbenchDraft = ctrl.cloneConfig(baseline);
+const [x,z] = modelLimitFields('a/x','a/z');
+ctrl.syncDraftFromDom();
+assert.equal(ctrl.isWorkbenchDirty(),false); // 旧配置没有 limits，与空映射等价。
+baseline.limits = {model_concurrency_limits:{'A/X':2,'hidden/old':4}};
+ctx.workbenchDraft = ctrl.cloneConfig(baseline);
+ctx.workbenchData.models.push(row('A/X'),row('unsafe"<&/name'),row('hidden/new',{visibility:'hide'}));
+const html = api.renderModelsView({data:ctx.workbenchData,draft:ctx.workbenchDraft,isSidecarSurface:true,
+  update:{},searchQuery:'a/z',excludeOrchestratorModels:true});
+assert.equal((html.match(/data-model-limit=/g) ?? []).length,6);
+assert.match(html,/data-model-limit="A\/X"[^>]*>[^<]*<option value="">跟随全局 \(5\)<\/option><option value="1">1<\/option><option value="2" selected>/);
+assert.match(html,/data-model-limit="hidden\/old"/);
+assert.match(html,/data-model-limit="unsafe&quot;&lt;&amp;\/name"/);
+assert.doesNotMatch(html,/data-model-limit="(?:a\/y|a\/orchestrator|hidden\/new|unsafe")/);
+assert.equal((html.match(/<option value="5">5<\/option>/g) ?? []).length,6);
+assert.doesNotMatch(html,/<option value="6">/);
+x.value='2'; ctrl.syncDraftFromDom(); assert.equal(ctrl.isWorkbenchDirty(),false);
+x.value='1'; z.value='5'; ctrl.syncDraftFromDom(); assert.equal(ctrl.isWorkbenchDirty(),true);
+assert.deepEqual(ctx.workbenchDraft.limits.model_concurrency_limits,{'A/X':1,'hidden/old':4,'a/z':5});
+assert.equal(baseline.limits.model_concurrency_limits['A/X'],2);
+x.value=''; z.value=''; ctrl.syncDraftFromDom();
+assert.deepEqual(ctx.workbenchDraft.limits.model_concurrency_limits,{'hidden/old':4});
+x.value='2'; ctrl.syncDraftFromDom(); assert.equal(ctrl.isWorkbenchDirty(),false);
+const [proto] = modelLimitFields('__proto__'); proto.value='3'; ctrl.syncDraftFromDom();
+assert.equal(Object.hasOwn(ctx.workbenchDraft.limits.model_concurrency_limits,'__proto__'),true);
+assert.equal(ctx.workbenchDraft.limits.model_concurrency_limits.__proto__,3);
+assert.equal(calls.length,0);
+""")
+
+    def test_model_limit_draft_survives_catalog_queue_refresh_and_save_failure(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,calls,state} = setup();
+const baseline = ctx.workbenchData.workbench_config;
+baseline.mapping.max_concurrent_runs=5;
+ctx.workbenchDraft = ctrl.cloneConfig(baseline);
+const [x] = modelLimitFields('a/x'); x.value='1'; ctrl.syncDraftFromDom();
+const first = ctrl.toggleModelEnabled('a/x',false), second = ctrl.toggleModelEnabled('a/z',false);
+await ctrl.saveWorkbenchConfig(); await ctrl.refreshWorkbenchConfig(true); await flush();
+assert.deepEqual(calls.map(c=>c.name),['apply_catalog_sync']);
+assert.deepEqual(calls[0].args.hide,['a/x']); assert(!('limits' in calls[0].args));
+const next = data(); next.workbench_config.mapping.max_concurrent_runs=5;
+next.workbench_config.excluded_models.push('a/x');
+modelLimitFields(); // 隐藏该行后，不再从 DOM 提供它的值。
+calls[0].reply({ok:true,workbench:next}); await first; await flush();
+assert.equal(ctx.configWritePending,true); assert.equal(state.pendingSlugs.size,1);
+assert.deepEqual(ctx.workbenchDraft.limits.model_concurrency_limits,{'a/x':1});
+await ctrl.saveWorkbenchConfig(); assert.equal(calls.length,2);
+const last = structuredClone(next); last.workbench_config.excluded_models.push('a/z');
+calls[1].reply({ok:true,workbench:last}); await second; await flush();
+assert.equal(calls[2].name,'get_workbench_config'); calls[2].reply(last); await flush();
+assert.deepEqual(ctx.workbenchDraft.excluded_models,['a/y','a/x','a/z']);
+assert.deepEqual(ctx.workbenchDraft.limits.model_concurrency_limits,{'a/x':1});
+assert.equal(ctrl.isWorkbenchDirty(),true); assert.equal(ctx.configWritePending,false);
+const refused = ctrl.saveWorkbenchConfig(); await ctrl.saveWorkbenchConfig(); await ctrl.toggleModelEnabled('a/y',true);
+assert.equal(calls.length,4); assert.equal(calls[3].name,'save_workbench_config');
+assert.deepEqual(calls[3].args.limits,{model_concurrency_limits:{'a/x':1}});
+assert.deepEqual(calls[3].args.mapping,{max_concurrent_runs:5});
+calls[3].reject(Error('refused')); await refused;
+assert.equal(ctrl.isWorkbenchDirty(),true); assert.equal(ctx.configWritePending,false);
+const saved = ctrl.saveWorkbenchConfig();
+const config = structuredClone(calls[4].args);
+calls[4].reply({saved:config}); await saved;
+assert.equal(ctrl.isWorkbenchDirty(),false);
+assert.deepEqual(ctx.workbenchDraft.limits,config.limits);
+const [clear] = modelLimitFields('A/X'); ctrl.syncDraftFromDom();
+assert.equal(ctrl.isWorkbenchDirty(),true);
+const cleared = ctrl.saveWorkbenchConfig();
+assert.deepEqual(calls[5].args.limits,{model_concurrency_limits:{}});
+calls[5].reply({saved:calls[5].args}); await cleared;
+assert.equal(ctrl.isWorkbenchDirty(),false); assert.equal(ctx.configWritePending,false);
+""")
+
+    def test_model_limit_global_changes_and_invalid_values_never_write(self) -> None:
+        self.run_js(r"""
+const {ctx,ctrl,calls,toasts} = setup();
+const [x] = modelLimitFields('a/x'); x.value='4';
+ctx.workbenchDraft.mapping.max_concurrent_runs=2;
+ctrl.syncDraftFromDom();
+assert.equal(x['aria-invalid'],'true'); assert.match(x.innerHTML,/value="4" selected disabled/);
+assert.doesNotMatch(x.innerHTML,/value="3"/);
+await ctrl.saveWorkbenchConfig(); assert.match(toasts.at(-1),/a\/x.*全局上限 2/);
+assert.equal(ctx.workbenchDraft.limits.model_concurrency_limits['a/x'],4);
+ctx.workbenchDraft.mapping.max_concurrent_runs=5;
+ctrl.syncDraftFromDom(); assert.equal(x['aria-invalid'],'false');
+assert.match(x.innerHTML,/value="4" selected>4/); assert.match(x.innerHTML,/value="5"/);
+modelLimitFields();
+for (const bad of [0,-1,1.5,NaN,Infinity,true,'2',6]) {
+  ctx.workbenchDraft.limits.model_concurrency_limits = {'a/x':bad};
+  await ctrl.saveWorkbenchConfig();
+  assert.equal(ctx.configWritePending,false); assert.match(toasts.at(-1),/a\/x.*上限/);
+}
+ctx.workbenchDraft.limits.model_concurrency_limits = Object.fromEntries(Array.from({length:129},(_,i)=>['a/'+i,1]));
+await ctrl.saveWorkbenchConfig(); assert.match(toasts.at(-1),/128/); assert.equal(calls.length,0);
+""")
 
     def test_custom_visibility_dirty_and_escaped_prefix_title(self) -> None:
         self.run_js(r"""

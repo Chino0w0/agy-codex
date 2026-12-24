@@ -2,7 +2,7 @@
 import { PollBackoff } from "../polling";
 import { SidecarHttpError } from "../transport";
 import { createModelManagerController } from "./model_manager";
-import { activeCatalogModels, catalogSyncProvider } from "../views/models";
+import { activeCatalogModels, catalogSyncProvider, indexedModelLimits, renderModelLimitOptions } from "../views/models";
 import type { CatalogModel, CliInstallStatus, CommandPreviewPayload, DoctorReport, ModelProbeState, PrivateOAuthState, ServerToolName, WorkbenchConfig, WorkbenchPayload } from "../types";
 
 export interface SettingsContext { [key: string]: any; }
@@ -105,6 +105,8 @@ export function createSettingsController(ctx: SettingsContext) {
         mapping.retention_hours ?? config.retention_hours ?? 24, mapping.worker_timeout_sec ?? 0,
         mapping.idle_timeout_sec ?? 0, mapping.auto_check_updates !== false, mapping.subagent_storage_mode ?? "private",
       ],
+      modelLimits: [...indexedModelLimits(config)].map(([key, [, limit]]) => [key, limit] as const)
+        .sort(([a], [b]) => a.localeCompare(b)),
       excluded: set(config.excluded_models),
       disabled: set(config.disabled_presets),
       presets: Object.keys(config.presets).sort().map((name) => {
@@ -472,8 +474,8 @@ export function createSettingsController(ctx: SettingsContext) {
       });
       ctx.workbenchDraft.mapping.forwarded_mcp_servers = [...forwarded];
 
-      const mc = parseInt(val("cfg-map-max-conc"), 10);
-      if (!Number.isNaN(mc) && mc >= 1 && mc <= 20) {
+      const mc = Number(val("cfg-map-max-conc"));
+      if (Number.isInteger(mc) && mc >= 1 && mc <= 20) {
         ctx.workbenchDraft.mapping.max_concurrent_runs = mc;
       }
       const rh = parseInt(val("cfg-map-retention-hours"), 10);
@@ -484,6 +486,28 @@ export function createSettingsController(ctx: SettingsContext) {
       ctx.workbenchDraft.mapping.worker_timeout_sec = timeout("cfg-map-worker-timeout");
       ctx.workbenchDraft.mapping.idle_timeout_sec = timeout("cfg-map-idle-timeout");
       ctx.workbenchDraft.mapping.allow_nested_subagents = checked("cfg-map-allow-nested");
+    }
+
+    const fields = document.querySelectorAll<HTMLSelectElement>("[data-model-limit]");
+    if (fields.length) {
+      const draft: WorkbenchConfig = ctx.workbenchDraft;
+      const limits = indexedModelLimits(draft);
+      const max = draft.mapping.max_concurrent_runs;
+      for (const field of fields) {
+        const slug = field.dataset.modelLimit?.trim();
+        if (!slug) continue;
+        const key = slug.toLowerCase();
+        const value = field.value === "" ? undefined : Number(field.value);
+        if (value == null) limits.delete(key);
+        else limits.set(key, [limits.get(key)?.[0] ?? slug, value]);
+        // 只改选项，不重绘整个配置页，避免打断全局槽位的连续输入。
+        if (Number(field.dataset.max) !== max || field.getAttribute("aria-invalid") === "true") {
+          field.innerHTML = renderModelLimitOptions(value, max);
+          field.dataset.max = String(max);
+          field.setAttribute("aria-invalid", String(value != null && value > max));
+        }
+      }
+      draft.limits = { ...draft.limits, model_concurrency_limits: Object.fromEntries(limits.values()) };
     }
 
     document.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-preset-field]").forEach((el) => {
@@ -526,6 +550,8 @@ export function createSettingsController(ctx: SettingsContext) {
   }
 
   async function saveWorkbenchConfig(): Promise<void> {
+    const globalLimit = document.getElementById("cfg-map-max-conc") as HTMLInputElement | null;
+    if (globalLimit && !globalLimit.reportValidity()) return;
     if (!ctx.workbenchDraft || !beginConfigWrite()) return;
     const revisions = readWorkbenchRevisions();
     ctx.savingConfig = true;
@@ -533,13 +559,24 @@ export function createSettingsController(ctx: SettingsContext) {
     ctx.configErrorMsg = null;
     ctx.render();
     try {
+      const draft: WorkbenchConfig = ctx.workbenchDraft;
+      const limits = draft.limits?.model_concurrency_limits ?? {};
+      const max = draft.mapping.max_concurrent_runs;
+      const entries = Object.entries(limits);
+      if (entries.length > 128) throw new Error("最多可为 128 个模型单独设置并发上限");
+      for (const [slug, limit] of entries) {
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > max) {
+          throw new Error(`${slug} 的并发上限须为 1 到全局上限 ${max} 之间的整数，或选择跟随全局`);
+        }
+      }
       const res = await ctx.callTool("save_workbench_config", {
-        defaults: ctx.workbenchDraft.defaults,
-        mapping: ctx.workbenchDraft.mapping,
-        custom_models: ctx.workbenchDraft.custom_models,
-        excluded_models: ctx.workbenchDraft.excluded_models,
-        presets: ctx.workbenchDraft.presets,
-        disabled_presets: ctx.workbenchDraft.disabled_presets ?? [],
+        defaults: draft.defaults,
+        mapping: draft.mapping,
+        limits: { model_concurrency_limits: limits },
+        custom_models: draft.custom_models,
+        excluded_models: draft.excluded_models,
+        presets: draft.presets,
+        disabled_presets: draft.disabled_presets ?? [],
       });
       const data = res?.structuredContent as (WorkbenchPayload & { saved?: WorkbenchConfig }) | undefined;
       if (res?.isError || !data?.saved) throw new Error(ctx.extractToolErrorMessage(res, "服务端未确认配置已保存"));

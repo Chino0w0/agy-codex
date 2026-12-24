@@ -71,7 +71,7 @@ flowchart TB
 
 默认位于 `~/.gemini/antigravity/plugin_data/agy-codex/`：
 - `.agy-codex-data.json`：数据目录所有权回执（防误删非插件目录）
-- `workbench-config.json` + `.workbench-config.lock`：工作台开关、模型预设与隔离白名单配置
+- `workbench-config.json` + `.workbench-config.lock`：工作台开关、模型预设与隔离白名单配置。`mapping.max_concurrent_runs` 默认是 5，`limits.model_concurrency_limits` 默认是 `{}`。例如设置 `{"axon/gpt-6.3-astra": 1}` 后，这个模型最多同时运行一项任务。键按完整模型名忽略大小写匹配，值为不超过全局上限的正整数，最多 128 项。
 - `active-scope.json` + `scope-title-cache.json` + `.scope.lock`：当前活跃 Antigravity 会话与回环标题缓存
 - `sidecar-ready.json`：Sidecar 心跳就绪状态（不含任何令牌）
 - `runtime-broker.json` + `broker-control/<group>.json`：常驻 Broker 地址与轮内控制事件账本

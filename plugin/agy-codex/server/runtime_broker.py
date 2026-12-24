@@ -23,8 +23,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,6 +34,8 @@ import codex_broker_telemetry
 import codex_handoff
 import codex_recovery
 import codex_run
+import codex_workbench_config
+import run_capacity
 from codex_process import child_process_env
 from codex_version import SERVER_VERSION
 import codex_telemetry
@@ -327,6 +329,25 @@ class RuntimeBroker:
                 raise ValueError("aliased broker group identifier")
             return group
 
+    @contextmanager
+    def _locked_start_group(self, group_id: str) -> Iterator[GroupControlLedger]:
+        key = group_id.casefold()
+        while True:
+            group = self._group(group_id)
+            with group.lock:
+                # 同组前一个请求被拒后，等待者必须重新取得当前组锁。
+                if not group._state["runs"]:
+                    with self._table_lock:
+                        if self._groups.get(key) is not group:
+                            continue
+                try:
+                    yield group
+                finally:
+                    if not group._state["runs"]:
+                        with self._table_lock:
+                            self._groups.pop(key, None)
+                return
+
     def _run(self, run_id: str) -> _Run | None:
         if not isinstance(run_id, str):
             return None
@@ -339,24 +360,28 @@ class RuntimeBroker:
             self._generation += 1
             self._changed.notify_all()
 
-    def active_run_count(self) -> int:
+    def active_models(self) -> dict[str, str | None]:
+        # 准入只认启动时的有效模型，不能用服务端回报或遥测覆盖它。
         with self._table_lock:
-            return sum(
-                run.record.get("status") not in _TERMINAL or run.completing
+            return {
+                run.record["run_id"]: codex_catalog._clean_optional_str(run.record.get("effective_model"))
                 for run in self._runs.values()
-            )
+                if run.record.get("status") in run_capacity.ACTIVE or run.completing
+            }
 
-    def slot_counts(self) -> dict[str, int]:
+    def active_run_count(self) -> int:
+        return len(self.active_models())
+
+    def slot_counts(self) -> dict[str, Any]:
         # 仅做轻量观测，不在表锁中获取组锁或触发对账。断连和启动/中断计数可重叠。
         now = time.time()
-        active = starting = lost = interrupting = oldest = 0
+        starting = lost = interrupting = oldest = 0
         with self._table_lock:
-            for run in self._runs.values():
+            active = self.active_models()
+            for run_id in active:
+                run = self._runs[run_id.casefold()]
                 record = run.record
                 status = record.get("status")
-                if status in _TERMINAL and not run.completing:
-                    continue
-                active += 1
                 starting += status == "starting"
                 interrupting += status == "interrupting"
                 # 启动 RPC 在途时还未绑定 transport，并非失联。
@@ -364,7 +389,8 @@ class RuntimeBroker:
                 started = record.get("started_at")
                 if type(started) in (int, float) and 0 < started <= now:
                     oldest = max(oldest, int(now - started))
-        return {"active_runs": active, "starting": starting, "lost": lost, "interrupting": interrupting,
+        return {"active_runs": len(active), "active_models": active,
+                "starting": starting, "lost": lost, "interrupting": interrupting,
                 "oldest_active_age_sec": oldest, "lease_count": self.pool.lease_count()}
 
     def has_pending_control_intent(self) -> bool:
@@ -480,7 +506,8 @@ class RuntimeBroker:
             next_record.pop("cancel_reason", None)
             run.cancel_requested = False
         group.save_run(next_record, head=head)
-        run.record = next_record
+        with self._table_lock:
+            run.record = next_record
         if next_record.get("status") in _TERMINAL:
             self._sync_terminal_state_file(run)
             # 终态日志和持久化已完成，长寿命 Broker 不再需要保留明文。
@@ -558,7 +585,7 @@ class RuntimeBroker:
         if any(type(value) is not int or not 0 <= value <= sys.maxsize for value in (timeout_sec, idle_timeout_sec)):
             raise ValueError("invalid turn timeout")
         run_key = _identifier(run_id).casefold()
-        group = self._group(group_id)
+        _identifier(group_id)
         workdir = _directory(Path(cwd))
         if not workdir.is_dir():
             raise ValueError("invalid working directory")
@@ -578,9 +605,25 @@ class RuntimeBroker:
         if ephemeral and (fork_from_thread_id or thread_id):
             raise ValueError("ephemeral threads cannot fork or resume an existing thread")
         inputs = input_items if input_items is not None else AppServerClient.build_user_inputs(prompt)
-
-        # Only validation, run registration, and the initial journal write happen under group.lock.
-        with group.lock:
+        model = (codex_catalog._clean_optional_str(turn_params.get("model"))
+                 or codex_catalog._clean_optional_str(thread_params.get("model")))
+        cfg = codex_catalog.load_workbench_config(self.data_dir)
+        limited = model is not None and any(
+            run_capacity.model_key(slug) == model.casefold()
+            for slug in codex_workbench_config.model_concurrency_limits(cfg)
+        )
+        with ExitStack() as admission:
+            if limited:
+                # 与管理器登记 exec 使用同一把文件锁。先锁文件再读磁盘，之后才取组锁和表锁；
+                # 不让双方都在对方登记前看到空槽，也不在等待文件锁时阻塞管理器的 ping。
+                admission.enter_context(codex_run.run_state_lock(
+                    self.data_dir / "thread-groups.json", lock_name=".thread-groups.lock",
+                ))
+                # 等待登记锁时，其他窗口可能已经调整了该模型的上限。
+                cfg = codex_catalog.load_workbench_config(self.data_dir)
+                external = run_capacity.disk_active_models(self.data_dir, broker_known=True)
+                external.pop(run_id, None)  # 管理器已经为本次启动写入 pending_launch。
+            group = admission.enter_context(self._locked_start_group(group_id))
             if self._closing:
                 return {"run_id": run_id, "reason_code": "broker_closing"}
             existing = self._run(run_id)
@@ -603,7 +646,8 @@ class RuntimeBroker:
                 if not cmd or isinstance(cmd, (str, bytes)):
                     return {"run_id": run_id, "reason_code": "invalid_launch"}
             run = _Run({"group_id": group_id, "run_id": run_id, "status": "starting", "thread_id": None,
-                        "turn_id": None, "started_at": time.time(), "batch_seq": initial_handoff_batch_seq,
+                        "turn_id": None, "effective_model": model, "started_at": time.time(),
+                        "batch_seq": initial_handoff_batch_seq,
                         "staged_bytes": initial_handoff_bytes, "cwd": str(workdir), "run_dir": str(staged),
                         "worktree": dict(worktree) if worktree else None,
                         "structured": turn_params.get("output_schema") is not None,
@@ -623,6 +667,11 @@ class RuntimeBroker:
                     return {"run_id": run_id, "reason_code": "run_id_conflict"}
                 if self._key_owners.get(key, group_id) != group_id:
                     return {"run_id": run_id, "reason_code": "pool_key_conflict"}
+                if limited:
+                    # 本机账本优先，包括快照后已经终态的轮次。检查和登记共享同一临界区。
+                    active = {rid: slug for rid, slug in external.items() if rid.casefold() not in self._runs}
+                    active.update(self.active_models())
+                    run_capacity.enforce_capacity(cfg, model, active, check_global=False)
                 group.save_run(run.record, head=True)
                 self._key_owners[key] = group_id
                 self._runs[run_key] = run
@@ -679,7 +728,7 @@ class RuntimeBroker:
         pending_complete: dict[str, Any] | None = None
         try:
             if self._pool_owned:
-                self.pool.max_clients = max(self.pool.max_clients, _configured_max_clients(self.data_dir))
+                self.pool.max_clients = max(self.pool.max_clients, run_capacity.global_limit(cfg))
             evict_idle_group_clients(exclude_key=key)
             client = acquire_client()
             if not getattr(client, "_broker_initialized", False):

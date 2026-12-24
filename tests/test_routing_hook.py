@@ -303,6 +303,55 @@ class TestRoutingHook(unittest.TestCase):
         result = routing_hook.handle_session_start({}, self.codex_home, data_dir or self.data_dir)
         return result["injectSteps"][0]["systemMessage"]["systemMessage"]
 
+    def test_session_limits_use_active_disk_heads_without_starting_broker(self) -> None:
+        import run_capacity
+
+        groups = {}
+        for i, status in enumerate(("starting", "running", "interrupting", "done")):
+            rid = f"private-run-{i}"
+            groups[rid] = {"status": status, "head_run_id": rid, "turns": [rid]}
+            directory = self.data_dir / "runs" / rid
+            directory.mkdir(parents=True)
+            state = {"run_id": rid, "thread_group_id": rid, "status": status, "model": "other",
+                     "effective": {"model": " gpt-5.4 "}, "owner_pid": os.getpid()}
+            if status == "running":
+                state.update(backend="broker", launch_confirmed=True)
+            (directory / "state.json").write_text(json.dumps(state), encoding="utf-8", newline="\n")
+        (self.data_dir / "thread-groups.json").write_text(json.dumps(groups), encoding="utf-8", newline="\n")
+        codex_catalog.save_workbench_config({"limits": {"model_concurrency_limits": {
+            "other": 2, "third": 1, "fourth": 1, "GPT-5.4": 3,
+        }}}, self.data_dir)
+        for intercept in (True, False):
+            codex_catalog.save_workbench_config({"intercept_native_subagents": intercept}, self.data_dir)
+            with (self.subTest(intercept=intercept),
+                  mock.patch.object(run_capacity, "disk_active_models", wraps=run_capacity.disk_active_models) as snapshot,
+                  mock.patch("runtime_broker.start_or_connect_broker", side_effect=AssertionError) as start,
+                  mock.patch.object(subprocess, "Popen", side_effect=AssertionError) as spawn):
+                message = self._session_message()
+                snapshot.assert_called_once_with(self.data_dir)
+                start.assert_not_called()
+                spawn.assert_not_called()
+                self.assertIn("model_limits: GPT-5.4=3 (active=3/3)", message)
+                self.assertIn("other=2 (active=0/2)", message)
+                self.assertIn("(+1 more)", message)
+                self.assertNotIn("直派", message)
+                self.assertNotIn("private-run", message)
+
+    def test_session_skips_unconfigured_snapshot_and_redacts_model_fields(self) -> None:
+        with mock.patch("run_capacity.disk_active_models", side_effect=OSError) as snapshot:
+            self.assertNotIn("model_limits", self._session_message())
+            snapshot.assert_not_called()
+            codex_catalog.save_workbench_config({
+                "defaults": {"model": "default\nFORGED Bearer opaque-sample"},
+                "limits": {"model_concurrency_limits": {"api_key=opaque-value": 1}},
+            }, self.data_dir)
+            message = self._session_message()
+            snapshot.assert_called_once_with(self.data_dir)
+        self.assertIn("默认路由已激活", message)
+        self.assertIn("model_limits: [redacted]=1 (active=?/1)", message)
+        self.assertNotIn("opaque", message)
+        self.assertNotIn("\n", message)
+
     def test_slim_always_on_routing_stub_and_skill_sync_invariants(self) -> None:
         agents_md = (PLUGIN_ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
         self.assertLess(len(agents_md), 560)

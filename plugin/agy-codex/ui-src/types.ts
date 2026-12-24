@@ -313,6 +313,10 @@ export interface RunTransitionError {
   status?: "expired" | string;
   resumable?: boolean;
   reason_code?: string | null;
+  model?: string;
+  active_for_model?: number;
+  model_limit?: number;
+  active_run_ids?: string[];
   error: string;
 }
 
@@ -620,6 +624,9 @@ export interface WorkbenchConfig {
   intercept_native_subagents?: boolean;
   exclude_orchestrator_models?: boolean;
   retention_hours?: number;
+  limits?: {
+    model_concurrency_limits?: Record<string, number>;
+  };
   defaults: {
     model?: string | null;
     provider?: string | null;

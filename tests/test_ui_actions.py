@@ -255,6 +255,42 @@ assert.equal(ctx.activeRunId,'c');
 assert.deepEqual(views.filter(([v]) => v==='focus'),[['focus','a2']]);
 """)
 
+    def test_model_capacity_rejection_preserves_draft_and_releases_request(self) -> None:
+        self.run_js(r"""
+for (const action of ['followup','retry','late']) {
+  const {ctx,actions:a,calls,views,doc} = boot(action==='late' ? run('a') : done('a'));
+  const input = {prompt:'保留这段文字',images:['one.png'],imageInput:'two.png',imagesOpen:true};
+  ctx.followupDrafts.set('thread-a',structuredClone(input));
+  const field = {dataset:{followupInput:'a'},value:input.prompt}; doc.fields=[field];
+  if (action==='late') {
+    ctx.reply = () => ok({run_id:'a',disposition:'rejected',reason_code:'turn_already_completed'});
+    await a.submitSteer(ctx.currentRun,input);
+  }
+  const send = () => action==='retry' ? a.submitRetry('a',false) : a.submitFollowup(ctx.currentRun,input,action==='late');
+  const rejected = {ok:false,run_id:'a',reason_code:'model_capacity_exhausted',model:'vendor/expensive',
+    active_for_model:2,model_limit:2,active_run_ids:['holder-1','holder-2'],error:'capacity exceeded'};
+  ctx.reply = () => ({...ok(rejected),isError:action==='retry'});
+  await send();
+  const receipt=a.getTransitionFeedback('a');
+  assert.match(receipt.error,/vendor\/expensive.*已达并发上限.*2\/2.*等待.*其他模型.*holder-1.*holder-2/);
+  if (action==='late') assert.equal(receipt.reasonCode,'turn_already_completed');
+  assert.equal(ctx.currentRun.run_id,'a'); assert.equal(ctx.activeRunId,'a');
+  assert.deepEqual(ctx.followupDrafts.get('thread-a'),input); assert.equal(field.value,input.prompt);
+  assert.equal(ctx.pendingFollowupRequestIds.size+ctx.pendingRetryRequestIds.size,0);
+  assert.equal(ctx.followupSending.size+ctx.retrySending.size,0);
+  assert.deepEqual(views.filter(([v])=>v==='focus'||v==='refresh'),[]);
+  assert.equal(calls.length,action==='late' ? 2 : 1);
+  const previous = calls.at(-1)[1].request_id;
+  if (action==='followup') assert.deepEqual(calls.at(-1)[1].images,['one.png']);
+  ctx.reply = () => ok({ok:true,run_id:'a2',thread_group_id:'thread-a'});
+  await send(); assert.notEqual(calls.at(-1)[1].request_id,previous); assert.equal(ctx.activeRunId,'a2');
+}
+const {ctx,actions:a} = boot(done('a'));
+ctx.reply=()=>ok({ok:false,reason_code:'capacity_exhausted',error:'全局槽位已满',active_runs:5,max_concurrent_runs:5});
+await a.submitRetry('a',false); assert.match(a.getTransitionFeedback('a').error,/全局槽位已满/);
+assert.doesNotMatch(a.getTransitionFeedback('a').error,/模型/);
+""")
+
     def test_retry_and_followup_locks_are_per_run(self) -> None:
         self.run_js(r"""
 for (const action of ['retry','followup']) {

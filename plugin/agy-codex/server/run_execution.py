@@ -48,6 +48,7 @@ import codex_updater
 import runtime_broker
 import codex_broker_telemetry
 import codex_scope
+from run_errors import CapacityExhaustedError
 from codex_app_server_client import (
     AppServerClient, AppServerError, build_secret_free_app_server_config, write_private_app_server_config,
 )
@@ -102,7 +103,7 @@ globals().update({name: getattr(_mcp_schemas, name) for name in dir(_mcp_schemas
 
 _BROKER_ACTIVITY_KINDS = ("command", "file_change", "commentary", "steer", "question_answer")
 _PRE_START_REJECTION_CODES = frozenset({
-    "pool_exhausted", "pool_capacity", "spawn_failed", "private_home_required",
+    "model_capacity_exhausted", "capacity_exhausted", "pool_exhausted", "pool_capacity", "spawn_failed", "private_home_required",
     "invalid_launch", "broker_unavailable", "broker_closing", "group_active", "run_id_conflict", "pool_key_conflict",
 })
 
@@ -1119,7 +1120,10 @@ class RunExecutionMixin:
                 **({"lenient_handoff": True} if state.lenient_handoff else {}),
             )
             submitting = True
-            view = self._broker_call("start_managed_turn", state.thread_group_id, **launch_args)
+            try:
+                view = self._broker_call("start_managed_turn", state.thread_group_id, **launch_args)
+            except CapacityExhaustedError as exc:
+                view = exc.payload()  # 嵌入式 Broker 与 IPC 统一走明确的投递前拒绝路径。
             with state.lock:
                 abandoned = state.launch_rolled_back
                 if not abandoned:
@@ -1129,6 +1133,12 @@ class RunExecutionMixin:
                     state.launch_confirmed = not pre_start_rejection
                     state.launch_failed = pre_start_rejection
                     if state.launch_failed:
+                        if reason in ("model_capacity_exhausted", "capacity_exhausted"):
+                            state.capacity_error = CapacityExhaustedError(
+                                view.get("active_runs", 0), view.get("max_concurrent_runs", 5),
+                                model=view.get("model"), model_limit=view.get("model_limit"),
+                                active_run_ids=view.get("active_run_ids", ()),
+                            )
                         detail = view.get("error") or view.get("diagnostic_output") or reason or (
                             "The runtime broker rejected the managed launch."
                         )
